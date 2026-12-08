@@ -194,10 +194,24 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
         }
     }
 
-    // Mount FAT32 filesystem from boot disk
+    // Mount FAT32 filesystem from boot disk.
+    // Re-enabled 2026-12-08: the multi-sector read issue was the ATA
+    // driver failing any 256-sector read (256 as u8 == 0); see
+    // kernel/src/storage/ata.rs. The FAT read is 256 sectors.
     println!("\n[fs] Mounting boot disk FAT32...");
-    println!("[fs] Note: FAT32 mount temporarily disabled - see storage/ata.rs");
-    // TODO: Re-enable FAT32 mount after fixing multi-sector read issue
+    if crate::fs::boot_disk::mount_boot_disk() {
+        println!("[fs] FAT32 mounted");
+        match crate::fs::boot_disk::read_file("/hello.html") {
+            Some(data) => {
+                let preview = core::str::from_utf8(&data[..data.len().min(60)])
+                    .unwrap_or("<not utf8>");
+                println!("[fs] hello.html: {} bytes, starts: {}", data.len(), preview);
+            }
+            None => println!("[fs] hello.html not found on boot disk"),
+        }
+    } else {
+        println!("[fs] FAT32 mount failed - browser file:// will not work");
+    }
 
     // Initialize network stack
     println!("\n[net] Initializing network stack...");
@@ -449,6 +463,9 @@ fn desktop_event_loop() {
                             println!("[desktop] ESC pressed, exiting desktop mode");
                             return;
                         }
+                        // Anything else goes to the UI (e.g. typing in the
+                        // browser URL bar when it has focus)
+                        desktop::ui::handle_key(event.ascii);
                     }
                     _ => {}
                 }
@@ -562,7 +579,27 @@ fn kernel_main() -> ! {
 /// Process a user command
 fn process_command(cmd: &[u8]) {
     let cmd_str = core::str::from_utf8(cmd).unwrap_or("").trim();
-    
+
+    // Commands with arguments (the match below only handles exact strings).
+    if let Some(url) = cmd_str.strip_prefix("navigate ") {
+        let url = url.trim();
+        if url.is_empty() {
+            println!("Usage: navigate <url>");
+            println!("Examples:");
+            println!("  navigate file:///hello.html");
+            println!("  navigate http://example.com");
+        } else {
+            match browser::navigate(url) {
+                Ok(()) => {
+                    println!("[browser] Navigated to {}", url);
+                    browser::print_stats();
+                }
+                Err(e) => println!("[browser] Navigate failed: {:?}", e),
+            }
+        }
+        return;
+    }
+
     match cmd_str {
         "" => {}
         "help" => {
@@ -746,7 +783,19 @@ pub unsafe extern "C" fn _start() -> ! {
         "mov byte ptr [0xFFFF8000000B8000], 0x4B",  // 'K'
         "mov byte ptr [0xFFFF8000000B8001], 0x0F",  // White on black
         
-        // Set up kernel stack
+        // Set up kernel stack: RSP must point at the TOP of the stack
+        // mapping, so the stack grows down inside it. It used to point at
+        // 0x500000, the BOTTOM of the 128KB mapping, so the stack grew down
+        // out of its own mapping into RAM the heap's frame allocator hands
+        // out (0x2CD000-0x500000 is Available). The first big heap
+        // allocation -- the 1024x768 framebuffer, 3MB of 0xFFFFFFFF -- then
+        // wrote over return addresses on the stack, and a ret jumped to
+        // 0xFFFF8000FFFFFFFF (a return address whose low 32 bits had become
+        // 0xFFFFFFFF), faulting in render() on 8 Dec 2026. The 320x240
+        // framebuffer (300KB) never reached the stack, which is why it
+        // worked. Top = 0x500000 + 128KB, matching the bootloader's stack
+        // allocation (allocate_stack) and boot_info.stack_top; keep them
+        // in sync if either changes.
         "mov rsp, {stack_top}",
         
         // Clear frame pointer
@@ -762,7 +811,7 @@ pub unsafe extern "C" fn _start() -> ! {
         "hlt",
         "jmp 2b",
         
-        stack_top = const 0xFFFF_8000_0000_0000u64 + 0x500000u64, // Top of 2MB stack at 3MB
+        stack_top = const 0xFFFF_8000_0000_0000u64 + 0x520000u64, // Top of the bootloader's 128KB stack at 0x500000
         kernel_entry = sym kernel_entry,
     );
 }

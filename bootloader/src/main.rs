@@ -57,18 +57,8 @@ fn main() -> Status {
     };
     println!("Kernel loaded: {} bytes", kernel_size);
 
-    // Get memory map
-    let memory_map = match get_memory_map() {
-        Ok(map) => map,
-        Err(e) => {
-            println!("ERROR: Failed to get memory map: {:?}", e);
-            return Status::LOAD_ERROR;
-        }
-    };
-    println!("Memory map obtained: {} entries", memory_map.entries().count());
-
     // Allocate and initialize boot info
-    let boot_info = match allocate_boot_info(&memory_map) {
+    let boot_info = match allocate_boot_info() {
         Ok(info) => info,
         Err(e) => {
             println!("ERROR: Failed to allocate boot info: {:?}", e);
@@ -105,6 +95,27 @@ fn main() -> Status {
         }
     };
     println!("Page tables initialized");
+
+    // Get memory map AFTER all bootloader allocations (kernel image
+    // reservation, boot info, stack, page tables). The snapshot is what the
+    // kernel's frame allocator trusts: anything allocated after the snapshot
+    // is still marked Available in it, and the kernel will hand those frames
+    // out as heap. That is exactly what happened to the kernel stack: the
+    // map used to be taken before allocate_stack(), so 0x500000 stayed
+    // Available, the heap's frames covered the stack, and the first big
+    // heap allocation (the 1024x768 framebuffer, 3MB of 0xFFFFFFFF) wrote
+    // over return addresses on the stack -- the low 32 bits of a return
+    // address became 0xFFFFFFFF, giving RIP 0xFFFF8000FFFFFFFF and a page
+    // fault in render() on 8 Dec 2026. Same hazard applied to the page
+    // tables themselves (PML4 at 0x5f91000 sat in an Available region).
+    let memory_map = match get_memory_map() {
+        Ok(map) => map,
+        Err(e) => {
+            println!("ERROR: Failed to get memory map: {:?}", e);
+            return Status::LOAD_ERROR;
+        }
+    };
+    println!("Memory map obtained: {} entries", memory_map.entries().count());
 
     // Populate boot info
     unsafe {
@@ -312,6 +323,32 @@ fn load_kernel() -> uefi::Result<usize> {
         }
     }
     
+    // Reserve the loaded kernel image with UEFI so the memory map marks it
+    // used. Without this, the image sits in RAM UEFI reports as free, so
+    // the kernel's frame allocator hands out frames inside the image for
+    // heap page tables, overwriting code. Observed 8 Dec 2026: the kernel's
+    // heap page table landed at phys 0x263000, clobbering Box::new_uninit_in
+    // (fault RIP 0xffff800000263b99 decoded 0x60 PUSHA -> #UD in
+    // process::init). Pristine booted only because its smaller image ended
+    // below the page-table allocation address.
+    // NOTE: load_kernel returns max_addr, the highest loaded end address
+    // (not a byte count), so the image spans [KERNEL_LOAD_ADDR, max_addr).
+    let image_pages = (max_addr - KERNEL_LOAD_ADDR.as_u64() as usize + 0xFFF) / 0x1000;
+    match allocate_pages(
+        AllocateType::Address(KERNEL_LOAD_ADDR.as_u64()),
+        MemoryType::LOADER_DATA,
+        image_pages,
+    ) {
+        Ok(addr) => println!(
+            "Kernel image reserved: {:#x} ({} pages)",
+            addr.as_ptr() as u64, image_pages
+        ),
+        Err(e) => println!(
+            "WARNING: could not reserve kernel image region: {:?}",
+            e
+        ),
+    }
+    
     Ok(max_addr)
 }
 
@@ -322,7 +359,7 @@ fn get_memory_map() -> uefi::Result<MemoryMapOwned, ()> {
 }
 
 /// Allocate boot info structure
-fn allocate_boot_info(_memory_map: &MemoryMapOwned) -> uefi::Result<PhysAddr, ()> {
+fn allocate_boot_info() -> uefi::Result<PhysAddr, ()> {
     // Allocate 2 pages for boot info (should be plenty)
     let pages = allocate_pages(
         AllocateType::AnyPages,

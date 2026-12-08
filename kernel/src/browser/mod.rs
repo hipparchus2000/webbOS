@@ -86,26 +86,36 @@ impl Browser {
         
         // Fetch resource
         let content = self.fetch(&parsed_url)?;
+        println!("[browser] navigate: fetched {} bytes", content.len());
         
         // Parse based on content type
         match parsed_url.content_type() {
             ContentType::Html => {
+                println!("[browser] navigate: parsing HTML...");
                 let document = html::parse(&content)?;
+                println!("[browser] navigate: parsed OK");
                 self.document = Some(document);
                 
                 // Apply CSS if enabled
                 if self.config.css_enabled {
+                    println!("[browser] navigate: applying stylesheets...");
                     self.apply_stylesheets()?;
+                    println!("[browser] navigate: stylesheets OK");
                 }
                 
                 // Execute JavaScript if enabled
                 if self.config.js_enabled {
+                    println!("[browser] navigate: executing scripts...");
                     self.execute_scripts()?;
+                    println!("[browser] navigate: scripts OK");
                 }
                 
                 // Layout and render
+                println!("[browser] navigate: layout...");
                 self.layout()?;
+                println!("[browser] navigate: layout OK, rendering...");
                 self.render()?;
+                println!("[browser] navigate: render OK");
             }
             ContentType::Css => {
                 // CSS file - not a document
@@ -148,10 +158,30 @@ impl Browser {
         Ok(Vec::new()) // Placeholder
     }
 
-    /// Fetch local file
-    fn fetch_file(&self, _url: &Url) -> Result<Vec<u8>, BrowserError> {
-        // File protocol - read from filesystem
-        Ok(Vec::new()) // Placeholder
+    /// Fetch local file from the boot disk (FAT32).
+    /// `file:///hello.html` reads /hello.html; `file://hello.html`
+    /// (host used as the name) is also accepted.
+    fn fetch_file(&self, url: &Url) -> Result<Vec<u8>, BrowserError> {
+        let path = if url.path.is_empty() || url.path == "/" {
+            // e.g. file://hello.html -> host is the file name
+            if url.host.is_empty() {
+                return Err(BrowserError::InvalidUrl);
+            }
+            alloc::format!("/{}", url.host)
+        } else {
+            url.path.clone()
+        };
+        println!("[browser] fetch_file: {}", path);
+        match crate::fs::boot_disk::read_file(&path) {
+            Some(data) => {
+                println!("[browser] fetch_file: {} bytes read", data.len());
+                Ok(data)
+            }
+            None => {
+                println!("[browser] fetch_file: not found: {}", path);
+                Err(BrowserError::NotFound)
+            }
+        }
     }
 
     /// Apply stylesheets to document
@@ -185,10 +215,13 @@ impl Browser {
     fn render(&mut self) -> Result<(), BrowserError> {
         // Initialize framebuffer if not already done
         if self.render_context.framebuffer.is_none() {
+            println!("[browser] render: init framebuffer {}x{}...",
+                self.config.viewport_width, self.config.viewport_height);
             self.render_context.init_framebuffer(
                 self.config.viewport_width,
                 self.config.viewport_height
             );
+            println!("[browser] render: framebuffer ready");
         }
         
         if let Some(ref tree) = self.render_context.layout_tree {
@@ -339,6 +372,26 @@ pub fn get_title() -> String {
     } else {
         String::new()
     }
+}
+
+/// Get current URL
+pub fn current_url() -> String {
+    if let Some(ref browser) = *BROWSER.lock() {
+        browser.current_url.clone()
+    } else {
+        String::new()
+    }
+}
+
+/// Call `f` with the rendered page (width, height, RGBA pixels) if a page
+/// has been rendered. The browser lock is held while `f` runs, so `f`
+/// should not call back into the browser. Used by the desktop to blit the
+/// page into the browser window.
+pub fn with_framebuffer<R, F: FnOnce(u32, u32, &[u32]) -> R>(f: F) -> Option<R> {
+    let browser = BROWSER.lock();
+    let browser = browser.as_ref()?;
+    let fb = browser.render_context.framebuffer.as_ref()?;
+    Some(f(fb.width, fb.height, &fb.data))
 }
 
 /// Print browser statistics

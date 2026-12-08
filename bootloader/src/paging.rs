@@ -220,7 +220,7 @@ fn allocate_page_table() -> uefi::Result<&'static mut PageTable, ()> {
 /// - 0xFFFF_8000_0022_a3dd -> 0x22a3dd (data)
 /// 
 /// We map the entire region from 0xFFFF_8000_0010_0000 to cover all segments
-pub fn setup_kernel_paging(_kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
+pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
     // Allocate PML4
     let pml4 = allocate_page_table()?;
     
@@ -250,8 +250,27 @@ pub fn setup_kernel_paging(_kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
         
         // Map higher half kernel region (0xFFFF800000100000 -> 0x100000)
         // Kernel is at 0xFFFF800000100000, needs to be mapped with 4KB pages
-        // because it's not 2MB aligned. Map 4MB to cover the kernel.
-        for i in 0..1024u64 { // 1024 * 4KB = 4MB
+        // because it's not 2MB aligned.
+        // NOTE: kernel_size is the highest loaded end address (see
+        // load_kernel), not a byte count, so the image spans
+        // [0x100000, kernel_size). Derive the window from it instead of a
+        // fixed 4MB: a fixed window is exactly what the image outgrew once
+        // already. The stack lives at 0x500000, so cap the window there;
+        // the 2MB large-page mapping below still covers anything past it,
+        // but that would mean the image has grown into the stack.
+        let kernel_start: u64 = 0x100000;
+        let kernel_pages = (kernel_size as u64)
+            .saturating_sub(kernel_start)
+            .div_ceil(0x1000);
+        let max_kernel_pages: u64 = (0x500000 - kernel_start) / 0x1000;
+        let kernel_pages = kernel_pages.min(max_kernel_pages);
+        if (kernel_size as u64) > 0x500000 {
+            uefi::println!(
+                "WARNING: kernel image (end {:#x}) reaches the stack at 0x500000",
+                kernel_size
+            );
+        }
+        for i in 0..kernel_pages {
             let phys_addr = 0x100000 + i * 0x1000;
             let virt_addr = 0xFFFF_8000_0010_0000 + i * 0x1000;
             manager.map_page(

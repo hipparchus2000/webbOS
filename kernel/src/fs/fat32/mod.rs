@@ -12,7 +12,14 @@ use crate::storage::BlockDevice;
 use crate::println;
 
 /// FAT32 boot sector
-#[repr(C)]
+///
+/// Must be packed: the on-disk BPB has no alignment padding, but
+/// `#[repr(C)]` inserts padding (e.g. before `bytes_per_sector: u16` at
+/// disk offset 11), shifting every later field. Before this fix,
+/// `boot_sig` was read from disk offset 70 (high byte of the volume ID,
+/// 0x12) instead of offset 66 (0x29), so every mount failed with
+/// InvalidFilesystem even though the boot sector read fine.
+#[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct BootSector {
     pub jmp: [u8; 3],
@@ -64,7 +71,10 @@ pub struct DirEntry {
 }
 
 /// Long file name entry
-#[repr(C)]
+///
+/// Packed for the same reason as BootSector: `name1: [u16; 5]` at disk
+/// offset 1 would otherwise be padded to offset 2 under `#[repr(C)]`.
+#[repr(C, packed)]
 #[derive(Debug, Clone, Copy)]
 pub struct LfnEntry {
     pub order: u8,
@@ -148,17 +158,22 @@ impl Fat32Fs {
                                (boot_sector.fat_count as u32 * sectors_per_fat);
 
         println!("[fat32] Mounting FAT32 filesystem");
+        // Copy the label out first: BootSector is packed, so taking a
+        // reference to a field is not allowed (same for the values printed
+        // below -- format_args borrows them).
+        let volume_label = boot_sector.volume_label;
+        let total_sectors = if boot_sector.total_sectors_32 != 0 {
+            boot_sector.total_sectors_32
+        } else {
+            boot_sector.total_sectors_16 as u32
+        };
+        let root_cluster = boot_sector.root_cluster;
         println!("  Volume: {}", 
-            core::str::from_utf8(&boot_sector.volume_label).unwrap_or("Unknown").trim());
+            core::str::from_utf8(&volume_label).unwrap_or("Unknown").trim());
         println!("  Bytes per sector: {}", bytes_per_sector);
         println!("  Sectors per cluster: {}", sectors_per_cluster);
-        println!("  Total sectors: {}", 
-            if boot_sector.total_sectors_32 != 0 { 
-                boot_sector.total_sectors_32 
-            } else { 
-                boot_sector.total_sectors_16 as u32 
-            });
-        println!("  Root cluster: {}", boot_sector.root_cluster);
+        println!("  Total sectors: {}", total_sectors);
+        println!("  Root cluster: {}", root_cluster);
 
         // Read FAT into memory (limit to reasonable size for now)
         let fat_sectors = sectors_per_fat.min(256) as usize; // Limit to 256 sectors for now
@@ -416,14 +431,33 @@ impl Fat32Fs {
         let entries = self.read_dir_entries(cluster)?;
         
         let lower_name = name.to_ascii_lowercase();
+        // FAT32 8.3 names truncate long stems/extensions: "hello.html" is
+        // stored on disk as "hello.htm", so compare against the
+        // 8.3-normalized form as well as the name as given.
+        let short_name = Self::to_short_name(&lower_name);
         
         for (entry_name, entry) in entries {
-            if entry_name.to_ascii_lowercase() == lower_name {
+            if entry_name.to_ascii_lowercase() == lower_name || entry_name == short_name {
                 return Ok(entry);
             }
         }
 
         Err(FsError::NotFound)
+    }
+
+    /// Truncate a name to 8.3 form: stem to 8 chars, extension to 3 chars.
+    /// ("hello.html" -> "hello.htm"; already-short names are unchanged.)
+    fn to_short_name(name: &str) -> String {
+        match name.rfind('.') {
+            Some(dot) => {
+                let mut short = String::new();
+                short.push_str(&name[..dot].chars().take(8).collect::<String>());
+                short.push('.');
+                short.push_str(&name[dot + 1..].chars().take(3).collect::<String>());
+                short
+            }
+            None => name.chars().take(8).collect(),
+        }
     }
 
     /// Lookup path
@@ -467,6 +501,21 @@ impl Fat32Fs {
     /// Entry to cluster number
     fn entry_to_cluster(entry: &DirEntry) -> u32 {
         ((entry.cluster_high as u32) << 16) | (entry.cluster_low as u32)
+    }
+
+    /// Read a whole file by path, e.g. "/hello.html" or "hello.html".
+    /// Returns the file contents, or an error if not found / a directory.
+    pub fn read_file(&self, path: &str) -> FsResult<Vec<u8>> {
+        let entry = self.lookup(path)?;
+        if entry.attrs & ATTR_DIRECTORY != 0 {
+            return Err(FsError::IsDirectory);
+        }
+        let size = entry.size as usize;
+        let mut buf = vec![0u8; size];
+        let start_cluster = Self::entry_to_cluster(&entry);
+        let bytes_read = self.read_clusters(start_cluster, 0, &mut buf)?;
+        buf.truncate(bytes_read);
+        Ok(buf)
     }
 
     /// Convert FAT attributes to FileType

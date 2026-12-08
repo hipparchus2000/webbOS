@@ -306,14 +306,20 @@ impl BlockDevice for AtaDrive {
             return Ok(());
         }
 
-        if count > 256 {
+        // LBA28 sector-count register is a u8: 0 means 256 sectors to the
+        // hardware, but read_sectors_lba28() rejects count == 0, so a
+        // 256-sector request used to fail here (256 as u8 == 0). Chunk at
+        // 255 so every sub-request fits in a u8 without ambiguity.
+        // (This was the multi-sector read failure behind the disabled
+        // FAT32 mount: Fat32Fs::new reads the FAT in 256-sector chunks.)
+        if count > 255 {
             // Split into multiple reads
             let mut offset = 0;
             let mut remaining = count;
             let mut current_lba = start;
 
             while remaining > 0 {
-                let to_read = remaining.min(256);
+                let to_read = remaining.min(255);
                 self.read_blocks(current_lba, to_read, &mut buf[offset..offset + to_read * 512])?;
                 offset += to_read * 512;
                 remaining -= to_read;
@@ -330,14 +336,16 @@ impl BlockDevice for AtaDrive {
             return Ok(());
         }
 
-        if count > 256 {
+        // See read_blocks: LBA28 count is a u8, so chunk at 255 (256 as
+        // u8 == 0 would be rejected by write_sectors_lba28).
+        if count > 255 {
             // Split into multiple writes
             let mut offset = 0;
             let mut remaining = count;
             let mut current_lba = start;
 
             while remaining > 0 {
-                let to_write = remaining.min(256);
+                let to_write = remaining.min(255);
                 self.write_blocks(current_lba, to_write, &buf[offset..offset + to_write * 512])?;
                 offset += to_write * 512;
                 remaining -= to_write;

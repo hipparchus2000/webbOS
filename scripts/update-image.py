@@ -214,31 +214,24 @@ def find_directory(f, bpb, parent_cluster, dirname):
     return None
 
 
-def update_directory_entry(f, bpb, dir_cluster, entry_offset, new_size):
-    """Update the file size in a directory entry."""
-    # Read the cluster containing the directory entry
-    fat, _ = read_fat(f, bpb)
-    clusters = get_cluster_chain(fat, dir_cluster)
+def update_directory_entry(f, bpb, entry_cluster, entry_offset_in_cluster, new_size):
+    """Update the file size in a directory entry.
     
-    # Find which cluster contains the entry
-    cluster_size = bpb['sectors_per_cluster'] * bpb['bytes_per_sector']
-    entries_per_cluster = cluster_size // 32
+    entry_cluster is the directory cluster containing the entry and
+    entry_offset_in_cluster is the entry's byte offset within that cluster
+    (both as returned by find_file_in_dir). NOTE: an earlier version of this
+    code passed an offset relative to the start of the data region, which
+    only works for the root directory (cluster 2); for files in
+    subdirectories (e.g. EFI/BOOT/BOOTX64.EFI) the size update silently
+    did nothing, leaving a stale size and a truncated file at boot.
+    """
+    data = bytearray(read_cluster(f, entry_cluster, bpb))
     
-    for cluster_idx, cluster in enumerate(clusters):
-        start_offset = cluster_idx * cluster_size
-        end_offset = start_offset + cluster_size
-        if start_offset <= entry_offset < end_offset:
-            # This cluster contains the entry
-            offset_in_cluster = entry_offset - start_offset
-            data = bytearray(read_cluster(f, cluster, bpb))
-            
-            # Update size (bytes 28-31)
-            data[offset_in_cluster + 28:offset_in_cluster + 32] = struct.pack('<I', new_size)
-            
-            write_cluster(f, cluster, bpb, bytes(data))
-            return True
+    # Update size (bytes 28-31)
+    data[entry_offset_in_cluster + 28:entry_offset_in_cluster + 32] = struct.pack('<I', new_size)
     
-    return False
+    write_cluster(f, entry_cluster, bpb, bytes(data))
+    return True
 
 
 def update_file(f, bpb, file_entry, entry_cluster, entry_offset, new_data):
@@ -360,34 +353,10 @@ def update_file_in_image(image_path, file_in_image, source_file):
         with open(source_file, 'rb') as src:
             new_data = src.read()
         
-        # Update the file
-        # Calculate entry offset within the directory cluster
-        cluster_size = bpb['sectors_per_cluster'] * bpb['bytes_per_sector']
-        entries_per_cluster = cluster_size // 32
-        
-        # Find the actual byte offset of the directory entry
-        fat, _ = read_fat(f, bpb)
-        clusters = get_cluster_chain(fat, current_cluster)
-        
-        entry_byte_offset = None
-        for cluster in clusters:
-            data = read_cluster(f, cluster, bpb)
-            for i in range(0, len(data), 32):
-                entry, entry_type = parse_directory_entry(data, i)
-                if entry_type == 'end':
-                    break
-                if entry and entry_type == 'file':
-                    if entry['name'].upper() == fat_name.upper():
-                        entry_byte_offset = (cluster - 2) * cluster_size + i
-                        entry_cluster_actual = current_cluster
-                        break
-            if entry_byte_offset is not None:
-                break
-        
-        if entry_byte_offset is None:
-            raise ValueError(f"Could not locate directory entry for {filename}")
-        
-        update_file(f, bpb, file_entry, entry_cluster_actual, entry_byte_offset, new_data)
+        # Update the file. find_file_in_dir returns the directory cluster
+        # containing the entry and the entry's byte offset within it, which
+        # is what update_directory_entry expects.
+        update_file(f, bpb, file_entry, entry_cluster, entry_offset, new_data)
 
 
 def main():

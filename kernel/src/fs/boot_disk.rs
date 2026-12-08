@@ -1,20 +1,91 @@
-// Simple FAT32 file reader for boot disk
-// This is a minimal implementation to read icon files from the boot disk
+// FAT32 file reader for the boot disk.
+//
+// The boot disk is the first registered block device (usually the ATA
+// drive QEMU presents the webbos.img on). We mount it once as FAT32
+// and keep the filesystem in a global, so the browser's file://
+// fetcher (and anything else) can read files off it, e.g. /hello.html.
+//
+// Previously this was a stub returning None, and the FAT32 mount in
+// kernel_entry was disabled because of the ATA 256-sector read bug
+// (see kernel/src/storage/ata.rs).
 
+use alloc::boxed::Box;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use spin::Mutex;
+use lazy_static::lazy_static;
+
+use crate::fs::fat32::Fat32Fs;
+use crate::storage::{BlockDevice, StorageError};
 use crate::println;
 
-/// Read a file from the boot disk (stub for now)
-/// TODO: Implement actual FAT32 reading from boot disk
+/// Wrapper so Arc<storage::boot_disk::BootDisk> can be used as a
+/// Box<dyn BlockDevice> for the FAT32 driver.
+struct BootDiskWrapper(Arc<crate::storage::boot_disk::BootDisk>);
+
+impl BlockDevice for BootDiskWrapper {
+    fn name(&self) -> &str {
+        self.0.name()
+    }
+
+    fn block_size(&self) -> usize {
+        self.0.block_size()
+    }
+
+    fn block_count(&self) -> u64 {
+        self.0.block_count()
+    }
+
+    fn read_blocks(&self, start: u64, count: usize, buf: &mut [u8]) -> Result<(), StorageError> {
+        self.0.read_blocks(start, count, buf)
+    }
+
+    fn write_blocks(&self, start: u64, count: usize, buf: &[u8]) -> Result<(), StorageError> {
+        self.0.write_blocks(start, count, buf)
+    }
+
+    fn flush(&self) -> Result<(), StorageError> {
+        self.0.flush()
+    }
+}
+
+lazy_static! {
+    static ref MOUNTED_FS: Mutex<Option<Arc<Fat32Fs>>> = Mutex::new(None);
+}
+
+/// Mount the boot disk as FAT32. Call once, after storage::init().
+/// Returns true if the mount succeeded.
+pub fn mount_boot_disk() -> bool {
+    let disk = match crate::storage::boot_disk::get_boot_disk() {
+        Some(d) => d,
+        None => {
+            println!("[boot_disk] No boot disk available, cannot mount FAT32");
+            return false;
+        }
+    };
+
+    match Fat32Fs::new(Box::new(BootDiskWrapper(disk))) {
+        Ok(fs) => {
+            println!("[boot_disk] FAT32 mounted on boot disk");
+            *MOUNTED_FS.lock() = Some(Arc::new(fs));
+            true
+        }
+        Err(e) => {
+            println!("[boot_disk] FAT32 mount failed: {:?}", e);
+            false
+        }
+    }
+}
+
+/// Read a whole file from the boot disk, e.g. "/hello.html".
+/// Returns None if the disk is not mounted or the file is not found.
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
-    println!("[boot_disk] Attempting to read file: {}", path);
-
-    // For now, return None - this needs proper implementation
-    // Will need to:
-    // 1. Access the boot disk (ATA/AHCI/NVMe)
-    // 2. Read FAT32 structures
-    // 3. Locate the file
-    // 4. Read file data
-
-    None
+    let fs = MOUNTED_FS.lock().clone()?;
+    match fs.read_file(path) {
+        Ok(data) => Some(data),
+        Err(e) => {
+            println!("[boot_disk] read_file {} failed: {:?}", path, e);
+            None
+        }
+    }
 }

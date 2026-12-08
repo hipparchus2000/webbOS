@@ -508,6 +508,34 @@ impl VesaDriver {
             }
         }
     }
+
+    /// Blit a pixel buffer with clipping to a destination rectangle.
+    /// Copies the top-left region of the source (row stride `src_w`) into
+    /// the screen at (dx, dy), at most `max_w` x `max_h` pixels. Unlike
+    /// `blit`, the source stride stays `src_w` even when the copy is
+    /// clipped, so a larger buffer (e.g. a 1024x768 page) can be shown in
+    /// a smaller window without row misalignment. Out-of-screen pixels are
+    /// dropped by `set_pixel`.
+    pub fn blit_clipped(&mut self, buffer: &[u32], src_w: u32, src_h: u32, dx: i32, dy: i32, max_w: u32, max_h: u32) {
+        if !self.initialized {
+            return;
+        }
+
+        let w = src_w.min(max_w);
+        let h = src_h.min(max_h);
+        for row in 0..h {
+            for col in 0..w {
+                let src_idx = (row * src_w + col) as usize;
+                if src_idx < buffer.len() {
+                    let x = dx + col as i32;
+                    let y = dy + row as i32;
+                    if x >= 0 && y >= 0 {
+                        self.set_pixel(x as u32, y as u32, buffer[src_idx]);
+                    }
+                }
+            }
+        }
+    }
     
     /// Convert RGB color to pixel value
     fn color_to_pixel(&self, color: u32) -> u32 {

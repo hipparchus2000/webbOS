@@ -611,7 +611,18 @@ fn apply_rules_to_element(sheet: &Stylesheet, element: &mut Element) {
                             }
                             s
                         }
-                        Value::Color(_) => String::from("color"),
+                        Value::Color(c) => {
+                            // Serialise as a hex string so layout's
+                            // parse_color() can read it back. (Was:
+                            // String::from("color"), which threw the
+                            // value away and broke every colour rule.)
+                            let mut s = String::from("#");
+                            for v in [c.r, c.g, c.b] {
+                                s.push(char::from_digit((v >> 4) as u32, 16).unwrap_or('0'));
+                                s.push(char::from_digit((v & 0xF) as u32, 16).unwrap_or('0'));
+                            }
+                            s
+                        }
                         Value::Percentage(n) => {
                             let mut s = int_to_string(*n as i64);
                             s.push('%');

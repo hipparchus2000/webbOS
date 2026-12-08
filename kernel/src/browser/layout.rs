@@ -265,6 +265,14 @@ fn compute_styles(element: &Element) -> LayoutStyles {
             "background-color" => {
                 styles.background_color = parse_color(val);
             }
+            "background" => {
+                // Shorthand: a plain colour is honoured as the
+                // background colour. An explicit background-color
+                // wins (later declaration or is_none guard).
+                if styles.background_color.is_none() {
+                    styles.background_color = parse_color(val);
+                }
+            }
             "color" => {
                 styles.color = parse_color(val);
             }

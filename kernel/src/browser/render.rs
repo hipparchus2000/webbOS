@@ -139,11 +139,14 @@ impl RenderContext {
 
 /// Render layout tree to framebuffer
 pub fn render(layout_tree: &LayoutTree, framebuffer: &mut Framebuffer) -> Result<(), BrowserError> {
+    println!("[render] render() start, fb {}x{}", framebuffer.width, framebuffer.height);
     // Clear background
     framebuffer.clear(0xFFFFFFFF); // White
+    println!("[render] cleared, rendering root box...");
 
     // Render root box
     render_box(&layout_tree.root, framebuffer, 0.0, 0.0)?;
+    println!("[render] render_box done");
 
     Ok(())
 }
@@ -248,9 +251,11 @@ fn render_char(framebuffer: &mut Framebuffer, ch: char, x: i32, y: i32, width: i
     }
 }
 
-/// Convert RGB to u32 color
+/// Convert RGB to u32 color (0xAARRGGBB, matching the VESA framebuffer:
+/// red in bits 16-23). Was packing blue there, so every rendered page
+/// came out with red and blue swapped.
 fn rgb_to_u32(r: u8, g: u8, b: u8) -> u32 {
-    0xFF000000 | ((b as u32) << 16) | ((g as u32) << 8) | (r as u32)
+    0xFF000000 | ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
 }
 
 /// Initialize render engine

@@ -68,6 +68,10 @@ pub struct DesktopUI {
     old_mouse_x: i32,
     old_mouse_y: i32,
     browser_open: bool,
+    /// Text in the browser window's URL bar
+    browser_url: String,
+    /// Whether the URL bar has keyboard focus (typing goes to it)
+    browser_url_focused: bool,
     // Save-under buffer for mouse cursor (stores pixels under cursor)
     save_buffer: [u32; SAVE_BUFFER_SIZE],
     save_buffer_valid: bool,
@@ -80,6 +84,20 @@ const BROWSER_WIDTH: u32 = 1000;
 const BROWSER_HEIGHT: u32 = 700;
 const BROWSER_X: i32 = 140;
 const BROWSER_Y: i32 = 50;
+/// Toolbar layout (relative to the window origin)
+const BROWSER_URL_X: i32 = BROWSER_X + 80;
+const BROWSER_URL_Y: i32 = BROWSER_Y + 40;
+const BROWSER_URL_W: u32 = BROWSER_WIDTH - 160;
+const BROWSER_URL_H: u32 = 28;
+const BROWSER_GO_X: i32 = BROWSER_X + BROWSER_WIDTH as i32 - 70;
+const BROWSER_GO_Y: i32 = BROWSER_Y + 40;
+const BROWSER_GO_W: u32 = 60;
+const BROWSER_GO_H: u32 = 28;
+/// Content area (where a rendered page is blitted)
+const BROWSER_CONTENT_X: i32 = BROWSER_X;
+const BROWSER_CONTENT_Y: i32 = BROWSER_Y + 80;
+const BROWSER_CONTENT_W: u32 = BROWSER_WIDTH;
+const BROWSER_CONTENT_H: u32 = BROWSER_HEIGHT - 80;
 
 impl DesktopUI {
     pub fn new() -> Self {
@@ -95,6 +113,8 @@ impl DesktopUI {
             old_mouse_x: 640,
             old_mouse_y: 400,
             browser_open: false,
+            browser_url: String::new(),
+            browser_url_focused: false,
             save_buffer: [0; SAVE_BUFFER_SIZE],
             save_buffer_valid: false,
             save_buffer_x: 0,
@@ -447,34 +467,70 @@ impl DesktopUI {
         // Maximize (green)
         driver.fill_circle(BROWSER_X + 52, BROWSER_Y + 16, 6, 0xFF27C93F);
 
-        // Address bar
+        // Address bar (URL text comes from state; focused bar shows a cursor)
         driver.fill_rect(
-            BROWSER_X + 80,
-            BROWSER_Y + 40,
-            BROWSER_WIDTH - 160,
-            28,
+            BROWSER_URL_X,
+            BROWSER_URL_Y,
+            BROWSER_URL_W,
+            BROWSER_URL_H,
             0xFFFFFFFF
         );
         driver.draw_rect(
-            BROWSER_X + 80,
-            BROWSER_Y + 40,
-            BROWSER_WIDTH - 160,
-            28,
+            BROWSER_URL_X,
+            BROWSER_URL_Y,
+            BROWSER_URL_W,
+            BROWSER_URL_H,
+            if self.browser_url_focused { 0xFF4488FF } else { 0xFFCCCCCC }
+        );
+        if self.browser_url.is_empty() {
+            driver.draw_text("https://webbos.local", BROWSER_X + 90, BROWSER_Y + 48, 0xFFAAAAAA, 1);
+        } else {
+            // Show the URL, plus a text cursor when focused
+            let mut shown = self.browser_url.clone();
+            if self.browser_url_focused {
+                shown.push('_');
+            }
+            driver.draw_text(&shown, BROWSER_X + 90, BROWSER_Y + 48, 0xFF333333, 1);
+        }
+
+        // Go button
+        driver.fill_rect(
+            BROWSER_GO_X,
+            BROWSER_GO_Y,
+            BROWSER_GO_W,
+            BROWSER_GO_H,
+            0xFFE0E0E0
+        );
+        driver.draw_rect(
+            BROWSER_GO_X,
+            BROWSER_GO_Y,
+            BROWSER_GO_W,
+            BROWSER_GO_H,
             0xFFCCCCCC
         );
-        driver.draw_text("https://webbos.local", BROWSER_X + 90, BROWSER_Y + 48, 0xFF666666, 1);
+        driver.draw_text("Go", BROWSER_GO_X + 20, BROWSER_GO_Y + 8, palette::TEXT_BLACK, 1);
 
-        // Content area with welcome message
-        let content_y = BROWSER_Y + 80;
-        driver.draw_text("Welcome to WebbOS Browser!", BROWSER_X + 40, content_y, palette::TEXT_BLACK, 2);
-        driver.draw_text("A minimal web browser built into the OS", BROWSER_X + 40, content_y + 40, 0xFF666666, 1);
+        // Content area: blit the rendered page if one is loaded,
+        // otherwise show the welcome message.
+        let content_y = BROWSER_CONTENT_Y;
+        let page_drawn = crate::browser::with_framebuffer(|w, h, data| {
+            driver.blit_clipped(
+                data, w, h,
+                BROWSER_CONTENT_X, BROWSER_CONTENT_Y,
+                BROWSER_CONTENT_W, BROWSER_CONTENT_H,
+            );
+        });
+        if page_drawn.is_none() {
+            driver.draw_text("Welcome to WebbOS Browser!", BROWSER_X + 40, content_y, palette::TEXT_BLACK, 2);
+            driver.draw_text("A minimal web browser built into the OS", BROWSER_X + 40, content_y + 40, 0xFF666666, 1);
 
-        // Some demo content
-        driver.draw_text("Features:", BROWSER_X + 40, content_y + 80, palette::TEXT_BLACK, 1);
-        driver.draw_text("- HTML5 parsing engine", BROWSER_X + 60, content_y + 100, 0xFF666666, 1);
-        driver.draw_text("- CSS3 styling support", BROWSER_X + 60, content_y + 120, 0xFF666666, 1);
-        driver.draw_text("- JavaScript interpreter", BROWSER_X + 60, content_y + 140, 0xFF666666, 1);
-        driver.draw_text("- WebAssembly runtime", BROWSER_X + 60, content_y + 160, 0xFF666666, 1);
+            // Some demo content
+            driver.draw_text("Features:", BROWSER_X + 40, content_y + 80, palette::TEXT_BLACK, 1);
+            driver.draw_text("- HTML5 parsing engine", BROWSER_X + 60, content_y + 100, 0xFF666666, 1);
+            driver.draw_text("- CSS3 styling support", BROWSER_X + 60, content_y + 120, 0xFF666666, 1);
+            driver.draw_text("- JavaScript interpreter", BROWSER_X + 60, content_y + 140, 0xFF666666, 1);
+            driver.draw_text("- WebAssembly runtime", BROWSER_X + 60, content_y + 160, 0xFF666666, 1);
+        }
 
         // Navigation buttons
         driver.fill_rect(BROWSER_X + 10, BROWSER_Y + 40, 30, 28, 0xFFE0E0E0);
@@ -652,7 +708,35 @@ impl DesktopUI {
             if dist_sq < 36 { // Within 6px radius
                 println!("[desktop] Closing browser window");
                 self.browser_open = false;
+                self.browser_url_focused = false;
                 return true; // Redraw needed
+            }
+
+            // Go button: navigate to the URL in the bar
+            if x >= BROWSER_GO_X && x < BROWSER_GO_X + BROWSER_GO_W as i32 &&
+               y >= BROWSER_GO_Y && y < BROWSER_GO_Y + BROWSER_GO_H as i32 {
+                self.browser_navigate();
+                return true;
+            }
+
+            // Address bar: focus it for typing
+            if x >= BROWSER_URL_X && x < BROWSER_URL_X + BROWSER_URL_W as i32 &&
+               y >= BROWSER_URL_Y && y < BROWSER_URL_Y + BROWSER_URL_H as i32 {
+                if !self.browser_url_focused {
+                    self.browser_url_focused = true;
+                    return true; // Redraw to show cursor
+                }
+                return false;
+            }
+
+            // Click elsewhere inside the browser window: drop URL focus
+            if x >= BROWSER_X && x < BROWSER_X + BROWSER_WIDTH as i32 &&
+               y >= BROWSER_Y && y < BROWSER_Y + BROWSER_HEIGHT as i32 {
+                if self.browser_url_focused {
+                    self.browser_url_focused = false;
+                    return true;
+                }
+                return false;
             }
         }
         
@@ -666,6 +750,10 @@ impl DesktopUI {
                         if app_name == "browser" {
                             println!("[desktop] Opening browser window");
                             self.browser_open = true;  // Use UI's own browser flag
+                            if self.browser_url.is_empty() {
+                                // Default to the on-disk smoke-test page
+                                self.browser_url = String::from("file:///hello.html");
+                            }
                             return true; // Redraw needed
                         } else if app_name == "appstore" {
                             println!("[desktop] App Store coming soon!");
@@ -697,6 +785,47 @@ impl DesktopUI {
         false // No redraw needed
     }
     
+    /// Navigate the browser engine to the URL in the URL bar.
+    fn browser_navigate(&mut self) {
+        if self.browser_url.is_empty() {
+            return;
+        }
+        let url = self.browser_url.clone();
+        self.browser_url_focused = false;
+        match crate::browser::navigate(&url) {
+            Ok(()) => println!("[desktop] Browser navigated to {}", url),
+            Err(e) => println!("[desktop] Browser navigate failed: {:?}", e),
+        }
+    }
+
+    /// Route a typed key to the browser URL bar when it has focus.
+    /// Returns true if the key was consumed (redraw needed).
+    pub fn handle_key(&mut self, ascii: u8) -> bool {
+        if !self.browser_open || !self.browser_url_focused {
+            return false;
+        }
+        match ascii {
+            b'\n' | b'\r' => {
+                // Enter: navigate and drop focus
+                self.browser_navigate();
+                true
+            }
+            8 | 127 => {
+                // Backspace
+                self.browser_url.pop();
+                true
+            }
+            32..=126 => {
+                // Printable ASCII (URL bar is ~100 chars wide at scale 1)
+                if self.browser_url.len() < 100 {
+                    self.browser_url.push(ascii as char);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     pub fn handle_double_click(&mut self, x: i32, y: i32) -> bool {
         // Double-click now does the same as single-click for simplicity
         // In the future this could do something different (e.g., open properties)
@@ -830,6 +959,21 @@ pub fn update_mouse(x: i32, y: i32) {
     
     if should_trace {
         crate::println!("[mouse-trace] update_mouse done");
+    }
+}
+
+/// Handle a typed key (from the desktop event loop's keyboard poll).
+/// Routes it to the browser URL bar when focused; redraws if consumed.
+pub fn handle_key(ascii: u8) {
+    // CRITICAL: Lock ordering must match show() - driver first, then desktop!
+    let mut driver = vesa::driver().lock();
+    if !driver.is_initialized() {
+        return;
+    }
+
+    let mut desktop = DESKTOP_UI.lock();
+    if desktop.handle_key(ascii) {
+        desktop.draw(&mut driver);
     }
 }
 

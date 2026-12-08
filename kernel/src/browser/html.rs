@@ -356,9 +356,38 @@ impl DomBuilder {
                         _ => {}
                     }
 
-                    self.stack.push(elem);
+                    // Void elements have no end tag and cannot have
+                    // children: attach them to the parent directly
+                    // instead of pushing them onto the stack. Without
+                    // this, <meta> stays on the stack, swallows the
+                    // following <title>/<style>, and a later </head>
+                    // pops the wrong element, leaving <body> nested
+                    // inside <head> (where layout drops it with head).
+                    const VOID_ELEMENTS: &[&str] = &[
+                        "area", "base", "br", "col", "embed", "hr",
+                        "img", "input", "link", "meta", "source",
+                        "track", "wbr",
+                    ];
+                    if VOID_ELEMENTS.contains(&tag.as_str()) {
+                        if let Some(parent) = self.stack.last_mut() {
+                            parent.children.push(Node::Element(elem));
+                        }
+                    } else {
+                        self.stack.push(elem);
+                    }
                 }
                 Token::EndTag(tag) => {
+                    // Ignore stray end tags for void elements (e.g. a
+                    // literal </br>): they were never pushed, so popping
+                    // would remove the wrong element.
+                    const VOID_ELEMENTS: &[&str] = &[
+                        "area", "base", "br", "col", "embed", "hr",
+                        "img", "input", "link", "meta", "source",
+                        "track", "wbr",
+                    ];
+                    if VOID_ELEMENTS.contains(&tag.as_str()) {
+                        continue;
+                    }
                     if let Some(mut elem) = self.stack.pop() {
                         // Capture inline script/style content
                         match tag.as_str() {
