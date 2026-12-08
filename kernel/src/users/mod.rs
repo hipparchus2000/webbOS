@@ -361,6 +361,11 @@ pub fn delete_user(user_id: UserId) -> Result<(), UserError> {
     USER_MANAGER.lock().delete_user(user_id)
 }
 
+/// Activate / deactivate a user (Stage 11, User Manager window)
+pub fn set_user_active(user_id: UserId, active: bool) -> Result<(), UserError> {
+    USER_MANAGER.lock().set_user_active(user_id, active)
+}
+
 /// Change password
 pub fn change_password(user_id: UserId, new_password: &str) -> Result<(), UserError> {
     USER_MANAGER.lock().change_password(user_id, new_password)

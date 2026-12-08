@@ -3,6 +3,7 @@
 //! HTML-based desktop with window manager, taskbar, and applications.
 
 pub mod ui;
+pub mod apps;
 pub mod embedded_icons;
 
 use alloc::string::String;
@@ -447,7 +448,17 @@ pub fn init() {
 
 /// Launch application by name
 pub fn launch_app(name: &str) -> Option<WindowId> {
-    DESKTOP_MANAGER.lock().launch_app_by_name(name)
+    let id = DESKTOP_MANAGER.lock().launch_app_by_name(name);
+    // Stage 11: for the 5 hosted apps, also open the native
+    // DesktopUi window — the DesktopManager window alone is never
+    // drawn, so without this `launch notepad` would do nothing
+    // visible. (Browser / File Manager already have their own
+    // DesktopUi windows and are not hosted apps, so open_app is a
+    // no-op for them.)
+    if id.is_some() {
+        ui::open_app(name);
+    }
+    id
 }
 
 /// Close window

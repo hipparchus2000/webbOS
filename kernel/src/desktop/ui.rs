@@ -6,6 +6,7 @@
 //! - Desktop icons
 //! - Mouse click detection
 
+use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use alloc::vec;
@@ -77,6 +78,10 @@ pub struct DesktopUI {
     /// Root-directory names shown in the File Manager window, loaded
     /// when it is opened.
     filemanager_entries: Vec<String>,
+    /// One native app window (Stage 11: Notepad / Terminal / Task
+    /// Manager / User Manager / Paint). `None` when no app is open.
+    /// The `DesktopManager` HTML apps are not drawn; see apps.rs.
+    app_window: Option<crate::desktop::apps::AppWindow>,
     // Save-under buffer for mouse cursor (stores pixels under cursor)
     save_buffer: [u32; SAVE_BUFFER_SIZE],
     save_buffer_valid: bool,
@@ -128,6 +133,7 @@ impl DesktopUI {
             browser_url_focused: false,
             filemanager_open: false,
             filemanager_entries: Vec::new(),
+            app_window: None,
             save_buffer: [0; SAVE_BUFFER_SIZE],
             save_buffer_valid: false,
             save_buffer_x: 0,
@@ -139,6 +145,19 @@ impl DesktopUI {
         ui.setup_desktop_icons();
 
         ui
+    }
+
+    /// Open a native app window (Stage 11). Returns true if `name`
+    /// is one of the 5 hosted apps.
+    fn open_app_window(&mut self, name: &str) -> bool {
+        match crate::desktop::apps::AppKind::from_name(name) {
+            Some(kind) => {
+                println!("[desktop] Opening app window: {}", name);
+                self.app_window = Some(crate::desktop::apps::AppWindow::new(kind));
+                true
+            }
+            None => false,
+        }
     }
 
     /// Update mouse position
@@ -156,47 +175,40 @@ impl DesktopUI {
     }
 
     fn setup_dock_icons(&mut self) {
-        // Calculate dock position (centered at bottom)
+        // Calculate dock position (centered at bottom). Stage 11:
+        // one icon per hosted app, so the apps are openable by mouse
+        // as well as by the serial `launch` command.
         let screen_width = 1280; // Default, will be updated on draw
-        let dock_width = (self.dock_icon_size + 16) * 3; // 3 icons with padding
+        let dock_width = (self.dock_icon_size + 16) * 8; // 8 icons with padding
         let dock_x = (screen_width - dock_width) / 2;
         let dock_y = 800 - self.dock_height - 8; // 8px from bottom
 
-        self.dock_icons = vec![
-            Icon {
-                x: dock_x as i32 + 8,
-                y: dock_y as i32 + 8,
-                width: self.dock_icon_size,
-                height: self.dock_icon_size,
-                label: "Browser".to_string(),
-                icon_char: 'B',
-                icon_path: Some("system/icons/globe_icon_64.png".to_string()),
-                action: IconAction::LaunchApp("browser".to_string()),
-                is_folder: false,
-            },
-            Icon {
-                x: dock_x as i32 + 8 + 64,
-                y: dock_y as i32 + 8,
-                width: self.dock_icon_size,
-                height: self.dock_icon_size,
-                label: "App Store".to_string(),
-                icon_char: 'A',
-                icon_path: None, // No icon for app store yet
-                action: IconAction::LaunchApp("appstore".to_string()),
-                is_folder: false,
-            },
-            Icon {
-                x: dock_x as i32 + 8 + 128,
-                y: dock_y as i32 + 8,
-                width: self.dock_icon_size,
-                height: self.dock_icon_size,
-                label: "Files".to_string(),
-                icon_char: 'F',
-                icon_path: Some("system/icons/filemanager_icon_64.png".to_string()),
-                action: IconAction::LaunchApp("filemanager".to_string()),
-                is_folder: false,
-            },
+        // (label, char, icon path, app name)
+        let defs: [(&str, char, Option<&str>, &str); 8] = [
+            ("Browser", 'B', Some("system/icons/globe_icon_64.png"), "browser"),
+            ("Files", 'F', Some("system/icons/filemanager_icon_64.png"), "filemanager"),
+            ("Notepad", 'N', None, "notepad"),
+            ("Terminal", 'T', None, "terminal"),
+            ("Tasks", 'K', None, "taskmanager"),
+            ("Users", 'U', None, "usermanager"),
+            ("Paint", 'P', None, "paint"),
+            ("App Store", 'A', None, "appstore"),
         ];
+        self.dock_icons = defs
+            .iter()
+            .enumerate()
+            .map(|(i, (label, ch, path, app))| Icon {
+                x: dock_x as i32 + 8 + (i as i32) * 64,
+                y: dock_y as i32 + 8,
+                width: self.dock_icon_size,
+                height: self.dock_icon_size,
+                label: label.to_string(),
+                icon_char: *ch,
+                icon_path: path.map(|p| p.to_string()),
+                action: IconAction::LaunchApp(app.to_string()),
+                is_folder: false,
+            })
+            .collect();
     }
 
     fn setup_desktop_icons(&mut self) {
@@ -252,6 +264,11 @@ impl DesktopUI {
         // Draw File Manager window if open
         if self.filemanager_open {
             self.draw_filemanager_window(driver);
+        }
+
+        // Draw a native app window if one is open (Stage 11)
+        if let Some(app) = &self.app_window {
+            self.draw_app_window(driver, app);
         }
 
         // Draw dock
@@ -592,6 +609,154 @@ impl DesktopUI {
         }
     }
 
+    /// Draw the native app window (Stage 11). One window, one app;
+    /// the toolbar buttons are laid out by `app_toolbar_button` and
+    /// hit-tested by `app_button_hit` with the same geometry.
+    fn draw_app_window(&self, driver: &mut VesaDriver, app: &crate::desktop::apps::AppWindow) {
+        use crate::desktop::apps::{AppKind, APP_X, APP_Y, APP_W, APP_H};
+        let x = APP_X;
+        let y = APP_Y;
+        let w = APP_W as u32;
+        let h = APP_H as u32;
+        driver.fill_rect(x + 4, y + 4, w, h, 0x80000000);
+        driver.fill_rect(x, y, w, h, palette::WINDOW_BG);
+        driver.fill_rect(x, y, w, 32, palette::WINDOW_TITLE);
+        driver.draw_rect(x, y, w, h, 0xFF888888);
+        driver.draw_text(app.title(), x + 40, y + 10, palette::TEXT_BLACK, 1);
+        driver.fill_circle(x + 12, y + 16, 6, 0xFFFF5F56);
+
+        let content_y = y + 68;
+        let content_h = h as i32 - 76;
+        match app.kind {
+            AppKind::Notepad => {
+                self.app_toolbar_button(driver, 0, "Save");
+                driver.draw_text(&app.note_status, x + 110, y + 44, 0xFF666666, 1);
+                let lines = wrap_lines(&app.note_text, ((w as i32 - 24) / 8) as usize);
+                let mut ly = content_y + 8;
+                for line in lines.iter().take(((content_h - 16) / 14) as usize) {
+                    driver.draw_text(line, x + 12, ly, palette::TEXT_BLACK, 1);
+                    ly += 14;
+                }
+                // Text cursor at the end of the text
+                driver.draw_text("_", x + 12, ly, palette::TEXT_BLACK, 1);
+            }
+            AppKind::Terminal => {
+                self.app_toolbar_button(driver, 0, "Clear");
+                let max_lines = ((content_h - 24) / 14) as usize;
+                let start = app.term_lines.len().saturating_sub(max_lines);
+                let mut ly = content_y + 8;
+                for line in app.term_lines.iter().skip(start) {
+                    let shown: String = line.chars().take(((w as i32 - 24) / 8) as usize).collect();
+                    driver.draw_text(&shown, x + 12, ly, palette::TEXT_BLACK, 1);
+                    ly += 14;
+                }
+                let prompt = format!("$ {}", app.term_input);
+                driver.draw_text(&prompt, x + 12, ly, palette::TEXT_BLACK, 1);
+                driver.draw_text("_", x + 12 + (prompt.len() as i32) * 8, ly, palette::TEXT_BLACK, 1);
+            }
+            AppKind::TaskManager => {
+                self.app_toolbar_button(driver, 0, "Refresh");
+                self.app_toolbar_button(driver, 1, "End Task");
+                driver.draw_text(&app.task_status, x + 200, y + 44, 0xFF666666, 1);
+                let procs = crate::process::list_processes();
+                driver.draw_text(
+                    &format!("Processes: {}   Heap: {} used / {} free",
+                        procs.len(),
+                        crate::mm::allocator::used_heap(),
+                        crate::mm::allocator::free_heap()),
+                    x + 12, content_y + 8, palette::TEXT_BLACK, 1);
+                driver.draw_text("PID  State  Name        Threads", x + 12, content_y + 28, palette::TEXT_BLACK, 1);
+                let mut ly = content_y + 48;
+                for p in procs.iter().take(((content_h - 56) / 20) as usize) {
+                    if app.selected_pid == Some(p.pid) {
+                        driver.fill_rect(x + 8, ly - 2, w - 16, 18, 0xFFCCE5FF);
+                    }
+                    driver.draw_text(
+                        &format!("{:>3}  {:<6} {:<11} {}", p.pid, p.state, p.name, p.threads),
+                        x + 12, ly, palette::TEXT_BLACK, 1);
+                    ly += 20;
+                }
+            }
+            AppKind::UserManager => {
+                self.app_toolbar_button(driver, 0, "Add User");
+                self.app_toolbar_button(driver, 1, "Activate");
+                self.app_toolbar_button(driver, 2, "Delete");
+                driver.draw_text(&app.user_status, x + 290, y + 44, 0xFF666666, 1);
+                let users = crate::users::list_users();
+                driver.draw_text("ID    Username      Type   Status    Home", x + 12, content_y + 8, palette::TEXT_BLACK, 1);
+                let mut ly = content_y + 28;
+                for u in users.iter().take(((content_h - 56) / 20) as usize) {
+                    if app.selected_user == Some(u.id) {
+                        driver.fill_rect(x + 8, ly - 2, w - 16, 18, 0xFFCCE5FF);
+                    }
+                    driver.draw_text(
+                        &format!("{:<5} {:<13} {:<6} {:<9} {}",
+                            u.id, u.username,
+                            if u.is_admin { "admin" } else { "user" },
+                            if u.is_active { "active" } else { "inactive" },
+                            u.home_directory),
+                        x + 12, ly, palette::TEXT_BLACK, 1);
+                    ly += 20;
+                }
+                if app.add_stage > 0 {
+                    let label = if app.add_stage == 1 { "New username: " } else { "New password: " };
+                    let value = if app.add_stage == 1 { &app.add_username } else { &app.add_password };
+                    driver.draw_text(
+                        &format!("{}{}_  (Enter when done, 4+ chars)", label, value),
+                        x + 12, y + h as i32 - 24, palette::TEXT_BLACK, 1);
+                }
+            }
+            AppKind::Paint => {
+                self.app_toolbar_button(driver, 0, "Clear");
+                self.app_toolbar_button(driver, 1, "Save");
+                // Colour swatches (buttons 2..5 are swatches, not text)
+                let swatches: [(u32, &str); 4] = [
+                    (0xFF000000, "Black"), (0xFFFF0000, "Red"),
+                    (0xFF0000FF, "Blue"), (0xFF00AA00, "Green"),
+                ];
+                for (i, (color, _)) in swatches.iter().enumerate() {
+                    let sx = x + 200 + (i as i32) * 28;
+                    let sy = y + 38;
+                    driver.fill_rect(sx, sy, 20, 24, *color);
+                    if app.paint_color == *color {
+                        driver.draw_rect(sx, sy, 20, 24, 0xFFFFFFFF);
+                    }
+                }
+                driver.draw_text(&app.paint_status, x + 320, y + 44, 0xFF666666, 1);
+                // Canvas
+                let cx = x + 8;
+                let cy = content_y;
+                let cw = w - 16;
+                let ch = content_h as u32;
+                driver.fill_rect(cx, cy, cw, ch, 0xFFFFFFFF);
+                driver.draw_rect(cx, cy, cw, ch, 0xFF888888);
+                for s in &app.strokes {
+                    driver.draw_line(s.x0, s.y0, s.x1, s.y1, s.color);
+                    driver.fill_circle(s.x1, s.y1, (s.size / 2).max(1), s.color);
+                    driver.fill_circle(s.x0, s.y0, (s.size / 2).max(1), s.color);
+                }
+            }
+        }
+    }
+
+    /// Draw one toolbar button in the app window (index 0, 1, 2...).
+    fn app_toolbar_button(&self, driver: &mut VesaDriver, idx: i32, label: &str) {
+        use crate::desktop::apps::{APP_X, APP_Y};
+        let bx = APP_X + 12 + idx * 90;
+        let by = APP_Y + 38;
+        driver.fill_rect(bx, by, 80, 24, 0xFFE0E0E0);
+        driver.draw_rect(bx, by, 80, 24, 0xFFCCCCCC);
+        driver.draw_text(label, bx + 8, by + 6, palette::TEXT_BLACK, 1);
+    }
+
+    /// Hit-test one toolbar button (same geometry as the draw above).
+    fn app_button_hit(x: i32, y: i32, idx: i32) -> bool {
+        use crate::desktop::apps::{APP_X, APP_Y};
+        let bx = APP_X + 12 + idx * 90;
+        let by = APP_Y + 38;
+        x >= bx && x < bx + 80 && y >= by && y < by + 24
+    }
+
     fn draw_menu_bar(&self, driver: &mut VesaDriver, screen_w: u32) {
         // Menu bar background
         driver.fill_rect(0, 0, screen_w, self.menu_bar_height, palette::MENU_BAR_BG);
@@ -750,8 +915,144 @@ impl DesktopUI {
         driver.draw_text(&icon.label, label_x, icon.y + icon.height as i32 - 12, palette::TEXT_WHITE, 1);
     }
 
+
+    /// Click handling for the native app window. Returns true if the
+    /// click was inside the window (so the desktop does not also act
+    /// on it). Buttons use the same geometry as `draw_app_window`.
+    fn handle_app_click(&mut self, x: i32, y: i32) -> bool {
+        use crate::desktop::apps::{AppKind, APP_X, APP_Y, APP_W, APP_H};
+        let app = match &mut self.app_window {
+            Some(a) => a,
+            None => return false,
+        };
+        // Inside the window at all?
+        if x < APP_X || x >= APP_X + APP_W || y < APP_Y || y >= APP_Y + APP_H {
+            return false;
+        }
+        // Close button (red circle, top left)
+        let dist_sq = (x - (APP_X + 12)) * (x - (APP_X + 12))
+            + (y - (APP_Y + 16)) * (y - (APP_Y + 16));
+        if dist_sq < 36 {
+            println!("[desktop] Closing app window: {}", app.title());
+            self.app_window = None;
+            return true;
+        }
+        let content_y = APP_Y + 68;
+        match app.kind {
+            AppKind::Notepad => {
+                if Self::app_button_hit(x, y, 0) {
+                    app.save_note();
+                }
+                true
+            }
+            AppKind::Terminal => {
+                if Self::app_button_hit(x, y, 0) {
+                    app.term_lines.clear();
+                    println!("[apps] Terminal cleared");
+                }
+                true
+            }
+            AppKind::TaskManager => {
+                if Self::app_button_hit(x, y, 0) {
+                    // Refresh: nothing cached — the list is re-read
+                    // on every draw, so just note it.
+                    app.task_status = String::from("Refreshed");
+                    println!("[apps] Task Manager refreshed");
+                } else if Self::app_button_hit(x, y, 1) {
+                    app.kill_selected();
+                } else {
+                    // Row selection: rows start at content_y+48, 20px each
+                    let row = (y - (content_y + 48)) / 20;
+                    if row >= 0 {
+                        let procs = crate::process::list_processes();
+                        if let Some(p) = procs.get(row as usize) {
+                            app.selected_pid = Some(p.pid);
+                            app.task_status = format!("Selected PID {} ({})", p.pid, p.name);
+                            println!("[apps] Task Manager selected PID {} ({})", p.pid, p.name);
+                        }
+                    }
+                }
+                true
+            }
+            AppKind::UserManager => {
+                if Self::app_button_hit(x, y, 0) {
+                    app.add_stage = 1;
+                    app.add_username.clear();
+                    app.add_password.clear();
+                    app.user_status = String::from("Type a username, Enter, then a password");
+                } else if Self::app_button_hit(x, y, 1) {
+                    app.toggle_selected_user();
+                } else if Self::app_button_hit(x, y, 2) {
+                    app.delete_selected_user();
+                } else {
+                    // Row selection: rows start at content_y+28, 20px each
+                    let row = (y - (content_y + 28)) / 20;
+                    if row >= 0 {
+                        let users = crate::users::list_users();
+                        if let Some(u) = users.get(row as usize) {
+                            app.selected_user = Some(u.id);
+                            app.user_status = format!("Selected user {}", u.username);
+                            println!("[apps] User Manager selected user {}", u.username);
+                        }
+                    }
+                }
+                true
+            }
+            AppKind::Paint => {
+                if Self::app_button_hit(x, y, 0) {
+                    app.strokes.clear();
+                    app.last_paint = None;
+                    app.paint_status = String::from("Canvas cleared");
+                    println!("[apps] Paint cleared");
+                } else if Self::app_button_hit(x, y, 1) {
+                    app.save_paint();
+                } else if y >= APP_Y + 38 && y < APP_Y + 62 {
+                    // Colour swatches: 4 squares starting at APP_X+200
+                    let swatches: [u32; 4] = [0xFF000000, 0xFFFF0000, 0xFF0000FF, 0xFF00AA00];
+                    for (i, color) in swatches.iter().enumerate() {
+                        let sx = APP_X + 200 + (i as i32) * 28;
+                        if x >= sx && x < sx + 20 {
+                            app.paint_color = *color;
+                            app.paint_status = format!("Colour #{:06X}", color & 0xFFFFFF);
+                        }
+                    }
+                } else if x >= APP_X + 8 && x < APP_X + APP_W - 8
+                    && y >= content_y && y < APP_Y + APP_H - 8
+                {
+                    // Canvas click: draw a segment from the last
+                    // point (click-to-draw polyline; dragging is
+                    // handled in update_mouse).
+                    let color = app.paint_color;
+                    let size = app.paint_size;
+                    match app.last_paint {
+                        Some((lx, ly)) => {
+                            app.strokes.push(crate::desktop::apps::Stroke {
+                                x0: lx, y0: ly, x1: x, y1: y, color, size,
+                            });
+                        }
+                        None => {
+                            app.strokes.push(crate::desktop::apps::Stroke {
+                                x0: x, y0: y, x1: x, y1: y, color, size,
+                            });
+                        }
+                    }
+                    app.last_paint = Some((x, y));
+                    app.paint_status = format!("{} strokes", app.strokes.len());
+                }
+                true
+            }
+        }
+    }
+
     /// Handle mouse click (now launches apps on single click)
     pub fn handle_click(&mut self, x: i32, y: i32) -> bool {
+        // App window (Stage 11) is topmost: close, toolbar buttons,
+        // row selection and the paint canvas are handled here first.
+        if self.app_window.is_some() {
+            if self.handle_app_click(x, y) {
+                return true;
+            }
+        }
         // Check if clicking file manager close button (when it is open)
         if self.filemanager_open {
             let close_x = FM_X + 12;
@@ -804,12 +1105,16 @@ impl DesktopUI {
             }
         }
         
-        // Check dock icons first (launch on single click)
+        // Check dock icons first (launch on single click).
+        // Clone the action first: opening an app window needs
+        // &mut self, which cannot coexist with the &self borrow
+        // from iterating dock_icons.
         for icon in &self.dock_icons {
             if x >= icon.x && x < icon.x + icon.width as i32 &&
                y >= icon.y && y < icon.y + icon.height as i32 {
                 println!("[desktop] Clicked dock icon: {}", icon.label);
-                match &icon.action {
+                let action = icon.action.clone();
+                match action {
                     IconAction::LaunchApp(app_name) => {
                         if app_name == "browser" {
                             println!("[desktop] Opening browser window");
@@ -821,6 +1126,10 @@ impl DesktopUI {
                             return true; // Redraw needed
                         } else if app_name == "appstore" {
                             println!("[desktop] App Store coming soon!");
+                        } else if self.open_app_window(&app_name) {
+                            // Stage 11 native app window (notepad,
+                            // terminal, taskmanager, usermanager, paint)
+                            return true;
                         } else if app_name == "filemanager" {
                             println!("[desktop] Opening file manager window");
                             self.filemanager_open = true;
@@ -866,9 +1175,98 @@ impl DesktopUI {
         }
     }
 
+
+    /// Keyboard input for the open app window (Stage 11). Notepad
+    /// and Terminal take typed text; the User Manager's add-user
+    /// flow takes a username then a password. Returns true if the
+    /// key was consumed.
+    fn handle_app_key(&mut self, ascii: u8) -> bool {
+        use crate::desktop::apps::AppKind;
+        let app = match &mut self.app_window {
+            Some(a) => a,
+            None => return false,
+        };
+        match app.kind {
+            AppKind::Notepad => match ascii {
+                b'\n' | b'\r' => {
+                    if app.note_text.len() < 4000 {
+                        app.note_text.push('\n');
+                    }
+                    true
+                }
+                8 | 127 => {
+                    app.note_text.pop();
+                    true
+                }
+                32..=126 => {
+                    if app.note_text.len() < 4000 {
+                        app.note_text.push(ascii as char);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            AppKind::Terminal => match ascii {
+                b'\n' | b'\r' => {
+                    let cmd = app.term_input.clone();
+                    app.term_input.clear();
+                    app.run_terminal_command(&cmd);
+                    true
+                }
+                8 | 127 => {
+                    app.term_input.pop();
+                    true
+                }
+                32..=126 => {
+                    if app.term_input.len() < 100 {
+                        app.term_input.push(ascii as char);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            AppKind::UserManager if app.add_stage > 0 => match ascii {
+                b'\n' | b'\r' => {
+                    if app.add_stage == 1 {
+                        app.add_stage = 2;
+                        app.user_status = String::from("Type a password (4+ chars), Enter to create");
+                    } else {
+                        app.finish_add_user();
+                    }
+                    true
+                }
+                8 | 127 => {
+                    if app.add_stage == 1 {
+                        app.add_username.pop();
+                    } else {
+                        app.add_password.pop();
+                    }
+                    true
+                }
+                32..=126 => {
+                    let field = if app.add_stage == 1 {
+                        &mut app.add_username
+                    } else {
+                        &mut app.add_password
+                    };
+                    if field.len() < 32 {
+                        field.push(ascii as char);
+                    }
+                    true
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
     /// Route a typed key to the browser URL bar when it has focus.
     /// Returns true if the key was consumed (redraw needed).
     pub fn handle_key(&mut self, ascii: u8) -> bool {
+        // Stage 11: an open app window has keyboard focus first.
+        if self.app_window.is_some() && self.handle_app_key(ascii) {
+            return true;
+        }
         if !self.browser_open || !self.browser_url_focused {
             return false;
         }
@@ -900,6 +1298,29 @@ impl DesktopUI {
         self.handle_click(x, y)
     }
 
+}
+
+
+/// Wrap `text` to lines of at most `width` characters (hard wrap;
+/// newlines in the text are kept as line breaks).
+fn wrap_lines(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(1);
+    let mut out: Vec<String> = Vec::new();
+    for raw in text.split('\n') {
+        if raw.is_empty() {
+            out.push(String::new());
+            continue;
+        }
+        let mut cur = String::new();
+        for ch in raw.chars() {
+            cur.push(ch);
+            if cur.chars().count() >= width {
+                out.push(core::mem::take(&mut cur));
+            }
+        }
+        out.push(cur);
+    }
+    out
 }
 
 /// Global desktop UI instance
@@ -988,6 +1409,12 @@ pub fn update_mouse(x: i32, y: i32) {
         return; // Mouse coordinates out of bounds, skip update
     }
 
+    // NOTE (Stage 11): no drag handler here on purpose. QEMU's
+    // HMP mouse_move packets carry buttons=0, so while the mouse
+    // moves the guest reads the button as released even when it is
+    // held — a drag cannot be distinguished from no drag. Paint
+    // therefore draws click-to-click (polyline): each canvas click
+    // adds a segment from the last clicked point (handle_app_click).
     // Atomically update counters
     let count = UPDATE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     let current = crate::arch::interrupts::get_timer_ticks();
@@ -1068,6 +1495,15 @@ pub fn handle_keys(keys: &[u8]) {
     if consumed {
         desktop.draw(&mut driver);
     }
+}
+
+/// Open a native app window by name (Stage 11). State only — no
+/// redraw here, so it is safe to call from the serial `launch`
+/// command before the desktop is shown; `show()` / the event loop
+/// draws it. Returns true if the name is a hosted app.
+pub fn open_app(name: &str) -> bool {
+    let mut desktop = DESKTOP_UI.lock();
+    desktop.open_app_window(name)
 }
 
 /// Handle mouse click (single)

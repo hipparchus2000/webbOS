@@ -737,6 +737,21 @@ fn process_command(cmd: &[u8]) {
         }
         return;
     }
+    // Stage 11: create a real process (the kernel never creates one
+    // on its own — the table holds only idle PID 0 — so the Task
+    // Manager's End Task has nothing to kill without this).
+    if let Some(name) = cmd_str.strip_prefix("spawn ") {
+        let name = name.trim();
+        if name.is_empty() {
+            println!("Usage: spawn <name>");
+        } else {
+            match process::create_process(name, None) {
+                Ok(pid) => println!("Spawned {} (PID {})", name, pid.as_u64()),
+                Err(e) => println!("spawn failed: {:?}", e),
+            }
+        }
+        return;
+    }
     // `launch <app>` needs the prefix form: the exact-match arm below
     // only ever sees the bare word "launch", so `launch notepad` used
     // to fall through to "Unknown command" and the arg parsing inside
@@ -877,6 +892,14 @@ fn process_command(cmd: &[u8]) {
         }
         "desktop" => {
             desktop::print_info();
+        }
+        // Stage 11: re-enter the graphical desktop from the serial
+        // prompt (e.g. after ESC, or after `launch <app>` at the
+        // prompt — the launch sets state, `show` makes it visible).
+        "show" => {
+            desktop::ui::show();
+            desktop_event_loop();
+            println!("\nExited desktop mode");
         }
         "launch" => {
             // Parse command to get app name

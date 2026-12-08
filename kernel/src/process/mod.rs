@@ -2,6 +2,7 @@
 //!
 //! Implements task scheduling, process creation, and context switching.
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use alloc::collections::BTreeMap;
 use spin::Mutex;
@@ -287,6 +288,46 @@ pub fn exit_process(pid: Pid, exit_code: i32) {
     unsafe {
         scheduler::schedule_next();
     }
+}
+
+/// One row of the process table, for the Task Manager window
+/// (Stage 11). State is the same short code `print_process_list`
+/// uses, so the two views agree.
+#[derive(Debug, Clone)]
+pub struct ProcessInfo {
+    pub pid: u64,
+    pub name: String,
+    pub state: String,
+    pub threads: usize,
+}
+
+/// Snapshot of the process table (all processes, in PID order).
+pub fn list_processes() -> alloc::vec::Vec<ProcessInfo> {
+    let processes = PROCESSES.lock();
+    processes
+        .iter()
+        .map(|(pid, process)| {
+            let state = match process.state {
+                ProcessState::Running => "RUN",
+                ProcessState::Ready => "RDY",
+                ProcessState::Blocked => "BLK",
+                ProcessState::Zombie => "ZMB",
+                ProcessState::Creating => "NEW",
+            };
+            ProcessInfo {
+                pid: *pid,
+                name: String::from(process.name()),
+                state: String::from(state),
+                threads: process.threads.len(),
+            }
+        })
+        .collect()
+}
+
+/// Mark a process terminated (Stage 11, Task Manager "End Task").
+/// Thin wrapper so callers do not need the shared `Pid` type.
+pub fn kill_process(pid: u64) {
+    exit_process(Pid::new(pid), 0);
 }
 
 /// Get current process info
