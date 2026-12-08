@@ -4,7 +4,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
-use crate::net::{Ipv4Address, IpProtocol, arp};
+use crate::net::{Ipv4Address, IpProtocol, MacAddress, arp};
 use crate::println;
 
 /// IPv4 header
@@ -207,10 +207,12 @@ pub fn send_ipv4_packet(
         None => return Err(()), // Could queue and retry
     };
 
-    // Build Ethernet frame
+    // Build Ethernet frame. The old code sent source MAC 00:00:00:00:00:00
+    // ("TODO: Our MAC"), which peers (and QEMU's user-net stack) reject.
+    let src_mac = super::default_mac().unwrap_or(MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]));
     let mut frame = vec![0u8; 14 + packet_len];
     frame[0..6].copy_from_slice(dst_mac.as_bytes());
-    frame[6..12].copy_from_slice(&[0; 6]); // TODO: Our MAC
+    frame[6..12].copy_from_slice(src_mac.as_bytes());
     frame[12..14].copy_from_slice(&(super::EtherType::Ipv4 as u16).to_be_bytes());
     frame[14..].copy_from_slice(&packet);
 

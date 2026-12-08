@@ -115,8 +115,16 @@ pub fn process_udp_packet(src: Ipv4Address, dst: Ipv4Address, data: &[u8]) {
     let payload = &data[8..];
     let dst_port = Port::new(header.dst_port);
 
+    // DHCP replies arrive on port 68. The old code never dispatched them
+    // anywhere, so process_dhcp_packet had no caller and DHCP could never
+    // complete.
+    if dst_port == super::dhcp::DHCP_CLIENT_PORT {
+        super::dhcp::process_dhcp_packet(payload);
+        return;
+    }
+
     let mut sockets = SOCKETS.lock();
-    
+
     if let Some(socket) = sockets.get_mut(&dst_port) {
         // Store in receive queue
         if socket.receive_queue.len() < 64 {

@@ -201,6 +201,9 @@ pub fn lookup(hostname: &str) -> Option<Ipv4Address> {
     let start = crate::drivers::timer::elapsed_ms();
     
     while crate::drivers::timer::elapsed_ms() - start < 5000 {
+        // Pump the RX queue — without this the reply never reaches the
+        // socket's receive queue and lookup always times out.
+        super::poll();
         if let Some((_, _, len)) = udp::receive_from(Port::new(12345), &mut buf) {
             if let Some(ip) = parse_response(&buf[..len], id) {
                 // Cache result
@@ -212,6 +215,7 @@ pub fn lookup(hostname: &str) -> Option<Ipv4Address> {
                 return Some(ip);
             }
         }
+        crate::drivers::timer::sleep_ms(10);
     }
 
     None

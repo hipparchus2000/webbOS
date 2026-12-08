@@ -72,6 +72,11 @@ pub struct DesktopUI {
     browser_url: String,
     /// Whether the URL bar has keyboard focus (typing goes to it)
     browser_url_focused: bool,
+    /// File Manager window (lists the boot disk root; see Stage 9).
+    filemanager_open: bool,
+    /// Root-directory names shown in the File Manager window, loaded
+    /// when it is opened.
+    filemanager_entries: Vec<String>,
     // Save-under buffer for mouse cursor (stores pixels under cursor)
     save_buffer: [u32; SAVE_BUFFER_SIZE],
     save_buffer_valid: bool,
@@ -93,6 +98,12 @@ const BROWSER_GO_X: i32 = BROWSER_X + BROWSER_WIDTH as i32 - 70;
 const BROWSER_GO_Y: i32 = BROWSER_Y + 40;
 const BROWSER_GO_W: u32 = 60;
 const BROWSER_GO_H: u32 = 28;
+/// File Manager window dimensions
+const FM_WIDTH: u32 = 500;
+const FM_HEIGHT: u32 = 400;
+const FM_X: i32 = 200;
+const FM_Y: i32 = 100;
+
 /// Content area (where a rendered page is blitted)
 const BROWSER_CONTENT_X: i32 = BROWSER_X;
 const BROWSER_CONTENT_Y: i32 = BROWSER_Y + 80;
@@ -115,6 +126,8 @@ impl DesktopUI {
             browser_open: false,
             browser_url: String::new(),
             browser_url_focused: false,
+            filemanager_open: false,
+            filemanager_entries: Vec::new(),
             save_buffer: [0; SAVE_BUFFER_SIZE],
             save_buffer_valid: false,
             save_buffer_x: 0,
@@ -234,6 +247,11 @@ impl DesktopUI {
         // Draw browser window if open
         if self.browser_open {
             self.draw_browser_window(driver);
+        }
+
+        // Draw File Manager window if open
+        if self.filemanager_open {
+            self.draw_filemanager_window(driver);
         }
 
         // Draw dock
@@ -540,6 +558,40 @@ impl DesktopUI {
         driver.draw_text(">", BROWSER_X + 55, BROWSER_Y + 48, palette::TEXT_BLACK, 1);
     }
 
+    /// Draw the File Manager window: a plain listing of the boot disk
+    /// root (read-only view for now — no navigation, open, or delete).
+    /// Entries are loaded when the window is opened.
+    fn draw_filemanager_window(&self, driver: &mut VesaDriver) {
+        // Window shadow + background
+        driver.fill_rect(
+            FM_X + 4,
+            FM_Y + 4,
+            FM_WIDTH,
+            FM_HEIGHT,
+            0x80000000,
+        );
+        driver.fill_rect(FM_X, FM_Y, FM_WIDTH, FM_HEIGHT, palette::WINDOW_BG);
+        // Title bar
+        driver.fill_rect(FM_X, FM_Y, FM_WIDTH, 32, palette::WINDOW_TITLE);
+        driver.draw_rect(FM_X, FM_Y, FM_WIDTH, FM_HEIGHT, 0xFF888888);
+        driver.draw_text("File Manager - /", FM_X + 40, FM_Y + 10, palette::TEXT_BLACK, 1);
+        // Close (red)
+        driver.fill_circle(FM_X + 12, FM_Y + 16, 6, 0xFFFF5F56);
+
+        // Entries, one per line
+        let mut y = FM_Y + 48;
+        for name in &self.filemanager_entries {
+            if y + 16 > FM_Y + FM_HEIGHT as i32 - 8 {
+                break; // No scrolling yet; stop at the window edge
+            }
+            driver.draw_text(name, FM_X + 20, y, palette::TEXT_BLACK, 1);
+            y += 20;
+        }
+        if self.filemanager_entries.is_empty() {
+            driver.draw_text("(empty or not mounted)", FM_X + 20, FM_Y + 48, 0xFF666666, 1);
+        }
+    }
+
     fn draw_menu_bar(&self, driver: &mut VesaDriver, screen_w: u32) {
         // Menu bar background
         driver.fill_rect(0, 0, screen_w, self.menu_bar_height, palette::MENU_BAR_BG);
@@ -700,6 +752,18 @@ impl DesktopUI {
 
     /// Handle mouse click (now launches apps on single click)
     pub fn handle_click(&mut self, x: i32, y: i32) -> bool {
+        // Check if clicking file manager close button (when it is open)
+        if self.filemanager_open {
+            let close_x = FM_X + 12;
+            let close_y = FM_Y + 16;
+            let dist_sq = (x - close_x) * (x - close_x) + (y - close_y) * (y - close_y);
+            if dist_sq < 36 { // Within 6px radius
+                println!("[desktop] Closing file manager window");
+                self.filemanager_open = false;
+                return true; // Redraw needed
+            }
+        }
+
         // Check if clicking browser close button (when browser is open)
         if self.browser_open {
             let close_x = BROWSER_X + 12;
@@ -758,7 +822,11 @@ impl DesktopUI {
                         } else if app_name == "appstore" {
                             println!("[desktop] App Store coming soon!");
                         } else if app_name == "filemanager" {
-                            println!("[desktop] File Manager coming soon!");
+                            println!("[desktop] Opening file manager window");
+                            self.filemanager_open = true;
+                            self.filemanager_entries =
+                                crate::fs::boot_disk::list_dir("/").unwrap_or_default();
+                            return true; // Redraw needed
                         }
                     }
                     _ => {}
@@ -973,6 +1041,31 @@ pub fn handle_key(ascii: u8) {
 
     let mut desktop = DESKTOP_UI.lock();
     if desktop.handle_key(ascii) {
+        desktop.draw(&mut driver);
+    }
+}
+
+/// Handle a batch of typed keys with a single redraw at the end.
+///
+/// A full desktop redraw is slow (unoptimized debug build, MMIO
+/// framebuffer), so applying one key per redraw caps typing at ~2
+/// chars/sec and lets the keyboard queue back up. Draining the queue
+/// and drawing once per tick keeps typing responsive.
+pub fn handle_keys(keys: &[u8]) {
+    // CRITICAL: Lock ordering must match show() - driver first, then desktop!
+    let mut driver = vesa::driver().lock();
+    if !driver.is_initialized() {
+        return;
+    }
+
+    let mut desktop = DESKTOP_UI.lock();
+    let mut consumed = false;
+    for &ascii in keys {
+        if desktop.handle_key(ascii) {
+            consumed = true;
+        }
+    }
+    if consumed {
         desktop.draw(&mut driver);
     }
 }

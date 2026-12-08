@@ -184,31 +184,45 @@ pub fn init() {
     println!("[pci] Found {} PCI devices", devices.len());
 }
 
-/// Read 8-bit value from PCI config space
+/// Read 8-bit value from PCI config space.
+///
+/// Derived from the 32-bit read: the old implementation used `in eax, dx`
+/// with a u8/u16 output register, which only ever returned the low lane of
+/// the dword, so e.g. device_id (offset 0x02) always read as 0.
 pub fn read_config8(bus: u8, device: u8, function: u8, offset: u8) -> u8 {
-    let address = pci_address(bus, device, function, offset);
-    unsafe {
-        core::arch::asm!(
-            "out dx, eax",
-            in("dx") CONFIG_ADDRESS,
-            in("eax") address,
-            options(nomem, nostack)
-        );
-        
-        let val: u32;
-        core::arch::asm!(
-            "in eax, dx",
-            in("dx") CONFIG_DATA,
-            out("eax") val,
-            options(nomem, nostack)
-        );
-        
-        (val >> ((offset & 3) * 8)) as u8
-    }
+    let val = read_config32(bus, device, function, offset & 0xFC);
+    (val >> ((offset & 3) * 8)) as u8
 }
 
-/// Read 16-bit value from PCI config space
+/// Read 16-bit value from PCI config space.
+///
+/// Derived from the 32-bit read — see `read_config8` for why the old
+/// `in eax, dx` form was wrong (device_id always read 0).
 pub fn read_config16(bus: u8, device: u8, function: u8, offset: u8) -> u16 {
+    let val = read_config32(bus, device, function, offset & 0xFC);
+    (val >> ((offset & 2) * 8)) as u16
+}
+
+/// Write 8-bit value to PCI config space (read-modify-write of the dword).
+pub fn write_config8(bus: u8, device: u8, function: u8, offset: u8, value: u8) {
+    let aligned = offset & 0xFC;
+    let shift = (offset & 3) * 8;
+    let mut val = read_config32(bus, device, function, aligned);
+    val = (val & !(0xFFu32 << shift)) | ((value as u32) << shift);
+    write_config32(bus, device, function, aligned, val);
+}
+
+/// Write 16-bit value to PCI config space (read-modify-write of the dword).
+pub fn write_config16(bus: u8, device: u8, function: u8, offset: u8, value: u16) {
+    let aligned = offset & 0xFC;
+    let shift = (offset & 2) * 8;
+    let mut val = read_config32(bus, device, function, aligned);
+    val = (val & !(0xFFFFu32 << shift)) | ((value as u32) << shift);
+    write_config32(bus, device, function, aligned, val);
+}
+
+/// Write 32-bit value to PCI config space.
+pub fn write_config32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
     let address = pci_address(bus, device, function, offset);
     unsafe {
         core::arch::asm!(
@@ -217,16 +231,12 @@ pub fn read_config16(bus: u8, device: u8, function: u8, offset: u8) -> u16 {
             in("eax") address,
             options(nomem, nostack)
         );
-        
-        let val: u16;
         core::arch::asm!(
-            "in eax, dx",
+            "out dx, eax",
             in("dx") CONFIG_DATA,
-            out("eax") val,
+            in("eax") value,
             options(nomem, nostack)
         );
-        
-        (val as u32 >> ((offset & 2) as u32 * 8)) as u16
     }
 }
 

@@ -179,6 +179,8 @@ pub enum FsError {
     InvalidFilesystem = 11,
     /// Read only
     ReadOnly = 12,
+    /// No space left on device
+    NoSpace = 13,
     /// Unknown error
     Unknown = 255,
 }

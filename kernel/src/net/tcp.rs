@@ -468,6 +468,11 @@ pub fn connect(remote_addr: Ipv4Address, remote_port: Port) -> Result<Connection
     Ok(id)
 }
 
+/// Current state of a connection, if it exists.
+pub fn state(id: ConnectionId) -> Option<TcpState> {
+    CONNECTIONS.lock().get(&id).map(|c| c.state)
+}
+
 /// Listen on port
 pub fn listen(port: Port) -> Result<(), ()> {
     LISTENING_SOCKETS.lock().insert(port, ConnectionId {

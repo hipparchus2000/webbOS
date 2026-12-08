@@ -58,6 +58,33 @@ pub unsafe fn outw(port: u16, value: u16) {
     );
 }
 
+/// 32-bit port I/O. Needed for 32-bit virtio PCI registers (notably
+/// QUEUE_PFN): QEMU's legacy virtio I/O handler takes the written value
+/// as the whole register, so writing QUEUE_PFN as two 16-bit halves left
+/// the device with only the low half of the page frame — and the queues
+/// never worked at all (zero packets on the wire).
+#[inline]
+pub unsafe fn inl(port: u16) -> u32 {
+    let result: u32;
+    core::arch::asm!(
+        "in eax, dx",
+        in("dx") port,
+        out("eax") result,
+        options(nomem, nostack)
+    );
+    result
+}
+
+#[inline]
+pub unsafe fn outl(port: u16, value: u32) {
+    core::arch::asm!(
+        "out dx, eax",
+        in("dx") port,
+        in("eax") value,
+        options(nomem, nostack)
+    );
+}
+
 /// Maximum event queue size
 const MAX_EVENTS: usize = 64;
 

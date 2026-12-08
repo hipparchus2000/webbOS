@@ -150,13 +150,16 @@ pub fn send_arp_request(target_ip: Ipv4Address) {
         });
     }
 
+    // The old code sent sender/source MAC 00:00:00:00:00:00 ("TODO: Get
+    // from interface"), so nobody could answer the ARP request.
+    let our_mac = super::default_mac().unwrap_or(MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]));
     let packet = ArpPacket {
         hw_type: ARP_HW_ETHERNET,
         proto_type: EtherType::Ipv4 as u16,
         hw_len: 6,
         proto_len: 4,
         op: ARP_OP_REQUEST,
-        sender_mac: [0, 0, 0, 0, 0, 0], // TODO: Get from interface
+        sender_mac: *our_mac.as_bytes(),
         sender_ip: *config.ip.as_bytes(),
         target_mac: [0; 6],
         target_ip: *target_ip.as_bytes(),
@@ -164,12 +167,12 @@ pub fn send_arp_request(target_ip: Ipv4Address) {
 
     // Build Ethernet frame
     let mut frame = [0u8; 42];
-    
+
     // Destination: broadcast
     frame[0..6].copy_from_slice(&[0xFF; 6]);
-    
-    // Source: our MAC (TODO: get from interface)
-    frame[6..12].copy_from_slice(&[0; 6]);
+
+    // Source: our MAC
+    frame[6..12].copy_from_slice(our_mac.as_bytes());
     
     // EtherType: ARP
     frame[12..14].copy_from_slice(&(EtherType::Arp as u16).to_be_bytes());
@@ -190,13 +193,14 @@ fn send_arp_reply(dst_mac: MacAddress, dst_ip: Ipv4Address) {
         return;
     }
 
+    let our_mac = super::default_mac().unwrap_or(MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]));
     let packet = ArpPacket {
         hw_type: ARP_HW_ETHERNET,
         proto_type: EtherType::Ipv4 as u16,
         hw_len: 6,
         proto_len: 4,
         op: ARP_OP_REPLY,
-        sender_mac: [0, 0, 0, 0, 0, 0], // TODO: Get from interface
+        sender_mac: *our_mac.as_bytes(),
         sender_ip: *config.ip.as_bytes(),
         target_mac: *dst_mac.as_bytes(),
         target_ip: *dst_ip.as_bytes(),
@@ -204,12 +208,12 @@ fn send_arp_reply(dst_mac: MacAddress, dst_ip: Ipv4Address) {
 
     // Build Ethernet frame
     let mut frame = [0u8; 42];
-    
+
     // Destination
     frame[0..6].copy_from_slice(dst_mac.as_bytes());
-    
-    // Source: our MAC (TODO)
-    frame[6..12].copy_from_slice(&[0; 6]);
+
+    // Source: our MAC
+    frame[6..12].copy_from_slice(our_mac.as_bytes());
     
     // EtherType: ARP
     frame[12..14].copy_from_slice(&(EtherType::Arp as u16).to_be_bytes());
@@ -254,11 +258,35 @@ pub fn resolve(ip: Ipv4Address) -> Option<MacAddress> {
         }
     }
 
-    // Need to send ARP request
+    // Need to send ARP request, then wait for the reply. The old code
+    // returned None immediately, so the first send to any address always
+    // failed and nothing ever retried.
     send_arp_request(target_ip);
-    
-    // Return None for now (caller should retry)
-    None
+
+    // If we are inside packet processing (e.g. sending a TCP ACK while
+    // holding the connection lock), waiting would pump the RX queue and
+    // re-enter process_packet -> deadlock on the same lock. Return None;
+    // the peer retransmits and the ACK goes out once the cache is filled.
+    if super::IN_PACKET_PROCESSING.load(core::sync::atomic::Ordering::SeqCst) {
+        return None;
+    }
+
+    let start = crate::drivers::timer::elapsed_ms();
+    loop {
+        {
+            let cache = ARP_CACHE.lock();
+            if let Some(entry) = cache.get(&target_ip) {
+                if !entry.pending {
+                    return Some(entry.mac);
+                }
+            }
+        }
+        if crate::drivers::timer::elapsed_ms() - start > 1000 {
+            return None;
+        }
+        super::poll();
+        crate::drivers::timer::sleep_ms(10);
+    }
 }
 
 /// Clean up expired ARP entries

@@ -5,11 +5,11 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::net::{Ipv4Address, Port, IpProtocol, udp, NetworkConfig};
+use crate::net::{Ipv4Address, MacAddress, NetError, Port, IpProtocol, udp, NetworkConfig};
 use crate::println;
 
 /// DHCP ports
-const DHCP_CLIENT_PORT: Port = Port::new(68);
+pub const DHCP_CLIENT_PORT: Port = Port::new(68);
 const DHCP_SERVER_PORT: Port = Port::new(67);
 
 /// DHCP message types
@@ -63,8 +63,73 @@ enum DhcpState {
 static mut DHCP_STATE: DhcpState = DhcpState::Idle;
 static mut DHCP_XID: u32 = 0x12345678;
 
-/// Start DHCP discovery
-pub fn start_dhcp() {
+/// Our MAC, for DHCP chaddr / client-id. The old code used a hardcoded
+/// 52:54:00:12:34:56 that matched nothing, so the server's OFFER was
+/// addressed to a MAC the NIC would not accept.
+fn our_mac() -> MacAddress {
+    crate::net::default_mac().unwrap_or(MacAddress::new([0x52, 0x54, 0x00, 0x12, 0x34, 0x56]))
+}
+
+/// IPv4 header checksum (one's complement of the one's complement sum).
+fn ipv4_checksum(header: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    for i in (0..header.len()).step_by(2) {
+        let word = if i + 1 < header.len() {
+            u16::from_be_bytes([header[i], header[i + 1]]) as u32
+        } else {
+            (header[i] as u32) << 8
+        };
+        sum += word;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xFFFF) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+/// Send a DHCP payload as a raw Ethernet+IPv4+UDP frame on the default
+/// interface, bypassing the configured-IP checks in `udp::send_to`.
+///
+/// DHCP runs BEFORE the interface has an IP, so the normal stack path
+/// (which refuses to send while unconfigured) can never emit a DISCOVER.
+/// The old code called `udp::send_to` and ignored the result — the
+/// "Sent DISCOVER" log was a lie. Frame: src IP 0.0.0.0, dst broadcast,
+/// UDP checksum 0 (optional in IPv4).
+fn send_dhcp_packet(payload: &[u8]) -> Result<(), NetError> {
+    let iface_idx = crate::net::default_interface().ok_or(NetError::NoDevice)?;
+    let src_mac = our_mac();
+    let total_len = 20 + 8 + payload.len();
+    let mut frame = vec![0u8; 14 + total_len];
+    // Ethernet header
+    frame[0..6].copy_from_slice(&[0xFF; 6]); // broadcast
+    frame[6..12].copy_from_slice(src_mac.as_bytes());
+    frame[12..14].copy_from_slice(&0x0800u16.to_be_bytes());
+    // IPv4 header
+    frame[14] = 0x45; // version 4, IHL 5
+    frame[16..18].copy_from_slice(&(total_len as u16).to_be_bytes());
+    frame[22] = 64; // TTL
+    frame[23] = 17; // UDP
+    // src 0.0.0.0 (left as zeros), dst 255.255.255.255
+    frame[30..34].copy_from_slice(&[255, 255, 255, 255]);
+    let csum = ipv4_checksum(&frame[14..34]);
+    frame[24..26].copy_from_slice(&csum.to_be_bytes());
+    // UDP header (checksum 0 = none, valid for IPv4)
+    let udp_hdr = &mut frame[34..42];
+    udp_hdr[0..2].copy_from_slice(&68u16.to_be_bytes());
+    udp_hdr[2..4].copy_from_slice(&67u16.to_be_bytes());
+    udp_hdr[4..6].copy_from_slice(&((8 + payload.len()) as u16).to_be_bytes());
+    udp_hdr[6..8].copy_from_slice(&0u16.to_be_bytes());
+    frame[42..].copy_from_slice(payload);
+    crate::net::send_packet(iface_idx, &frame)?;
+    Ok(())
+}
+
+/// Start DHCP discovery. Blocks (pumping the RX queue) for up to 10
+/// seconds waiting for the OFFER/ACK exchange to finish; returns true
+/// when the interface ends up Bound with an address. The old version
+/// sent DISCOVER and returned immediately, so nothing ever waited for
+/// the reply and the address was never configured.
+pub fn start_dhcp() -> bool {
     println!("[dhcp] Starting DHCP discovery...");
 
     unsafe {
@@ -76,11 +141,28 @@ pub fn start_dhcp() {
     let _ = udp::bind(DHCP_CLIENT_PORT);
 
     // Send DHCP discover
-    send_discover();
+    if let Err(e) = send_discover() {
+        println!("[dhcp] Failed to send DISCOVER: {:?}", e);
+        return false;
+    }
+
+    let start = crate::drivers::timer::elapsed_ms();
+    loop {
+        let bound = unsafe { matches!(DHCP_STATE, DhcpState::Bound) };
+        if bound {
+            return true;
+        }
+        if crate::drivers::timer::elapsed_ms() - start > 10_000 {
+            println!("[dhcp] Timeout waiting for DHCP reply");
+            return false;
+        }
+        crate::net::poll();
+        crate::drivers::timer::sleep_ms(10);
+    }
 }
 
 /// Send DHCP discover
-fn send_discover() {
+fn send_discover() -> Result<(), NetError> {
     let mut packet = vec![0u8; 300];
 
     // Fill DHCP header
@@ -110,8 +192,9 @@ fn send_discover() {
     // Gateway IP (0.0.0.0)
     packet[24..28].fill(0);
 
-    // Client MAC (TODO: use actual MAC)
-    packet[28..34].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+    // Client MAC — the interface's real MAC
+    let mac = our_mac();
+    packet[28..34].copy_from_slice(mac.as_bytes());
     packet[34..44].fill(0); // Padding to 16 bytes
 
     // Server name (empty)
@@ -136,7 +219,7 @@ fn send_discover() {
     packet[opt_pos] = 61;
     packet[opt_pos + 1] = 7;
     packet[opt_pos + 2] = 1; // Ethernet
-    packet[opt_pos + 3..opt_pos + 9].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+    packet[opt_pos + 3..opt_pos + 9].copy_from_slice(mac.as_bytes());
     opt_pos += 9;
 
     // Parameter request list
@@ -151,15 +234,10 @@ fn send_discover() {
     // End
     packet[opt_pos] = OPT_END;
 
-    // Send broadcast
-    let _ = udp::send_to(
-        DHCP_CLIENT_PORT,
-        Ipv4Address::broadcast(),
-        DHCP_SERVER_PORT,
-        &packet[..opt_pos + 1]
-    );
-
+    // Send broadcast via the raw path (see send_dhcp_packet)
+    send_dhcp_packet(&packet[..opt_pos + 1])?;
     println!("[dhcp] Sent DISCOVER");
+    Ok(())
 }
 
 /// Send DHCP request
@@ -179,8 +257,8 @@ fn send_request(offer: &DhcpOffer) {
     packet[8..12].copy_from_slice(&[0, 0, 0x80, 0x00]); // Broadcast
     packet[12..28].fill(0); // IPs
     
-    // Client MAC
-    packet[28..34].copy_from_slice(&[0x52, 0x54, 0x00, 0x12, 0x34, 0x56]);
+    // Client MAC — the interface's real MAC
+    packet[28..34].copy_from_slice(our_mac().as_bytes());
     packet[34..44].fill(0);
     packet[44..236].fill(0);
 
@@ -211,12 +289,7 @@ fn send_request(offer: &DhcpOffer) {
     // End
     packet[opt_pos] = OPT_END;
 
-    let _ = udp::send_to(
-        DHCP_CLIENT_PORT,
-        Ipv4Address::broadcast(),
-        DHCP_SERVER_PORT,
-        &packet[..opt_pos + 1]
-    );
+    let _ = send_dhcp_packet(&packet[..opt_pos + 1]);
 
     println!("[dhcp] Sent REQUEST for {:?}", offer.ip);
 

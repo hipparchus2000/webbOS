@@ -364,15 +364,26 @@ impl Client {
     
     /// Send HTTP request
     pub fn request(&self, req: &Request) -> Result<Response, HttpError> {
+        self.request_depth(req, 0)
+    }
+
+    /// Send HTTP request, counting redirect/fallback hops. Without the
+    /// depth bound, `http://example.com` (301 to https) + the HTTPS
+    /// fallback to plain HTTP in `request_https` recursed forever and
+    /// would overflow the stack.
+    fn request_depth(&self, req: &Request, depth: u32) -> Result<Response, HttpError> {
+        if depth > self.max_redirects {
+            return Err(HttpError::TooManyRedirects);
+        }
         if req.url.is_https() {
-            self.request_https(req)
+            self.request_https(req, depth)
         } else {
-            self.request_http(req)
+            self.request_http(req, depth)
         }
     }
-    
+
     /// Send HTTP request (plaintext)
-    fn request_http(&self, req: &Request) -> Result<Response, HttpError> {
+    fn request_http(&self, req: &Request, depth: u32) -> Result<Response, HttpError> {
         // Resolve host
         let ip = resolve_host(&req.url.host)?;
         
@@ -389,11 +400,11 @@ impl Client {
         let request_data = req.to_bytes();
         socket::send(fd, &request_data, 0)
             .map_err(|_| HttpError::ConnectionFailed)?;
-        
+
         // Receive response
         let mut response_data = Vec::new();
         let mut buffer = [0u8; 4096];
-        
+
         loop {
             match socket::recv(fd, &mut buffer, 0) {
                 Ok(n) if n > 0 => response_data.extend_from_slice(&buffer[..n]),
@@ -403,25 +414,24 @@ impl Client {
         
         // Close socket
         let _ = socket::close(fd);
-        
+
         // Parse response
         let (response, _) = Response::parse(&response_data)?;
         
         // Handle redirects
         if self.follow_redirects && is_redirect(response.status) {
             if let Some(location) = response.headers.get("location") {
-                // Follow redirect (simplified - no redirect limit check for now)
                 let mut new_req = Request::get(location)?;
                 new_req.headers = req.headers.clone();
-                return self.request(&new_req);
+                return self.request_depth(&new_req, depth + 1);
             }
         }
-        
+
         Ok(response)
     }
-    
+
     /// Send HTTPS request
-    fn request_https(&self, req: &Request) -> Result<Response, HttpError> {
+    fn request_https(&self, req: &Request, depth: u32) -> Result<Response, HttpError> {
         // Resolve host
         let ip = resolve_host(&req.url.host)?;
         
@@ -461,12 +471,13 @@ impl Client {
         // In production, this would complete the TLS handshake
         println!("[http] HTTPS connection not yet fully implemented, falling back to HTTP");
         let _ = socket::close(fd);
-        
-        // Try HTTP instead
+
+        // Try HTTP instead. Counted as a hop: without this, an
+        // http->https redirect plus this fallback looped forever.
         let mut http_req = req.clone();
         http_req.url.scheme = "http".to_string();
         http_req.url.port = 80;
-        self.request_http(&http_req)
+        self.request_http(&http_req, depth + 1)
     }
     
     /// Send GET request
@@ -507,7 +518,7 @@ fn resolve_host(host: &str) -> Result<Ipv4Address, HttpError> {
     if let Some(ip) = parse_ipv4(host) {
         return Ok(ip);
     }
-    
+
     // Try DNS lookup
     use crate::net::dns;
     if let Some(ip) = dns::resolve(host) {

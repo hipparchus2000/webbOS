@@ -4,6 +4,7 @@
 
 use alloc::vec::Vec;
 use alloc::boxed::Box;
+use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
 use lazy_static::lazy_static;
 
@@ -257,6 +258,8 @@ pub trait NetworkInterface: Send + Sync {
     fn receive(&self, buf: &mut [u8]) -> Result<usize, NetError>;
     /// Check if link is up
     fn is_link_up(&self) -> bool;
+    /// Print driver-internal queue state (debug aid; default: nothing).
+    fn debug_state(&self) {}
 }
 
 /// Network error
@@ -372,8 +375,62 @@ pub fn receive_packet(iface_idx: usize, buf: &mut [u8]) -> Result<usize, NetErro
     }
 }
 
+/// MAC address of the default interface, if any.
+pub fn default_mac() -> Option<MacAddress> {
+    let interfaces = INTERFACES.lock();
+    let idx = *DEFAULT_INTERFACE.lock();
+    let idx = idx?;
+    interfaces.get(idx).map(|iface| iface.mac_address())
+}
+
+/// Pump received packets: drain every interface's receive queue and feed
+/// each frame into `process_packet`.
+///
+/// Nothing in the stack called this before — DNS, DHCP and TCP wait loops
+/// could never see a reply, because frames sat in the NIC's RX ring
+/// forever. Every wait loop in the stack (DNS lookup, ARP resolve, TCP
+/// connect, HTTP receive) and the main event loop must call `poll()`
+/// while waiting. Returns the number of packets processed.
+pub fn poll() -> usize {
+    let count = interface_count();
+    let mut processed = 0;
+    let mut buf = [0u8; 2048];
+    for idx in 0..count {
+        // Drain up to 32 packets per interface per call.
+        for _ in 0..32 {
+            match receive_packet(idx, &mut buf) {
+                Ok(n) if n > 0 => {
+                    let frame = buf[..n].to_vec();
+                    // Lock is released inside receive_packet, so
+                    // process_packet may send replies safely.
+                    process_packet(&frame);
+                    processed += 1;
+                }
+                _ => break,
+            }
+        }
+    }
+    processed
+}
+
+/// Set while a packet is being processed (inside `process_packet`).
+///
+/// `handle_packet` sends ACKs while holding the TCP connection lock, and
+/// sending can trigger an ARP resolve, which pumps the RX queue — which
+/// would re-enter `process_packet` and try to take the same lock again
+/// (spinlock: deadlock). While this flag is set, `arp::resolve` returns
+/// immediately instead of waiting, so the ACK is dropped once and the
+/// peer retransmits. Cheap insurance; see arp.rs.
+pub static IN_PACKET_PROCESSING: AtomicBool = AtomicBool::new(false);
+
 /// Process received packet
 pub fn process_packet(data: &[u8]) {
+    IN_PACKET_PROCESSING.store(true, Ordering::SeqCst);
+    process_packet_inner(data);
+    IN_PACKET_PROCESSING.store(false, Ordering::SeqCst);
+}
+
+fn process_packet_inner(data: &[u8]) {
     if data.len() < 14 {
         return; // Too short for Ethernet header
     }
@@ -452,6 +509,15 @@ pub fn set_config(config: NetworkConfig) {
     
     println!("[net] Configured: IP={}/{} GW={}", ip_str, nm_str, gw_str);
     *NET_CONFIG.lock() = config;
+}
+
+/// Print driver-internal queue state for all interfaces (debug aid).
+pub fn debug_interfaces() {
+    let interfaces = INTERFACES.lock();
+    for (i, iface) in interfaces.iter().enumerate() {
+        println!("[net] Interface {}: {}", i, iface.name());
+        iface.debug_state();
+    }
 }
 
 /// Print network statistics

@@ -212,24 +212,58 @@ pub fn accept(fd: usize) -> Result<usize, NetError> {
 
 /// Connect to remote host
 pub fn connect(fd: usize, addr: Ipv4Address, port: Port) -> Result<(), NetError> {
-    let mut sockets = SOCKETS.lock();
-    let socket = sockets.get_mut(fd)
-        .and_then(|s| s.as_mut())
-        .ok_or(NetError::InvalidSocket)?;
+    // Take the socket type without holding the lock: tcp::connect sends
+    // a SYN, which can pump the RX queue, which takes the SOCKETS lock
+    // for UDP dispatch — holding it here would deadlock.
+    let sock_type = {
+        let sockets = SOCKETS.lock();
+        let socket = sockets.get(fd)
+            .and_then(|s| s.as_ref())
+            .ok_or(NetError::InvalidSocket)?;
+        socket.type_
+    };
 
-    match socket.type_ {
+    match sock_type {
         SocketType::Stream => {
-            // TCP connect
+            // TCP connect: SYN goes out, then wait (pumping the RX queue)
+            // for the SYN-ACK to move the connection to Established. The
+            // old code returned right after sending SYN, so the socket
+            // was "connecting" forever and every send failed.
             let conn_id = tcp::connect(addr, port).map_err(|_| NetError::ConnectionRefused)?;
+            let start = crate::drivers::timer::elapsed_ms();
+            let established = loop {
+                match tcp::state(conn_id) {
+                    Some(crate::net::tcp::TcpState::Established) => break true,
+                    Some(crate::net::tcp::TcpState::Closed)
+                    | Some(crate::net::tcp::TcpState::TimeWait) => break false,
+                    _ => {}
+                }
+                if crate::drivers::timer::elapsed_ms() - start > 5000 {
+                    break false;
+                }
+                crate::net::poll();
+                crate::drivers::timer::sleep_ms(10);
+            };
+            if !established {
+                return Err(NetError::ConnectionRefused);
+            }
+            let mut sockets = SOCKETS.lock();
+            let socket = sockets.get_mut(fd)
+                .and_then(|s| s.as_mut())
+                .ok_or(NetError::InvalidSocket)?;
             socket.tcp_id = Some(conn_id);
-            socket.state = SocketState::Connecting;
+            socket.state = SocketState::Connected;
             socket.remote_addr = Some(addr);
             socket.remote_port = Some(port);
-            
+
             // Get local port from connection
             socket.local_port = Some(conn_id.local_port);
         }
         SocketType::Dgram => {
+            let mut sockets = SOCKETS.lock();
+            let socket = sockets.get_mut(fd)
+                .and_then(|s| s.as_mut())
+                .ok_or(NetError::InvalidSocket)?;
             // UDP - just store remote address
             socket.remote_addr = Some(addr);
             socket.remote_port = Some(port);
@@ -265,19 +299,51 @@ pub fn send(fd: usize, data: &[u8], _flags: i32) -> Result<usize, NetError> {
 
 /// Receive data
 pub fn recv(fd: usize, buf: &mut [u8], _flags: i32) -> Result<usize, NetError> {
-    let mut sockets = SOCKETS.lock();
-    let socket = sockets.get_mut(fd)
-        .and_then(|s| s.as_mut())
-        .ok_or(NetError::InvalidSocket)?;
+    // Take what we need, then drop the lock: the wait loop below pumps
+    // the RX queue, which takes the SOCKETS lock for UDP dispatch.
+    let (sock_type, tcp_id, local_port) = {
+        let sockets = SOCKETS.lock();
+        let socket = sockets.get(fd)
+            .and_then(|s| s.as_ref())
+            .ok_or(NetError::InvalidSocket)?;
+        (socket.type_, socket.tcp_id, socket.local_port)
+    };
 
-    match socket.type_ {
+    match sock_type {
         SocketType::Stream => {
-            let conn_id = socket.tcp_id.ok_or(NetError::NotConnected)?;
-            tcp::receive(conn_id, buf).map_err(|_| NetError::ConnectionReset)
+            let conn_id = tcp_id.ok_or(NetError::NotConnected)?;
+            // tcp::receive returns Ok(0) on an empty buffer, which the
+            // old code treated as EOF — so HTTP got zero bytes. Wait
+            // (pumping) for data, for the peer to close, or for a 10s
+            // timeout.
+            let start = crate::drivers::timer::elapsed_ms();
+            loop {
+                match tcp::receive(conn_id, buf) {
+                    Ok(n) if n > 0 => return Ok(n),
+                    Ok(_) => {
+                        // Empty buffer: EOF only once the connection is
+                        // closing/closed, otherwise keep waiting.
+                        match tcp::state(conn_id) {
+                            Some(crate::net::tcp::TcpState::CloseWait)
+                            | Some(crate::net::tcp::TcpState::LastAck)
+                            | Some(crate::net::tcp::TcpState::TimeWait)
+                            | Some(crate::net::tcp::TcpState::Closed)
+                            | None => return Ok(0),
+                            _ => {}
+                        }
+                    }
+                    Err(_) => return Err(NetError::ConnectionReset),
+                }
+                if crate::drivers::timer::elapsed_ms() - start > 10_000 {
+                    return Err(NetError::WouldBlock);
+                }
+                crate::net::poll();
+                crate::drivers::timer::sleep_ms(10);
+            }
         }
         SocketType::Dgram => {
-            let local_port = socket.local_port.ok_or(NetError::NotBound)?;
-            
+            let local_port = local_port.ok_or(NetError::NotBound)?;
+
             match udp::receive_from(local_port, buf) {
                 Some((_, _, len)) => Ok(len),
                 None => Err(NetError::WouldBlock),

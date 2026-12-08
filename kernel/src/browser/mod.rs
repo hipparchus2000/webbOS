@@ -151,11 +151,47 @@ impl Browser {
         }
     }
 
-    /// Fetch via HTTP/HTTPS
-    fn fetch_http(&self, url: &Url, _tls: bool) -> Result<Vec<u8>, BrowserError> {
-        // Simple HTTP GET implementation
-        // For now, just return a basic HTML page
-        Ok(Vec::new()) // Placeholder
+    /// Fetch via HTTP/HTTPS using the kernel's HTTP client.
+    ///
+    /// The old version was a placeholder returning an empty page, so the
+    /// browser could never load anything from the network.
+    fn fetch_http(&self, url: &Url, tls: bool) -> Result<Vec<u8>, BrowserError> {
+        if tls {
+            // The TLS stack is not wired into the browser fetch path yet.
+            // Say so instead of silently fetching plain HTTP for an
+            // https: URL (which is what the HTTP client used to do).
+            println!("[browser] https: not supported yet (no TLS in browser fetch)");
+            return Err(BrowserError::NetworkError);
+        }
+
+        // Bring the network up if it isn't (DHCP, blocks up to ~10s).
+        if !crate::net::get_config().is_configured() {
+            println!("[browser] No IP yet, starting DHCP...");
+            if !crate::net::dhcp::start_dhcp() {
+                println!("[browser] DHCP failed");
+                return Err(BrowserError::NetworkError);
+            }
+        }
+
+        let mut full = if url.port == 80 || url.port == 0 {
+            alloc::format!("http://{}{}", url.host, url.path)
+        } else {
+            alloc::format!("http://{}:{}{}", url.host, url.port, url.path)
+        };
+        if !url.query.is_empty() {
+            full = alloc::format!("{}?{}", full, url.query);
+        }
+
+        match crate::net::http::get(&full) {
+            Ok(resp) => {
+                println!("[browser] HTTP GET {} -> {} ({} bytes)", full, resp.status, resp.body.len());
+                Ok(resp.body)
+            }
+            Err(e) => {
+                println!("[browser] HTTP GET {} failed: {:?}", full, e);
+                Err(BrowserError::NetworkError)
+            }
+        }
     }
 
     /// Fetch local file from the boot disk (FAT32).
@@ -254,29 +290,53 @@ impl Url {
         
         let scheme = String::from(parts[0]);
         let rest = parts[1];
-        
-        // Parse host and path
-        let (host, path) = if let Some(pos) = rest.find('/') {
+
+        // Parse host[:port] and path
+        let (hostport, path) = if let Some(pos) = rest.find('/') {
             (String::from(&rest[..pos]), String::from(&rest[pos..]))
         } else {
             (String::from(rest), String::from("/"))
         };
-        
-        // Determine default port
-        let port = match scheme.as_str() {
+
+        // Split path into path / query / fragment
+        let (path, query, fragment) = {
+            let (p, frag) = match path.find('#') {
+                Some(i) => (String::from(&path[..i]), String::from(&path[i + 1..])),
+                None => (path, String::new()),
+            };
+            let (p, q) = match p.find('?') {
+                Some(i) => (String::from(&p[..i]), String::from(&p[i + 1..])),
+                None => (p, String::new()),
+            };
+            (p, q, frag)
+        };
+
+        // Default port by scheme; an explicit :port overrides it. The old
+        // code ignored :port entirely, so http://host:8080/ went to 80.
+        let default_port = match scheme.as_str() {
             "http" => 80,
             "https" => 443,
             "ftp" => 21,
             _ => 0,
         };
-        
+        let (host, port) = match hostport.rfind(':') {
+            Some(i) => {
+                let h = String::from(&hostport[..i]);
+                match hostport[i + 1..].parse::<u16>() {
+                    Ok(p) => (h, p),
+                    Err(_) => (hostport, default_port),
+                }
+            }
+            None => (hostport, default_port),
+        };
+
         Ok(Self {
             scheme,
             host,
             port,
             path,
-            query: String::new(),
-            fragment: String::new(),
+            query,
+            fragment,
         })
     }
 

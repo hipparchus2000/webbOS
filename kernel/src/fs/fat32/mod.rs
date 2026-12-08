@@ -6,6 +6,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::boxed::Box;
+use spin::Mutex;
 
 use crate::fs::{FileSystem, FileType, Metadata, Permissions, INode, FsResult, FsError};
 use crate::storage::BlockDevice;
@@ -116,7 +117,14 @@ pub struct Fat32Fs {
     sectors_per_fat: u32,
     root_cluster: u32,
     data_start_sector: u32,
-    fat: Vec<u32>,
+    fs_info_sector: u16,
+    /// Whole FAT cached in memory. Behind a Mutex because write paths
+    /// (alloc/free) mutate it while the FS is shared as `Arc<Fat32Fs>`
+    /// with only `&self` methods (see `fs::boot_disk::MOUNTED_FS`).
+    fat: Mutex<Vec<u32>>,
+    /// Free-cluster count (FSInfo hint). Counted at mount, adjusted on
+    /// alloc/free; written back to the FSInfo sector when it changes.
+    free_clusters: Mutex<u32>,
 }
 
 impl Fat32Fs {
@@ -175,8 +183,12 @@ impl Fat32Fs {
         println!("  Total sectors: {}", total_sectors);
         println!("  Root cluster: {}", root_cluster);
 
-        // Read FAT into memory (limit to reasonable size for now)
-        let fat_sectors = sectors_per_fat.min(256) as usize; // Limit to 256 sectors for now
+        // Read FAT into memory. The old cap of 256 sectors only cached the
+        // first 32768 entries — on this 64MB image (1008 FAT sectors,
+        // 129024 clusters) that left 3/4 of the FAT uncached, which write
+        // paths (cluster allocation) cannot tolerate. Cap at 2048 sectors
+        // (8MB FAT, 2M entries) so ordinary images are fully cached.
+        let fat_sectors = sectors_per_fat.min(2048) as usize;
         let fat_entries = (fat_sectors * bytes_per_sector as usize) / 4;
         println!("[fat32] Allocating FAT buffer: {} entries ({} bytes) from {} sectors", 
                  fat_entries, fat_entries * 4, fat_sectors);
@@ -196,6 +208,10 @@ impl Fat32Fs {
             fat.push(entry);
         }
 
+        // Free-cluster count for the FSInfo hint (entries 0/1 are reserved).
+        let free_clusters = fat.iter().skip(2).filter(|e| **e == FAT_ENTRY_FREE).count() as u32;
+        println!("[fat32] FAT cached: {} entries, {} free clusters", fat_entries, free_clusters);
+
         Ok(Self {
             device,
             boot_sector,
@@ -207,7 +223,9 @@ impl Fat32Fs {
             sectors_per_fat,
             root_cluster: boot_sector.root_cluster,
             data_start_sector,
-            fat,
+            fs_info_sector: boot_sector.fs_info_sector,
+            fat: Mutex::new(fat),
+            free_clusters: Mutex::new(free_clusters),
         })
     }
 
@@ -225,12 +243,20 @@ impl Fat32Fs {
             .map_err(|_| FsError::IoError)
     }
 
+    /// Write a whole cluster (buf must be exactly bytes_per_cluster long).
+    fn write_cluster(&self, cluster: u32, buf: &[u8]) -> FsResult<()> {
+        debug_assert_eq!(buf.len(), self.bytes_per_cluster as usize);
+        let sector = self.cluster_to_sector(cluster);
+        self.device.write_blocks(sector, self.sectors_per_cluster as usize, buf)
+            .map_err(|_| FsError::IoError)
+    }
+
     /// Get next cluster from FAT
     fn next_cluster(&self, cluster: u32) -> Option<u32> {
-        let entry = self.fat.get(cluster as usize)?;
-        
-        if *entry >= FAT_ENTRY_MIN && *entry <= FAT_ENTRY_MAX {
-            Some(*entry)
+        let entry = *self.fat.lock().get(cluster as usize)?;
+
+        if entry >= FAT_ENTRY_MIN && entry <= FAT_ENTRY_MAX {
+            Some(entry)
         } else {
             None
         }
@@ -292,8 +318,10 @@ impl Fat32Fs {
         Ok(bytes_read)
     }
 
-    /// Parse directory entries
-    fn read_dir_entries(&self, cluster: u32) -> FsResult<Vec<(String, DirEntry)>> {
+    /// Parse directory entries, with each entry's location
+    /// (directory cluster, slot index within that cluster).
+    /// `read_dir_entries` is the same scan without the location.
+    fn scan_dir_entries(&self, cluster: u32) -> FsResult<Vec<(String, DirEntry, u32, usize)>> {
         let mut entries = Vec::new();
         let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
         let mut current_cluster = cluster;
@@ -410,7 +438,7 @@ impl Fat32Fs {
                 };
 
                 if !name.is_empty() && name != "." && name != ".." {
-                    entries.push((name, entry));
+                    entries.push((name, entry, current_cluster, i));
                 }
                 
                 lfn_buffer.clear();
@@ -424,6 +452,14 @@ impl Fat32Fs {
         }
 
         Ok(entries)
+    }
+
+    /// Parse directory entries (names + raw entries, no locations).
+    fn read_dir_entries(&self, cluster: u32) -> FsResult<Vec<(String, DirEntry)>> {
+        Ok(self.scan_dir_entries(cluster)?
+            .into_iter()
+            .map(|(name, entry, _, _)| (name, entry))
+            .collect())
     }
 
     /// Find entry in directory
@@ -503,6 +539,367 @@ impl Fat32Fs {
         ((entry.cluster_high as u32) << 16) | (entry.cluster_low as u32)
     }
 
+    // ---- Write support (Step 3) ----
+    //
+    // Locking: `fat` and `free_clusters` are separate spin Mutexes and
+    // are never held at the same time (each helper takes one, drops it,
+    // then takes the other), so no lock ordering issue. All FS work runs
+    // on the main thread (serial loop / desktop loop), never in IRQ
+    // context; the kernel is -smp 1.
+
+    /// Set one FAT entry, in the cache and on disk in every FAT copy.
+    /// The entry lives in one 512-byte FAT sector; that whole sector is
+    /// rebuilt from the cache and written to each copy, so mirrors stay
+    /// in sync. (The top 4 reserved bits are stored as 0; entries 0/1
+    /// are never written by this path.)
+    fn set_fat_entry(&self, cluster: u32, value: u32) -> FsResult<()> {
+        {
+            let mut fat = self.fat.lock();
+            let slot = fat.get_mut(cluster as usize).ok_or(FsError::IoError)?;
+            *slot = value & 0x0FFFFFFF;
+        }
+        let byte_off = (cluster as usize) * 4;
+        let fat_sector = byte_off / self.bytes_per_sector as usize;
+        let entries_per_sector = self.bytes_per_sector as usize / 4;
+        let mut sector = vec![0u8; self.bytes_per_sector as usize];
+        {
+            let fat = self.fat.lock();
+            let first = fat_sector * entries_per_sector;
+            for i in 0..entries_per_sector {
+                let v = fat.get(first + i).copied().unwrap_or(0);
+                sector[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+            }
+        }
+        for copy in 0..self.fat_count as u64 {
+            let start = self.reserved_sectors as u64
+                + copy * self.sectors_per_fat as u64
+                + fat_sector as u64;
+            self.device.write_blocks(start, 1, &sector)
+                .map_err(|_| FsError::IoError)?;
+        }
+        Ok(())
+    }
+
+    /// Allocate one free cluster (marked EOF) and return its number.
+    fn alloc_cluster(&self) -> FsResult<u32> {
+        let cluster = {
+            let fat = self.fat.lock();
+            (2..fat.len() as u32).find(|&c| fat[c as usize] == FAT_ENTRY_FREE)
+        }
+        .ok_or(FsError::NoSpace)?;
+        self.set_fat_entry(cluster, FAT_ENTRY_EOF)?;
+        {
+            let mut free = self.free_clusters.lock();
+            *free = free.saturating_sub(1);
+        }
+        self.update_fsinfo();
+        Ok(cluster)
+    }
+
+    /// Free a whole cluster chain starting at `start` (0 = nothing).
+    /// Bounded by the cached FAT size so a corrupt cyclic chain cannot
+    /// loop forever.
+    fn free_chain(&self, mut cluster: u32) -> FsResult<()> {
+        let bound = self.fat.lock().len() as u32 + 2;
+        let mut freed = 0u32;
+        let mut steps = 0u32;
+        while cluster >= FAT_ENTRY_MIN && cluster <= FAT_ENTRY_MAX && steps < bound {
+            steps += 1;
+            let next = self.next_cluster(cluster);
+            self.set_fat_entry(cluster, FAT_ENTRY_FREE)?;
+            freed += 1;
+            match next {
+                Some(n) => cluster = n,
+                None => break,
+            }
+        }
+        if freed > 0 {
+            {
+                let mut free = self.free_clusters.lock();
+                *free = free.saturating_add(freed);
+            }
+            self.update_fsinfo();
+        }
+        Ok(())
+    }
+
+    /// Best-effort FSInfo update (free count + next-free hint). The
+    /// FSInfo sector is only a hint — a stale one is tolerated by other
+    /// drivers — so failures here are silently ignored.
+    fn update_fsinfo(&self) {
+        if self.fs_info_sector == 0 {
+            return;
+        }
+        let free = *self.free_clusters.lock();
+        let next = {
+            let fat = self.fat.lock();
+            (2..fat.len() as u32)
+                .find(|&c| fat[c as usize] == FAT_ENTRY_FREE)
+                .unwrap_or(2)
+        };
+        let mut sector = vec![0u8; self.bytes_per_sector as usize];
+        if self.device.read_blocks(self.fs_info_sector as u64, 1, &mut sector).is_err() {
+            return;
+        }
+        let sig1 = u32::from_le_bytes(sector[0..4].try_into().unwrap_or([0; 4]));
+        let sig2 = u32::from_le_bytes(sector[484..488].try_into().unwrap_or([0; 4]));
+        if sig1 != 0x41615252 || sig2 != 0x61417272 {
+            return;
+        }
+        sector[488..492].copy_from_slice(&free.to_le_bytes());
+        sector[492..496].copy_from_slice(&next.to_le_bytes());
+        let _ = self.device.write_blocks(self.fs_info_sector as u64, 1, &sector);
+    }
+
+    /// Find an entry and report where it lives (dir cluster, slot index).
+    fn find_entry_loc(&self, cluster: u32, name: &str) -> FsResult<(u32, usize, DirEntry)> {
+        let entries = self.scan_dir_entries(cluster)?;
+        let lower_name = name.to_ascii_lowercase();
+        let short_name = Self::to_short_name(&lower_name);
+        for (entry_name, entry, dir_cluster, index) in entries {
+            if entry_name.to_ascii_lowercase() == lower_name || entry_name == short_name {
+                return Ok((dir_cluster, index, entry));
+            }
+        }
+        Err(FsError::NotFound)
+    }
+
+    /// Overwrite one 32-byte directory entry in place.
+    fn write_dir_entry(&self, dir_cluster: u32, index: usize, entry: &DirEntry) -> FsResult<()> {
+        debug_assert_eq!(core::mem::size_of::<DirEntry>(), 32);
+        let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
+        self.read_cluster(dir_cluster, &mut cluster_data)?;
+        let off = index * 32;
+        if off + 32 > cluster_data.len() {
+            return Err(FsError::IoError);
+        }
+        let bytes: &[u8; 32] = unsafe { &*(entry as *const DirEntry as *const [u8; 32]) };
+        cluster_data[off..off + 32].copy_from_slice(bytes);
+        self.write_cluster(dir_cluster, &cluster_data)
+    }
+
+    /// Mark a directory entry deleted (0xE5), plus any LFN entries
+    /// directly before it in the same cluster (our own writes never
+    /// create LFNs, but a host-created file may have them).
+    fn mark_deleted(&self, dir_cluster: u32, index: usize) -> FsResult<()> {
+        let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
+        self.read_cluster(dir_cluster, &mut cluster_data)?;
+        let mut i = index;
+        cluster_data[i * 32] = 0xE5;
+        while i > 0 {
+            let prev_attrs = cluster_data[(i - 1) * 32 + 11];
+            if prev_attrs == ATTR_LFN {
+                cluster_data[(i - 1) * 32] = 0xE5;
+                i -= 1;
+            } else {
+                break;
+            }
+        }
+        self.write_cluster(dir_cluster, &cluster_data)
+    }
+
+    /// Find a free directory slot (first 0x00 end-of-dir or 0xE5
+    /// deleted byte) in a directory cluster chain, extending the chain
+    /// by one zeroed cluster if it is full.
+    fn find_free_dir_slot(&self, mut dir_cluster: u32) -> FsResult<(u32, usize)> {
+        let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
+        loop {
+            self.read_cluster(dir_cluster, &mut cluster_data)?;
+            let slots = cluster_data.len() / 32;
+            for i in 0..slots {
+                let b = cluster_data[i * 32];
+                if b == 0x00 || b == 0xE5 {
+                    return Ok((dir_cluster, i));
+                }
+            }
+            match self.next_cluster(dir_cluster) {
+                Some(next) => dir_cluster = next,
+                None => {
+                    let new = self.alloc_cluster()?;
+                    let zero = vec![0u8; self.bytes_per_cluster as usize];
+                    self.write_cluster(new, &zero)?;
+                    self.set_fat_entry(dir_cluster, new)?;
+                    self.set_fat_entry(new, FAT_ENTRY_EOF)?;
+                    return Ok((new, 0));
+                }
+            }
+        }
+    }
+
+    /// Convert a filename to its on-disk 8.3 form (uppercase,
+    /// space-padded). Writes only support 8.3 names (no LFN entries
+    /// are created); anything that does not fit is rejected rather
+    /// than silently mangled.
+    fn to_83_name(name: &str) -> FsResult<[u8; 11]> {
+        let (stem, ext) = match name.rfind('.') {
+            Some(dot) if dot > 0 => (&name[..dot], &name[dot + 1..]),
+            _ => (name, ""),
+        };
+        if stem.is_empty() || stem.chars().count() > 8 || ext.chars().count() > 3 {
+            return Err(FsError::InvalidArgument);
+        }
+        let mut out = [b' '; 11];
+        for (i, c) in stem.chars().enumerate() {
+            if !Self::is_83_char(c) {
+                return Err(FsError::InvalidArgument);
+            }
+            out[i] = c.to_ascii_uppercase() as u8;
+        }
+        for (i, c) in ext.chars().enumerate() {
+            if !Self::is_83_char(c) {
+                return Err(FsError::InvalidArgument);
+            }
+            out[8 + i] = c.to_ascii_uppercase() as u8;
+        }
+        Ok(out)
+    }
+
+    fn is_83_char(c: char) -> bool {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '$' | '%' | '\'' | '-' | '_' | '@' | '~' | '`' | '!' | '(' | ')' | '{' | '}' | '^' | '#' | '&')
+    }
+
+    /// Split "/dir/file.txt" into (parent directory cluster, file name).
+    /// Parent "" or "/" is the root cluster.
+    fn split_parent(&self, path: &str) -> FsResult<(u32, String)> {
+        let trimmed = path.trim_matches('/');
+        let (parent, name) = match trimmed.rfind('/') {
+            Some(idx) => (&trimmed[..idx], &trimmed[idx + 1..]),
+            None => ("", trimmed),
+        };
+        if name.is_empty() {
+            return Err(FsError::InvalidArgument);
+        }
+        let parent_cluster = if parent.is_empty() {
+            self.root_cluster
+        } else {
+            let entry = self.lookup(parent)?;
+            if entry.attrs & ATTR_DIRECTORY == 0 {
+                return Err(FsError::NotDirectory);
+            }
+            Self::entry_to_cluster(&entry)
+        };
+        Ok((parent_cluster, String::from(name)))
+    }
+
+    /// Create or overwrite a whole file by path (root-level or in a
+    /// subdirectory). 8.3 names only; overwriting frees the old chain
+    /// first. The new chain is allocated before the old file is touched,
+    /// so a full disk fails without disturbing the old file.
+    pub fn write_file(&self, path: &str, data: &[u8]) -> FsResult<()> {
+        let (parent_cluster, name) = self.split_parent(path)?;
+        let disk_name = Self::to_83_name(&name)?;
+
+        let bpc = self.bytes_per_cluster as usize;
+        let clusters_needed = data.len().div_ceil(bpc);
+        let mut chain: Vec<u32> = Vec::new();
+        for _ in 0..clusters_needed {
+            match self.alloc_cluster() {
+                Ok(c) => chain.push(c),
+                Err(e) => {
+                    // Roll back the partial chain so a full disk leaves
+                    // nothing behind.
+                    for &c in &chain {
+                        let _ = self.set_fat_entry(c, FAT_ENTRY_FREE);
+                    }
+                    {
+                        let mut free = self.free_clusters.lock();
+                        *free = free.saturating_add(chain.len() as u32);
+                    }
+                    self.update_fsinfo();
+                    return Err(e);
+                }
+            }
+        }
+        for w in chain.windows(2) {
+            self.set_fat_entry(w[0], w[1])?;
+        }
+        if let Some(&last) = chain.last() {
+            self.set_fat_entry(last, FAT_ENTRY_EOF)?;
+        }
+        for (i, &cluster) in chain.iter().enumerate() {
+            let mut buf = vec![0u8; bpc];
+            let start = i * bpc;
+            let end = (start + bpc).min(data.len());
+            buf[..end - start].copy_from_slice(&data[start..end]);
+            self.write_cluster(cluster, &buf)?;
+        }
+        let _ = self.device.flush();
+
+        let start_cluster = chain.first().copied().unwrap_or(0);
+        match self.find_entry_loc(parent_cluster, &name) {
+            Ok((dir_cluster, index, old)) => {
+                let old_start = Self::entry_to_cluster(&old);
+                if old_start != 0 {
+                    self.free_chain(old_start)?;
+                }
+                let mut entry = old;
+                entry.name = disk_name;
+                entry.cluster_high = ((start_cluster >> 16) & 0xFFFF) as u16;
+                entry.cluster_low = (start_cluster & 0xFFFF) as u16;
+                entry.size = data.len() as u32;
+                entry.attrs = (entry.attrs & !ATTR_DIRECTORY) | ATTR_ARCHIVE;
+                self.write_dir_entry(dir_cluster, index, &entry)?;
+            }
+            Err(FsError::NotFound) => {
+                let (dir_cluster, index) = self.find_free_dir_slot(parent_cluster)?;
+                let entry = DirEntry {
+                    name: disk_name,
+                    attrs: ATTR_ARCHIVE,
+                    reserved: 0,
+                    create_time_tenths: 0,
+                    create_time: 0,
+                    create_date: 0,
+                    access_date: 0,
+                    cluster_high: ((start_cluster >> 16) & 0xFFFF) as u16,
+                    modify_time: 0,
+                    modify_date: 0,
+                    cluster_low: (start_cluster & 0xFFFF) as u16,
+                    size: data.len() as u32,
+                };
+                self.write_dir_entry(dir_cluster, index, &entry)?;
+            }
+            Err(e) => return Err(e),
+        }
+        let _ = self.device.flush();
+        Ok(())
+    }
+
+    /// Delete a file by path: free its cluster chain and mark the
+    /// directory entry (plus any LFN entries before it) as deleted.
+    pub fn delete_file(&self, path: &str) -> FsResult<()> {
+        let (parent_cluster, name) = self.split_parent(path)?;
+        let (dir_cluster, index, entry) = self.find_entry_loc(parent_cluster, &name)?;
+        if entry.attrs & ATTR_DIRECTORY != 0 {
+            return Err(FsError::IsDirectory);
+        }
+        let start = Self::entry_to_cluster(&entry);
+        if start != 0 {
+            self.free_chain(start)?;
+        }
+        self.mark_deleted(dir_cluster, index)?;
+        let _ = self.device.flush();
+        Ok(())
+    }
+
+    /// List names in a directory ("" or "/" is the root).
+    pub fn list_dir(&self, path: &str) -> FsResult<Vec<String>> {
+        let cluster = if path.is_empty() || path == "/" {
+            self.root_cluster
+        } else {
+            let entry = self.lookup(path)?;
+            if entry.attrs & ATTR_DIRECTORY == 0 {
+                return Err(FsError::NotDirectory);
+            }
+            Self::entry_to_cluster(&entry)
+        };
+        Ok(self
+            .read_dir_entries(cluster)?
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect())
+    }
+
     /// Read a whole file by path, e.g. "/hello.html" or "hello.html".
     /// Returns the file contents, or an error if not found / a directory.
     pub fn read_file(&self, path: &str) -> FsResult<Vec<u8>> {
@@ -578,8 +975,76 @@ impl FileSystem for Fat32Fs {
         self.read_clusters(cluster, offset, buf)
     }
 
-    fn write(&self, _inode: INode, _offset: u64, _buf: &[u8]) -> FsResult<usize> {
-        Err(FsError::ReadOnly)
+    fn write(&self, inode: INode, offset: u64, buf: &[u8]) -> FsResult<usize> {
+        // inode is the file's start cluster. Files created by
+        // `write_file` with 0 bytes have start cluster 0 and cannot be
+        // written this way (use `create`, which allocates a cluster, or
+        // `write_file`); non-empty files always have a start cluster.
+        let start_cluster = inode.as_u64() as u32;
+        if start_cluster < FAT_ENTRY_MIN {
+            return Err(FsError::InvalidArgument);
+        }
+        let bpc = self.bytes_per_cluster as u64;
+        // Walk to the cluster holding `offset`, extending the chain.
+        let mut cluster = start_cluster;
+        let mut remaining = offset / bpc;
+        while remaining > 0 {
+            match self.next_cluster(cluster) {
+                Some(next) => cluster = next,
+                None => {
+                    let new = self.alloc_cluster()?;
+                    self.set_fat_entry(cluster, new)?;
+                    self.set_fat_entry(new, FAT_ENTRY_EOF)?;
+                    cluster = new;
+                }
+            }
+            remaining -= 1;
+        }
+        // Write, extending the chain as the buffer crosses clusters.
+        let mut written = 0usize;
+        let mut byte_off = (offset % bpc) as usize;
+        while written < buf.len() {
+            if byte_off == bpc as usize {
+                match self.next_cluster(cluster) {
+                    Some(next) => cluster = next,
+                    None => {
+                        let new = self.alloc_cluster()?;
+                        self.set_fat_entry(cluster, new)?;
+                        self.set_fat_entry(new, FAT_ENTRY_EOF)?;
+                        cluster = new;
+                    }
+                }
+                byte_off = 0;
+            }
+            // Read-modify-write so a partial-cluster write keeps the rest.
+            let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
+            self.read_cluster(cluster, &mut cluster_data)?;
+            let n = (buf.len() - written).min(cluster_data.len() - byte_off);
+            cluster_data[byte_off..byte_off + n].copy_from_slice(&buf[written..written + n]);
+            self.write_cluster(cluster, &cluster_data)?;
+            written += n;
+            byte_off += n;
+        }
+        // Update the size in the owning root directory entry, if found.
+        // (Root-level files only: the trait has no parent to scan for
+        // nested files.)
+        let new_size = offset + written as u64;
+        if let Ok(entries) = self.scan_dir_entries(self.root_cluster) {
+            for (_, entry, dir_cluster, index) in entries {
+                if Self::entry_to_cluster(&entry) == start_cluster
+                    && entry.attrs & ATTR_DIRECTORY == 0
+                {
+                    if (entry.size as u64) < new_size {
+                        let mut entry = entry;
+                        entry.size = new_size as u32;
+                        let _ = self.write_dir_entry(dir_cluster, index, &entry);
+                    }
+                    break;
+                }
+            }
+        }
+        let _ = self.device.flush();
+        Ok(written)
     }
 
     fn lookup(&self, parent: INode, name: &str) -> FsResult<INode> {
@@ -589,12 +1054,53 @@ impl FileSystem for Fat32Fs {
         Ok(INode::new(cluster as u64))
     }
 
-    fn create(&self, _parent: INode, _name: &str, _file_type: FileType) -> FsResult<INode> {
-        Err(FsError::ReadOnly)
+    fn create(&self, parent: INode, name: &str, file_type: FileType) -> FsResult<INode> {
+        if file_type != FileType::Regular {
+            return Err(FsError::NotImplemented); // no mkdir via this path yet
+        }
+        let parent_cluster = parent.as_u64() as u32;
+        if self.find_entry(parent_cluster, name).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+        let disk_name = Self::to_83_name(name)?;
+        // Allocate one cluster up front so trait write() always has a
+        // valid start cluster (a 0-byte file with a cluster is valid FAT).
+        let start = self.alloc_cluster()?;
+        let zero = vec![0u8; self.bytes_per_cluster as usize];
+        self.write_cluster(start, &zero)?;
+        let (dir_cluster, index) = self.find_free_dir_slot(parent_cluster)?;
+        let entry = DirEntry {
+            name: disk_name,
+            attrs: ATTR_ARCHIVE,
+            reserved: 0,
+            create_time_tenths: 0,
+            create_time: 0,
+            create_date: 0,
+            access_date: 0,
+            cluster_high: ((start >> 16) & 0xFFFF) as u16,
+            modify_time: 0,
+            modify_date: 0,
+            cluster_low: (start & 0xFFFF) as u16,
+            size: 0,
+        };
+        self.write_dir_entry(dir_cluster, index, &entry)?;
+        let _ = self.device.flush();
+        Ok(INode::new(start as u64))
     }
 
-    fn remove(&self, _parent: INode, _name: &str) -> FsResult<()> {
-        Err(FsError::ReadOnly)
+    fn remove(&self, parent: INode, name: &str) -> FsResult<()> {
+        let parent_cluster = parent.as_u64() as u32;
+        let (dir_cluster, index, entry) = self.find_entry_loc(parent_cluster, name)?;
+        if entry.attrs & ATTR_DIRECTORY != 0 {
+            return Err(FsError::IsDirectory);
+        }
+        let start = Self::entry_to_cluster(&entry);
+        if start != 0 {
+            self.free_chain(start)?;
+        }
+        self.mark_deleted(dir_cluster, index)?;
+        let _ = self.device.flush();
+        Ok(())
     }
 
     fn read_dir(&self, inode: INode) -> FsResult<Vec<(String, INode)>> {

@@ -89,3 +89,45 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
         }
     }
 }
+
+/// Create or overwrite a whole file on the boot disk.
+pub fn write_file(path: &str, data: &[u8]) -> bool {
+    let Some(fs) = MOUNTED_FS.lock().clone() else {
+        println!("[boot_disk] write_file {} failed: disk not mounted", path);
+        return false;
+    };
+    match fs.write_file(path, data) {
+        Ok(()) => true,
+        Err(e) => {
+            println!("[boot_disk] write_file {} failed: {:?}", path, e);
+            false
+        }
+    }
+}
+
+/// Delete a file on the boot disk.
+pub fn delete_file(path: &str) -> bool {
+    let Some(fs) = MOUNTED_FS.lock().clone() else {
+        println!("[boot_disk] delete_file {} failed: disk not mounted", path);
+        return false;
+    };
+    match fs.delete_file(path) {
+        Ok(()) => true,
+        Err(e) => {
+            println!("[boot_disk] delete_file {} failed: {:?}", path, e);
+            false
+        }
+    }
+}
+
+/// List names in a directory on the boot disk ("" or "/" is the root).
+pub fn list_dir(path: &str) -> Option<Vec<alloc::string::String>> {
+    let fs = MOUNTED_FS.lock().clone()?;
+    match fs.list_dir(path) {
+        Ok(names) => Some(names),
+        Err(e) => {
+            println!("[boot_disk] list_dir {} failed: {:?}", path, e);
+            None
+        }
+    }
+}

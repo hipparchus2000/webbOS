@@ -418,7 +418,12 @@ fn desktop_event_loop() {
         
         if current_tick >= last_timer + 2 { // 40Hz polling (was 5 for 20Hz)
             LAST_TIMER_TICK.store(current_tick, Ordering::Relaxed);
-            
+
+            // Pump the network RX queue so DHCP/DNS/TCP replies are
+            // handled while the desktop is idle (not only inside wait
+            // loops). Cheap: a no-op when no interface has packets.
+            net::poll();
+
             // Poll mouse from timer (reads atomic position, generates events)
             if let Some(event) = drivers::input::poll_mouse_from_timer() {
                 EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -454,20 +459,38 @@ fn desktop_event_loop() {
             
             last_button_state = current_buttons;
             
-            // Poll keyboard
-            if let Some(event) = drivers::input::poll_keyboard_from_timer() {
-                EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
-                match event.event_type {
-                    drivers::input::EventType::KeyPress => {
-                        if event.ascii == 27 { // ESC
-                            println!("[desktop] ESC pressed, exiting desktop mode");
-                            return;
+            // Poll keyboard: drain the whole queue this tick and apply
+            // it as one batch with a single redraw. One event per tick
+            // plus a full redraw per key capped typing at ~2 chars/sec
+            // (see desktop::ui::handle_keys). Capped so a huge backlog
+            // can't starve the rest of the loop.
+            {
+                let mut keys = [0u8; 64];
+                let mut nkeys = 0usize;
+                let mut nevents = 0u64;
+                while nkeys < keys.len() {
+                    match drivers::input::poll_keyboard_from_timer() {
+                        Some(event) => {
+                            nevents += 1;
+                            if event.event_type == drivers::input::EventType::KeyPress {
+                                if event.ascii == 27 { // ESC
+                                    println!("[desktop] ESC pressed, exiting desktop mode");
+                                    return;
+                                }
+                                // Anything else goes to the UI (e.g. typing in the
+                                // browser URL bar when it has focus)
+                                keys[nkeys] = event.ascii;
+                                nkeys += 1;
+                            }
                         }
-                        // Anything else goes to the UI (e.g. typing in the
-                        // browser URL bar when it has focus)
-                        desktop::ui::handle_key(event.ascii);
+                        None => break,
                     }
-                    _ => {}
+                }
+                if nevents > 0 {
+                    EVENT_COUNT.fetch_add(nevents, Ordering::Relaxed);
+                }
+                if nkeys > 0 {
+                    desktop::ui::handle_keys(&keys[..nkeys]);
                 }
             }
         }
@@ -478,8 +501,8 @@ fn desktop_event_loop() {
             let events = EVENT_COUNT.load(Ordering::Relaxed);
             let (kb_irq, mouse_irq) = drivers::input::get_irq_counts();
             let (mx, my) = drivers::input::mouse_position();
-            println!("[hb] loops={} evt={} irq(m)={} mouse=({},{})", 
-                loop_num, events, mouse_irq, mx, my);
+            println!("[hb] loops={} evt={} irq(k)={} irq(m)={} mouse=({},{})", 
+                loop_num, events, kb_irq, mouse_irq, mx, my);
             LAST_PRINT.store(current_tick, Ordering::Relaxed);
         }
 
@@ -519,7 +542,13 @@ fn kernel_main() -> ! {
         loop {
             // Check for input
             let key_opt = console::getchar();
-            
+
+            // No key pressed: pump the network RX queue so background
+            // traffic (DHCP/DNS/TCP) is handled at the serial prompt too.
+            if key_opt.is_none() {
+                net::poll();
+            }
+
             if let Some(c) = key_opt {
                 // If login screen is visible, route input to it
                 if login_screen::is_visible() {
@@ -577,10 +606,44 @@ fn kernel_main() -> ! {
 }
 
 /// Process a user command
+/// Fetch a URL over plain HTTP and print the response summary.
+///
+/// Brings the network up first: DHCP if unconfigured, falling back to
+/// the old static 10.0.2.15 config if DHCP fails (QEMU user-net).
+fn fetch_url(url: &str) {
+    if !net::get_config().is_configured() {
+        println!("No IP configured, trying DHCP...");
+        if !net::dhcp::start_dhcp() {
+            println!("DHCP failed, configuring network with static IP...");
+            let config = net::NetworkConfig {
+                ip: net::Ipv4Address::from_octets(10, 0, 2, 15),
+                netmask: net::Ipv4Address::from_octets(255, 255, 255, 0),
+                gateway: net::Ipv4Address::from_octets(10, 0, 2, 2),
+                dns: net::Ipv4Address::from_octets(8, 8, 8, 8),
+            };
+            net::set_config(config);
+        }
+    }
+    match net::http::get(url) {
+        Ok(response) => net::http::print_response(&response),
+        Err(e) => println!("HTTP request failed: {:?}", e),
+    }
+}
+
 fn process_command(cmd: &[u8]) {
     let cmd_str = core::str::from_utf8(cmd).unwrap_or("").trim();
 
     // Commands with arguments (the match below only handles exact strings).
+    if let Some(url) = cmd_str.strip_prefix("fetch ") {
+        let url = url.trim();
+        if url.is_empty() {
+            println!("Usage: fetch <url>");
+            println!("Example: fetch http://neverssl.com/");
+        } else {
+            fetch_url(url);
+        }
+        return;
+    }
     if let Some(url) = cmd_str.strip_prefix("navigate ") {
         let url = url.trim();
         if url.is_empty() {
@@ -596,6 +659,101 @@ fn process_command(cmd: &[u8]) {
                 }
                 Err(e) => println!("[browser] Navigate failed: {:?}", e),
             }
+        }
+        return;
+    }
+    if let Some(rest) = cmd_str.strip_prefix("ls") {
+        let path = rest.trim();
+        let path = if path.is_empty() { "/" } else { path };
+        match crate::fs::boot_disk::list_dir(path) {
+            Some(names) => {
+                for name in names {
+                    println!("  {}", name);
+                }
+            }
+            None => println!("ls: cannot list {}", path),
+        }
+        return;
+    }
+    if let Some(path) = cmd_str.strip_prefix("cat ") {
+        let path = path.trim();
+        if path.is_empty() {
+            println!("Usage: cat <path>");
+        } else {
+            match crate::fs::boot_disk::read_file(path) {
+                Some(data) => {
+                    println!("{}", core::str::from_utf8(&data).unwrap_or("<not valid UTF-8>"));
+                }
+                None => println!("cat: {}: no such file", path),
+            }
+        }
+        return;
+    }
+    if let Some(rest) = cmd_str.strip_prefix("write ") {
+        let rest = rest.trim();
+        match rest.split_once(' ') {
+            Some((path, text)) => {
+                if crate::fs::boot_disk::write_file(path.trim(), text.as_bytes()) {
+                    println!("Wrote {} bytes to {}", text.len(), path.trim());
+                }
+            }
+            None => {
+                println!("Usage: write <path> <text>");
+                println!("Example: write /test.txt hello world");
+            }
+        }
+        return;
+    }
+    // Test hook: write <size> bytes of a deterministic repeating pattern
+    // ('A'..'Z' cycling) to a file. The serial input line is capped at
+    // 256 bytes, so multi-cluster writes cannot be typed via `write`.
+    if let Some(rest) = cmd_str.strip_prefix("writetest ") {
+        let rest = rest.trim();
+        match rest.split_once(' ') {
+            Some((path, size_str)) => {
+                match size_str.trim().parse::<usize>() {
+                    Ok(size) if size <= 1_000_000 => {
+                        let mut data = alloc::vec::Vec::with_capacity(size);
+                        for i in 0..size {
+                            data.push(b'A' + ((i % 26) as u8));
+                        }
+                        if crate::fs::boot_disk::write_file(path.trim(), &data) {
+                            println!("Wrote {} pattern bytes to {}", size, path.trim());
+                        }
+                    }
+                    _ => println!("Usage: writetest <path> <size>  (size <= 1000000)"),
+                }
+            }
+            None => println!("Usage: writetest <path> <size>"),
+        }
+        return;
+    }
+    if let Some(path) = cmd_str.strip_prefix("rm ") {
+        let path = path.trim();
+        if path.is_empty() {
+            println!("Usage: rm <path>");
+        } else if crate::fs::boot_disk::delete_file(path) {
+            println!("Removed {}", path);
+        }
+        return;
+    }
+    // `launch <app>` needs the prefix form: the exact-match arm below
+    // only ever sees the bare word "launch", so `launch notepad` used
+    // to fall through to "Unknown command" and the arg parsing inside
+    // that arm was dead code.
+    if let Some(app_name) = cmd_str.strip_prefix("launch ") {
+        let app_name = app_name.trim();
+        if app_name.is_empty() {
+            println!("Usage: launch <app_name>");
+            println!("Available apps:");
+            for app in desktop::list_apps() {
+                println!("  {} - {} {}", app.name, app.icon, app.title);
+            }
+        } else if let Some(window_id) = desktop::launch_app(app_name) {
+            println!("Launched {} (window {})", app_name, window_id);
+        } else {
+            println!("Failed to launch {}", app_name);
+            println!("Available apps: filemanager, notepad, paint, taskmanager, usermanager, terminal, browser");
         }
         return;
     }
@@ -631,6 +789,10 @@ fn process_command(cmd: &[u8]) {
             println!("  launch     - Launch application (e.g., launch notepad)");
             println!("  browser    - Show browser engine status");
             println!("  navigate   - Navigate to URL (e.g., navigate file:///test.html)");
+            println!("  ls         - List files on the boot disk (e.g., ls /)");
+            println!("  cat        - Print a file (e.g., cat /hello.html)");
+            println!("  write      - Write a file (e.g., write /test.txt hello world)");
+            println!("  rm         - Delete a file (e.g., rm /test.txt)");
             println!("  reboot     - Reboot the system");
             println!("  shutdown   - Shutdown the system");
         }
@@ -663,6 +825,9 @@ fn process_command(cmd: &[u8]) {
             println!();
             net::print_stats();
         }
+        "netdbg" => {
+            net::debug_interfaces();
+        }
         "dhcp" => {
             net::dhcp::start_dhcp();
         }
@@ -684,20 +849,9 @@ fn process_command(cmd: &[u8]) {
             println!("Example: http http://example.com");
         }
         "fetch" => {
-            if net::dns::resolve("example.com").is_none() {
-                println!("Configuring network with static IP...");
-                let config = net::NetworkConfig {
-                    ip: net::Ipv4Address::from_octets(10, 0, 2, 15),
-                    netmask: net::Ipv4Address::from_octets(255, 255, 255, 0),
-                    gateway: net::Ipv4Address::from_octets(10, 0, 2, 2),
-                    dns: net::Ipv4Address::from_octets(8, 8, 8, 8),
-                };
-                net::set_config(config);
-            }
-            match net::http::get("http://example.com") {
-                Ok(response) => net::http::print_response(&response),
-                Err(e) => println!("HTTP request failed: {:?}", e),
-            }
+            // Default plain-HTTP site with no https redirect (example.com
+            // 301s to https, which this kernel cannot do yet).
+            fetch_url("http://neverssl.com/");
         }
         "graphics" => {
             graphics::print_info();
