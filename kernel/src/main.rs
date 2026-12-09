@@ -644,6 +644,48 @@ fn fetch_url(url: &str) {
     }
 }
 
+/// TK-07: `ping <host>` — 4 real ICMP echo requests via the net
+/// stack, with per-packet RTT or an honest timeout. The network is
+/// brought up first, exactly like fetch_url().
+fn run_ping(host: &str) {
+    if !net::get_config().is_configured() {
+        println!("No IP configured, trying DHCP...");
+        if !net::dhcp::start_dhcp() {
+            println!("DHCP failed, configuring network with static IP...");
+            let config = net::NetworkConfig {
+                ip: net::Ipv4Address::from_octets(10, 0, 2, 15),
+                netmask: net::Ipv4Address::from_octets(255, 255, 255, 0),
+                gateway: net::Ipv4Address::from_octets(10, 0, 2, 2),
+                dns: net::Ipv4Address::from_octets(8, 8, 8, 8),
+            };
+            net::set_config(config);
+        }
+    }
+    let Some(dst) = net::dns::resolve(host) else {
+        println!("ping: cannot resolve {}", host);
+        return;
+    };
+    let results = net::ip::ping_host(dst, 4, 1000);
+    let mut received = 0u32;
+    for r in &results {
+        match r.rtt_ms {
+            Some(ms) => {
+                received += 1;
+                println!("64 bytes from {}: icmp_seq={} time={} ms", host, r.seq, ms);
+            }
+            None => println!("Request timeout for icmp_seq={}", r.seq),
+        }
+    }
+    let transmitted = results.len() as u32;
+    println!("--- {} ping statistics ---", host);
+    println!(
+        "{} packets transmitted, {} received, {}% packet loss",
+        transmitted,
+        received,
+        (transmitted - received) * 100 / transmitted.max(1)
+    );
+}
+
 fn process_command(cmd: &[u8]) {
     let cmd_str = core::str::from_utf8(cmd).unwrap_or("").trim();
 
@@ -810,6 +852,16 @@ fn process_command(cmd: &[u8]) {
             return;
         }
     }
+    if let Some(host) = cmd_str.strip_prefix("ping ") {
+        let host = host.trim();
+        if host.is_empty() {
+            println!("Usage: ping <host>");
+            println!("Example: ping 10.0.2.2");
+        } else {
+            run_ping(host);
+        }
+        return;
+    }
     // Stage 11: create a real process (the kernel never creates one
     // on its own — the table holds only idle PID 0 — so the Task
     // Manager's End Task has nothing to kill without this).
@@ -860,7 +912,7 @@ fn process_command(cmd: &[u8]) {
             println!("  time       - Show time/timers");
             println!("  network    - Show network status");
             println!("  dhcp       - Start DHCP discovery");
-            println!("  ping       - Ping a host");
+            println!("  ping       - Ping a host (e.g., ping 10.0.2.2)");
             println!("  netstat    - Show network connections");
             println!("  storage    - Show storage devices");
             println!("  tls        - Test TLS connection");
@@ -925,8 +977,8 @@ fn process_command(cmd: &[u8]) {
             net::dhcp::start_dhcp();
         }
         "ping" => {
-            println!("Usage: ping <ip_address>");
-            println!("Example: ping 8.8.8.8");
+            println!("Usage: ping <host>");
+            println!("Example: ping 10.0.2.2");
         }
         "netstat" => {
             net::socket::print_sockets();

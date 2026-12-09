@@ -4,8 +4,16 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use spin::Mutex;
 use crate::net::{Ipv4Address, IpProtocol, MacAddress, arp};
 use crate::println;
+
+/// Last ICMP echo reply received: (identifier, sequence, arrival
+/// time in ms). Written by process_icmp_packet on the RX path, read
+/// by ping_host's wait loop, which matches on (id, seq).
+/// TK-07: echo replies used to be silently dropped, so a ping could
+/// never report a result even though the request went out.
+static PING_REPLY: Mutex<Option<(u16, u16, u64)>> = Mutex::new(None);
 
 /// IPv4 header
 #[repr(C, packed)]
@@ -296,6 +304,12 @@ fn process_icmp_packet(src: Ipv4Address, dst: Ipv4Address, data: &[u8]) {
     let seq = u16::from_be_bytes([data[6], data[7]]);
 
     match type_ {
+        0 => {
+            // Echo reply — record it for ping_host(); the wait loop
+            // matches on (id, seq) and computes the RTT from the
+            // arrival timestamp.
+            *PING_REPLY.lock() = Some((id, seq, crate::drivers::timer::elapsed_ms()));
+        }
         8 => {
             // Echo request - send reply
             send_icmp_echo_reply(src, id, seq, &data[8..]);
@@ -325,26 +339,75 @@ fn send_icmp_echo_reply(dst: Ipv4Address, id: u16, seq: u16, data: &[u8]) {
     let _ = send_ipv4_packet(IpProtocol::Icmp, dst, &packet);
 }
 
-/// Send ping request
-pub fn ping(dst: Ipv4Address) -> Result<(), ()> {
-    let data = b"WebbOS";
-    
+/// Send one ICMP echo request with the given id/seq. The payload is
+/// 56 bytes (so the reply is the classic 64-byte ICMP packet: 8-byte
+/// header + 56 data) starting with "WebbOS".
+pub fn ping_once(dst: Ipv4Address, id: u16, seq: u16) -> Result<(), ()> {
+    let mut data = [b'x'; 56];
+    data[..6].copy_from_slice(b"WebbOS");
+
     let mut header = IcmpHeader {
         type_: 8, // Echo request
         code: 0,
         checksum: 0,
-        id: 1,
-        seq: 1,
+        id,
+        seq,
     };
 
-    header.checksum = header.calculate_checksum(data);
+    header.checksum = header.calculate_checksum(&data);
 
     let mut packet = vec![0u8; 8 + data.len()];
     packet[0..8].copy_from_slice(&header.to_bytes());
-    packet[8..].copy_from_slice(data);
+    packet[8..].copy_from_slice(&data);
 
     send_ipv4_packet(IpProtocol::Icmp, dst, &packet)
         .map(|_| ())
+}
+
+/// Send ping request (single fire-and-forget request, id/seq 1).
+pub fn ping(dst: Ipv4Address) -> Result<(), ()> {
+    ping_once(dst, 1, 1)
+}
+
+/// One ping attempt's outcome: Some(rtt) when the matching echo
+/// reply arrived within the timeout, None on timeout. A timeout is
+/// reported as a timeout — never fabricated.
+pub struct PingReply {
+    pub seq: u16,
+    pub rtt_ms: Option<u64>,
+}
+
+/// Send `count` echo requests to `dst` and wait for the matching
+/// replies (up to `timeout_ms` each), pumping the RX queue while
+/// waiting, like the ARP/TCP wait loops do.
+pub fn ping_host(dst: Ipv4Address, count: u32, timeout_ms: u64) -> Vec<PingReply> {
+    let id = next_packet_id();
+    let mut results = Vec::new();
+    for seq in 1..=count {
+        let seq = seq as u16;
+        // Drop any stale reply from an earlier attempt.
+        *PING_REPLY.lock() = None;
+        let sent_ms = crate::drivers::timer::elapsed_ms();
+        let mut rtt = None;
+        if ping_once(dst, id, seq).is_ok() {
+            let start = crate::drivers::timer::elapsed_ms();
+            loop {
+                if let Some((rid, rseq, at)) = *PING_REPLY.lock() {
+                    if rid == id && rseq == seq {
+                        rtt = Some(at.saturating_sub(sent_ms));
+                        break;
+                    }
+                }
+                if crate::drivers::timer::elapsed_ms() - start > timeout_ms {
+                    break;
+                }
+                super::poll();
+                crate::drivers::timer::sleep_ms(10);
+            }
+        }
+        results.push(PingReply { seq, rtt_ms: rtt });
+    }
+    results
 }
 
 /// Packet counter for identification
