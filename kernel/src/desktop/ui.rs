@@ -110,7 +110,12 @@ pub struct DesktopUI {
 /// Browser window dimensions
 const BROWSER_WIDTH: u32 = 1000;
 const BROWSER_HEIGHT: u32 = 700;
-const BROWSER_X: i32 = 140;
+// TK-18: was 140, so the 1000 px window ended at x=1140 and covered
+// the first ~24 px of the desktop icon labels ("Documents" /
+// "Downloads" labels start at x=1116). At x=100 the window (and its
+// +4 shadow) ends at 1104, clear of the labels. A user can still drag
+// a window over the icons afterwards — that is normal behaviour.
+const BROWSER_X: i32 = 100;
 const BROWSER_Y: i32 = 50;
 /// Toolbar layout (relative to the window origin; the origin itself
 /// is `browser_pos` now that windows move — TK-11).
