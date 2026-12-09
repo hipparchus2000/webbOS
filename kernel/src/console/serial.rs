@@ -79,10 +79,30 @@ impl SerialPort {
     }
 
     /// Write a byte to the serial port
+    ///
+    /// TK2-11: the old code spun forever waiting for the transmit
+    /// buffer to empty (`while !is_transmit_empty() {}`). If the host
+    /// stops draining the serial socket (e.g. nobody reads the log
+    /// during a long idle stretch), QEMU stops emptying the UART FIFO,
+    /// THRE never clears, and the guest blocks inside `println!` —
+    /// freezing the whole desktop event loop, including the menu-bar
+    /// clock check (the heartbeat prints every ~0.5 s, so the stall
+    /// is reached within seconds of the host going quiet). Bound the
+    /// spin instead: a peer that is reading drains the FIFO far faster
+    /// than this, so a timeout means nobody is listening and the byte
+    /// is dropped rather than stalling the kernel. Serial output is
+    /// best-effort diagnostics; it must never be able to halt the OS.
     pub fn write_byte(&mut self, byte: u8) {
         unsafe {
-            // Wait for transmit buffer to be empty
-            while !self.is_transmit_empty() {}
+            // Bounded wait for transmit buffer to be empty; drop the
+            // byte if the peer is not draining (see above).
+            let mut spins = 0u32;
+            while !self.is_transmit_empty() {
+                spins += 1;
+                if spins >= 100_000 {
+                    return;
+                }
+            }
             Self::outb(self.port, byte);
         }
     }
