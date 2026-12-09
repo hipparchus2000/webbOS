@@ -213,40 +213,31 @@ fn render_text(framebuffer: &mut Framebuffer, text: &str, x: i32, y: i32, font_s
     }
 }
 
-/// Render a single character (simplified)
+/// Render a single character with the real 8x8 bitmap font (TK-04).
+/// The glyph table lives in the VESA driver (`get_char_bitmap`) and is
+/// the same one the desktop UI text uses — the old code drew a filled
+/// rectangle for every letter/digit, so no page was readable. The
+/// glyph is scaled to the char cell: scale_x = max(1, width/8),
+/// scale_y = max(1, height/8) — at the default 16px font that is
+/// 1x horizontally, 2x vertically (an 8x16 glyph in a 9x19 cell).
+/// Characters with no glyph in the table render blank.
 fn render_char(framebuffer: &mut Framebuffer, ch: char, x: i32, y: i32, width: i32, height: i32, color: u32) {
-    // Simple block representation of characters
-    // In a real implementation, this would use a proper font atlas
-    
-    match ch {
-        ' ' => {}
-        '!' => {
-            framebuffer.fill_rect(x + width / 2 - 1, y, 2, (height * 2 / 3) as u32, color);
-            framebuffer.fill_rect(x + width / 2 - 1, y + height - 3, 2, 3, color);
-        }
-        '.' => {
-            framebuffer.fill_rect(x + width / 2 - 1, y + height - 4, 2, 2, color);
-        }
-        ',' => {
-            framebuffer.fill_rect(x + width / 2 - 1, y + height - 4, 2, 2, color);
-            framebuffer.fill_rect(x + width / 2, y + height - 2, 2, 2, color);
-        }
-        '-' => {
-            framebuffer.fill_rect(x, y + height / 2, width as u32, 2, color);
-        }
-        '_' => {
-            framebuffer.fill_rect(x, y + height - 2, width as u32, 2, color);
-        }
-        '/' => {
-            framebuffer.draw_line(x, y + height, x + width, y, color);
-        }
-        '0'..='9' | 'A'..='Z' | 'a'..='z' => {
-            // Draw a simple filled rectangle for letters/digits
-            framebuffer.fill_rect(x + 1, y + 1, (width - 2) as u32, (height - 2) as u32, color);
-        }
-        _ => {
-            // Default: small rectangle
-            framebuffer.fill_rect(x + width / 4, y + height / 4, (width / 2) as u32, (height / 2) as u32, color);
+    let bitmap = crate::drivers::vesa::get_char_bitmap(ch);
+    let sx = (width / 8).max(1);
+    let sy = (height / 8).max(1);
+    for row in 0..8usize {
+        for col in 0..8usize {
+            if bitmap[row] & (1 << (7 - col)) != 0 {
+                for dy in 0..sy {
+                    for dx in 0..sx {
+                        framebuffer.set_pixel(
+                            x + (col as i32) * sx + dx,
+                            y + (row as i32) * sy + dy,
+                            color,
+                        );
+                    }
+                }
+            }
         }
     }
 }
