@@ -41,10 +41,21 @@ fn main() -> Status {
     // Initialize UEFI services
     uefi::helpers::init().unwrap();
 
-    println!("╔═══════════════════════════════════════╗");
-    println!("║      WebbOS UEFI Bootloader           ║");
-    println!("║      Version 0.1.0                    ║");
-    println!("╚═══════════════════════════════════════╝");
+    // NOTE (TK-01, 9 Dec 2026): this banner used to be box-drawing
+    // Unicode (U+2554/U+2550/...). On a cold boot OVMF's serial console
+    // renders those fine, but after an in-guest `reboot` the second
+    // bootloader run dies inside the very first println! with
+    // "Failed to write to stdout": OVMF's SimpleTextOutput returns
+    // WARN_UNKNOWN_GLYPH for the box characters on that run (the log
+    // shows the first line part-printed, then garbage, then the panic),
+    // and the uefi crate turns any non-success status into a panic.
+    // ASCII output works fine on the second boot (BdsDxe and the panic
+    // handler's own message both print), so keep every bootloader
+    // println! ASCII-only. Do not reintroduce non-ASCII here.
+    println!("+=======================================+");
+    println!("|      WebbOS UEFI Bootloader           |");
+    println!("|      Version 0.1.0                    |");
+    println!("+=======================================+");
     println!();
 
     // Load kernel from disk
