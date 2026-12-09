@@ -533,18 +533,19 @@ impl DesktopUI {
             0xFF888888
         );
 
-        // Title text (TK-17: was bx+40, which put the "W" under the
-        // green traffic-light circle at bx+52; the circles end at
-        // bx+58, so the title starts at bx+72, clear of all three).
-        driver.draw_text("WebbOS Browser", bx + 72, by + 10, palette::TEXT_BLACK, 1);
+        // Title text (TK-17: was bx+72 to clear the green
+        // traffic-light circle at bx+52; TK2-12 removed the yellow
+        // and green circles — there is no minimise/maximise function
+        // behind them, so they promised controls that did not exist —
+        // leaving only the red close circle, as on app windows, so
+        // the title goes back to bx+40, clear of it).
+        driver.draw_text("WebbOS Browser", bx + 40, by + 10, palette::TEXT_BLACK, 1);
 
-        // Traffic light buttons (macOS style - left side)
-        // Close (red)
+        // Traffic light button: close (red) only. TK2-12 removed the
+        // yellow (minimise) and green (maximise) circles — no such
+        // functions exist, and a press on either was silently treated
+        // as a title-bar drag grab.
         driver.fill_circle(bx + 12, by + 16, 6, 0xFFFF5F56);
-        // Minimize (yellow)
-        driver.fill_circle(bx + 32, by + 16, 6, 0xFFFFBD2E);
-        // Maximize (green)
-        driver.fill_circle(bx + 52, by + 16, 6, 0xFF27C93F);
 
         // Address bar (URL text comes from state; focused bar shows a cursor)
         driver.fill_rect(
