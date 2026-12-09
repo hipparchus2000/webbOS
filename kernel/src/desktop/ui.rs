@@ -717,6 +717,19 @@ impl DesktopUI {
                         x + 12, ly, palette::TEXT_BLACK, 1);
                     ly += 20;
                 }
+                // TK-19: explain the count. Only the idle process and
+                // processes created with `spawn` are in the table — the
+                // desktop event loop and the serial shell run on the
+                // kernel's main thread, not as separate processes
+                // (the scheduler does not switch contexts yet), so
+                // inventing rows for them would be fake. The note
+                // stops a user wondering where everything else is.
+                driver.draw_text(
+                    "Desktop + serial shell run on the kernel main thread,",
+                    x + 12, ly + 8, 0xFF666666, 1);
+                driver.draw_text(
+                    "not as separate processes. Use spawn <name> to create one.",
+                    x + 12, ly + 24, 0xFF666666, 1);
             }
             AppKind::UserManager => {
                 self.app_toolbar_button(driver, x, y, 0, "Add User");
