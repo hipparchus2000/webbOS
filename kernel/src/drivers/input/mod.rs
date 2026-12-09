@@ -160,6 +160,19 @@ pub const MOD_ALT: u8 = 0x04;
 pub const MOD_CAPS: u8 = 0x08;
 pub const MOD_NUM: u8 = 0x10;
 
+/// TK2-06: `ascii` codes for extended (E0-prefixed) keys, which have
+/// no printable ASCII. The desktop matches on these (e.g. to scroll
+/// the browser page). Values are above the printable range and below
+/// nothing else in use; `handle_app_key` / the URL bar ignore them.
+pub const KEY_UP: u8 = 0x81;
+pub const KEY_DOWN: u8 = 0x82;
+pub const KEY_PGUP: u8 = 0x83;
+pub const KEY_PGDN: u8 = 0x84;
+pub const KEY_LEFT: u8 = 0x85;
+pub const KEY_RIGHT: u8 = 0x86;
+pub const KEY_HOME: u8 = 0x87;
+pub const KEY_END: u8 = 0x88;
+
 /// Keyboard driver
 pub struct KeyboardDriver {
     shift_pressed: bool,
@@ -167,6 +180,11 @@ pub struct KeyboardDriver {
     alt_pressed: bool,
     caps_lock: bool,
     num_lock: bool,
+    /// TK2-06: the previous scancode was the 0xE0 extended prefix,
+    /// so this byte is an arrow / navigation key, not a normal key.
+    /// Cleared on the next byte; a stray 0xE0 costs at most one
+    /// following key, which then maps to ascii 0 (ignored).
+    e0_prefix: bool,
 }
 
 impl KeyboardDriver {
@@ -177,6 +195,7 @@ impl KeyboardDriver {
             alt_pressed: false,
             caps_lock: false,
             num_lock: true,
+            e0_prefix: false,
         }
     }
     
@@ -201,14 +220,45 @@ impl KeyboardDriver {
     
     pub fn handle_interrupt(&mut self) -> Option<InputEvent> {
         let scancode = unsafe { inb(0x60) };
-        
+
+        // TK2-06: 0xE0 prefixes an extended key (arrows, PageUp/Down,
+        // Home/End...). The old code returned None here and then fed
+        // the following byte through the normal table, where it maps
+        // to ascii 0 — so Down/PageDown did nothing at all.
         if scancode == 0xE0 {
+            self.e0_prefix = true;
             return None;
         }
-        
+
         let is_release = scancode & 0x80 != 0;
         let keycode = scancode & 0x7F;
-        
+
+        if self.e0_prefix {
+            self.e0_prefix = false;
+            // Releases carry no text; the desktop ignores them.
+            let ascii = if is_release {
+                0
+            } else {
+                match keycode {
+                    0x48 => KEY_UP,
+                    0x50 => KEY_DOWN,
+                    0x49 => KEY_PGUP,
+                    0x51 => KEY_PGDN,
+                    0x4B => KEY_LEFT,
+                    0x4D => KEY_RIGHT,
+                    0x47 => KEY_HOME,
+                    0x4F => KEY_END,
+                    _ => 0,
+                }
+            };
+            return Some(InputEvent {
+                event_type: if is_release { EventType::KeyRelease } else { EventType::KeyPress },
+                keycode: keycode as u16,
+                ascii,
+                x: 0, y: 0, button: 0, scroll: 0, modifiers: 0,
+            });
+        }
+
         match keycode {
             0x2A | 0x36 => self.shift_pressed = !is_release,
             0x1D => self.ctrl_pressed = !is_release,

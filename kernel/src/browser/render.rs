@@ -55,12 +55,25 @@ impl Framebuffer {
         }
     }
 
-    /// Fill rectangle
+    /// Fill rectangle. TK2-06: row slice fills, not a set_pixel call
+    /// per pixel. The old per-pixel loop made a full page render
+    /// (60+ boxes, several full-width) cost tens of seconds under
+    /// QEMU/TCG — every scroll step re-renders the page, so scrolling
+    /// was unusable even though the offset logic was right. Same
+    /// pixels as before: clipped once to the framebuffer bounds.
     pub fn fill_rect(&mut self, x: i32, y: i32, width: u32, height: u32, color: u32) {
-        for dy in 0..height as i32 {
-            for dx in 0..width as i32 {
-                self.set_pixel(x + dx, y + dy, color);
-            }
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + width as i32).min(self.width as i32);
+        let y1 = (y + height as i32).min(self.height as i32);
+        if x0 >= x1 || y0 >= y1 {
+            return;
+        }
+        let stride = self.width as usize;
+        for row in y0..y1 {
+            let start = row as usize * stride + x0 as usize;
+            let end = row as usize * stride + x1 as usize;
+            self.data[start..end].fill(color);
         }
     }
 
@@ -116,6 +129,9 @@ pub struct RenderContext {
     pub viewport_width: u32,
     /// Viewport height
     pub viewport_height: u32,
+    /// TK2-06: vertical scroll offset in px; render() shifts the
+    /// layout tree up by this amount.
+    pub scroll_y: f32,
 }
 
 impl RenderContext {
@@ -126,6 +142,7 @@ impl RenderContext {
             layout_tree: None,
             viewport_width: 800,
             viewport_height: 600,
+            scroll_y: 0.0,
         }
     }
     
@@ -137,8 +154,12 @@ impl RenderContext {
     }
 }
 
-/// Render layout tree to framebuffer
-pub fn render(layout_tree: &LayoutTree, framebuffer: &mut Framebuffer) -> Result<(), BrowserError> {
+/// Render layout tree to framebuffer, shifted up by `scroll_y` px
+/// (TK2-06: the layout tree holds the whole page, taller than the
+/// viewport; without the shift, content below the viewport was never
+/// drawn at all). Boxes fully above the viewport draw off-screen and
+/// are clipped by set_pixel / fill_rect bounds checks.
+pub fn render(layout_tree: &LayoutTree, framebuffer: &mut Framebuffer, scroll_y: f32) -> Result<(), BrowserError> {
     println!("[render] render() start, fb {}x{}", framebuffer.width, framebuffer.height);
     // TK-05: paint the canvas with the body's background colour. A
     // real browser paints the body background over the whole viewport,
@@ -156,8 +177,8 @@ pub fn render(layout_tree: &LayoutTree, framebuffer: &mut Framebuffer) -> Result
     }
     println!("[render] cleared, rendering root box...");
 
-    // Render root box
-    render_box(&layout_tree.root, framebuffer, 0.0, 0.0)?;
+    // Render root box, shifted up by the scroll offset.
+    render_box(&layout_tree.root, framebuffer, 0.0, -scroll_y)?;
     println!("[render] render_box done");
 
     Ok(())
@@ -237,16 +258,28 @@ fn render_char(framebuffer: &mut Framebuffer, ch: char, x: i32, y: i32, width: i
     let bitmap = crate::drivers::vesa::get_char_bitmap(ch);
     let sx = (width / 8).max(1);
     let sy = (height / 8).max(1);
+    // TK2-06: write glyph pixels by direct indexing, not via
+    // set_pixel (a bounds-checked call per pixel). A page holds
+    // thousands of glyphs; the call overhead dominated render time.
+    // Same pixels as before: each glyph pixel lands at the same
+    // coordinates, clipped to the framebuffer bounds.
+    let fb_w = framebuffer.width as i32;
+    let fb_h = framebuffer.height as i32;
+    let stride = framebuffer.width as usize;
     for row in 0..8usize {
         for col in 0..8usize {
             if bitmap[row] & (1 << (7 - col)) != 0 {
                 for dy in 0..sy {
+                    let py = y + (row as i32) * sy + dy;
+                    if py < 0 || py >= fb_h {
+                        continue;
+                    }
                     for dx in 0..sx {
-                        framebuffer.set_pixel(
-                            x + (col as i32) * sx + dx,
-                            y + (row as i32) * sy + dy,
-                            color,
-                        );
+                        let px = x + (col as i32) * sx + dx;
+                        if px < 0 || px >= fb_w {
+                            continue;
+                        }
+                        framebuffer.data[py as usize * stride + px as usize] = color;
                     }
                 }
             }

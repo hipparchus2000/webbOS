@@ -67,6 +67,11 @@ pub struct Browser {
     pub current_url: String,
     /// Page title
     pub title: String,
+    /// TK2-06: vertical scroll offset of the rendered page, in px.
+    /// The page framebuffer is viewport-sized, so content below the
+    /// viewport is never rendered until a scroll re-renders the tree
+    /// shifted up by this amount (see render()). Reset on navigate.
+    pub scroll_y: f32,
     /// Render context
     pub render_context: render::RenderContext,
 }
@@ -80,6 +85,7 @@ impl Browser {
             js: None,
             current_url: String::new(),
             title: String::from("New Tab"),
+            scroll_y: 0.0,
             render_context: render::RenderContext::new(),
         }
     }
@@ -87,6 +93,9 @@ impl Browser {
     /// Navigate to URL
     pub fn navigate(&mut self, url: &str) -> Result<(), BrowserError> {
         println!("[browser] Navigating to: {}", url);
+        // TK2-06: a new page starts at the top.
+        self.scroll_y = 0.0;
+        self.render_context.scroll_y = 0.0;
         
         // Parse URL
         let parsed_url = Url::parse(url)?;
@@ -313,6 +322,42 @@ impl Browser {
         handled
     }
 
+    /// TK2-06: scroll the current page by `dy` px (positive = down),
+    /// clamped so the bottom of the content can reach the bottom of
+    /// the visible area (`visible_height` is the browser window's
+    /// content height, 620 px — not the 768 px framebuffer, whose
+    /// bottom rows the window never shows). Re-renders the layout
+    /// tree shifted up by the new offset. Returns false when there is
+    /// no page, the page fits, or the offset did not change (already
+    /// at the top / bottom), so the caller can skip the redraw.
+    pub fn scroll_by(&mut self, dy: i32, visible_height: u32) -> bool {
+        let Some(tree) = self.render_context.layout_tree.as_ref() else {
+            return false;
+        };
+        let content_h = tree.root.height;
+        let max = (content_h - visible_height as f32).max(0.0);
+        if max <= 0.0 {
+            return false;
+        }
+        let new = (self.scroll_y + dy as f32).clamp(0.0, max);
+        if (new - self.scroll_y).abs() < 0.5 {
+            return false;
+        }
+        self.scroll_y = new;
+        self.render_context.scroll_y = new;
+        println!("[browser] scroll to {:.0} / {:.0}", new, max);
+        let _ = self.render();
+        true
+    }
+
+    /// Current page height (layout root), if a page is loaded.
+    pub fn content_height(&self) -> Option<f32> {
+        self.render_context
+            .layout_tree
+            .as_ref()
+            .map(|tree| tree.root.height)
+    }
+
     /// Render to framebuffer
     fn render(&mut self) -> Result<(), BrowserError> {
         // Initialize framebuffer if not already done
@@ -325,10 +370,10 @@ impl Browser {
             );
             println!("[browser] render: framebuffer ready");
         }
-        
+
         if let Some(ref tree) = self.render_context.layout_tree {
             if let Some(ref mut fb) = self.render_context.framebuffer {
-                render::render(tree, fb)?;
+                render::render(tree, fb, self.render_context.scroll_y)?;
             }
         }
         Ok(())
@@ -517,6 +562,26 @@ pub fn navigate(url: &str) -> Result<(), BrowserError> {
         browser.navigate(url)
     } else {
         Err(BrowserError::Unknown)
+    }
+}
+
+/// Scroll the current page by `dy` px (TK2-06). Returns whether the
+/// offset changed (i.e. a redraw is needed). `visible_height` is the
+/// browser window's content height in px.
+pub fn scroll_by(dy: i32, visible_height: u32) -> bool {
+    if let Some(ref mut browser) = *BROWSER.lock() {
+        browser.scroll_by(dy, visible_height)
+    } else {
+        false
+    }
+}
+
+/// Current page height (layout root), if a page is loaded (TK2-06).
+pub fn content_height() -> Option<f32> {
+    if let Some(ref browser) = *BROWSER.lock() {
+        browser.content_height()
+    } else {
+        None
     }
 }
 

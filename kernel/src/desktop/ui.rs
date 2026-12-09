@@ -1499,6 +1499,26 @@ impl DesktopUI {
         if self.app_window.is_some() && self.handle_app_key(ascii) {
             return true;
         }
+        // TK2-06: arrow / page keys scroll the browser page when it
+        // is open. (Checked after the app window, so an open app keeps
+        // its keys; the app handlers ignore these codes, so with no
+        // app open they reach the browser. They are also ignored while
+        // typing in the URL bar — scrolling there would fight editing.)
+        if self.browser_open && !self.browser_url_focused {
+            use crate::drivers::input as input;
+            // Content area is the window minus the 80 px toolbar.
+            const VISIBLE_H: u32 = BROWSER_HEIGHT - 80;
+            let dy: Option<i32> = match ascii {
+                input::KEY_DOWN => Some(60),
+                input::KEY_UP => Some(-60),
+                input::KEY_PGDN => Some(VISIBLE_H as i32 - 60),
+                input::KEY_PGUP => Some(-(VISIBLE_H as i32 - 60)),
+                _ => None,
+            };
+            if let Some(dy) = dy {
+                return crate::browser::scroll_by(dy, VISIBLE_H);
+            }
+        }
         if !self.browser_open || !self.browser_url_focused {
             return false;
         }
