@@ -29,6 +29,7 @@ mod palette {
     pub const BUTTON_BG: u32 = rgb(102, 126, 234);   // #667eea
     pub const BUTTON_HOVER: u32 = rgb(70, 90, 200);  // Much darker/brighter for visibility
     pub const BUTTON_TEXT: u32 = colors::WHITE;
+    pub const ERROR_TEXT: u32 = rgb(204, 0, 0);      // #cc0000
     pub const HINT_BG: u32 = rgb(245, 245, 245);     // #f5f5f5
     pub const HINT_BORDER: u32 = rgb(224, 224, 224); // #e0e0e0
 }
@@ -41,6 +42,9 @@ pub struct LoginScreen {
     focused_field: Field,
     cursor_position: usize,
     show_password: bool,
+    /// TK-13: set when the last login attempt failed, so draw() can
+    /// show a visible error. Cleared as soon as the user types again.
+    login_failed: bool,
 }
 
 /// Focusable fields
@@ -61,6 +65,7 @@ impl LoginScreen {
             focused_field: Field::Username,
             cursor_position: 0,
             show_password: false,
+            login_failed: false,
         }
     }
     
@@ -72,6 +77,7 @@ impl LoginScreen {
         self.password.clear();
         self.focused_field = Field::Username;
         self.cursor_position = 0;
+        self.login_failed = false;
         self.draw();
     }
     
@@ -167,6 +173,13 @@ impl LoginScreen {
         driver.draw_rect(btn_x, btn_y, btn_w, btn_h, palette::INPUT_BORDER);
         driver.draw_text("LOGIN", btn_x + 25, btn_y + 10, palette::BUTTON_TEXT, 1);
 
+        // TK-13: visible error after a failed login, in the strip
+        // between the button (ends rect_y+242) and the hint box (+260).
+        driver.fill_rect(rect_x + 20, rect_y + 244, 360, 14, palette::CARD_BG);
+        if self.login_failed {
+            driver.draw_text("Incorrect username or password", rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
+        }
+
         // Draw hint box
         driver.fill_rect(rect_x + 20, rect_y + 260, 360, 24, palette::HINT_BG);
         driver.draw_rect(rect_x + 20, rect_y + 260, 360, 24, palette::HINT_BORDER);
@@ -231,8 +244,16 @@ impl LoginScreen {
         driver.fill_rect(btn_x, btn_y, btn_w, btn_h, btn_color);
         driver.draw_rect(btn_x, btn_y, btn_w, btn_h, palette::INPUT_BORDER);
         driver.draw_text("LOGIN", btn_x + 25, btn_y + 10, palette::BUTTON_TEXT, 1);
+
+        // TK-13: repaint the error strip too, so a stale error is
+        // cleared as soon as the user starts retyping (redraw_fields
+        // is what handle_key calls after every keystroke).
+        driver.fill_rect(rect_x + 20, rect_y + 244, 360, 14, palette::CARD_BG);
+        if self.login_failed {
+            driver.draw_text("Incorrect username or password", rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
+        }
     }
-    
+
     /// Draw gradient background (horizontal lines with interpolated colors)
     fn draw_gradient_background(&self, driver: &mut VesaDriver, screen_w: i32, screen_h: i32) {
         for y in 0..screen_h {
@@ -387,7 +408,8 @@ impl LoginScreen {
                 LoginAction::None
             }
             8 | 127 => {
-                // Backspace
+                // Backspace — typing again clears a shown login error.
+                self.login_failed = false;
                 match self.focused_field {
                     Field::Username => {
                         if !self.username.is_empty() {
@@ -405,7 +427,8 @@ impl LoginScreen {
                 LoginAction::None
             }
             c if c >= 32 && c <= 126 => {
-                // Printable character
+                // Printable character — typing again clears a shown login error.
+                self.login_failed = false;
                 match self.focused_field {
                     Field::Username => {
                         if self.username.len() < 32 {
@@ -439,10 +462,12 @@ impl LoginScreen {
             LoginAction::LoginSuccess
         } else {
             println!("[login_screen] Login failed!");
-            // Clear password and focus back to it
+            // TK-13: show the failure on screen, not just in the log.
+            // Clear password and focus back to it.
             self.password.clear();
             self.focused_field = Field::Password;
-            self.redraw_fields(); // Use optimized redraw
+            self.login_failed = true;
+            self.draw();
             LoginAction::LoginFailed
         }
     }
