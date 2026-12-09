@@ -184,6 +184,17 @@ impl Browser {
 
         match crate::net::http::get(&full) {
             Ok(resp) => {
+                // TK-20: an HTTP error status is a failure, not a page.
+                // fetch_http used to return Ok(resp.body) for ANY status,
+                // so the desktop browser rendered a 404 body exactly as
+                // if it were the real page. Now the caller gets an error
+                // and the old page / welcome screen stays up. (The
+                // serial `fetch` command shows the status itself and is
+                // unchanged; net::http::get is unchanged too.)
+                if resp.status >= 400 {
+                    println!("[browser] HTTP GET {} -> {} ({} bytes): error status, not rendering", full, resp.status, resp.body.len());
+                    return Err(BrowserError::HttpStatus);
+                }
                 println!("[browser] HTTP GET {} -> {} ({} bytes)", full, resp.status, resp.body.len());
                 Ok(resp.body)
             }
@@ -381,6 +392,10 @@ pub enum BrowserError {
     NotFound = 6,
     JsError = 7,
     WasmError = 8,
+    // TK-20: the server answered with an HTTP error status (4xx/5xx).
+    // The status code itself is logged by fetch_http; the variant only
+    // needs to say "an error status, not a page" to the caller.
+    HttpStatus = 9,
     Unknown = 255,
 }
 
