@@ -241,6 +241,12 @@ impl DesktopUI {
 
     /// Draw the entire desktop
     pub fn draw(&self, driver: &mut VesaDriver) {
+        // TK-02: render the whole frame into the off-screen backbuffer
+        // and flip it in one bulk copy, so a screendump (or a user)
+        // never sees the half-drawn / black intermediate state. If the
+        // backbuffer could not be allocated, begin_frame() returns
+        // false and every primitive below draws direct, as before.
+        driver.begin_frame();
         let info = driver.info();
         let screen_w = info.width;
         let screen_h = info.height;
@@ -276,6 +282,9 @@ impl DesktopUI {
 
         // Draw mouse cursor (always on top)
         self.draw_mouse_cursor(driver);
+
+        // TK-02: flip the finished frame to the visible framebuffer.
+        driver.present();
     }
 
     /// Draw mouse cursor
@@ -456,13 +465,9 @@ impl DesktopUI {
     /// Draw browser window
     fn draw_browser_window(&self, driver: &mut VesaDriver) {
         // Window shadow (optional, simple darkening)
-        driver.fill_rect(
-            BROWSER_X + 4,
-            BROWSER_Y + 4,
-            BROWSER_WIDTH,
-            BROWSER_HEIGHT,
-            0x80000000 // Semi-transparent black
-        );
+        // TK-02: blended shadow — the old raw shadow fill was written
+        // unblended and read as opaque black, blacking the frame out.
+        driver.fill_rect_blend(BROWSER_X + 4, BROWSER_Y + 4, BROWSER_WIDTH, BROWSER_HEIGHT);
 
         // Window background
         driver.fill_rect(
@@ -580,13 +585,8 @@ impl DesktopUI {
     /// Entries are loaded when the window is opened.
     fn draw_filemanager_window(&self, driver: &mut VesaDriver) {
         // Window shadow + background
-        driver.fill_rect(
-            FM_X + 4,
-            FM_Y + 4,
-            FM_WIDTH,
-            FM_HEIGHT,
-            0x80000000,
-        );
+        // TK-02: blended shadow (see browser window above).
+        driver.fill_rect_blend(FM_X + 4, FM_Y + 4, FM_WIDTH, FM_HEIGHT);
         driver.fill_rect(FM_X, FM_Y, FM_WIDTH, FM_HEIGHT, palette::WINDOW_BG);
         // Title bar
         driver.fill_rect(FM_X, FM_Y, FM_WIDTH, 32, palette::WINDOW_TITLE);
@@ -618,7 +618,8 @@ impl DesktopUI {
         let y = APP_Y;
         let w = APP_W as u32;
         let h = APP_H as u32;
-        driver.fill_rect(x + 4, y + 4, w, h, 0x80000000);
+        // TK-02: blended shadow (see browser window above).
+        driver.fill_rect_blend(x + 4, y + 4, w, h);
         driver.fill_rect(x, y, w, h, palette::WINDOW_BG);
         driver.fill_rect(x, y, w, 32, palette::WINDOW_TITLE);
         driver.draw_rect(x, y, w, h, 0xFF888888);

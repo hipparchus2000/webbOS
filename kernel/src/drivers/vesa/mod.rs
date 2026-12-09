@@ -3,6 +3,7 @@
 //! Graphics driver for VESA BIOS Extensions (VBE) providing
 //! high-resolution framebuffer access for WebbOS desktop.
 
+use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
 use spin::Mutex;
 use lazy_static::lazy_static;
@@ -111,6 +112,16 @@ pub struct VesaDriver {
     pub initialized: bool,
     pub info: FramebufferInfo,
     pub fb_virt_addr: *mut u8,
+    /// Off-screen backbuffer (TK-02): `draw()` renders a whole frame
+    /// here and `present()` flips it to the visible framebuffer in one
+    /// bulk copy, so a screendump never catches a half-drawn frame.
+    /// `None` until the first `begin_frame()` allocates it; if the
+    /// allocation fails (the heap is only 8 MB and a loaded browser
+    /// page already holds ~3 MB) drawing falls back to writing
+    /// straight to the visible framebuffer, as before.
+    backbuffer: Option<Vec<u32>>,
+    /// True while a frame is being drawn into the backbuffer.
+    in_frame: bool,
 }
 
 unsafe impl Send for VesaDriver {}
@@ -134,6 +145,92 @@ impl VesaDriver {
                 size: 0,
             },
             fb_virt_addr: core::ptr::null_mut(),
+            backbuffer: None,
+            in_frame: false,
+        }
+    }
+
+    /// Start a double-buffered frame (TK-02). Allocates the backbuffer
+    /// on first use. Returns true when drawing should go to the
+    /// backbuffer; false means "draw direct" (not initialised, or the
+    /// allocation failed — the caller must still call `present()`,
+    /// which is a no-op then).
+    pub fn begin_frame(&mut self) -> bool {
+        if !self.initialized {
+            return false;
+        }
+        if self.backbuffer.is_none() {
+            let n = (self.info.width as usize).saturating_mul(self.info.height as usize);
+            // try_reserve_exact: on OOM this returns Err instead of
+            // aborting, so a full heap degrades to direct drawing.
+            let mut buf: Vec<u32> = Vec::new();
+            if buf.try_reserve_exact(n).is_err() {
+                println!("[vesa] begin_frame: backbuffer alloc failed ({} pixels), direct draw", n);
+                self.in_frame = false;
+                return false;
+            }
+            buf.resize(n, 0);
+            self.backbuffer = Some(buf);
+            println!("[vesa] backbuffer allocated: {}x{} ({} KB)", self.info.width, self.info.height, n * 4 / 1024);
+        }
+        self.in_frame = true;
+        true
+    }
+
+    /// Flip the backbuffer to the visible framebuffer in one bulk copy
+    /// (TK-02). No-op when no frame is in progress.
+    pub fn present(&mut self) {
+        if !self.in_frame {
+            return;
+        }
+        self.in_frame = false;
+        let (Some(buf), width, height, pitch) = (
+            self.backbuffer.as_ref(),
+            self.info.width as usize,
+            self.info.height as usize,
+            self.info.pitch as usize,
+        ) else {
+            return;
+        };
+        if self.info.bytes_per_pixel != 4 {
+            return;
+        }
+        unsafe {
+            let dst = self.fb_virt_addr as *mut u32;
+            let dst_pitch_u32 = pitch / 4;
+            if dst_pitch_u32 == width {
+                // Contiguous framebuffer: one bulk copy for the frame.
+                core::ptr::copy_nonoverlapping(buf.as_ptr(), dst, width * height);
+            } else {
+                for row in 0..height {
+                    core::ptr::copy_nonoverlapping(
+                        buf.as_ptr().add(row * width),
+                        dst.add(row * dst_pitch_u32),
+                        width,
+                    );
+                }
+            }
+        }
+    }
+
+    /// Fill a rectangle with a 50%-blended black shadow (TK-02). The
+    /// old code wrote `0x80000000` raw, which the framebuffer treats
+    /// as opaque black (the alpha byte is ignored) — hence the black
+    /// rectangles during redraws. Blending halves each destination
+    /// channel instead, so the shadow darkens without blacking out.
+    pub fn fill_rect_blend(&mut self, x: i32, y: i32, w: u32, h: u32) {
+        let x0 = x.max(0);
+        let y0 = y.max(0);
+        let x1 = (x + w as i32).min(self.info.width as i32);
+        let y1 = (y + h as i32).min(self.info.height as i32);
+        for py in y0..y1 {
+            for px in x0..x1 {
+                let dst = self.get_pixel(px as u32, py as u32);
+                let r = ((dst >> 16) & 0xFF) >> 1;
+                let g = ((dst >> 8) & 0xFF) >> 1;
+                let b = (dst & 0xFF) >> 1;
+                self.set_pixel(px as u32, py as u32, 0xFF000000 | (r << 16) | (g << 8) | b);
+            }
         }
     }
     
@@ -207,32 +304,50 @@ impl VesaDriver {
         &self.info
     }
     
-    /// Clear framebuffer with color
+    /// Clear framebuffer with color. While a frame is in progress
+    /// (TK-02) this fills the backbuffer with one slice fill instead
+    /// of a million volatile writes to the visible framebuffer.
+    /// (The old three println!s here also went out on every redraw —
+    /// serial output on every frame was part of the slowness.)
     pub fn clear(&mut self, color: u32) {
         if !self.initialized {
             return;
         }
-        
-        crate::println!("[vesa] clear() - calculating count...");
+
         let pixel = self.color_to_pixel(color);
+        if self.in_frame {
+            if let Some(buf) = self.backbuffer.as_mut() {
+                buf.fill(pixel);
+                return;
+            }
+        }
+
         let count = (self.info.pitch * self.info.height) as usize / self.info.bytes_per_pixel as usize;
-        
-        crate::println!("[vesa] clear() - clearing {} pixels at {:p}", count, self.fb_virt_addr);
-        
+
         unsafe {
             let fb = self.fb_virt_addr as *mut u32;
             for i in 0..count {
                 write_volatile(fb.add(i), pixel);
             }
         }
-        
-        crate::println!("[vesa] clear() - done");
     }
-    
-    /// Set pixel at (x, y) with color
+    /// Set pixel at (x, y) with color. While a frame is in progress
+    /// this writes to the backbuffer (plain RAM, one bounds-checked
+    /// indexed store) instead of MMIO.
     pub fn set_pixel(&mut self, x: u32, y: u32, color: u32) {
         if !self.initialized || x >= self.info.width || y >= self.info.height {
             return;
+        }
+
+        let pixel = self.color_to_pixel(color);
+        if self.in_frame {
+            if let Some(buf) = self.backbuffer.as_mut() {
+                let idx = (y as usize) * (self.info.width as usize) + (x as usize);
+                if idx < buf.len() {
+                    buf[idx] = pixel;
+                }
+                return;
+            }
         }
 
         // Use checked arithmetic to prevent overflow
@@ -250,8 +365,6 @@ impl VesaDriver {
             Some(v) => v,
             None => return, // Overflow, bail out
         };
-
-        let pixel = self.color_to_pixel(color);
 
         unsafe {
             match self.info.bytes_per_pixel {
@@ -273,11 +386,18 @@ impl VesaDriver {
             }
         }
     }
-    
-    /// Get pixel color at (x, y)
+    /// Get pixel color at (x, y). While a frame is in progress this
+    /// reads the backbuffer, so blending sees what the frame holds.
     pub fn get_pixel(&self, x: u32, y: u32) -> u32 {
         if !self.initialized || x >= self.info.width || y >= self.info.height {
             return 0;
+        }
+
+        if self.in_frame {
+            if let Some(buf) = self.backbuffer.as_ref() {
+                let idx = (y as usize) * (self.info.width as usize) + (x as usize);
+                return buf.get(idx).copied().unwrap_or(0);
+            }
         }
 
         // Use checked arithmetic to prevent overflow
@@ -317,21 +437,35 @@ impl VesaDriver {
             }
         }
     }
-    
-    /// Draw filled rectangle
+    /// Draw filled rectangle. While a frame is in progress this fills
+    /// whole rows of the backbuffer with slice fills (TK-02).
     pub fn fill_rect(&mut self, x: i32, y: i32, w: u32, h: u32, color: u32) {
         let x0 = x.max(0) as u32;
         let y0 = y.max(0) as u32;
         let x1 = ((x as u32) + w).min(self.info.width);
         let y1 = ((y as u32) + h).min(self.info.height);
-        
+
+        if self.in_frame && self.info.bytes_per_pixel == 4 {
+            let pixel = self.color_to_pixel(color);
+            if let Some(buf) = self.backbuffer.as_mut() {
+                let stride = self.info.width as usize;
+                for py in y0..y1 {
+                    let start = (py as usize) * stride + (x0 as usize);
+                    let end = (py as usize) * stride + (x1 as usize);
+                    if end <= buf.len() {
+                        buf[start..end].fill(pixel);
+                    }
+                }
+                return;
+            }
+        }
+
         for py in y0..y1 {
             for px in x0..x1 {
                 self.set_pixel(px, py, color);
             }
         }
     }
-    
     /// Draw horizontal line
     pub fn hline(&mut self, x: i32, y: i32, w: u32, color: u32) {
         if y < 0 || y >= self.info.height as i32 {
@@ -523,6 +657,42 @@ impl VesaDriver {
 
         let w = src_w.min(max_w);
         let h = src_h.min(max_h);
+        // Fast path (TK-02): row slice copies straight into the
+        // backbuffer while a frame is in progress (32bpp only — the
+        // source pixels are already 0xAARRGGBB, as is the backbuffer).
+        if self.in_frame && self.info.bytes_per_pixel == 4 {
+            if let Some(buf) = self.backbuffer.as_mut() {
+                let stride = self.info.width as usize;
+                for row in 0..h {
+                    let dy_row = dy + row as i32;
+                    if dy_row < 0 || dy_row >= self.info.height as i32 {
+                        continue;
+                    }
+                    let src_start = (row * src_w) as usize;
+                    let src_end = src_start + (w as usize);
+                    if src_end > buffer.len() {
+                        continue;
+                    }
+                    // Clip horizontally against the screen.
+                    let mut c0 = 0usize;
+                    let mut c1 = w as usize;
+                    if dx < 0 {
+                        c0 = (-dx) as usize;
+                    }
+                    if dx + (w as i32) > self.info.width as i32 {
+                        c1 = (self.info.width as i32 - dx).max(0) as usize;
+                    }
+                    if c0 < c1 {
+                        let dst = (dy_row as usize) * stride + (dx as usize) + c0;
+                        let src = src_start + c0;
+                        if dst + (c1 - c0) <= buf.len() {
+                            buf[dst..dst + (c1 - c0)].copy_from_slice(&buffer[src..src + (c1 - c0)]);
+                        }
+                    }
+                }
+                return;
+            }
+        }
         for row in 0..h {
             for col in 0..w {
                 let src_idx = (row * src_w + col) as usize;
