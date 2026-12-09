@@ -472,6 +472,10 @@ pub enum BrowserError {
     // The status code itself is logged by fetch_http; the variant only
     // needs to say "an error status, not a page" to the caller.
     HttpStatus = 9,
+    // TK2-04: a script ran past the interpreter's step budget (e.g.
+    // an infinite loop). A hard failure, not a catchable JS throw,
+    // so the script block aborts and the desktop stays alive.
+    JsTimeout = 10,
     Unknown = 255,
 }
 

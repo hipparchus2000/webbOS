@@ -574,7 +574,25 @@ pub struct JsContext {
     pub needs_rerender: bool,
     /// Recursion guard.
     depth: usize,
+    /// TK2-04: steps executed by the current script block / event
+    /// handler, against MAX_STEPS below. An infinite loop used to
+    /// wedge the whole system (the interpreter runs on the kernel's
+    /// main thread, so nothing else — heartbeat, desktop, ESC — could
+    /// run until QEMU was killed). The budget aborts the script with
+    /// a hard error instead; it is reset at each entry point.
+    steps: u64,
 }
+
+/// TK2-04: maximum interpreter steps per script block / event
+/// handler. A step is one evaluated statement or expression, so a
+/// `while (true) {}` body costs a few steps per iteration and trips
+/// the budget quickly; ordinary pages (TK-22's test pages included)
+/// run orders of magnitude below this. Kept at 200k rather than 1M:
+/// under QEMU/TCG each step costs far more wall time than on real
+/// hardware, and a 1M budget froze the desktop for ~45 s before
+/// tripping in verification — a timeout the user experiences as a
+/// wedge is not a fix.
+const MAX_STEPS: u64 = 200_000;
 
 impl JsContext {
     pub fn new() -> Self {
@@ -592,9 +610,24 @@ impl JsContext {
             rng: 0x9E3779B97F4A7C15,
             needs_rerender: false,
             depth: 0,
+            steps: 0,
         };
         ctx.install_builtins();
         ctx
+    }
+
+    /// TK2-04: charge one interpreter step; abort the script with a
+    /// hard (uncatchable) error once the budget is spent. Called at
+    /// the top of eval_statement / eval_expr, so every loop iteration
+    /// and every nested call pays. Deliberately NOT a JS `Throw`:
+    /// a runaway loop inside a try/catch must not be caught and resume.
+    fn tick(&mut self) -> Result<(), JsErr> {
+        self.steps += 1;
+        if self.steps > MAX_STEPS {
+            self.log("Script aborted: step limit exceeded (possible infinite loop)");
+            return Err(JsErr::Browser(BrowserError::JsTimeout));
+        }
+        Ok(())
     }
 
     /// Context with a live DOM: adds `window` / `document` globals.
@@ -735,6 +768,7 @@ impl JsContext {
     /// and reported as `JsError` (the Browser logs it per script
     /// and carries on with the next block, like a real browser).
     pub fn run(&mut self, code: &[u8]) -> Result<(), BrowserError> {
+        self.steps = 0;
         let mut tokenizer = Tokenizer::new(code);
         let tokens = tokenizer.tokenize();
         let mut parser = Parser::new(tokens);
@@ -2167,6 +2201,7 @@ impl Parser {
 /// Evaluation: statements and expressions on `JsContext`.
 impl JsContext {
     fn eval_statement(&mut self, stmt: &Statement) -> Result<Flow, JsErr> {
+        self.tick()?;
         match stmt {
             Statement::Decl(decls) => {
                 for (name, init) in decls {
@@ -2461,6 +2496,7 @@ impl JsContext {
     }
 
     fn eval_expr(&mut self, expr: &Expr) -> Result<Value, JsErr> {
+        self.tick()?;
         match expr {
             Expr::Identifier(name) => Ok(self.get(name)),
             Expr::Number(n) => Ok(Value::Number(*n)),
@@ -3422,6 +3458,7 @@ impl JsContext {
     /// Dispatch a click on the element at `path`. Returns whether a
     /// handler ran.
     pub fn dispatch_click(&mut self, path: &str) -> bool {
+        self.steps = 0;
         let target = self.element_wrapper(path);
         match self.dispatch_event(&target, "click") {
             Ok(h) => h,
@@ -3435,6 +3472,7 @@ impl JsContext {
 
     /// Fire the `load` event on `window` (after all scripts ran).
     pub fn fire_load(&mut self) {
+        self.steps = 0;
         if let Some(w) = self.window_obj.clone() {
             let target = Value::Object(w);
             match self.dispatch_event(&target, "load") {
