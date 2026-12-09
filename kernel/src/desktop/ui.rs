@@ -1122,7 +1122,11 @@ impl DesktopUI {
                             self.browser_open = true;  // Use UI's own browser flag
                             if self.browser_url.is_empty() {
                                 // Default to the on-disk smoke-test page
+                                // and actually load it (TK-09): prefilling
+                                // the URL bar without navigating showed a
+                                // URL the browser had not loaded.
                                 self.browser_url = String::from("file:///hello.html");
+                                self.browser_navigate();
                             }
                             return true; // Redraw needed
                         } else if app_name == "appstore" {
