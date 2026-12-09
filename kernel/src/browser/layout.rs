@@ -156,7 +156,7 @@ pub struct LayoutTree {
 
 /// Perform layout on document
 pub fn layout(document: &Document, viewport_width: u32, viewport_height: u32) -> Result<LayoutTree, BrowserError> {
-    let mut root_box = build_layout_tree(&document.root)?;
+    let mut root_box = build_layout_tree(&document.root, &LayoutStyles::default())?;
     
     // Calculate layout
     let containing_block = Dimensions {
@@ -179,12 +179,17 @@ struct Dimensions {
     height: f32,
 }
 
-/// Build layout tree from DOM element
-fn build_layout_tree(element: &Element) -> Result<LayoutBox, BrowserError> {
+/// Build layout tree from DOM element. `inherited` carries the
+/// inheritable properties (color, font-size, font-weight, text-align)
+/// from the parent element (TK-05): without this, every element fell
+/// back to `LayoutStyles::default()` — black text — so `color: white`
+/// on <body> never reached <p>. `display` and `background-color` are
+/// NOT inherited (they start fresh per element, as in CSS).
+fn build_layout_tree(element: &Element, inherited: &LayoutStyles) -> Result<LayoutBox, BrowserError> {
     let box_type = determine_box_type(element);
-    
-    let styles = compute_styles(element);
-    
+
+    let styles = compute_styles(element, inherited);
+
     let mut layout_box = LayoutBox {
         x: 0.0,
         y: 0.0,
@@ -205,7 +210,7 @@ fn build_layout_tree(element: &Element) -> Result<LayoutBox, BrowserError> {
     for child in &element.children {
         match child {
             Node::Element(elem) => {
-                let child_box = build_layout_tree(elem)?;
+                let child_box = build_layout_tree(elem, &layout_box.styles)?;
                 if child_box.box_type != BoxType::None {
                     layout_box.children.push(child_box);
                 }
@@ -247,9 +252,19 @@ fn determine_box_type(element: &Element) -> BoxType {
     }
 }
 
-/// Compute layout styles from element
-fn compute_styles(element: &Element) -> LayoutStyles {
-    let mut styles = LayoutStyles::default();
+/// Compute layout styles from element. Inheritable properties start
+/// from the parent's computed styles (TK-05) and are overridden only
+/// when the element itself declares them; `display` and
+/// `background-color` always start from their defaults.
+fn compute_styles(element: &Element, inherited: &LayoutStyles) -> LayoutStyles {
+    let mut styles = LayoutStyles {
+        display: BoxType::Block,
+        background_color: None,
+        color: inherited.color.clone(),
+        font_size: inherited.font_size,
+        font_weight: inherited.font_weight,
+        text_align: inherited.text_align,
+    };
 
     // Check for display: none
     for (prop, val) in &element.computed_styles {

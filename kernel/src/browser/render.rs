@@ -140,8 +140,20 @@ impl RenderContext {
 /// Render layout tree to framebuffer
 pub fn render(layout_tree: &LayoutTree, framebuffer: &mut Framebuffer) -> Result<(), BrowserError> {
     println!("[render] render() start, fb {}x{}", framebuffer.width, framebuffer.height);
-    // Clear background
-    framebuffer.clear(0xFFFFFFFF); // White
+    // TK-05: paint the canvas with the body's background colour. A
+    // real browser paints the body background over the whole viewport,
+    // not just the body's content height (~60 px on the smoke page),
+    // which left the rest of the page white. The layout root is
+    // <html>; its first rendered child is <body> (head is
+    // BoxType::None and is filtered out of the tree). Fall back to
+    // the root's own background, then white.
+    let canvas_bg = layout_tree.root.children.first()
+        .and_then(|b| b.styles.background_color)
+        .or(layout_tree.root.styles.background_color);
+    match canvas_bg {
+        Some(c) => framebuffer.clear(rgb_to_u32(c.r, c.g, c.b)),
+        None => framebuffer.clear(0xFFFFFFFF), // White
+    }
     println!("[render] cleared, rendering root box...");
 
     // Render root box
