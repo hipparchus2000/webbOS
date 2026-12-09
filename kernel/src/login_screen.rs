@@ -110,6 +110,14 @@ impl LoginScreen {
         let screen_w = info.width as i32;
         let screen_h = info.height as i32;
 
+        // TK2-15: render into the backbuffer and flip in one bulk copy
+        // (TK-02 pattern, as the desktop does). The login screen used
+        // to draw direct to the framebuffer, so a screendump could
+        // catch a torn frame (blank blue, or top half new / bottom
+        // half old) and the per-pixel MMIO writes took seconds under
+        // QEMU/TCG, so the display lagged the serial log by seconds.
+        driver.begin_frame();
+
         // Clear screen to blue
         driver.clear(palette::BG_TOP);
 
@@ -184,6 +192,9 @@ impl LoginScreen {
         driver.draw_rect(rect_x + 20, rect_y + 260, 360, 24, palette::HINT_BORDER);
         driver.draw_text("Tab: switch field  |  Enter: submit", rect_x + 30, rect_y + 267, palette::TEXT_SECONDARY, 1);
 
+        // TK2-15: flip the finished frame to the visible framebuffer.
+        driver.present();
+
         println!("[login_screen] Drawing complete");
     }
 
@@ -212,6 +223,12 @@ impl LoginScreen {
         let input_w = 240;
         let input_h = 24;
 
+        // NOTE (TK2-15): redraw_fields() deliberately does NOT use
+        // begin_frame()/present() — it repaints only the fields, and
+        // the backbuffer starts zero-filled, so a present() here would
+        // flip a mostly-black frame over the login screen. The field
+        // repaint is small and fast, so direct drawing is fine; the
+        // double-buffering above covers the full draw().
         // Redraw username field
         let username_bg = if self.focused_field == Field::Username { palette::INPUT_BORDER_FOCUS } else { palette::INPUT_BORDER };
         driver.fill_rect(input_x, rect_y + 125, input_w, input_h, colors::WHITE);

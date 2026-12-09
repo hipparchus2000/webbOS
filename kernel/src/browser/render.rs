@@ -2,11 +2,12 @@
 //!
 //! Renders the layout tree to a framebuffer.
 
+use alloc::format;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::browser::BrowserError;
-use crate::browser::layout::{LayoutBox, LayoutTree, BoxType, Color, TextAlign, FontWeight};
+use crate::browser::layout::{LayoutBox, LayoutTree, BoxType, Color, ListMarker, TextAlign, FontWeight};
 use crate::println;
 
 /// Framebuffer for rendering
@@ -216,15 +217,48 @@ fn render_box(layout_box: &LayoutBox, framebuffer: &mut Framebuffer, offset_x: f
         framebuffer.fill_rect(x + width as i32 - layout_box.border.right as i32, y, layout_box.border.right as u32, height, border_color);
     }
 
+    // TK2-24: list marker at the item's left edge. The item text was
+    // indented 18px in layout, so the gutter is free: a filled square
+    // for a <ul> bullet, "N." for an <ol> item, in the item's colour.
+    if let Some(marker) = layout_box.list_marker {
+        let marker_color = layout_box.styles.color.as_ref()
+            .map(|c| rgb_to_u32(c.r, c.g, c.b))
+            .unwrap_or(0xFF000000);
+        let marker_y = (layout_box.y + layout_box.padding.top + offset_y) as i32;
+        match marker {
+            ListMarker::Bullet => {
+                framebuffer.fill_rect(x + 4, marker_y + 6, 5, 5, marker_color);
+            }
+            ListMarker::Number(n) => {
+                let label = format!("{}.", n);
+                render_text(framebuffer, &label, x, marker_y, layout_box.styles.font_size, marker_color);
+            }
+        }
+    }
+
     // Render text
     if let Some(ref text) = layout_box.text {
         let text_x = (layout_box.x + layout_box.padding.left + offset_x) as i32;
         let text_y = (layout_box.y + layout_box.padding.top + offset_y) as i32;
-        let text_color = layout_box.styles.color.as_ref()
-            .map(|c| rgb_to_u32(c.r, c.g, c.b))
-            .unwrap_or(0xFF000000);
-        
+        // TK2-25: links render blue with a 1px underline — the
+        // browser default — instead of body black. (A stylesheet
+        // colour on the link itself is overridden by the link blue
+        // at this stage of the engine.)
+        let (text_color, underline) = if layout_box.is_link {
+            (rgb_to_u32(0, 0, 255), true)
+        } else {
+            (layout_box.styles.color.as_ref()
+                .map(|c| rgb_to_u32(c.r, c.g, c.b))
+                .unwrap_or(0xFF000000), false)
+        };
+
         render_text(framebuffer, text, text_x, text_y, layout_box.styles.font_size, text_color);
+        if underline {
+            let char_width = (layout_box.styles.font_size * 0.6) as i32;
+            let char_height = (layout_box.styles.font_size * 1.2) as i32;
+            let text_width = text.chars().count() as i32 * char_width;
+            framebuffer.fill_rect(text_x, text_y + char_height - 2, text_width as u32, 1, text_color);
+        }
     }
 
     // Render children

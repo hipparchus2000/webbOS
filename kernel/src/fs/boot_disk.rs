@@ -193,3 +193,14 @@ pub fn list_dir(path: &str) -> Option<Vec<alloc::string::String>> {
         }
     }
 }
+
+/// True when `path` names a directory on the boot disk. Quiet on
+/// failure (no debug line): TK2-32/TK2-33 — lets the shell tell "is
+/// a directory" from "no such file" after a read/delete fails, without
+/// printing a second debug line of its own.
+pub fn is_dir(path: &str) -> bool {
+    let Some(fs) = MOUNTED_FS.lock().clone() else {
+        return false;
+    };
+    fs.list_dir(path).is_ok()
+}

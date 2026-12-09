@@ -52,6 +52,20 @@ pub fn init() {
     WRITER.lock().init();
 }
 
+/// Discard all pending serial input, returning how many bytes were
+/// dropped (TK2-16). Text typed on the serial console while the
+/// desktop owns the screen sits in the UART receive buffer; without
+/// this it would run as shell commands when the desktop exits and
+/// surprise the user. Only the serial port is drained — PS/2 keyboard
+/// input is the desktop's own and is untouched.
+pub fn flush_serial_input() -> usize {
+    let mut n = 0;
+    while serial::try_receive().is_some() {
+        n += 1;
+    }
+    n
+}
+
 /// Get a character from input
 pub fn getchar() -> Option<u8> {
     // Try serial first, then keyboard

@@ -480,6 +480,14 @@ fn desktop_event_loop() {
                             if event.event_type == drivers::input::EventType::KeyPress {
                                 if event.ascii == 27 { // ESC
                                     println!("[desktop] ESC pressed, exiting desktop mode");
+                                    // TK2-16: drop anything typed on the
+                                    // serial console while the desktop
+                                    // was up, so it never runs as shell
+                                    // commands on return to the prompt.
+                                    let dropped = crate::console::flush_serial_input();
+                                    if dropped > 0 {
+                                        println!("[desktop] Discarded {} serial byte(s) typed while the desktop was up", dropped);
+                                    }
                                     return;
                                 }
                                 // Anything else goes to the UI (e.g. typing in the
@@ -781,7 +789,15 @@ fn process_command(cmd: &[u8]) {
                 Some(data) => {
                     println!("{}", core::str::from_utf8(&data).unwrap_or("<not valid UTF-8>"));
                 }
-                None => println!("cat: {}: no such file", path),
+                // TK2-33: read_file fails for a directory too — say
+                // so instead of the misleading "no such file".
+                None => {
+                    if crate::fs::boot_disk::is_dir(path) {
+                        println!("cat: {}: is a directory", path);
+                    } else {
+                        println!("cat: {}: no such file", path);
+                    }
+                }
             }
         }
         return;
@@ -842,6 +858,12 @@ fn process_command(cmd: &[u8]) {
             println!("Usage: rm <path>");
         } else if crate::fs::boot_disk::delete_file(path) {
             println!("Removed {}", path);
+        } else if crate::fs::boot_disk::is_dir(path) {
+            // TK2-32: a failed rm used to print only the debug line
+            // from delete_file. Say plainly what went wrong.
+            println!("rm: {}: is a directory", path);
+        } else {
+            println!("rm: {}: no such file", path);
         }
         return;
     }
@@ -1146,6 +1168,18 @@ fn process_command(cmd: &[u8]) {
         "rename" | "mv" | "move" => {
             println!("Usage: rename <source> <destination>");
             println!("Example: rename /hello.htm /hi.htm");
+        }
+        // TK2-34: bare `cat` fell through to "Unknown command" — the
+        // prefix arm needs the trailing space. Bare `rm`/`write` had
+        // the same gap, so they get arms too.
+        "cat" => {
+            println!("Usage: cat <path>");
+        }
+        "rm" => {
+            println!("Usage: rm <path>");
+        }
+        "write" => {
+            println!("Usage: write <path> <text>");
         }
         "mkdir" => {
             println!("Usage: mkdir <path>");

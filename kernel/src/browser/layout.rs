@@ -42,6 +42,20 @@ pub struct LayoutBox {
     /// None for the root box itself when it has no DOM path... the
     /// root is the `<html>` element, so it is `Some("")`.
     pub dom_path: Option<String>,
+    /// List marker for `<li>` boxes (TK2-24); None otherwise.
+    pub list_marker: Option<ListMarker>,
+    /// True when this box — or, for a text box, its parent element —
+    /// is an `<a>` (TK2-25): the renderer draws it as a link.
+    pub is_link: bool,
+}
+
+/// Marker drawn before a list item (TK2-24)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListMarker {
+    /// `<ul>` bullet
+    Bullet,
+    /// `<ol>` number, 1-based
+    Number(u32),
 }
 
 /// Box type
@@ -210,6 +224,8 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str
         text: None,
         styles,
         dom_path: Some(String::from(dom_path)),
+        list_marker: None,
+        is_link: element.tag == "a",
     };
 
     // Build children
@@ -221,8 +237,32 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str
                 } else {
                     alloc::format!("{}/{}", dom_path, i)
                 };
-                let child_box = build_layout_tree(elem, &layout_box.styles, &child_path)?;
+                let mut child_box = build_layout_tree(elem, &layout_box.styles, &child_path)?;
                 if child_box.box_type != BoxType::None {
+                    // TK2-24: list markers. An <li> directly under a
+                    // <ul> gets a bullet, under an <ol> its 1-based
+                    // number (counting preceding <li> siblings). The
+                    // item text is indented 18px (left padding) so the
+                    // marker has somewhere to go; the renderer draws
+                    // it at the item's left edge.
+                    if elem.tag == "li" {
+                        let marker = match element.tag.as_str() {
+                            "ul" => Some(ListMarker::Bullet),
+                            "ol" => {
+                                let n = element.children[..i]
+                                    .iter()
+                                    .filter(|c| matches!(c, Node::Element(e) if e.tag == "li"))
+                                    .count() as u32
+                                    + 1;
+                                Some(ListMarker::Number(n))
+                            }
+                            _ => None,
+                        };
+                        if let Some(m) = marker {
+                            child_box.list_marker = Some(m);
+                            child_box.padding.left = 18.0;
+                        }
+                    }
                     layout_box.children.push(child_box);
                 }
             }
@@ -245,6 +285,13 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str
                         // A text run belongs to its parent element
                         // for click hit-testing.
                         dom_path: Some(String::from(dom_path)),
+                        list_marker: None,
+                        // TK2-25: text directly inside an <a> is a
+                        // link. (Text inside an inline element nested
+                        // in an <a>, e.g. <a><b>x</b></a>, is not
+                        // flagged — the flag is set from the direct
+                        // parent element only.)
+                        is_link: element.tag == "a",
                     };
                     layout_box.children.push(text_box);
                 }
@@ -332,7 +379,14 @@ fn compute_styles(element: &Element, inherited: &LayoutStyles) -> LayoutStyles {
 
 /// Parse color value
 fn parse_color(s: &str) -> Option<Color> {
-    // Named colors
+    // Named colors. TK2-19: this table used to know only six names,
+    // so `.inheritbox { color: teal }` (and `.named { color: orange }`)
+    // parsed to None here and the text fell back to black — it looked
+    // like a div→child inheritance gap, but inheritance was fine; the
+    // colour itself was being dropped. The table now mirrors the CSS
+    // engine's (css.rs Color::parse) so every name the stylesheet can
+    // produce is honoured. ("transparent" has no alpha in this Color
+    // type, so it is left unmapped and inherits, as before.)
     match s.to_ascii_lowercase().as_str() {
         "black" => return Some(Color::black()),
         "white" => return Some(Color::white()),
@@ -340,6 +394,17 @@ fn parse_color(s: &str) -> Option<Color> {
         "red" => return Some(Color { r: 255, g: 0, b: 0 }),
         "green" => return Some(Color { r: 0, g: 128, b: 0 }),
         "blue" => return Some(Color { r: 0, g: 0, b: 255 }),
+        "yellow" => return Some(Color { r: 255, g: 255, b: 0 }),
+        "cyan" | "aqua" => return Some(Color { r: 0, g: 255, b: 255 }),
+        "magenta" | "fuchsia" => return Some(Color { r: 255, g: 0, b: 255 }),
+        "silver" => return Some(Color { r: 192, g: 192, b: 192 }),
+        "maroon" => return Some(Color { r: 128, g: 0, b: 0 }),
+        "olive" => return Some(Color { r: 128, g: 128, b: 0 }),
+        "lime" => return Some(Color { r: 0, g: 255, b: 0 }),
+        "teal" => return Some(Color { r: 0, g: 128, b: 128 }),
+        "navy" => return Some(Color { r: 0, g: 0, b: 128 }),
+        "purple" => return Some(Color { r: 128, g: 0, b: 128 }),
+        "orange" => return Some(Color { r: 255, g: 165, b: 0 }),
         _ => {}
     }
 
@@ -397,13 +462,32 @@ fn calculate_block_layout(layout_box: &mut LayoutBox, containing_block: &Dimensi
     for child in &mut layout_box.children {
         child.x = layout_box.padding.left + layout_box.border.left;
         child.y = current_y;
-        
+
         let child_containing = Dimensions {
             width: layout_box.content_width,
             height: containing_block.height,
         };
         calculate_layout(child, &child_containing);
-        
+
+        // TK2-18: apply text-align. A text run's box is only as wide
+        // as the text itself, so the stored alignment (which the
+        // renderer never used) offsets it within the parent's content
+        // width — all the leftover space for right, half for center.
+        // The text box carries its parent element's styles (cloned in
+        // build_layout_tree), so this is the element's alignment.
+        // Justify behaves as left: there is no line wrapping, so a
+        // single line has nothing to stretch.
+        if child.text.is_some() {
+            let leftover = layout_box.content_width - child.width;
+            if leftover > 0.0 {
+                match child.styles.text_align {
+                    TextAlign::Center => child.x += leftover / 2.0,
+                    TextAlign::Right => child.x += leftover,
+                    _ => {}
+                }
+            }
+        }
+
         current_y += child.height;
     }
 

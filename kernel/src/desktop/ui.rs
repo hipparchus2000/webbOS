@@ -79,6 +79,11 @@ pub struct DesktopUI {
     browser_open: bool,
     /// Text in the browser window's URL bar
     browser_url: String,
+    /// Back/forward history for the browser `<`/`>` buttons (TK2-17):
+    /// URLs of pages navigated away from (back) and backtracked from
+    /// (forward). The engine's current_url is the page we are on.
+    browser_back: Vec<String>,
+    browser_forward: Vec<String>,
     /// Whether the URL bar has keyboard focus (typing goes to it)
     browser_url_focused: bool,
     /// File Manager window (lists the boot disk root; see Stage 9).
@@ -146,6 +151,8 @@ impl DesktopUI {
             old_mouse_y: 400,
             browser_open: false,
             browser_url: String::new(),
+            browser_back: Vec::new(),
+            browser_forward: Vec::new(),
             browser_url_focused: false,
             filemanager_open: false,
             filemanager_entries: Vec::new(),
@@ -1277,6 +1284,31 @@ impl DesktopUI {
             return true;
         }
 
+        // Back button `<` (drawn at bx+10, by+40, 30x28): return to
+        // the previous page (TK2-17). Forward `>` (bx+45, same size)
+        // re-enters a page we backed out of. Both move the entry
+        // between the stacks and navigate without re-pushing.
+        if x >= bx + 10 && x < bx + 40 && y >= by + 40 && y < by + 68 {
+            if let Some(prev) = self.browser_back.pop() {
+                let from = crate::browser::current_url();
+                if !from.is_empty() {
+                    self.browser_forward.push(from);
+                }
+                self.browser_navigate_history(&prev);
+            }
+            return true;
+        }
+        if x >= bx + 45 && x < bx + 75 && y >= by + 40 && y < by + 68 {
+            if let Some(next) = self.browser_forward.pop() {
+                let from = crate::browser::current_url();
+                if !from.is_empty() {
+                    self.browser_back.push(from);
+                }
+                self.browser_navigate_history(&next);
+            }
+            return true;
+        }
+
         // Address bar: focus it for typing
         if x >= url_x && x < url_x + BROWSER_URL_W as i32 &&
            y >= url_y && y < url_y + BROWSER_URL_H as i32 {
@@ -1410,8 +1442,30 @@ impl DesktopUI {
             return;
         }
         let url = self.browser_url.clone();
+        // The page we navigate away from (TK2-17). Read before
+        // navigating; only recorded on success, and never for a
+        // reload of the same URL.
+        let from = crate::browser::current_url();
         self.browser_url_focused = false;
         match crate::browser::navigate(&url) {
+            Ok(()) => {
+                println!("[desktop] Browser navigated to {}", url);
+                if !from.is_empty() && from != url {
+                    self.browser_back.push(from);
+                    self.browser_forward.clear();
+                }
+            }
+            Err(e) => println!("[desktop] Browser navigate failed: {:?}", e),
+        }
+    }
+
+    /// Navigate to a URL from the back/forward history (TK2-17): the
+    /// caller already moved the entry between the stacks, so this
+    /// must not push anything. Also sets the URL bar to the URL.
+    fn browser_navigate_history(&mut self, url: &str) {
+        self.browser_url = String::from(url);
+        self.browser_url_focused = false;
+        match crate::browser::navigate(url) {
             Ok(()) => println!("[desktop] Browser navigated to {}", url),
             Err(e) => println!("[desktop] Browser navigate failed: {:?}", e),
         }
