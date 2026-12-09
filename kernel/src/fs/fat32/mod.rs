@@ -882,6 +882,172 @@ impl Fat32Fs {
         Ok(())
     }
 
+    /// Mark any LFN entries directly before slot `index` in a directory
+    /// cluster as deleted (0xE5), leaving the entry itself alone. Our
+    /// own writes never create LFNs, but a host-created file may have
+    /// them; after a same-directory rename the stale LFNs would still
+    /// report the old long name, so they must go. (Only LFNs in the
+    /// same cluster are cleared; an LFN chain spanning a cluster
+    /// boundary is not expected on this image.)
+    fn mark_lfn_deleted(&self, dir_cluster: u32, index: usize) -> FsResult<()> {
+        let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
+        self.read_cluster(dir_cluster, &mut cluster_data)?;
+        let mut i = index;
+        let mut changed = false;
+        while i > 0 {
+            let prev_attrs = cluster_data[(i - 1) * 32 + 11];
+            if prev_attrs == ATTR_LFN {
+                cluster_data[(i - 1) * 32] = 0xE5;
+                changed = true;
+                i -= 1;
+            } else {
+                break;
+            }
+        }
+        if changed {
+            self.write_cluster(dir_cluster, &cluster_data)?;
+        }
+        Ok(())
+    }
+
+    /// Rename (same directory) or move (different directory) a file or
+    /// directory. The destination must not already exist; moving a
+    /// directory into its own subtree is refused. Only the directory
+    /// entry changes — the cluster chain is untouched, so this is cheap
+    /// even for large files. 8.3 names only, like the rest of the
+    /// write path.
+    pub fn rename_file(&self, src: &str, dst: &str) -> FsResult<()> {
+        let src_trim = src.trim_matches('/');
+        let dst_trim = dst.trim_matches('/');
+        if src_trim.is_empty() || dst_trim.is_empty() {
+            return Err(FsError::InvalidArgument);
+        }
+        // Refuse moving a directory into its own subtree (component-wise,
+        // so /a/b -> /a/b2 is still fine).
+        let src_parts: Vec<&str> = src_trim.split('/').collect();
+        let dst_parts: Vec<&str> = dst_trim.split('/').collect();
+        if dst_parts.len() > src_parts.len()
+            && dst_parts[..src_parts.len()] == src_parts[..]
+        {
+            return Err(FsError::InvalidArgument);
+        }
+        let (src_parent, src_name) = self.split_parent(src)?;
+        let (dst_parent, dst_name) = self.split_parent(dst)?;
+        let dst_disk = Self::to_83_name(&dst_name)?;
+        let (src_dir, src_idx, mut entry) = self.find_entry_loc(src_parent, &src_name)?;
+        if self.find_entry_loc(dst_parent, &dst_name).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+        if src_parent == dst_parent {
+            // Same directory: rewrite the name in place.
+            entry.name = dst_disk;
+            self.write_dir_entry(src_dir, src_idx, &entry)?;
+            self.mark_lfn_deleted(src_dir, src_idx)?;
+        } else {
+            // Different directory: create the entry at the destination
+            // (same cluster chain, size and attributes), then delete
+            // the source entry (which also clears its LFNs).
+            let (dst_dir, dst_idx) = self.find_free_dir_slot(dst_parent)?;
+            let mut new_entry = entry;
+            new_entry.name = dst_disk;
+            self.write_dir_entry(dst_dir, dst_idx, &new_entry)?;
+            self.mark_deleted(src_dir, src_idx)?;
+        }
+        let _ = self.device.flush();
+        Ok(())
+    }
+
+    /// Create a directory by path (8.3 name). Allocates one cluster,
+    /// writes the conventional "." / ".." entries into it, and adds a
+    /// directory entry in the parent. Fails if it already exists.
+    pub fn create_dir(&self, path: &str) -> FsResult<()> {
+        let (parent_cluster, name) = self.split_parent(path)?;
+        self.create_dir_in(parent_cluster, &name)?;
+        Ok(())
+    }
+
+    /// Create a directory called `name` inside `parent_cluster`.
+    /// Returns the new directory's first cluster.
+    fn create_dir_in(&self, parent_cluster: u32, name: &str) -> FsResult<u32> {
+        if self.find_entry_loc(parent_cluster, name).is_ok() {
+            return Err(FsError::AlreadyExists);
+        }
+        let disk_name = Self::to_83_name(name)?;
+        let start = self.alloc_cluster()?;
+        // "." points at the new directory, ".." at the parent; both
+        // are DIRECTORY entries with size 0. The rest of the cluster
+        // stays zeroed (end-of-directory).
+        let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
+        let dot = DirEntry {
+            name: *b".          ",
+            attrs: ATTR_DIRECTORY,
+            reserved: 0,
+            create_time_tenths: 0,
+            create_time: 0,
+            create_date: 0,
+            access_date: 0,
+            cluster_high: ((start >> 16) & 0xFFFF) as u16,
+            modify_time: 0,
+            modify_date: 0,
+            cluster_low: (start & 0xFFFF) as u16,
+            size: 0,
+        };
+        let dotdot = DirEntry {
+            name: *b"..         ",
+            attrs: ATTR_DIRECTORY,
+            reserved: 0,
+            create_time_tenths: 0,
+            create_time: 0,
+            create_date: 0,
+            access_date: 0,
+            cluster_high: ((parent_cluster >> 16) & 0xFFFF) as u16,
+            modify_time: 0,
+            modify_date: 0,
+            cluster_low: (parent_cluster & 0xFFFF) as u16,
+            size: 0,
+        };
+        let dot_bytes: &[u8; 32] =
+            unsafe { &*( &dot as *const DirEntry as *const [u8; 32]) };
+        let dotdot_bytes: &[u8; 32] =
+            unsafe { &*(&dotdot as *const DirEntry as *const [u8; 32]) };
+        cluster_data[0..32].copy_from_slice(dot_bytes);
+        cluster_data[32..64].copy_from_slice(dotdot_bytes);
+        self.write_cluster(start, &cluster_data)?;
+        let (dir_cluster, index) = self.find_free_dir_slot(parent_cluster)?;
+        let entry = DirEntry {
+            name: disk_name,
+            attrs: ATTR_DIRECTORY,
+            reserved: 0,
+            create_time_tenths: 0,
+            create_time: 0,
+            create_date: 0,
+            access_date: 0,
+            cluster_high: ((start >> 16) & 0xFFFF) as u16,
+            modify_time: 0,
+            modify_date: 0,
+            cluster_low: (start & 0xFFFF) as u16,
+            size: 0,
+        };
+        self.write_dir_entry(dir_cluster, index, &entry)?;
+        let _ = self.device.flush();
+        Ok(start)
+    }
+
+    /// Copy a file: read the whole source into memory, then write it
+    /// to the destination (overwriting it if it exists — `cp`
+    /// semantics). Refuses if the destination is a directory.
+    /// The source is fully read before anything is written, so
+    /// copying a file onto itself is a harmless no-op.
+    pub fn copy_file(&self, src: &str, dst: &str) -> FsResult<()> {
+        let data = self.read_file(src)?;
+        if let Ok(dst_entry) = self.lookup(dst) {
+            if dst_entry.attrs & ATTR_DIRECTORY != 0 {
+                return Err(FsError::IsDirectory);
+            }
+        }
+        self.write_file(dst, &data)
+    }
+
     /// List names in a directory ("" or "/" is the root).
     pub fn list_dir(&self, path: &str) -> FsResult<Vec<String>> {
         let cluster = if path.is_empty() || path == "/" {
@@ -1055,10 +1221,12 @@ impl FileSystem for Fat32Fs {
     }
 
     fn create(&self, parent: INode, name: &str, file_type: FileType) -> FsResult<INode> {
-        if file_type != FileType::Regular {
-            return Err(FsError::NotImplemented); // no mkdir via this path yet
-        }
         let parent_cluster = parent.as_u64() as u32;
+        if file_type == FileType::Directory {
+            // TK-06: mkdir via the VFS path now works too.
+            let start = self.create_dir_in(parent_cluster, name)?;
+            return Ok(INode::new(start as u64));
+        }
         if self.find_entry(parent_cluster, name).is_ok() {
             return Err(FsError::AlreadyExists);
         }

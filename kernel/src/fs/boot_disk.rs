@@ -120,6 +120,51 @@ pub fn delete_file(path: &str) -> bool {
     }
 }
 
+/// Rename or move a file or directory on the boot disk.
+pub fn rename_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
+    let Some(fs) = MOUNTED_FS.lock().clone() else {
+        println!("[boot_disk] rename_file failed: disk not mounted");
+        return Err(crate::fs::FsError::IoError);
+    };
+    match fs.rename_file(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            println!("[boot_disk] rename_file {} -> {} failed: {:?}", src, dst, e);
+            Err(e)
+        }
+    }
+}
+
+/// Create a directory on the boot disk.
+pub fn create_dir(path: &str) -> Result<(), crate::fs::FsError> {
+    let Some(fs) = MOUNTED_FS.lock().clone() else {
+        println!("[boot_disk] create_dir failed: disk not mounted");
+        return Err(crate::fs::FsError::IoError);
+    };
+    match fs.create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            println!("[boot_disk] create_dir {} failed: {:?}", path, e);
+            Err(e)
+        }
+    }
+}
+
+/// Copy a file on the boot disk.
+pub fn copy_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
+    let Some(fs) = MOUNTED_FS.lock().clone() else {
+        println!("[boot_disk] copy_file failed: disk not mounted");
+        return Err(crate::fs::FsError::IoError);
+    };
+    match fs.copy_file(src, dst) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            println!("[boot_disk] copy_file {} -> {} failed: {:?}", src, dst, e);
+            Err(e)
+        }
+    }
+}
+
 /// List names in a directory on the boot disk ("" or "/" is the root).
 pub fn list_dir(path: &str) -> Option<Vec<alloc::string::String>> {
     let fs = MOUNTED_FS.lock().clone()?;

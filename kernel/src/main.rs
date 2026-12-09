@@ -751,6 +751,65 @@ fn process_command(cmd: &[u8]) {
         }
         return;
     }
+    // TK-06: rename / move / mkdir / copy. Two path arguments, split
+    // on the first space (paths contain no spaces in 8.3 form).
+    for (verb, rest) in [
+        ("rename ", cmd_str.strip_prefix("rename ")),
+        ("mv ", cmd_str.strip_prefix("mv ")),
+        ("move ", cmd_str.strip_prefix("move ")),
+    ] {
+        if let Some(args) = rest {
+            match args.trim().split_once(' ') {
+                Some((src, dst)) => {
+                    let (src, dst) = (src.trim(), dst.trim());
+                    if dst.is_empty() {
+                        println!("Usage: {} <source> <destination>", verb.trim());
+                    } else {
+                        match crate::fs::boot_disk::rename_file(src, dst) {
+                            Ok(()) => println!("Renamed {} -> {}", src, dst),
+                            Err(e) => println!("rename failed: {:?} (destination must not exist; names are 8.3)", e),
+                        }
+                    }
+                }
+                None => println!("Usage: {} <source> <destination>", verb.trim()),
+            }
+            return;
+        }
+    }
+    if let Some(path) = cmd_str.strip_prefix("mkdir ") {
+        let path = path.trim();
+        if path.is_empty() {
+            println!("Usage: mkdir <path>");
+        } else {
+            match crate::fs::boot_disk::create_dir(path) {
+                Ok(()) => println!("Created directory {}", path),
+                Err(e) => println!("mkdir failed: {:?} (names are 8.3)", e),
+            }
+        }
+        return;
+    }
+    for (verb, rest) in [
+        ("copy ", cmd_str.strip_prefix("copy ")),
+        ("cp ", cmd_str.strip_prefix("cp ")),
+    ] {
+        if let Some(args) = rest {
+            match args.trim().split_once(' ') {
+                Some((src, dst)) => {
+                    let (src, dst) = (src.trim(), dst.trim());
+                    if dst.is_empty() {
+                        println!("Usage: {} <source> <destination>", verb.trim());
+                    } else {
+                        match crate::fs::boot_disk::copy_file(src, dst) {
+                            Ok(()) => println!("Copied {} -> {}", src, dst),
+                            Err(e) => println!("copy failed: {:?}", e),
+                        }
+                    }
+                }
+                None => println!("Usage: {} <source> <destination>", verb.trim()),
+            }
+            return;
+        }
+    }
     // Stage 11: create a real process (the kernel never creates one
     // on its own — the table holds only idle PID 0 — so the Task
     // Manager's End Task has nothing to kill without this).
@@ -822,6 +881,11 @@ fn process_command(cmd: &[u8]) {
             println!("  cat        - Print a file (e.g., cat /hello.html)");
             println!("  write      - Write a file (e.g., write /test.txt hello world)");
             println!("  rm         - Delete a file (e.g., rm /test.txt)");
+            println!("  rename     - Rename/move a file or dir (e.g., rename /a.txt /b.txt)");
+            println!("  mv         - Alias for rename");
+            println!("  mkdir      - Create a directory (e.g., mkdir /newdir)");
+            println!("  copy       - Copy a file (e.g., copy /a.txt /b.txt)");
+            println!("  cp         - Alias for copy");
             println!("  reboot     - Reboot the system");
             println!("  shutdown   - Shutdown the system");
         }
@@ -946,6 +1010,19 @@ fn process_command(cmd: &[u8]) {
         "reboot" => {
             println!("Rebooting...");
             cpu::reboot();
+        }
+        // TK-06: bare forms print usage (the prefix arms above do the work).
+        "rename" | "mv" | "move" => {
+            println!("Usage: rename <source> <destination>");
+            println!("Example: rename /hello.htm /hi.htm");
+        }
+        "mkdir" => {
+            println!("Usage: mkdir <path>");
+            println!("Example: mkdir /newdir");
+        }
+        "copy" | "cp" => {
+            println!("Usage: copy <source> <destination>");
+            println!("Example: copy /hello.htm /hello2.htm");
         }
         "shutdown" => {
             println!("Shutting down...");
