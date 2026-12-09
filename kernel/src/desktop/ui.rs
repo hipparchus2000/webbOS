@@ -1736,6 +1736,43 @@ pub fn update_drag(buttons: u8, x: i32, y: i32) {
         return;
     }
     let mut desktop = DESKTOP_UI.lock();
+
+    // TK2-09: Paint drag draws. While the left button is held and the
+    // pointer is inside the Paint canvas, append a stroke segment from
+    // the last point to the current point. The press itself already
+    // drew a dot and set last_paint (handle_app_click), so the drag
+    // chains segments from the press point. This runs whether or not
+    // a window drag is in progress: a title-bar grab puts the pointer
+    // outside the canvas, so the two never fire together. last_paint
+    // is deliberately NOT cleared on release, so click-to-draw
+    // polylines keep working.
+    if buttons & 0x01 != 0 {
+        use crate::desktop::apps::{AppKind, Stroke, APP_H, APP_W};
+        let mut drew = false;
+        if let Some(app) = desktop.app_window.as_mut() {
+            if app.kind == AppKind::Paint {
+                let (ox, oy) = app.pos;
+                if x >= ox + 8 && x < ox + APP_W - 8 && y >= oy + 68 && y < oy + APP_H - 8 {
+                    let (color, size) = (app.paint_color, app.paint_size);
+                    let moved = match app.last_paint {
+                        Some((lx, ly)) => (lx, ly) != (x, y),
+                        None => true,
+                    };
+                    if moved {
+                        let (x0, y0) = app.last_paint.unwrap_or((x, y));
+                        app.strokes.push(Stroke { x0, y0, x1: x, y1: y, color, size });
+                        app.last_paint = Some((x, y));
+                        app.paint_status = format!("{} strokes", app.strokes.len());
+                        drew = true;
+                    }
+                }
+            }
+        }
+        if drew {
+            desktop.draw(&mut driver);
+        }
+    }
+
     let Some((win, dx, dy)) = desktop.drag else {
         return;
     };
