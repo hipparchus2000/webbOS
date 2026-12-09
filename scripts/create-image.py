@@ -328,7 +328,19 @@ def add_file_to_image(f, bpb, parent_cluster, filename, data, is_directory=False
     if not entry_written:
         # Allocate new cluster for directory
         new_cluster = allocate_clusters(f, bpb, 1)[0]
-        
+
+        # NOTE (TK-23): allocate_clusters() reads the FAT itself and writes
+        # it back with the new cluster marked end-of-chain. The fat_entries
+        # / fat_data read above predate that write, so linking with the
+        # stale copy and calling write_fat() here used to revert the new
+        # cluster's FAT entry to 0 (free) while the directory chain still
+        # pointed at it. A later file allocation then claimed that cluster
+        # as file data - a crosslink (this image's GAMES directory vs
+        # PLATFORM.HTM data, and a HELLO.HTM copy vs the GAMES directory).
+        # Re-read the FAT so the link below is applied on top of the
+        # allocation instead of wiping it out.
+        fat_entries, fat_data = read_fat(f, bpb)
+
         # Link last parent cluster to new cluster
         last_cluster = parent_clusters[-1]
         fat_entries[last_cluster] = new_cluster

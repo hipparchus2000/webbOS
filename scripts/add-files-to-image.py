@@ -292,6 +292,19 @@ def add_file_to_image(image_path, dest_path, source_file):
             name = filename[:8]
             ext = ''
 
+        # TK-23: refuse to add a file that already exists in the
+        # destination directory. Without this check, re-adding a file
+        # silently created a second directory entry pointing at a fresh
+        # copy of the data - the old image ended up with six HELLO.HTM
+        # entries. Use update-image.py to replace an existing file.
+        existing, _, _ = list_directory(f, bpb, current_cluster)
+        fat_name = (name[:8].ljust(8) + ext[:3].ljust(3)).upper()
+        for entry in existing:
+            if entry['name'].upper().replace(' ', '') == fat_name.replace(' ', ''):
+                raise ValueError(
+                    f"File already exists in image: {dest_path} "
+                    f"(use update-image.py to replace it)")
+
         # Read source file
         with open(source_file, 'rb') as src:
             file_data = src.read()
