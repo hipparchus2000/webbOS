@@ -449,6 +449,56 @@ fn desktop_event_loop() {
                 desktop::ui::update_mouse(event.x, event.y);
             }
             
+            // TK2-05/TK2-07: drain the keyboard BEFORE handling mouse
+            // clicks in this tick. Clicks used to be handled first, so
+            // a Save (or close) click ran while typed keys were still
+            // queued and saved/closed on a half-typed buffer — and a
+            // 200-key burst took 4+ ticks to drain at the old 64-key
+            // cap, each followed by a full redraw, so the tail was
+            // still queued (and discarded on close) when the user
+            // thought typing was done. Draining first means a click
+            // always sees every key typed before it.
+            //
+            // Poll keyboard: drain the whole queue this tick and apply
+            // it as one batch with a single redraw. One event per tick
+            // plus a full redraw per key capped typing at ~2 chars/sec
+            // (see desktop::ui::handle_keys). The batch is capped at
+            // 1024 presses — far above any typing burst (the old cap
+            // of 64 split a 200-key burst across 4+ ticks with a slow
+            // redraw between each) — so a huge backlog can't starve
+            // the rest of the loop; anything beyond the cap waits for
+            // the next tick, it is never dropped (the IRQ queue itself
+            // is unbounded).
+            {
+                let mut keys = [0u8; 1024];
+                let mut nkeys = 0usize;
+                let mut nevents = 0u64;
+                while nkeys < keys.len() {
+                    match drivers::input::poll_keyboard_from_timer() {
+                        Some(event) => {
+                            nevents += 1;
+                            if event.event_type == drivers::input::EventType::KeyPress {
+                                if event.ascii == 27 { // ESC
+                                    println!("[desktop] ESC pressed, exiting desktop mode");
+                                    return;
+                                }
+                                // Anything else goes to the UI (e.g. typing in the
+                                // browser URL bar when it has focus)
+                                keys[nkeys] = event.ascii;
+                                nkeys += 1;
+                            }
+                        }
+                        None => break,
+                    }
+                }
+                if nevents > 0 {
+                    EVENT_COUNT.fetch_add(nevents, Ordering::Relaxed);
+                }
+                if nkeys > 0 {
+                    desktop::ui::handle_keys(&keys[..nkeys]);
+                }
+            }
+
             // Check for mouse button press (for double-click detection).
             // TK-03: a press latched by the IRQ handler counts as a
             // click even when the level sample below missed the edge
@@ -497,41 +547,6 @@ fn desktop_event_loop() {
             {
                 let (mx, my) = drivers::input::mouse_position();
                 desktop::ui::update_drag(current_buttons, mx, my);
-            }
-
-            // Poll keyboard: drain the whole queue this tick and apply
-            // it as one batch with a single redraw. One event per tick
-            // plus a full redraw per key capped typing at ~2 chars/sec
-            // (see desktop::ui::handle_keys). Capped so a huge backlog
-            // can't starve the rest of the loop.
-            {
-                let mut keys = [0u8; 64];
-                let mut nkeys = 0usize;
-                let mut nevents = 0u64;
-                while nkeys < keys.len() {
-                    match drivers::input::poll_keyboard_from_timer() {
-                        Some(event) => {
-                            nevents += 1;
-                            if event.event_type == drivers::input::EventType::KeyPress {
-                                if event.ascii == 27 { // ESC
-                                    println!("[desktop] ESC pressed, exiting desktop mode");
-                                    return;
-                                }
-                                // Anything else goes to the UI (e.g. typing in the
-                                // browser URL bar when it has focus)
-                                keys[nkeys] = event.ascii;
-                                nkeys += 1;
-                            }
-                        }
-                        None => break,
-                    }
-                }
-                if nevents > 0 {
-                    EVENT_COUNT.fetch_add(nevents, Ordering::Relaxed);
-                }
-                if nkeys > 0 {
-                    desktop::ui::handle_keys(&keys[..nkeys]);
-                }
             }
         }
         
