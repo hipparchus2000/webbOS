@@ -528,8 +528,10 @@ impl DesktopUI {
             0xFF888888
         );
 
-        // Title text
-        driver.draw_text("WebbOS Browser", bx + 40, by + 10, palette::TEXT_BLACK, 1);
+        // Title text (TK-17: was bx+40, which put the "W" under the
+        // green traffic-light circle at bx+52; the circles end at
+        // bx+58, so the title starts at bx+72, clear of all three).
+        driver.draw_text("WebbOS Browser", bx + 72, by + 10, palette::TEXT_BLACK, 1);
 
         // Traffic light buttons (macOS style - left side)
         // Close (red)
