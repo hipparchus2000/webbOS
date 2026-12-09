@@ -798,8 +798,22 @@ impl DesktopUI {
         // Apple logo (W for Webb)
         driver.draw_text("W", 10, 6, palette::MENU_BAR_TEXT, 1);
 
-        // System info (right side)
-        let time_str = "12:00";
+        // TK-15: show the real time from the CMOS RTC instead of the
+        // hardcoded "12:00" placeholder. QEMU's RTC is UTC, which is
+        // UK time in winter; no timezone offset is applied. Read
+        // twice and use the second reading if the minute changed
+        // between reads (a minute boundary mid-read would otherwise
+        // mix the old hour with the new minute).
+        let rtc = crate::drivers::timer::read_rtc();
+        let rtc2 = crate::drivers::timer::read_rtc();
+        let rtc = if rtc2.hour != rtc.hour || rtc2.minute != rtc.minute { rtc2 } else { rtc };
+        let mut time_buf = [b'0'; 5];
+        time_buf[0] = b'0' + rtc.hour / 10;
+        time_buf[1] = b'0' + rtc.hour % 10;
+        time_buf[2] = b':';
+        time_buf[3] = b'0' + rtc.minute / 10;
+        time_buf[4] = b'0' + rtc.minute % 10;
+        let time_str = core::str::from_utf8(&time_buf).unwrap_or("12:00");
         driver.draw_text(time_str, (screen_w - 60) as i32, 6, palette::MENU_BAR_TEXT, 1);
     }
 
@@ -1508,6 +1522,22 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
 /// Global desktop UI instance
 lazy_static! {
     static ref DESKTOP_UI: Mutex<DesktopUI> = Mutex::new(DesktopUI::new());
+}
+
+/// TK-15: repaint just the menu bar (one 24 px strip) so the clock
+/// can tick without a full desktop redraw — a full draw() takes
+/// seconds (TK-02) and would flash the screen every minute. Lock
+/// order is driver first, then desktop, as in show()/update_mouse().
+/// Note: this can erase the mouse cursor if it happens to sit in
+/// the menu bar; the cursor is redrawn on the next mouse move.
+pub fn refresh_menu_bar_clock() {
+    let mut driver = vesa::driver().lock();
+    if !driver.is_initialized() {
+        return;
+    }
+    let screen_w = driver.info().width;
+    let desktop = DESKTOP_UI.lock();
+    desktop.draw_menu_bar(&mut driver, screen_w);
 }
 
 /// Show the desktop

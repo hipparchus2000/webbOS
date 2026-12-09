@@ -400,6 +400,10 @@ fn desktop_event_loop() {
     static LAST_PRINT: AtomicU64 = AtomicU64::new(0);
     static EVENT_COUNT: AtomicU64 = AtomicU64::new(0);
     static LAST_TIMER_TICK: AtomicU64 = AtomicU64::new(0);
+    // TK-15: menu-bar clock refresh state (checked ~10x/sec, repaint
+    // only when the RTC minute changes).
+    static LAST_CLOCK_CHECK: AtomicU64 = AtomicU64::new(0);
+    static LAST_CLOCK_MINUTE: AtomicU64 = AtomicU64::new(u64::MAX);
     
     // Double-click detection state
     let mut last_click_time: u64 = 0;
@@ -418,6 +422,21 @@ fn desktop_event_loop() {
         
         if current_tick >= last_timer + 2 { // 40Hz polling (was 5 for 20Hz)
             LAST_TIMER_TICK.store(current_tick, Ordering::Relaxed);
+
+            // TK-15: the desktop only redraws on input events, so
+            // the menu-bar clock would otherwise stay frozen while
+            // idle (it showed the boot-time minute forever). Check
+            // the RTC ~10x/sec and repaint just the menu bar when
+            // the minute changes — a full draw() would take seconds.
+            if current_tick >= LAST_CLOCK_CHECK.load(Ordering::Relaxed) + 100 {
+                LAST_CLOCK_CHECK.store(current_tick, Ordering::Relaxed);
+                let rtc = crate::drivers::timer::read_rtc();
+                let minute_of_day = rtc.hour as u64 * 60 + rtc.minute as u64;
+                if minute_of_day != LAST_CLOCK_MINUTE.load(Ordering::Relaxed) {
+                    LAST_CLOCK_MINUTE.store(minute_of_day, Ordering::Relaxed);
+                    desktop::ui::refresh_menu_bar_clock();
+                }
+            }
 
             // Pump the network RX queue so DHCP/DNS/TCP replies are
             // handled while the desktop is idle (not only inside wait
