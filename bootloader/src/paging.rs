@@ -265,10 +265,12 @@ pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
         let max_kernel_pages: u64 = (0x500000 - kernel_start) / 0x1000;
         let kernel_pages = kernel_pages.min(max_kernel_pages);
         if (kernel_size as u64) > 0x500000 {
-            uefi::println!(
-                "WARNING: kernel image (end {:#x}) reaches the stack at 0x500000",
+            // TK-01: best-effort log, never uefi::println! — a transient
+            // console failure must not panic the bootloader.
+            crate::boot_log(core::format_args!(
+                "WARNING: kernel image (end {:#x}) reaches the stack at 0x500000\n",
                 kernel_size
-            );
+            ));
         }
         for i in 0..kernel_pages {
             let phys_addr = 0x100000 + i * 0x1000;

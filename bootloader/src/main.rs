@@ -11,16 +11,61 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
+use core::fmt::Write as _;
 use uefi::boot::{allocate_pages, AllocateType, MemoryType};
 use uefi::mem::memory_map::{MemoryMap, MemoryMapOwned};
 use uefi::proto::media::file::{File, FileAttribute, FileMode};
-use uefi::{boot, println, Status};
+use uefi::{boot, system, Status};
 use uefi::CString16;
 use webbos_shared::bootinfo::{BootInfo, FramebufferInfo, PixelFormat, BOOTINFO_MAGIC, BOOTINFO_VERSION};
 use webbos_shared::types::{MemoryRegion, MemoryRegionType, PhysAddr, VirtAddr, ByteSize};
 
 mod memory;
 mod paging;
+
+/// Best-effort bootloader logging (TK-01, 9 Dec 2026).
+///
+/// The uefi crate's `println!` PANICS on any stdout write error (it
+/// expect()s the write). On a warm reboot OVMF's console transiently
+/// fails a write at a random point — first seen as the box-drawing
+/// banner dying mid-line, then, with an all-ASCII banner, at other
+/// random points ("Kernel file size:", banner line 2), always with a
+/// burst of 'B's before the panic, and once a reboot worked fine.
+/// So the trigger is not the glyphs: it is a transient OVMF console
+/// failure on the second boot (most likely the serial terminal still
+/// negotiating its terminal type while the bootloader prints), and
+/// the real bug is that the bootloader treats a log line as fatal.
+/// A bootloader must never die because a log line didn't print, so
+/// every bootloader message goes through here and write errors are
+/// ignored. (The banner is still ASCII-only: that removes the one
+/// known deterministic failure, WARN_UNKNOWN_GLYPH on box-drawing
+/// characters.)
+pub(crate) fn boot_log(args: core::fmt::Arguments) {
+    // Tracked by us: uefi 0.32's are_boot_services_active() is
+    // private, and with_stdout() asserts (panics) once boot services
+    // are gone — the one post-exit print ("Jumping to kernel") is
+    // simply dropped, as the uefi crate's own _print drops it.
+    if BOOT_SERVICES_ACTIVE.load(core::sync::atomic::Ordering::SeqCst) {
+        system::with_stdout(|stdout| {
+            let _ = stdout.write_fmt(args);
+        });
+    }
+    // After exit_boot_services there is no stdout; silently drop, as
+    // the uefi crate's own _print does.
+}
+
+/// Set false just before exit_boot_services() in main().
+static BOOT_SERVICES_ACTIVE: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(true);
+
+macro_rules! boot_println {
+    () => {
+        crate::boot_log(core::format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        crate::boot_log(core::format_args!("{}\n", core::format_args!($($arg)*)))
+    };
+}
 
 /// Simple allocator for UEFI
 #[global_allocator]
@@ -42,37 +87,36 @@ fn main() -> Status {
     uefi::helpers::init().unwrap();
 
     // NOTE (TK-01, 9 Dec 2026): this banner used to be box-drawing
-    // Unicode (U+2554/U+2550/...). On a cold boot OVMF's serial console
-    // renders those fine, but after an in-guest `reboot` the second
-    // bootloader run dies inside the very first println! with
-    // "Failed to write to stdout": OVMF's SimpleTextOutput returns
-    // WARN_UNKNOWN_GLYPH for the box characters on that run (the log
-    // shows the first line part-printed, then garbage, then the panic),
-    // and the uefi crate turns any non-success status into a panic.
-    // ASCII output works fine on the second boot (BdsDxe and the panic
-    // handler's own message both print), so keep every bootloader
-    // println! ASCII-only. Do not reintroduce non-ASCII here.
-    println!("+=======================================+");
-    println!("|      WebbOS UEFI Bootloader           |");
-    println!("|      Version 0.1.0                    |");
-    println!("+=======================================+");
-    println!();
+    // Unicode (U+2554/U+2550/...). The first fix attempt was to make it
+    // ASCII, on the theory that OVMF returns WARN_UNKNOWN_GLYPH for
+    // those glyphs on the second boot — but retests showed the panic
+    // then moving to other, all-ASCII lines at random, so the glyphs
+    // were not the cause. The banner stays ASCII anyway (it removes
+    // the one known deterministic failure), and the real fix is
+    // boot_log/boot_println! above: bootloader output is best-effort
+    // and a transient console failure no longer kills the boot.
+    // Keep every bootloader message ASCII-only regardless.
+    boot_println!("+=======================================+");
+    boot_println!("|      WebbOS UEFI Bootloader           |");
+    boot_println!("|      Version 0.1.0                    |");
+    boot_println!("+=======================================+");
+    boot_println!();
 
     // Load kernel from disk
     let kernel_size = match load_kernel() {
         Ok(size) => size,
         Err(e) => {
-            println!("ERROR: Failed to load kernel: {:?}", e);
+            boot_println!("ERROR: Failed to load kernel: {:?}", e);
             return Status::LOAD_ERROR;
         }
     };
-    println!("Kernel loaded: {} bytes", kernel_size);
+    boot_println!("Kernel loaded: {} bytes", kernel_size);
 
     // Allocate and initialize boot info
     let boot_info = match allocate_boot_info() {
         Ok(info) => info,
         Err(e) => {
-            println!("ERROR: Failed to allocate boot info: {:?}", e);
+            boot_println!("ERROR: Failed to allocate boot info: {:?}", e);
             return Status::OUT_OF_RESOURCES;
         }
     };
@@ -80,7 +124,7 @@ fn main() -> Status {
     // Get framebuffer info
     let framebuffer_info = get_framebuffer_info();
     if framebuffer_info.is_valid() {
-        println!("Framebuffer: {}x{} @ {:?}", 
+        boot_println!("Framebuffer: {}x{} @ {:?}", 
             framebuffer_info.width, 
             framebuffer_info.height,
             framebuffer_info.addr
@@ -91,21 +135,21 @@ fn main() -> Status {
     let stack_top = match allocate_stack() {
         Ok(addr) => addr,
         Err(e) => {
-            println!("ERROR: Failed to allocate stack: {:?}", e);
+            boot_println!("ERROR: Failed to allocate stack: {:?}", e);
             return Status::OUT_OF_RESOURCES;
         }
     };
-    println!("Kernel stack: top={:?}", stack_top);
+    boot_println!("Kernel stack: top={:?}", stack_top);
 
     // Setup page tables for kernel
     let _page_tables = match paging::setup_kernel_paging(kernel_size) {
         Ok(pt) => pt,
         Err(e) => {
-            println!("ERROR: Failed to setup paging: {:?}", e);
+            boot_println!("ERROR: Failed to setup paging: {:?}", e);
             return Status::LOAD_ERROR;
         }
     };
-    println!("Page tables initialized");
+    boot_println!("Page tables initialized");
 
     // Get memory map AFTER all bootloader allocations (kernel image
     // reservation, boot info, stack, page tables). The snapshot is what the
@@ -122,11 +166,11 @@ fn main() -> Status {
     let memory_map = match get_memory_map() {
         Ok(map) => map,
         Err(e) => {
-            println!("ERROR: Failed to get memory map: {:?}", e);
+            boot_println!("ERROR: Failed to get memory map: {:?}", e);
             return Status::LOAD_ERROR;
         }
     };
-    println!("Memory map obtained: {} entries", memory_map.entries().count());
+    boot_println!("Memory map obtained: {} entries", memory_map.entries().count());
 
     // Populate boot info
     unsafe {
@@ -157,10 +201,11 @@ fn main() -> Status {
         (*boot_info_ptr).memory_map_count = kernel_memory_map.len();
     }
 
-    println!("Boot info prepared");
-    println!("Exiting boot services and jumping to kernel...");
+    boot_println!("Boot info prepared");
+    boot_println!("Exiting boot services and jumping to kernel...");
 
     // Exit boot services
+    BOOT_SERVICES_ACTIVE.store(false, core::sync::atomic::Ordering::SeqCst);
     unsafe {
         // We need to get the memory map again after exiting boot services
         let _ = boot::exit_boot_services(MemoryType::LOADER_DATA);
@@ -169,7 +214,7 @@ fn main() -> Status {
     // Jump to kernel using the entry point from ELF header
     let kernel_entry_virt = unsafe { KERNEL_ENTRY_POINT };
     
-    println!("Jumping to kernel at {:#x}...", kernel_entry_virt);
+    boot_println!("Jumping to kernel at {:#x}...", kernel_entry_virt);
     
     unsafe {
         // Disable interrupts during page table switch
@@ -250,7 +295,7 @@ fn load_kernel() -> uefi::Result<usize> {
     let file_info = file.get_boxed_info::<uefi::proto::media::file::FileInfo>()?;
     let file_size = file_info.file_size() as usize;
     
-    println!("Kernel file size: {} bytes", file_size);
+    boot_println!("Kernel file size: {} bytes", file_size);
     
     // Read entire file into temporary buffer
     let temp_pages = allocate_pages(
@@ -265,7 +310,7 @@ fn load_kernel() -> uefi::Result<usize> {
     let bytes_read = file.read(file_buffer)?;
     
     if bytes_read != file_size {
-        println!("WARNING: Read {} bytes, expected {}", bytes_read, file_size);
+        boot_println!("WARNING: Read {} bytes, expected {}", bytes_read, file_size);
     }
     
     // Parse ELF header
@@ -273,12 +318,12 @@ fn load_kernel() -> uefi::Result<usize> {
     
     // Verify ELF magic
     if elf_header.e_ident[0..4] != ELFMAG {
-        println!("ERROR: Invalid ELF magic");
+        boot_println!("ERROR: Invalid ELF magic");
         return Err(uefi::Error::new(Status::LOAD_ERROR, ()));
     }
     
-    println!("ELF entry point: {:#x}", elf_header.e_entry);
-    println!("Program headers: {} at offset {:#x}", elf_header.e_phnum, elf_header.e_phoff);
+    boot_println!("ELF entry point: {:#x}", elf_header.e_entry);
+    boot_println!("Program headers: {} at offset {:#x}", elf_header.e_phnum, elf_header.e_phoff);
     
     // Store entry point for later use
     unsafe {
@@ -312,7 +357,7 @@ fn load_kernel() -> uefi::Result<usize> {
             let filesz = phdr.p_filesz as usize;
             let memsz = phdr.p_memsz as usize;
             
-            println!("Loading segment: src={:#x} -> dest={:#x} (phys), size={:#x}/{:#x}",
+            boot_println!("Loading segment: src={:#x} -> dest={:#x} (phys), size={:#x}/{:#x}",
                 src_offset, dest_addr, filesz, memsz);
             
             // Copy data from file to destination
@@ -350,11 +395,11 @@ fn load_kernel() -> uefi::Result<usize> {
         MemoryType::LOADER_DATA,
         image_pages,
     ) {
-        Ok(addr) => println!(
+        Ok(addr) => boot_println!(
             "Kernel image reserved: {:#x} ({} pages)",
             addr.as_ptr() as u64, image_pages
         ),
-        Err(e) => println!(
+        Err(e) => boot_println!(
             "WARNING: could not reserve kernel image region: {:?}",
             e
         ),
@@ -446,7 +491,7 @@ fn allocate_stack() -> uefi::Result<VirtAddr, ()> {
     
     // Verify we got the address we requested
     if stack_pages.as_ptr() as u64 != 0x500000 {
-        println!("WARNING: Stack allocated at unexpected address: {:p}", stack_pages);
+        boot_println!("WARNING: Stack allocated at unexpected address: {:p}", stack_pages);
         // Continue anyway, but the stack might not work correctly
     }
     
@@ -491,7 +536,7 @@ unsafe fn copy_memory_map(map: &[MemoryRegion], dest: *mut MemoryRegion) -> Phys
 /// Panic handler
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    println!("BOOTLOADER PANIC: {}", info);
+    boot_println!("BOOTLOADER PANIC: {}", info);
     loop {
         unsafe { core::arch::asm!("hlt") };
     }
