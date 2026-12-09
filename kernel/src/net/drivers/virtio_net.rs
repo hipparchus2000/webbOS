@@ -543,8 +543,17 @@ impl NetworkInterface for VirtioNetDevice {
         if let Some((id, len)) = queue.get_used() {
             let rx_buffers = self.rx_buffers.lock();
 
-            // Find the buffer
-            if let Some((phys, virt)) = rx_buffers.get(id as usize) {
+            // The descriptor id is NOT a buffer index: fill_rx_queue
+            // uses ids 0..63, but every re-add below gets the next
+            // avail_idx (64, 65, ...) — so a plain rx_buffers[id]
+            // lookup fails for every packet after the first 64 and
+            // the frame is silently dropped (and the buffer never
+            // re-offered, so RX dies for good after ~64 packets —
+            // about 10 HTTP fetches). Buffers are re-added in
+            // consumption order, so the buffer for descriptor id
+            // is rx_buffers[id % 64].
+            let buf_idx = (id as usize) % rx_buffers.len();
+            if let Some((phys, virt)) = rx_buffers.get(buf_idx) {
                 // Legacy virtio_net_hdr is 10 bytes (see VIRTIO_NET_HDR_SIZE)
                 let hdr_size = VIRTIO_NET_HDR_SIZE;
                 let data_len = (len as usize).saturating_sub(hdr_size);

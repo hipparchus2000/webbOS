@@ -343,6 +343,105 @@ impl Url {
     pub fn is_https(&self) -> bool {
         self.scheme == "https"
     }
+
+    /// Resolve a `Location` header value against this URL (RFC 3986
+    /// §5.2, relative resolution). TK-08: the client used to feed the
+    /// raw Location straight back into `Url::parse`, so any relative
+    /// redirect (`Location: /test.html`) failed with `InvalidUrl`
+    /// even though the client claims to follow redirects.
+    /// Handles: absolute URLs, scheme-relative (`//host/path`),
+    /// absolute paths (`/test.html`), relative paths
+    /// (`other.html`, `sub/page.html`, `../up.html`), and
+    /// query-only (`?x=1`). A fragment (`#...`) is stripped: it is
+    /// never sent to the server.
+    pub fn resolve(&self, location: &str) -> Result<Self, HttpError> {
+        let location = location.trim();
+        let location = location.split('#').next().unwrap_or("");
+        if location.is_empty() {
+            return Err(HttpError::InvalidUrl);
+        }
+        // Absolute URL.
+        if location.contains("://") {
+            return Self::parse(location);
+        }
+        // Scheme-relative: //host/path keeps this URL's scheme.
+        if let Some(rest) = location.strip_prefix("//") {
+            return Self::parse(&alloc::format!("{}://{}", self.scheme, rest));
+        }
+        let mut out = self.clone();
+        if let Some(rest) = location.strip_prefix('/') {
+            // Absolute path: same scheme/host/port, new path+query.
+            // Normalise here too: a Location like /sub/../test.html
+            // must resolve to /test.html, not be sent verbatim.
+            let (path, query) = split_path_query(&alloc::format!("/{}", rest));
+            out.path = normalize_dot_segments(&path);
+            out.query = query;
+            return Ok(out);
+        }
+        if let Some(query) = location.strip_prefix('?') {
+            // Query-only: same path, new query.
+            out.query = query.to_string();
+            return Ok(out);
+        }
+        // Relative path: merge with this URL's directory, then
+        // normalise "." / ".." segments (RFC 3986 §5.2.4).
+        let base_dir = match self.path.rfind('/') {
+            Some(i) => &self.path[..i + 1],
+            None => "/",
+        };
+        let merged = alloc::format!("{}{}", base_dir, location);
+        let (path, query) = split_path_query(&merged);
+        out.path = normalize_dot_segments(&path);
+        out.query = query;
+        Ok(out)
+    }
+}
+
+impl core::fmt::Display for Url {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{}://{}", self.scheme, self.host)?;
+        let default_port = if self.scheme == "https" { 443 } else { 80 };
+        if self.port != default_port {
+            write!(f, ":{}", self.port)?;
+        }
+        write!(f, "{}", self.path)?;
+        if !self.query.is_empty() {
+            write!(f, "?{}", self.query)?;
+        }
+        Ok(())
+    }
+}
+
+/// Split "path?query" into (path, query); no '?' means an empty query.
+fn split_path_query(pq: &str) -> (String, String) {
+    match pq.find('?') {
+        Some(i) => (pq[..i].to_string(), pq[i + 1..].to_string()),
+        None => (pq.to_string(), String::new()),
+    }
+}
+
+/// RFC 3986 §5.2.4 remove_dot_segments, for absolute paths.
+fn normalize_dot_segments(path: &str) -> String {
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                out.pop();
+            }
+            s => out.push(s),
+        }
+    }
+    let mut result = String::from("/");
+    result.push_str(&out.join("/"));
+    // A trailing "/.", "/.." or "/" means the resolved path is a
+    // directory, so it keeps its trailing slash.
+    if (path.ends_with('/') || path.ends_with("/.") || path.ends_with("/.."))
+        && !result.ends_with('/')
+    {
+        result.push('/');
+    }
+    result
 }
 
 /// HTTP client
@@ -418,11 +517,28 @@ impl Client {
         // Parse response
         let (response, _) = Response::parse(&response_data)?;
         
-        // Handle redirects
+        // Handle redirects: resolve the Location against the
+        // request URL (TK-08) — a relative Location is not a URL.
         if self.follow_redirects && is_redirect(response.status) {
             if let Some(location) = response.headers.get("location") {
-                let mut new_req = Request::get(location)?;
-                new_req.headers = req.headers.clone();
+                let url = req.url.resolve(location)?;
+                // 303: switch to GET and drop the body (per RFC 9110);
+                // other redirects keep the method and body.
+                let (method, body) = if response.status == 303
+                    && req.method != Method::Get
+                    && req.method != Method::Head
+                {
+                    (Method::Get, Vec::new())
+                } else {
+                    (req.method, req.body.clone())
+                };
+                let new_req = Request {
+                    method,
+                    url,
+                    headers: req.headers.clone(),
+                    body,
+                    version: req.version,
+                };
                 return self.request_depth(&new_req, depth + 1);
             }
         }
