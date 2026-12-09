@@ -472,7 +472,14 @@ fn desktop_event_loop() {
             }
             
             last_button_state = current_buttons;
-            
+
+            // TK-11: while the left button is held on a grabbed
+            // title bar, move the window with the mouse.
+            {
+                let (mx, my) = drivers::input::mouse_position();
+                desktop::ui::update_drag(current_buttons, mx, my);
+            }
+
             // Poll keyboard: drain the whole queue this tick and apply
             // it as one batch with a single redraw. One event per tick
             // plus a full redraw per key capped typing at ~2 chars/sec

@@ -94,6 +94,12 @@ pub struct DesktopUI {
     /// in this order, so the last entry is on top; opening a window
     /// or clicking a visible part of one moves it to the end.
     z_order: Vec<WinId>,
+    /// Top-left corner of the browser window (TK-11: windows move).
+    browser_pos: (i32, i32),
+    /// Top-left corner of the File Manager window (TK-11).
+    fm_pos: (i32, i32),
+    /// Window being dragged: (window, grab offset from its top-left).
+    drag: Option<(WinId, i32, i32)>,
     // Save-under buffer for mouse cursor (stores pixels under cursor)
     save_buffer: [u32; SAVE_BUFFER_SIZE],
     save_buffer_valid: bool,
@@ -106,13 +112,10 @@ const BROWSER_WIDTH: u32 = 1000;
 const BROWSER_HEIGHT: u32 = 700;
 const BROWSER_X: i32 = 140;
 const BROWSER_Y: i32 = 50;
-/// Toolbar layout (relative to the window origin)
-const BROWSER_URL_X: i32 = BROWSER_X + 80;
-const BROWSER_URL_Y: i32 = BROWSER_Y + 40;
+/// Toolbar layout (relative to the window origin; the origin itself
+/// is `browser_pos` now that windows move — TK-11).
 const BROWSER_URL_W: u32 = BROWSER_WIDTH - 160;
 const BROWSER_URL_H: u32 = 28;
-const BROWSER_GO_X: i32 = BROWSER_X + BROWSER_WIDTH as i32 - 70;
-const BROWSER_GO_Y: i32 = BROWSER_Y + 40;
 const BROWSER_GO_W: u32 = 60;
 const BROWSER_GO_H: u32 = 28;
 /// File Manager window dimensions
@@ -120,12 +123,6 @@ const FM_WIDTH: u32 = 500;
 const FM_HEIGHT: u32 = 400;
 const FM_X: i32 = 200;
 const FM_Y: i32 = 100;
-
-/// Content area (where a rendered page is blitted)
-const BROWSER_CONTENT_X: i32 = BROWSER_X;
-const BROWSER_CONTENT_Y: i32 = BROWSER_Y + 80;
-const BROWSER_CONTENT_W: u32 = BROWSER_WIDTH;
-const BROWSER_CONTENT_H: u32 = BROWSER_HEIGHT - 80;
 
 impl DesktopUI {
     pub fn new() -> Self {
@@ -149,6 +146,9 @@ impl DesktopUI {
             // Same order as the old fixed draw order: browser at the
             // back, File Manager in the middle, app window on top.
             z_order: vec![WinId::Browser, WinId::FileManager, WinId::App],
+            browser_pos: (BROWSER_X, BROWSER_Y),
+            fm_pos: (FM_X, FM_Y),
+            drag: None,
             save_buffer: [0; SAVE_BUFFER_SIZE],
             save_buffer_valid: false,
             save_buffer_x: 0,
@@ -475,8 +475,8 @@ impl DesktopUI {
 
         // Check if inside browser window
         if self.browser_open {
-            if x >= BROWSER_X && x < (BROWSER_X + BROWSER_WIDTH as i32) &&
-               y >= BROWSER_Y && y < (BROWSER_Y + BROWSER_HEIGHT as i32) {
+            if x >= self.browser_pos.0 && x < (self.browser_pos.0 + BROWSER_WIDTH as i32) &&
+               y >= self.browser_pos.1 && y < (self.browser_pos.1 + BROWSER_HEIGHT as i32) {
                 // Inside browser - would need more detailed check
                 return palette::WINDOW_BG;
             }
@@ -488,15 +488,23 @@ impl DesktopUI {
 
     /// Draw browser window
     fn draw_browser_window(&self, driver: &mut VesaDriver) {
+        // TK-11: the window moves, so geometry is local, not the constants.
+        let (bx, by) = self.browser_pos;
+        let url_x = bx + 80;
+        let url_y = by + 40;
+        let go_x = bx + BROWSER_WIDTH as i32 - 70;
+        let go_y = by + 40;
+        let content_x = bx;
+        let content_y = by + 80;
         // Window shadow (optional, simple darkening)
         // TK-02: blended shadow — the old raw shadow fill was written
         // unblended and read as opaque black, blacking the frame out.
-        driver.fill_rect_blend(BROWSER_X + 4, BROWSER_Y + 4, BROWSER_WIDTH, BROWSER_HEIGHT);
+        driver.fill_rect_blend(bx + 4, by + 4, BROWSER_WIDTH, BROWSER_HEIGHT);
 
         // Window background
         driver.fill_rect(
-            BROWSER_X,
-            BROWSER_Y,
+            bx,
+            by,
             BROWSER_WIDTH,
             BROWSER_HEIGHT,
             palette::WINDOW_BG
@@ -504,8 +512,8 @@ impl DesktopUI {
 
         // Title bar
         driver.fill_rect(
-            BROWSER_X,
-            BROWSER_Y,
+            bx,
+            by,
             BROWSER_WIDTH,
             32,
             palette::WINDOW_TITLE
@@ -513,123 +521,124 @@ impl DesktopUI {
 
         // Window border
         driver.draw_rect(
-            BROWSER_X,
-            BROWSER_Y,
+            bx,
+            by,
             BROWSER_WIDTH,
             BROWSER_HEIGHT,
             0xFF888888
         );
 
         // Title text
-        driver.draw_text("WebbOS Browser", BROWSER_X + 40, BROWSER_Y + 10, palette::TEXT_BLACK, 1);
+        driver.draw_text("WebbOS Browser", bx + 40, by + 10, palette::TEXT_BLACK, 1);
 
         // Traffic light buttons (macOS style - left side)
         // Close (red)
-        driver.fill_circle(BROWSER_X + 12, BROWSER_Y + 16, 6, 0xFFFF5F56);
+        driver.fill_circle(bx + 12, by + 16, 6, 0xFFFF5F56);
         // Minimize (yellow)
-        driver.fill_circle(BROWSER_X + 32, BROWSER_Y + 16, 6, 0xFFFFBD2E);
+        driver.fill_circle(bx + 32, by + 16, 6, 0xFFFFBD2E);
         // Maximize (green)
-        driver.fill_circle(BROWSER_X + 52, BROWSER_Y + 16, 6, 0xFF27C93F);
+        driver.fill_circle(bx + 52, by + 16, 6, 0xFF27C93F);
 
         // Address bar (URL text comes from state; focused bar shows a cursor)
         driver.fill_rect(
-            BROWSER_URL_X,
-            BROWSER_URL_Y,
+            url_x,
+            url_y,
             BROWSER_URL_W,
             BROWSER_URL_H,
             0xFFFFFFFF
         );
         driver.draw_rect(
-            BROWSER_URL_X,
-            BROWSER_URL_Y,
+            url_x,
+            url_y,
             BROWSER_URL_W,
             BROWSER_URL_H,
             if self.browser_url_focused { 0xFF4488FF } else { 0xFFCCCCCC }
         );
         if self.browser_url.is_empty() {
-            driver.draw_text("https://webbos.local", BROWSER_X + 90, BROWSER_Y + 48, 0xFFAAAAAA, 1);
+            driver.draw_text("https://webbos.local", bx + 90, by + 48, 0xFFAAAAAA, 1);
         } else {
             // Show the URL, plus a text cursor when focused
             let mut shown = self.browser_url.clone();
             if self.browser_url_focused {
                 shown.push('_');
             }
-            driver.draw_text(&shown, BROWSER_X + 90, BROWSER_Y + 48, 0xFF333333, 1);
+            driver.draw_text(&shown, bx + 90, by + 48, 0xFF333333, 1);
         }
 
         // Go button
         driver.fill_rect(
-            BROWSER_GO_X,
-            BROWSER_GO_Y,
+            go_x,
+            go_y,
             BROWSER_GO_W,
             BROWSER_GO_H,
             0xFFE0E0E0
         );
         driver.draw_rect(
-            BROWSER_GO_X,
-            BROWSER_GO_Y,
+            go_x,
+            go_y,
             BROWSER_GO_W,
             BROWSER_GO_H,
             0xFFCCCCCC
         );
-        driver.draw_text("Go", BROWSER_GO_X + 20, BROWSER_GO_Y + 8, palette::TEXT_BLACK, 1);
+        driver.draw_text("Go", go_x + 20, go_y + 8, palette::TEXT_BLACK, 1);
 
         // Content area: blit the rendered page if one is loaded,
         // otherwise show the welcome message.
-        let content_y = BROWSER_CONTENT_Y;
+
         let page_drawn = crate::browser::with_framebuffer(|w, h, data| {
             driver.blit_clipped(
                 data, w, h,
-                BROWSER_CONTENT_X, BROWSER_CONTENT_Y,
-                BROWSER_CONTENT_W, BROWSER_CONTENT_H,
+                content_x, content_y,
+                BROWSER_WIDTH, BROWSER_HEIGHT - 80,
             );
         });
         if page_drawn.is_none() {
-            driver.draw_text("Welcome to WebbOS Browser!", BROWSER_X + 40, content_y, palette::TEXT_BLACK, 2);
-            driver.draw_text("A minimal web browser built into the OS", BROWSER_X + 40, content_y + 40, 0xFF666666, 1);
+            driver.draw_text("Welcome to WebbOS Browser!", bx + 40, content_y, palette::TEXT_BLACK, 2);
+            driver.draw_text("A minimal web browser built into the OS", bx + 40, content_y + 40, 0xFF666666, 1);
 
             // Some demo content
-            driver.draw_text("Features:", BROWSER_X + 40, content_y + 80, palette::TEXT_BLACK, 1);
-            driver.draw_text("- HTML5 parsing engine", BROWSER_X + 60, content_y + 100, 0xFF666666, 1);
-            driver.draw_text("- CSS3 styling support", BROWSER_X + 60, content_y + 120, 0xFF666666, 1);
-            driver.draw_text("- JavaScript interpreter", BROWSER_X + 60, content_y + 140, 0xFF666666, 1);
-            driver.draw_text("- WebAssembly runtime", BROWSER_X + 60, content_y + 160, 0xFF666666, 1);
+            driver.draw_text("Features:", bx + 40, content_y + 80, palette::TEXT_BLACK, 1);
+            driver.draw_text("- HTML5 parsing engine", bx + 60, content_y + 100, 0xFF666666, 1);
+            driver.draw_text("- CSS3 styling support", bx + 60, content_y + 120, 0xFF666666, 1);
+            driver.draw_text("- JavaScript interpreter", bx + 60, content_y + 140, 0xFF666666, 1);
+            driver.draw_text("- WebAssembly runtime", bx + 60, content_y + 160, 0xFF666666, 1);
         }
 
         // Navigation buttons
-        driver.fill_rect(BROWSER_X + 10, BROWSER_Y + 40, 30, 28, 0xFFE0E0E0);
-        driver.draw_text("<", BROWSER_X + 20, BROWSER_Y + 48, palette::TEXT_BLACK, 1);
+        driver.fill_rect(bx + 10, by + 40, 30, 28, 0xFFE0E0E0);
+        driver.draw_text("<", bx + 20, by + 48, palette::TEXT_BLACK, 1);
 
-        driver.fill_rect(BROWSER_X + 45, BROWSER_Y + 40, 30, 28, 0xFFE0E0E0);
-        driver.draw_text(">", BROWSER_X + 55, BROWSER_Y + 48, palette::TEXT_BLACK, 1);
+        driver.fill_rect(bx + 45, by + 40, 30, 28, 0xFFE0E0E0);
+        driver.draw_text(">", bx + 55, by + 48, palette::TEXT_BLACK, 1);
     }
 
     /// Draw the File Manager window: a plain listing of the boot disk
     /// root (read-only view for now — no navigation, open, or delete).
     /// Entries are loaded when the window is opened.
     fn draw_filemanager_window(&self, driver: &mut VesaDriver) {
+        let (fx, fy) = self.fm_pos;
         // Window shadow + background
         // TK-02: blended shadow (see browser window above).
-        driver.fill_rect_blend(FM_X + 4, FM_Y + 4, FM_WIDTH, FM_HEIGHT);
-        driver.fill_rect(FM_X, FM_Y, FM_WIDTH, FM_HEIGHT, palette::WINDOW_BG);
+        driver.fill_rect_blend(fx + 4, fy + 4, FM_WIDTH, FM_HEIGHT);
+        driver.fill_rect(fx, fy, FM_WIDTH, FM_HEIGHT, palette::WINDOW_BG);
         // Title bar
-        driver.fill_rect(FM_X, FM_Y, FM_WIDTH, 32, palette::WINDOW_TITLE);
-        driver.draw_rect(FM_X, FM_Y, FM_WIDTH, FM_HEIGHT, 0xFF888888);
-        driver.draw_text("File Manager - /", FM_X + 40, FM_Y + 10, palette::TEXT_BLACK, 1);
+        driver.fill_rect(fx, fy, FM_WIDTH, 32, palette::WINDOW_TITLE);
+        driver.draw_rect(fx, fy, FM_WIDTH, FM_HEIGHT, 0xFF888888);
+        driver.draw_text("File Manager - /", fx + 40, fy + 10, palette::TEXT_BLACK, 1);
         // Close (red)
-        driver.fill_circle(FM_X + 12, FM_Y + 16, 6, 0xFFFF5F56);
+        driver.fill_circle(fx + 12, fy + 16, 6, 0xFFFF5F56);
 
         // Entries, one per line
-        let mut y = FM_Y + 48;
+        let mut y = fy + 48;
         for name in &self.filemanager_entries {
-            if y + 16 > FM_Y + FM_HEIGHT as i32 - 8 {
+            if y + 16 > fy + FM_HEIGHT as i32 - 8 {
                 break; // No scrolling yet; stop at the window edge
             }
-            driver.draw_text(name, FM_X + 20, y, palette::TEXT_BLACK, 1);
+            driver.draw_text(name, fx + 20, y, palette::TEXT_BLACK, 1);
             y += 20;
         }
         if self.filemanager_entries.is_empty() {
-            driver.draw_text("(empty or not mounted)", FM_X + 20, FM_Y + 48, 0xFF666666, 1);
+            driver.draw_text("(empty or not mounted)", fx + 20, fy + 48, 0xFF666666, 1);
         }
     }
 
@@ -637,9 +646,9 @@ impl DesktopUI {
     /// the toolbar buttons are laid out by `app_toolbar_button` and
     /// hit-tested by `app_button_hit` with the same geometry.
     fn draw_app_window(&self, driver: &mut VesaDriver, app: &crate::desktop::apps::AppWindow) {
-        use crate::desktop::apps::{AppKind, APP_X, APP_Y, APP_W, APP_H};
-        let x = APP_X;
-        let y = APP_Y;
+        use crate::desktop::apps::{AppKind, APP_W, APP_H};
+        let x = app.pos.0;
+        let y = app.pos.1;
         let w = APP_W as u32;
         let h = APP_H as u32;
         // TK-02: blended shadow (see browser window above).
@@ -654,7 +663,7 @@ impl DesktopUI {
         let content_h = h as i32 - 76;
         match app.kind {
             AppKind::Notepad => {
-                self.app_toolbar_button(driver, 0, "Save");
+                self.app_toolbar_button(driver, x, y, 0, "Save");
                 driver.draw_text(&app.note_status, x + 110, y + 44, 0xFF666666, 1);
                 let lines = wrap_lines(&app.note_text, ((w as i32 - 24) / 8) as usize);
                 let mut ly = content_y + 8;
@@ -666,7 +675,7 @@ impl DesktopUI {
                 driver.draw_text("_", x + 12, ly, palette::TEXT_BLACK, 1);
             }
             AppKind::Terminal => {
-                self.app_toolbar_button(driver, 0, "Clear");
+                self.app_toolbar_button(driver, x, y, 0, "Clear");
                 let max_lines = ((content_h - 24) / 14) as usize;
                 let start = app.term_lines.len().saturating_sub(max_lines);
                 let mut ly = content_y + 8;
@@ -680,8 +689,8 @@ impl DesktopUI {
                 driver.draw_text("_", x + 12 + (prompt.len() as i32) * 8, ly, palette::TEXT_BLACK, 1);
             }
             AppKind::TaskManager => {
-                self.app_toolbar_button(driver, 0, "Refresh");
-                self.app_toolbar_button(driver, 1, "End Task");
+                self.app_toolbar_button(driver, x, y, 0, "Refresh");
+                self.app_toolbar_button(driver, x, y, 1, "End Task");
                 driver.draw_text(&app.task_status, x + 200, y + 44, 0xFF666666, 1);
                 let procs = crate::process::list_processes();
                 driver.draw_text(
@@ -703,9 +712,9 @@ impl DesktopUI {
                 }
             }
             AppKind::UserManager => {
-                self.app_toolbar_button(driver, 0, "Add User");
-                self.app_toolbar_button(driver, 1, "Activate");
-                self.app_toolbar_button(driver, 2, "Delete");
+                self.app_toolbar_button(driver, x, y, 0, "Add User");
+                self.app_toolbar_button(driver, x, y, 1, "Activate");
+                self.app_toolbar_button(driver, x, y, 2, "Delete");
                 driver.draw_text(&app.user_status, x + 290, y + 44, 0xFF666666, 1);
                 let users = crate::users::list_users();
                 driver.draw_text("ID    Username      Type   Status    Home", x + 12, content_y + 8, palette::TEXT_BLACK, 1);
@@ -732,8 +741,8 @@ impl DesktopUI {
                 }
             }
             AppKind::Paint => {
-                self.app_toolbar_button(driver, 0, "Clear");
-                self.app_toolbar_button(driver, 1, "Save");
+                self.app_toolbar_button(driver, x, y, 0, "Clear");
+                self.app_toolbar_button(driver, x, y, 1, "Save");
                 // Colour swatches (buttons 2..5 are swatches, not text)
                 let swatches: [(u32, &str); 4] = [
                     (0xFF000000, "Black"), (0xFFFF0000, "Red"),
@@ -765,20 +774,20 @@ impl DesktopUI {
     }
 
     /// Draw one toolbar button in the app window (index 0, 1, 2...).
-    fn app_toolbar_button(&self, driver: &mut VesaDriver, idx: i32, label: &str) {
-        use crate::desktop::apps::{APP_X, APP_Y};
-        let bx = APP_X + 12 + idx * 90;
-        let by = APP_Y + 38;
+    fn app_toolbar_button(&self, driver: &mut VesaDriver, x: i32, y: i32, idx: i32, label: &str) {
+
+        let bx = x + 12 + idx * 90;
+        let by = y + 38;
         driver.fill_rect(bx, by, 80, 24, 0xFFE0E0E0);
         driver.draw_rect(bx, by, 80, 24, 0xFFCCCCCC);
         driver.draw_text(label, bx + 8, by + 6, palette::TEXT_BLACK, 1);
     }
 
     /// Hit-test one toolbar button (same geometry as the draw above).
-    fn app_button_hit(x: i32, y: i32, idx: i32) -> bool {
-        use crate::desktop::apps::{APP_X, APP_Y};
-        let bx = APP_X + 12 + idx * 90;
-        let by = APP_Y + 38;
+    fn app_button_hit(x: i32, y: i32, idx: i32, ox: i32, oy: i32) -> bool {
+
+        let bx = ox + 12 + idx * 90;
+        let by = oy + 38;
         x >= bx && x < bx + 80 && y >= by && y < by + 24
     }
 
@@ -945,45 +954,47 @@ impl DesktopUI {
     /// click was inside the window (so the desktop does not also act
     /// on it). Buttons use the same geometry as `draw_app_window`.
     fn handle_app_click(&mut self, x: i32, y: i32) -> bool {
-        use crate::desktop::apps::{AppKind, APP_X, APP_Y, APP_W, APP_H};
+        use crate::desktop::apps::{AppKind, APP_W, APP_H};
         let app = match &mut self.app_window {
             Some(a) => a,
             None => return false,
         };
+        // TK-11: the window moves; hit-testing uses its current origin.
+        let (ox, oy) = app.pos;
         // Inside the window at all?
-        if x < APP_X || x >= APP_X + APP_W || y < APP_Y || y >= APP_Y + APP_H {
+        if x < ox || x >= ox + APP_W || y < oy || y >= oy + APP_H {
             return false;
         }
         // Close button (red circle, top left)
-        let dist_sq = (x - (APP_X + 12)) * (x - (APP_X + 12))
-            + (y - (APP_Y + 16)) * (y - (APP_Y + 16));
+        let dist_sq = (x - (ox + 12)) * (x - (ox + 12))
+            + (y - (oy + 16)) * (y - (oy + 16));
         if dist_sq < 36 {
             println!("[desktop] Closing app window: {}", app.title());
             self.app_window = None;
             return true;
         }
-        let content_y = APP_Y + 68;
+        let content_y = oy + 68;
         match app.kind {
             AppKind::Notepad => {
-                if Self::app_button_hit(x, y, 0) {
+                if Self::app_button_hit(x, y, 0, ox, oy) {
                     app.save_note();
                 }
                 true
             }
             AppKind::Terminal => {
-                if Self::app_button_hit(x, y, 0) {
+                if Self::app_button_hit(x, y, 0, ox, oy) {
                     app.term_lines.clear();
                     println!("[apps] Terminal cleared");
                 }
                 true
             }
             AppKind::TaskManager => {
-                if Self::app_button_hit(x, y, 0) {
+                if Self::app_button_hit(x, y, 0, ox, oy) {
                     // Refresh: nothing cached — the list is re-read
                     // on every draw, so just note it.
                     app.task_status = String::from("Refreshed");
                     println!("[apps] Task Manager refreshed");
-                } else if Self::app_button_hit(x, y, 1) {
+                } else if Self::app_button_hit(x, y, 1, ox, oy) {
                     app.kill_selected();
                 } else {
                     // Row selection: rows start at content_y+48, 20px each
@@ -1000,14 +1011,14 @@ impl DesktopUI {
                 true
             }
             AppKind::UserManager => {
-                if Self::app_button_hit(x, y, 0) {
+                if Self::app_button_hit(x, y, 0, ox, oy) {
                     app.add_stage = 1;
                     app.add_username.clear();
                     app.add_password.clear();
                     app.user_status = String::from("Type a username, Enter, then a password");
-                } else if Self::app_button_hit(x, y, 1) {
+                } else if Self::app_button_hit(x, y, 1, ox, oy) {
                     app.toggle_selected_user();
-                } else if Self::app_button_hit(x, y, 2) {
+                } else if Self::app_button_hit(x, y, 2, ox, oy) {
                     app.delete_selected_user();
                 } else {
                     // Row selection: rows start at content_y+28, 20px each
@@ -1024,25 +1035,25 @@ impl DesktopUI {
                 true
             }
             AppKind::Paint => {
-                if Self::app_button_hit(x, y, 0) {
+                if Self::app_button_hit(x, y, 0, ox, oy) {
                     app.strokes.clear();
                     app.last_paint = None;
                     app.paint_status = String::from("Canvas cleared");
                     println!("[apps] Paint cleared");
-                } else if Self::app_button_hit(x, y, 1) {
+                } else if Self::app_button_hit(x, y, 1, ox, oy) {
                     app.save_paint();
-                } else if y >= APP_Y + 38 && y < APP_Y + 62 {
-                    // Colour swatches: 4 squares starting at APP_X+200
+                } else if y >= oy + 38 && y < oy + 62 {
+                    // Colour swatches: 4 squares starting at ox+200
                     let swatches: [u32; 4] = [0xFF000000, 0xFFFF0000, 0xFF0000FF, 0xFF00AA00];
                     for (i, color) in swatches.iter().enumerate() {
-                        let sx = APP_X + 200 + (i as i32) * 28;
+                        let sx = ox + 200 + (i as i32) * 28;
                         if x >= sx && x < sx + 20 {
                             app.paint_color = *color;
                             app.paint_status = format!("Colour #{:06X}", color & 0xFFFFFF);
                         }
                     }
-                } else if x >= APP_X + 8 && x < APP_X + APP_W - 8
-                    && y >= content_y && y < APP_Y + APP_H - 8
+                } else if x >= ox + 8 && x < ox + APP_W - 8
+                    && y >= content_y && y < oy + APP_H - 8
                 {
                     // Canvas click: draw a segment from the last
                     // point (click-to-draw polyline; dragging is
@@ -1077,33 +1088,107 @@ impl DesktopUI {
         self.z_order.push(win);
     }
 
+    /// Current top-left corner of a window (TK-11).
+    fn win_pos(&self, win: WinId) -> (i32, i32) {
+        match win {
+            WinId::Browser => self.browser_pos,
+            WinId::FileManager => self.fm_pos,
+            WinId::App => self
+                .app_window
+                .as_ref()
+                .map(|w| w.pos)
+                .unwrap_or((crate::desktop::apps::APP_X, crate::desktop::apps::APP_Y)),
+        }
+    }
+
+    /// Size of a window (all three are fixed-size).
+    fn win_size(win: WinId) -> (i32, i32) {
+        match win {
+            WinId::Browser => (BROWSER_WIDTH as i32, BROWSER_HEIGHT as i32),
+            WinId::FileManager => (FM_WIDTH as i32, FM_HEIGHT as i32),
+            WinId::App => (
+                crate::desktop::apps::APP_W,
+                crate::desktop::apps::APP_H,
+            ),
+        }
+    }
+
+    /// Move a window; returns true if the position changed.
+    fn set_win_pos(&mut self, win: WinId, x: i32, y: i32) -> bool {
+        match win {
+            WinId::Browser => {
+                if self.browser_pos != (x, y) {
+                    self.browser_pos = (x, y);
+                    true
+                } else {
+                    false
+                }
+            }
+            WinId::FileManager => {
+                if self.fm_pos != (x, y) {
+                    self.fm_pos = (x, y);
+                    true
+                } else {
+                    false
+                }
+            }
+            WinId::App => match &mut self.app_window {
+                Some(w) => {
+                    if w.pos != (x, y) {
+                        w.pos = (x, y);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                None => false,
+            },
+        }
+    }
+
+    /// Is (x, y) on the window's title bar (top 32 px)?
+    fn on_title_bar(&self, win: WinId, x: i32, y: i32) -> bool {
+        let (wx, wy) = self.win_pos(win);
+        let (w, _) = Self::win_size(win);
+        x >= wx && x < wx + w && y >= wy && y < wy + 32
+    }
+
+    /// Is (x, y) on the window's close circle (top left)?
+    fn on_close_circle(&self, win: WinId, x: i32, y: i32) -> bool {
+        let (wx, wy) = self.win_pos(win);
+        let dx = x - (wx + 12);
+        let dy = y - (wy + 16);
+        dx * dx + dy * dy < 36
+    }
+
     /// The topmost open window containing (x, y), if any. Windows
     /// are checked front to back, so a covered window never wins
     /// over the one drawn on top of it.
     fn top_window_at(&self, x: i32, y: i32) -> Option<WinId> {
-        use crate::desktop::apps::{APP_H, APP_W, APP_X, APP_Y};
+        let (ax, ay) = self.app_window.as_ref().map(|w| w.pos).unwrap_or((crate::desktop::apps::APP_X, crate::desktop::apps::APP_Y));
+
         for win in self.z_order.iter().rev() {
             let inside = match win {
                 WinId::Browser => {
                     self.browser_open
-                        && x >= BROWSER_X
-                        && x < BROWSER_X + BROWSER_WIDTH as i32
-                        && y >= BROWSER_Y
-                        && y < BROWSER_Y + BROWSER_HEIGHT as i32
+                        && x >= self.browser_pos.0
+                        && x < self.browser_pos.0 + BROWSER_WIDTH as i32
+                        && y >= self.browser_pos.1
+                        && y < self.browser_pos.1 + BROWSER_HEIGHT as i32
                 }
                 WinId::FileManager => {
                     self.filemanager_open
-                        && x >= FM_X
-                        && x < FM_X + FM_WIDTH as i32
-                        && y >= FM_Y
-                        && y < FM_Y + FM_HEIGHT as i32
+                        && x >= self.fm_pos.0
+                        && x < self.fm_pos.0 + FM_WIDTH as i32
+                        && y >= self.fm_pos.1
+                        && y < self.fm_pos.1 + FM_HEIGHT as i32
                 }
                 WinId::App => {
                     self.app_window.is_some()
-                        && x >= APP_X
-                        && x < APP_X + APP_W
-                        && y >= APP_Y
-                        && y < APP_Y + APP_H
+                        && x >= ax
+                        && x < ax + crate::desktop::apps::APP_W
+                        && y >= ay
+                        && y < ay + crate::desktop::apps::APP_H
                 }
             };
             if inside {
@@ -1116,8 +1201,8 @@ impl DesktopUI {
     /// Click inside the File Manager window: only its close circle
     /// does anything (the listing is read-only).
     fn handle_fm_click(&mut self, x: i32, y: i32) -> bool {
-        let close_x = FM_X + 12;
-        let close_y = FM_Y + 16;
+        let close_x = self.fm_pos.0 + 12;
+        let close_y = self.fm_pos.1 + 16;
         let dist_sq = (x - close_x) * (x - close_x) + (y - close_y) * (y - close_y);
         if dist_sq < 36 {
             // Within 6px radius
@@ -1131,8 +1216,13 @@ impl DesktopUI {
     /// Click inside the browser window: close circle, Go button,
     /// URL-bar focus, or drop focus when clicking elsewhere in it.
     fn handle_browser_click(&mut self, x: i32, y: i32) -> bool {
-        let close_x = BROWSER_X + 12;
-        let close_y = BROWSER_Y + 16;
+        let (bx, by) = self.browser_pos;
+        let go_x = bx + BROWSER_WIDTH as i32 - 70;
+        let go_y = by + 40;
+        let url_x = bx + 80;
+        let url_y = by + 40;
+        let close_x = bx + 12;
+        let close_y = by + 16;
         let dist_sq = (x - close_x) * (x - close_x) + (y - close_y) * (y - close_y);
         if dist_sq < 36 {
             // Within 6px radius
@@ -1143,15 +1233,15 @@ impl DesktopUI {
         }
 
         // Go button: navigate to the URL in the bar
-        if x >= BROWSER_GO_X && x < BROWSER_GO_X + BROWSER_GO_W as i32 &&
-           y >= BROWSER_GO_Y && y < BROWSER_GO_Y + BROWSER_GO_H as i32 {
+        if x >= go_x && x < go_x + BROWSER_GO_W as i32 &&
+           y >= go_y && y < go_y + BROWSER_GO_H as i32 {
             self.browser_navigate();
             return true;
         }
 
         // Address bar: focus it for typing
-        if x >= BROWSER_URL_X && x < BROWSER_URL_X + BROWSER_URL_W as i32 &&
-           y >= BROWSER_URL_Y && y < BROWSER_URL_Y + BROWSER_URL_H as i32 {
+        if x >= url_x && x < url_x + BROWSER_URL_W as i32 &&
+           y >= url_y && y < url_y + BROWSER_URL_H as i32 {
             if !self.browser_url_focused {
                 self.browser_url_focused = true;
                 return true; // Redraw to show cursor
@@ -1174,6 +1264,14 @@ impl DesktopUI {
         // window never receives a click meant for the one on top.
         if let Some(win) = self.top_window_at(x, y) {
             self.raise(win);
+            // TK-11: pressing the title bar (anywhere but the close
+            // circle) grabs the window for dragging; the event loop
+            // moves it while the button is held (update_drag).
+            if self.on_title_bar(win, x, y) && !self.on_close_circle(win, x, y) {
+                let (wx, wy) = self.win_pos(win);
+                self.drag = Some((win, x - wx, y - wy));
+                println!("[desktop] Dragging {:?} from ({},{})", win, x, y);
+            }
             return match win {
                 WinId::Browser => self.handle_browser_click(x, y),
                 WinId::FileManager => self.handle_fm_click(x, y),
@@ -1493,13 +1591,11 @@ pub fn update_mouse(x: i32, y: i32) {
         return; // Mouse coordinates out of bounds, skip update
     }
 
-    // NOTE (Stage 11): no drag handler here on purpose. QEMU's
-    // HMP mouse_move packets carry buttons=0, so while the mouse
-    // moves the guest reads the button as released even when it is
-    // held — a drag cannot be distinguished from no drag. Paint
-    // therefore draws click-to-click (polyline): each canvas click
-    // adds a segment from the last clicked point (handle_app_click).
-    // Atomically update counters
+    // NOTE (Stage 11): Paint drag was removed because QEMU's HMP
+    // mouse_move packets were thought to carry buttons=0. The TK-11
+    // probe showed the guest DOES see buttons=001 while moving
+    // (with the settle + 1px-wiggle press pattern), so window
+    // dragging is implemented in update_drag() instead.
     let count = UPDATE_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
     let current = crate::arch::interrupts::get_timer_ticks();
     let last = LAST_PRINT.load(Ordering::Relaxed);
@@ -1538,6 +1634,35 @@ pub fn update_mouse(x: i32, y: i32) {
     
     if should_trace {
         crate::println!("[mouse-trace] update_mouse done");
+    }
+}
+
+/// Move the grabbed window with the mouse (TK-11). Called from the
+/// desktop event loop every tick with the current button state and
+/// mouse position. While the left button is held the window follows
+/// the pointer (clamped so at least 100 px stay on screen and the
+/// title bar stays below the menu bar); on release the grab ends.
+/// No-op when nothing is being dragged.
+pub fn update_drag(buttons: u8, x: i32, y: i32) {
+    // CRITICAL: Lock ordering must match show() - driver first, then desktop!
+    let mut driver = vesa::driver().lock();
+    if !driver.is_initialized() {
+        return;
+    }
+    let mut desktop = DESKTOP_UI.lock();
+    let Some((win, dx, dy)) = desktop.drag else {
+        return;
+    };
+    if buttons & 0x01 == 0 {
+        desktop.drag = None;
+        return;
+    }
+    let (w, h) = DesktopUI::win_size(win);
+    // Screen is 1280x800 (VESA mode); keep the window reachable.
+    let nx = (x - dx).clamp(-(w - 100), 1280 - 100);
+    let ny = (y - dy).clamp(24, 800 - 40);
+    if desktop.set_win_pos(win, nx, ny) {
+        desktop.draw(&mut driver);
     }
 }
 

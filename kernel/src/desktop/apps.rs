@@ -73,6 +73,11 @@ pub struct Stroke {
 /// time (same as the browser / File Manager windows in `ui.rs`).
 pub struct AppWindow {
     pub kind: AppKind,
+    /// Top-left corner of the window on screen (TK-11: windows
+    /// move). Defaults to (APP_X, APP_Y); the desktop updates it
+    /// while dragging. Stroke coordinates are screen coordinates,
+    /// so save_paint() maps through this origin.
+    pub pos: (i32, i32),
     // Notepad
     pub note_text: String,
     pub note_file: String,
@@ -104,6 +109,7 @@ impl AppWindow {
     pub fn new(kind: AppKind) -> Self {
         let mut w = Self {
             kind,
+            pos: (APP_X, APP_Y),
             note_text: String::new(),
             note_file: String::from("/note.txt"),
             note_status: String::new(),
@@ -355,10 +361,11 @@ impl AppWindow {
         println!("[apps] Paint saving {} strokes", self.strokes.len());
         let mut px = vec![0xFFFFFFFFu32; W * H];
         for s in &self.strokes {
-            // Canvas geometry in ui.rs: APP_X+8 .. APP_X+APP_W-8,
-            // APP_Y+68 .. APP_Y+APP_H-8. Scale into the PPM buffer.
-            let sx = |x: i32| -> i32 { ((x - (APP_X + 8)) * W as i32) / (APP_W as i32 - 16) };
-            let sy = |y: i32| -> i32 { ((y - (APP_Y + 68)) * H as i32) / (APP_H as i32 - 76) };
+            // Canvas geometry in ui.rs: pos.0+8 .. pos.0+APP_W-8,
+            // pos.1+68 .. pos.1+APP_H-8. Scale into the PPM buffer.
+            let (ox, oy) = self.pos;
+            let sx = |x: i32| -> i32 { ((x - (ox + 8)) * W as i32) / (APP_W as i32 - 16) };
+            let sy = |y: i32| -> i32 { ((y - (oy + 68)) * H as i32) / (APP_H as i32 - 76) };
             draw_line_px(&mut px, W, H, sx(s.x0), sy(s.y0), sx(s.x1), sy(s.y1), s.color, s.size);
         }
         let mut out = Vec::with_capacity(15 + W * H * 3);
