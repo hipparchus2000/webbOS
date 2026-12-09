@@ -98,6 +98,17 @@ static MOUSE_X: AtomicI32 = AtomicI32::new(400);
 static MOUSE_Y: AtomicI32 = AtomicI32::new(300);
 /// Atomic mouse buttons state
 static MOUSE_BTNS: AtomicU64 = AtomicU64::new(0);
+/// Latched left-button press (TK-03). The desktop event loop samples
+/// the button LEVEL at ~40 Hz but can block for seconds inside a
+/// redraw (or a slow save), so a press+release inside the block was
+/// never seen — the Go button "did nothing" 0/4 after a typing burst.
+/// The IRQ handler latches the 0->1 edge with the position at that
+/// moment; the event loop consumes it with `take_button_press()`.
+/// One flag, not a queue: two presses inside one blocked window
+/// collapse to one click.
+static MOUSE_PRESS_PENDING: AtomicU64 = AtomicU64::new(0);
+static MOUSE_PRESS_X: AtomicI32 = AtomicI32::new(0);
+static MOUSE_PRESS_Y: AtomicI32 = AtomicI32::new(0);
 /// Mouse IRQ counter (for diagnostics)
 static MOUSE_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Keyboard IRQ counter (for diagnostics)
@@ -567,7 +578,16 @@ impl MouseDriver {
         // Write back to atomics
         MOUSE_X.store(x, Ordering::Relaxed);
         MOUSE_Y.store(y, Ordering::Relaxed);
-        MOUSE_BTNS.store((flags & 0x07) as u64, Ordering::Relaxed);
+        let new_btns = (flags & 0x07) as u64;
+        let old_btns = MOUSE_BTNS.swap(new_btns, Ordering::Relaxed);
+        // TK-03: latch the left-button 0->1 edge with the position at
+        // that moment, so a press that starts and ends while the event
+        // loop is blocked is still delivered as a click.
+        if new_btns & 0x01 != 0 && old_btns & 0x01 == 0 {
+            MOUSE_PRESS_X.store(x, Ordering::Relaxed);
+            MOUSE_PRESS_Y.store(y, Ordering::Relaxed);
+            MOUSE_PRESS_PENDING.store(1, Ordering::Relaxed);
+        }
     }
     
     pub fn position(&self) -> (i32, i32) { (self.x, self.y) }
@@ -725,6 +745,18 @@ pub fn mouse_position() -> (i32, i32) {
 /// Get mouse buttons (from atomics)
 pub fn mouse_buttons() -> u8 {
     MOUSE_BTNS.load(Ordering::Relaxed) as u8
+}
+
+/// Take a latched left-button press, if one is pending (TK-03).
+/// Returns the mouse position at the moment the button went down.
+pub fn take_button_press() -> Option<(i32, i32)> {
+    if MOUSE_PRESS_PENDING.swap(0, Ordering::Relaxed) == 0 {
+        return None;
+    }
+    Some((
+        MOUSE_PRESS_X.load(Ordering::Relaxed),
+        MOUSE_PRESS_Y.load(Ordering::Relaxed),
+    ))
 }
 
 /// Set screen dimensions for mouse clamping

@@ -430,12 +430,26 @@ fn desktop_event_loop() {
                 desktop::ui::update_mouse(event.x, event.y);
             }
             
-            // Check for mouse button press (for double-click detection)
+            // Check for mouse button press (for double-click detection).
+            // TK-03: a press latched by the IRQ handler counts as a
+            // click even when the level sample below missed the edge
+            // (press and release both inside a blocked redraw — that
+            // is why the browser Go button "did nothing" 0/4 after a
+            // typing burst, while Enter, which is queued, worked).
+            // The latch also carries the position at the moment the
+            // button went down, not wherever the mouse happens to be
+            // when the loop next polls.
             let current_buttons = drivers::input::mouse_buttons();
             let button_just_pressed = (current_buttons & 0x01) != 0 && (last_button_state & 0x01) == 0;
-            let (mouse_x, mouse_y) = drivers::input::mouse_position();
-            
-            if button_just_pressed {
+            let click_pos: Option<(i32, i32)> = drivers::input::take_button_press().or_else(|| {
+                if button_just_pressed {
+                    Some(drivers::input::mouse_position())
+                } else {
+                    None
+                }
+            });
+
+            if let Some((mouse_x, mouse_y)) = click_pos {
                 // Check for double-click
                 let time_since_last = current_tick - last_click_time;
                 let dx = mouse_x - last_click_x;
