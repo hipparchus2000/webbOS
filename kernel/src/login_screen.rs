@@ -128,10 +128,9 @@ impl LoginScreen {
         let title_y = rect_y + 30;
         driver.draw_text(title, title_x, title_y, palette::TEXT_PRIMARY, 2);
 
-        // Draw instructions
-        let instr = "Use: admin/admin or user/user";
-        driver.draw_text(instr, rect_x + 20, rect_y + 80, palette::TEXT_SECONDARY, 1);
-
+        // TK-21: the old instruction line printed the default
+        // credentials in plain text. A login screen must not do that,
+        // so the line is gone; the title above says enough.
         // Input field dimensions
         let input_x = rect_x + 120;
         let input_w = 240;
@@ -344,22 +343,10 @@ impl LoginScreen {
         }
     }
     
-    /// Draw hint box with default credentials
-    fn draw_hint_box(&self, driver: &mut VesaDriver, x: i32, y: i32, w: u32, h: u32) {
-        // Background
-        driver.fill_rect(x, y, w, h, palette::HINT_BG);
-        driver.draw_rect(x, y, w, h, palette::HINT_BORDER);
-        
-        // Title
-        driver.draw_text("Default accounts:", x + 10, y + 10, palette::TEXT_SECONDARY, 1);
-        
-        // Admin line
-        driver.draw_text("Admin: admin / admin", x + 10, y + 28, palette::TEXT_PRIMARY, 1);
-        
-        // User line
-        driver.draw_text("User:  user / user", x + 10, y + 44, palette::TEXT_PRIMARY, 1);
-    }
-    
+    // TK-21: the old draw_hint_box() printed the default accounts
+    // (usernames and passwords) in plain text. It was dead code
+    // (never called from draw()), but the credential strings are now
+    // removed from the login code entirely, not just hidden.
     /// Handle keyboard input
     pub fn handle_key(&mut self, key: u8) -> LoginAction {
         if !self.visible {
