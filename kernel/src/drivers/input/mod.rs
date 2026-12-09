@@ -109,6 +109,17 @@ static MOUSE_BTNS: AtomicU64 = AtomicU64::new(0);
 static MOUSE_PRESS_PENDING: AtomicU64 = AtomicU64::new(0);
 static MOUSE_PRESS_X: AtomicI32 = AtomicI32::new(0);
 static MOUSE_PRESS_Y: AtomicI32 = AtomicI32::new(0);
+/// Latched left-button release (TK2-14). Same pattern as the press
+/// latch: the event loop samples the button LEVEL at ~40 Hz but can
+/// block for ~0.7 s inside a redraw, so a drag whose move steps and
+/// release both arrive inside one blocked draw was lost — update_drag
+/// saw buttons==0 on the first sample after the block and cancelled
+/// the grab before ever moving the window. The release edge is
+/// latched with the position at that moment, so the drag can land
+/// the window where the pointer was released.
+static MOUSE_RELEASE_PENDING: AtomicU64 = AtomicU64::new(0);
+static MOUSE_RELEASE_X: AtomicI32 = AtomicI32::new(0);
+static MOUSE_RELEASE_Y: AtomicI32 = AtomicI32::new(0);
 /// Mouse IRQ counter (for diagnostics)
 static MOUSE_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
 /// Keyboard IRQ counter (for diagnostics)
@@ -638,6 +649,14 @@ impl MouseDriver {
             MOUSE_PRESS_Y.store(y, Ordering::Relaxed);
             MOUSE_PRESS_PENDING.store(1, Ordering::Relaxed);
         }
+        // TK2-14: latch the left-button 1->0 edge the same way, so a
+        // drag that ends while the event loop is blocked still lands
+        // the window where the pointer was released.
+        if new_btns & 0x01 == 0 && old_btns & 0x01 != 0 {
+            MOUSE_RELEASE_X.store(x, Ordering::Relaxed);
+            MOUSE_RELEASE_Y.store(y, Ordering::Relaxed);
+            MOUSE_RELEASE_PENDING.store(1, Ordering::Relaxed);
+        }
     }
     
     pub fn position(&self) -> (i32, i32) { (self.x, self.y) }
@@ -806,6 +825,18 @@ pub fn take_button_press() -> Option<(i32, i32)> {
     Some((
         MOUSE_PRESS_X.load(Ordering::Relaxed),
         MOUSE_PRESS_Y.load(Ordering::Relaxed),
+    ))
+}
+
+/// Take a latched left-button release, if one is pending (TK2-14).
+/// Returns the mouse position at the moment the button went up.
+pub fn take_button_release() -> Option<(i32, i32)> {
+    if MOUSE_RELEASE_PENDING.swap(0, Ordering::Relaxed) == 0 {
+        return None;
+    }
+    Some((
+        MOUSE_RELEASE_X.load(Ordering::Relaxed),
+        MOUSE_RELEASE_Y.load(Ordering::Relaxed),
     ))
 }
 

@@ -100,6 +100,8 @@ pub struct DesktopUI {
     fm_pos: (i32, i32),
     /// Window being dragged: (window, grab offset from its top-left).
     drag: Option<(WinId, i32, i32)>,
+    /// Pointer position where the current drag's grab started (TK2-14).
+    drag_start: (i32, i32),
     // Save-under buffer for mouse cursor (stores pixels under cursor)
     save_buffer: [u32; SAVE_BUFFER_SIZE],
     save_buffer_valid: bool,
@@ -154,6 +156,7 @@ impl DesktopUI {
             browser_pos: (BROWSER_X, BROWSER_Y),
             fm_pos: (FM_X, FM_Y),
             drag: None,
+            drag_start: (0, 0),
             save_buffer: [0; SAVE_BUFFER_SIZE],
             save_buffer_valid: false,
             save_buffer_x: 0,
@@ -1321,6 +1324,12 @@ impl DesktopUI {
             if self.on_title_bar(win, x, y) && !self.on_close_circle(win, x, y) {
                 let (wx, wy) = self.win_pos(win);
                 self.drag = Some((win, x - wx, y - wy));
+                self.drag_start = (x, y);
+                // TK2-14: discard any release latched before this grab
+                // (e.g. from an earlier plain click — the latch is only
+                // consumed by update_drag during a grab, so it would
+                // otherwise be mistaken for this drag's own release).
+                let _ = crate::drivers::input::take_button_release();
                 println!("[desktop] Dragging {:?} from ({},{})", win, x, y);
             }
             return match win {
@@ -1777,17 +1786,44 @@ pub fn update_drag(buttons: u8, x: i32, y: i32) {
     let Some((win, dx, dy)) = desktop.drag else {
         return;
     };
-    if buttons & 0x01 == 0 {
-        desktop.drag = None;
-        return;
-    }
     let (w, h) = DesktopUI::win_size(win);
     // Screen is 1280x800 (VESA mode); keep the window reachable.
-    let nx = (x - dx).clamp(-(w - 100), 1280 - 100);
-    let ny = (y - dy).clamp(24, 800 - 40);
-    if desktop.set_win_pos(win, nx, ny) {
-        desktop.draw(&mut driver);
+    let at = |px: i32, py: i32| -> (i32, i32) {
+        (
+            (px - dx).clamp(-(w - 100), 1280 - 100),
+            (py - dy).clamp(24, 800 - 40),
+        )
+    };
+    if buttons & 0x01 != 0 {
+        // Button held: follow the pointer.
+        let (nx, ny) = at(x, y);
+        if desktop.set_win_pos(win, nx, ny) {
+            desktop.draw(&mut driver);
+        }
+        return;
     }
+    // TK2-14: button released (or reading 0). The old code ended the
+    // grab on the first buttons==0 level sample — but a click's redraw
+    // blocks the loop for ~0.7 s, so a drag's moves and release can
+    // both arrive inside one blocked draw, and the grab was cancelled
+    // before the window ever moved. End the grab on a LATCHED release
+    // instead, landing the window where the pointer was released.
+    // A buttons==0 sample with no latched release is spurious (the
+    // button may still be held) and leaves the grab alone — except
+    // for a plain click: if the pointer never moved from the grab
+    // start, it was not a drag, so end the grab with no move.
+    if let Some((rx, ry)) = crate::drivers::input::take_button_release() {
+        let (nx, ny) = at(rx, ry);
+        desktop.drag = None;
+        if desktop.set_win_pos(win, nx, ny) {
+            desktop.draw(&mut driver);
+        }
+    } else if (x, y) == desktop.drag_start {
+        desktop.drag = None;
+    }
+    // Otherwise (moved, no latched release): keep the grab — the
+    // release edge has not been seen yet, so the button may still be
+    // held and the drag continues on the next buttons==1 tick.
 }
 
 /// Handle a typed key (from the desktop event loop's keyboard poll).
