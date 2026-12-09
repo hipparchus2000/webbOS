@@ -125,6 +125,22 @@ pub struct Fat32Fs {
     /// Free-cluster count (FSInfo hint). Counted at mount, adjusted on
     /// alloc/free; written back to the FSInfo sector when it changes.
     free_clusters: Mutex<u32>,
+    /// TK-14: FAT sectors with cached-only updates not yet written to
+    /// disk (one flag per FAT sector). `set_fat_entry_cached` marks a
+    /// sector dirty; `flush_fat` writes each dirty sector once to
+    /// every FAT copy. Without this, a multi-cluster write paid two
+    /// disk writes per cluster link plus an FSInfo read+write per
+    /// allocation, which made a 60,000-byte write take ~10.6 s.
+    fat_dirty_sectors: Mutex<Vec<bool>>,
+    /// TK-14: next cluster to start the free-cluster search from.
+    /// The old code scanned from cluster 2 for every allocation, so
+    /// allocating a 118-cluster file on an image whose first ~31,000
+    /// clusters are taken by the kernel rescanned ~31k entries 118
+    /// times (~5 s in a debug build). The hint makes allocation
+    /// amortised O(1) when free clusters are contiguous; it wraps
+    /// around to 2 when it reaches the end, so freed low clusters
+    /// are still reused.
+    alloc_hint: Mutex<u32>,
 }
 
 impl Fat32Fs {
@@ -226,6 +242,8 @@ impl Fat32Fs {
             fs_info_sector: boot_sector.fs_info_sector,
             fat: Mutex::new(fat),
             free_clusters: Mutex::new(free_clusters),
+            fat_dirty_sectors: Mutex::new(vec![false; sectors_per_fat as usize]),
+            alloc_hint: Mutex::new(2),
         })
     }
 
@@ -553,13 +571,32 @@ impl Fat32Fs {
     /// in sync. (The top 4 reserved bits are stored as 0; entries 0/1
     /// are never written by this path.)
     fn set_fat_entry(&self, cluster: u32, value: u32) -> FsResult<()> {
+        self.set_fat_entry_cached(cluster, value)?;
+        let fat_sector = (cluster as usize * 4) / self.bytes_per_sector as usize;
+        self.write_fat_sector(fat_sector)
+    }
+
+    /// TK-14: update one FAT entry in the cache only, marking its
+    /// sector dirty. Callers that change many entries (write_file)
+    /// batch with this and call `flush_fat` once at the end, instead
+    /// of paying two disk writes per entry.
+    fn set_fat_entry_cached(&self, cluster: u32, value: u32) -> FsResult<()> {
         {
             let mut fat = self.fat.lock();
             let slot = fat.get_mut(cluster as usize).ok_or(FsError::IoError)?;
             *slot = value & 0x0FFFFFFF;
         }
-        let byte_off = (cluster as usize) * 4;
-        let fat_sector = byte_off / self.bytes_per_sector as usize;
+        let fat_sector = (cluster as usize * 4) / self.bytes_per_sector as usize;
+        if let Some(flag) = self.fat_dirty_sectors.lock().get_mut(fat_sector) {
+            *flag = true;
+        }
+        Ok(())
+    }
+
+    /// Rebuild one FAT sector from the cache and write it to every
+    /// FAT copy, so mirrors stay in sync. (The top 4 reserved bits
+    /// are stored as 0; entries 0/1 are never written by this path.)
+    fn write_fat_sector(&self, fat_sector: usize) -> FsResult<()> {
         let entries_per_sector = self.bytes_per_sector as usize / 4;
         let mut sector = vec![0u8; self.bytes_per_sector as usize];
         {
@@ -577,16 +614,83 @@ impl Fat32Fs {
             self.device.write_blocks(start, 1, &sector)
                 .map_err(|_| FsError::IoError)?;
         }
+        if let Some(flag) = self.fat_dirty_sectors.lock().get_mut(fat_sector) {
+            *flag = false;
+        }
         Ok(())
+    }
+
+    /// TK-14: write every dirty FAT sector once. A 60,000-byte file
+    /// spans ~118 clusters but they live in only a handful of FAT
+    /// sectors (128 entries each), so this turns ~470 disk writes
+    /// into a few.
+    fn flush_fat(&self) -> FsResult<()> {
+        let dirty: Vec<usize> = {
+            let flags = self.fat_dirty_sectors.lock();
+            flags.iter().enumerate().filter(|(_, f)| **f).map(|(i, _)| i).collect()
+        };
+        for sector in dirty {
+            self.write_fat_sector(sector)?;
+        }
+        Ok(())
+    }
+
+    /// TK-14: allocate one free cluster (marked EOF in the cache
+    /// only) without touching the disk or FSInfo. The caller must
+    /// `flush_fat` and `update_fsinfo` once the batch is done.
+    fn alloc_cluster_cached(&self) -> FsResult<u32> {
+        let cluster = self.find_free_cluster().ok_or(FsError::NoSpace)?;
+        self.set_fat_entry_cached(cluster, FAT_ENTRY_EOF)?;
+        {
+            let mut free = self.free_clusters.lock();
+            *free = free.saturating_sub(1);
+        }
+        Ok(cluster)
+    }
+
+    /// TK-14: free a whole cluster chain in the cache only (no disk
+    /// writes, no FSInfo update). The caller must `flush_fat` and
+    /// `update_fsinfo` once the batch is done.
+    fn free_chain_cached(&self, mut cluster: u32) -> FsResult<()> {
+        let bound = self.fat.lock().len() as u32 + 2;
+        let mut freed = 0u32;
+        let mut steps = 0u32;
+        while cluster >= FAT_ENTRY_MIN && cluster <= FAT_ENTRY_MAX && steps < bound {
+            steps += 1;
+            let next = self.next_cluster(cluster);
+            self.set_fat_entry_cached(cluster, FAT_ENTRY_FREE)?;
+            freed += 1;
+            match next {
+                Some(n) => cluster = n,
+                None => break,
+            }
+        }
+        if freed > 0 {
+            {
+                let mut free = self.free_clusters.lock();
+                *free = free.saturating_add(freed);
+            }
+        }
+        Ok(())
+    }
+
+    /// Find a free cluster, starting the search at the allocation
+    /// hint (see `alloc_hint`). Scans hint..end then wraps to 2..hint.
+    fn find_free_cluster(&self) -> Option<u32> {
+        let len = self.fat.lock().len() as u32;
+        let start = *self.alloc_hint.lock();
+        let fat = self.fat.lock();
+        let found = (start..len).find(|&c| fat[c as usize] == FAT_ENTRY_FREE)
+            .or_else(|| (2..start).find(|&c| fat[c as usize] == FAT_ENTRY_FREE));
+        if let Some(c) = found {
+            *self.alloc_hint.lock() = c + 1;
+        }
+        found
     }
 
     /// Allocate one free cluster (marked EOF) and return its number.
     fn alloc_cluster(&self) -> FsResult<u32> {
-        let cluster = {
-            let fat = self.fat.lock();
-            (2..fat.len() as u32).find(|&c| fat[c as usize] == FAT_ENTRY_FREE)
-        }
-        .ok_or(FsError::NoSpace)?;
+        let cluster = self.find_free_cluster().ok_or(FsError::NoSpace)?;
         self.set_fat_entry(cluster, FAT_ENTRY_EOF)?;
         {
             let mut free = self.free_clusters.lock();
@@ -793,36 +897,51 @@ impl Fat32Fs {
         let bpc = self.bytes_per_cluster as usize;
         let clusters_needed = data.len().div_ceil(bpc);
         let mut chain: Vec<u32> = Vec::new();
+        // TK-14: batch the FAT work. Allocating and linking one
+        // cluster at a time used to cost two disk writes per entry
+        // plus an FSInfo read+write per allocation (~470 disk writes
+        // for a 60,000-byte file, ~10.6 s). Now the whole chain is
+        // built in the cache and flushed once, and FSInfo is updated
+        // once at the end.
         for _ in 0..clusters_needed {
-            match self.alloc_cluster() {
+            match self.alloc_cluster_cached() {
                 Ok(c) => chain.push(c),
                 Err(e) => {
                     // Roll back the partial chain so a full disk leaves
-                    // nothing behind.
+                    // nothing behind (and flush, so the cache matches
+                    // the disk again before we report the error).
                     for &c in &chain {
-                        let _ = self.set_fat_entry(c, FAT_ENTRY_FREE);
+                        let _ = self.set_fat_entry_cached(c, FAT_ENTRY_FREE);
                     }
                     {
                         let mut free = self.free_clusters.lock();
                         *free = free.saturating_add(chain.len() as u32);
                     }
+                    let _ = self.flush_fat();
                     self.update_fsinfo();
                     return Err(e);
                 }
             }
         }
         for w in chain.windows(2) {
-            self.set_fat_entry(w[0], w[1])?;
+            self.set_fat_entry_cached(w[0], w[1])?;
         }
         if let Some(&last) = chain.last() {
-            self.set_fat_entry(last, FAT_ENTRY_EOF)?;
+            self.set_fat_entry_cached(last, FAT_ENTRY_EOF)?;
         }
+        self.flush_fat()?;
         for (i, &cluster) in chain.iter().enumerate() {
             let mut buf = vec![0u8; bpc];
             let start = i * bpc;
             let end = (start + bpc).min(data.len());
             buf[..end - start].copy_from_slice(&data[start..end]);
             self.write_cluster(cluster, &buf)?;
+            // TK-14: progress feedback for large writes — previously
+            // 10.6 s of silence. Every 32 clusters (~16 KB) is enough
+            // to show movement without spamming the log.
+            if (i + 1) % 32 == 0 || i + 1 == chain.len() {
+                println!("[fat32] write_file {}: {}/{} clusters", path, i + 1, chain.len());
+            }
         }
         let _ = self.device.flush();
 
@@ -831,7 +950,9 @@ impl Fat32Fs {
             Ok((dir_cluster, index, old)) => {
                 let old_start = Self::entry_to_cluster(&old);
                 if old_start != 0 {
-                    self.free_chain(old_start)?;
+                    self.free_chain_cached(old_start)?;
+                    self.flush_fat()?;
+                    self.update_fsinfo();
                 }
                 let mut entry = old;
                 entry.name = disk_name;
@@ -861,6 +982,10 @@ impl Fat32Fs {
             }
             Err(e) => return Err(e),
         }
+        // TK-14: the batched allocations above did not touch FSInfo,
+        // so update it once now (it was previously updated per
+        // allocation, which scanned the whole FAT each time).
+        self.update_fsinfo();
         let _ = self.device.flush();
         Ok(())
     }
