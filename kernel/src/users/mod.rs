@@ -12,6 +12,42 @@ use lazy_static::lazy_static;
 use crate::println;
 use crate::crypto::sha256;
 
+/// On-disk user database (TK2-08): one line per user, `:`-separated —
+/// `id:username:hex-password-hash:is_admin:is_active:home:shell:group-ids`.
+/// Read at boot in `init()` (the boot disk is mounted before then) and
+/// rewritten after every mutation, so users created in User Manager
+/// survive a reboot. Before this fix the user list was in-memory only.
+const USERS_FILE: &str = "/users.txt";
+
+fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+fn hex_decode(s: &str) -> Option<[u8; 32]> {
+    let bytes = s.as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let nibble = |c: u8| -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        }
+    };
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = (nibble(bytes[i * 2])? << 4) | nibble(bytes[i * 2 + 1])?;
+    }
+    Some(out)
+}
+
 /// User ID type
 pub type UserId = u32;
 
@@ -137,6 +173,11 @@ impl UserManager {
         if username.is_empty() || username.len() > 32 {
             return Err(UserError::InvalidUsername);
         }
+        // ':' and newlines are field/line separators in the on-disk
+        // user database (TK2-08), so they cannot appear in a username.
+        if username.contains(':') || username.contains('\n') {
+            return Err(UserError::InvalidUsername);
+        }
         
         // Validate password
         if password.len() < 4 {
@@ -145,9 +186,95 @@ impl UserManager {
         
         let home = format!("/home/{}", username);
         let id = self.create_user_internal(username, password, &home, "/bin/shell", is_admin);
-        
+        self.save_to_disk();
+
         println!("[users] Created user '{}' with ID {}", username, id);
         Ok(id)
+    }
+
+    /// Serialise the whole user list to the on-disk database.
+    /// Best-effort: a failed write is logged, the in-memory change stands.
+    fn save_to_disk(&self) {
+        let mut text = String::new();
+        for user in self.users.values() {
+            let groups: Vec<String> = user.groups.iter().map(|g| format!("{}", g)).collect();
+            text.push_str(&format!(
+                "{}:{}:{}:{}:{}:{}:{}:{}\n",
+                user.id,
+                user.username,
+                hex_encode(&user.password_hash),
+                if user.is_admin { 1 } else { 0 },
+                if user.is_active { 1 } else { 0 },
+                user.home_directory,
+                user.shell,
+                groups.join(","),
+            ));
+        }
+        if crate::fs::boot_disk::write_file(USERS_FILE, text.as_bytes()) {
+            println!("[users] Saved {} users to {}", self.users.len(), USERS_FILE);
+        } else {
+            println!("[users] WARNING: could not save users to {}", USERS_FILE);
+        }
+    }
+
+    /// Load the user list from the on-disk database, replacing the
+    /// in-memory defaults. Returns true if at least one valid user was
+    /// loaded. Corrupt lines are skipped; an empty/missing file leaves
+    /// the defaults in place.
+    fn load_from_disk(&mut self) -> bool {
+        let Some(data) = crate::fs::boot_disk::read_file(USERS_FILE) else {
+            return false;
+        };
+        let Ok(text) = core::str::from_utf8(&data) else {
+            println!("[users] WARNING: {} is not valid UTF-8, ignoring", USERS_FILE);
+            return false;
+        };
+        let mut loaded: BTreeMap<UserId, User> = BTreeMap::new();
+        let mut next_id: UserId = 1000;
+        for line in text.lines() {
+            let line = line.trim_end();
+            if line.is_empty() {
+                continue;
+            }
+            let parts: Vec<&str> = line.split(':').collect();
+            if parts.len() != 8 {
+                println!("[users] WARNING: skipping malformed user line: {}", line);
+                continue;
+            }
+            let Ok(id) = parts[0].parse::<UserId>() else {
+                println!("[users] WARNING: skipping user line with bad id: {}", line);
+                continue;
+            };
+            let Some(password_hash) = hex_decode(parts[2]) else {
+                println!("[users] WARNING: skipping user line with bad hash: {}", line);
+                continue;
+            };
+            let groups: Vec<GroupId> = parts[7]
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse::<GroupId>().ok())
+                .collect();
+            loaded.insert(id, User {
+                id,
+                username: String::from(parts[1]),
+                password_hash,
+                home_directory: String::from(parts[5]),
+                shell: String::from(parts[6]),
+                groups,
+                is_admin: parts[3] == "1",
+                is_active: parts[4] == "1",
+            });
+            if id >= next_id {
+                next_id = id + 1;
+            }
+        }
+        if loaded.is_empty() {
+            return false;
+        }
+        self.users = loaded;
+        self.next_user_id = next_id;
+        println!("[users] Loaded {} users from {}", self.users.len(), USERS_FILE);
+        true
     }
     
     /// Authenticate user
@@ -233,6 +360,7 @@ impl UserManager {
         if let Some(user) = self.users.get_mut(&user_id) {
             user.password_hash = hash_password(new_password);
             println!("[users] Password changed for user '{}'", user.username);
+            self.save_to_disk();
             Ok(())
         } else {
             Err(UserError::UserNotFound)
@@ -255,6 +383,7 @@ impl UserManager {
             // End all sessions for this user
             self.sessions.retain(|_, s| s.user_id != user_id);
             println!("[users] Deleted user '{}'", user.username);
+            self.save_to_disk();
             Ok(())
         } else {
             Err(UserError::UserNotFound)
@@ -265,8 +394,9 @@ impl UserManager {
     pub fn set_user_active(&mut self, user_id: UserId, active: bool) -> Result<(), UserError> {
         if let Some(user) = self.users.get_mut(&user_id) {
             user.is_active = active;
-            println!("[users] User '{}' {}", user.username, 
+            println!("[users] User '{}' {}", user.username,
                 if active { "activated" } else { "deactivated" });
+            self.save_to_disk();
             Ok(())
         } else {
             Err(UserError::UserNotFound)
@@ -318,8 +448,13 @@ fn get_current_time() -> u64 {
 /// Initialize user system
 pub fn init() {
     println!("[users] Initializing user management system...");
-    
-    let manager = USER_MANAGER.lock();
+
+    // TK2-08: load the persisted user list (the boot disk is mounted
+    // before this runs). On a first boot there is no file yet, so the
+    // built-in admin/user defaults stand; the file is written on the
+    // first mutation after that.
+    let mut manager = USER_MANAGER.lock();
+    manager.load_from_disk();
     println!("[users] {} users configured", manager.users.len());
     
     // List default users
