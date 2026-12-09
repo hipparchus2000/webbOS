@@ -950,6 +950,33 @@ fn process_command(cmd: &[u8]) {
         return;
     }
 
+    // TK2-10: `login <user> <pass>` was "Unknown command" — the match
+    // below only exact-matches bare `login`, and no strip_prefix arm
+    // handled the arguments form that help documents.
+    if let Some(rest) = cmd_str.strip_prefix("login ") {
+        let mut parts = rest.trim().split_whitespace();
+        match (parts.next(), parts.next()) {
+            (Some(username), Some(password)) => {
+                match users::login(username, password) {
+                    Some(session_id) => {
+                        println!("Logged in as {} (session {})", username, session_id);
+                        // Enter the desktop, like a successful on-screen
+                        // login (same pattern as the `show` command).
+                        desktop::ui::show();
+                        desktop_event_loop();
+                        println!("\nExited desktop mode");
+                    }
+                    None => println!("Login failed for user {}", username),
+                }
+            }
+            _ => {
+                println!("Usage: login <username> <password>");
+                println!("Example: login admin admin");
+            }
+        }
+        return;
+    }
+
     match cmd_str {
         "" => {}
         "help" => {
