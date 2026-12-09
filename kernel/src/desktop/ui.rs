@@ -56,6 +56,14 @@ pub enum IconAction {
 const CURSOR_SIZE: usize = 16;
 const SAVE_BUFFER_SIZE: usize = CURSOR_SIZE * CURSOR_SIZE;
 
+/// Which desktop window a point belongs to, for stacking order.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum WinId {
+    Browser,
+    FileManager,
+    App,
+}
+
 /// Desktop UI state
 pub struct DesktopUI {
     menu_bar_height: u32,
@@ -82,6 +90,10 @@ pub struct DesktopUI {
     /// Manager / User Manager / Paint). `None` when no app is open.
     /// The `DesktopManager` HTML apps are not drawn; see apps.rs.
     app_window: Option<crate::desktop::apps::AppWindow>,
+    /// Window stacking order, back to front (TK-10). `draw()` paints
+    /// in this order, so the last entry is on top; opening a window
+    /// or clicking a visible part of one moves it to the end.
+    z_order: Vec<WinId>,
     // Save-under buffer for mouse cursor (stores pixels under cursor)
     save_buffer: [u32; SAVE_BUFFER_SIZE],
     save_buffer_valid: bool,
@@ -134,6 +146,9 @@ impl DesktopUI {
             filemanager_open: false,
             filemanager_entries: Vec::new(),
             app_window: None,
+            // Same order as the old fixed draw order: browser at the
+            // back, File Manager in the middle, app window on top.
+            z_order: vec![WinId::Browser, WinId::FileManager, WinId::App],
             save_buffer: [0; SAVE_BUFFER_SIZE],
             save_buffer_valid: false,
             save_buffer_x: 0,
@@ -154,6 +169,7 @@ impl DesktopUI {
             Some(kind) => {
                 println!("[desktop] Opening app window: {}", name);
                 self.app_window = Some(crate::desktop::apps::AppWindow::new(kind));
+                self.raise(WinId::App);
                 true
             }
             None => false,
@@ -262,19 +278,27 @@ impl DesktopUI {
             self.draw_desktop_icon(driver, icon);
         }
 
-        // Draw browser window if open
-        if self.browser_open {
-            self.draw_browser_window(driver);
-        }
-
-        // Draw File Manager window if open
-        if self.filemanager_open {
-            self.draw_filemanager_window(driver);
-        }
-
-        // Draw a native app window if one is open (Stage 11)
-        if let Some(app) = &self.app_window {
-            self.draw_app_window(driver, app);
+        // Draw windows in stacking order (TK-10): back to front, so
+        // the last entry in z_order is on top. Closed windows are
+        // skipped; the order list itself always holds all three.
+        for win in self.z_order.clone() {
+            match win {
+                WinId::Browser => {
+                    if self.browser_open {
+                        self.draw_browser_window(driver);
+                    }
+                }
+                WinId::FileManager => {
+                    if self.filemanager_open {
+                        self.draw_filemanager_window(driver);
+                    }
+                }
+                WinId::App => {
+                    if let Some(app) = &self.app_window {
+                        self.draw_app_window(driver, app);
+                    }
+                }
+            }
         }
 
         // Draw dock
@@ -1045,67 +1069,118 @@ impl DesktopUI {
         }
     }
 
+    /// Move a window to the top of the stacking order (TK-10).
+    fn raise(&mut self, win: WinId) {
+        if let Some(pos) = self.z_order.iter().position(|w| *w == win) {
+            self.z_order.remove(pos);
+        }
+        self.z_order.push(win);
+    }
+
+    /// The topmost open window containing (x, y), if any. Windows
+    /// are checked front to back, so a covered window never wins
+    /// over the one drawn on top of it.
+    fn top_window_at(&self, x: i32, y: i32) -> Option<WinId> {
+        use crate::desktop::apps::{APP_H, APP_W, APP_X, APP_Y};
+        for win in self.z_order.iter().rev() {
+            let inside = match win {
+                WinId::Browser => {
+                    self.browser_open
+                        && x >= BROWSER_X
+                        && x < BROWSER_X + BROWSER_WIDTH as i32
+                        && y >= BROWSER_Y
+                        && y < BROWSER_Y + BROWSER_HEIGHT as i32
+                }
+                WinId::FileManager => {
+                    self.filemanager_open
+                        && x >= FM_X
+                        && x < FM_X + FM_WIDTH as i32
+                        && y >= FM_Y
+                        && y < FM_Y + FM_HEIGHT as i32
+                }
+                WinId::App => {
+                    self.app_window.is_some()
+                        && x >= APP_X
+                        && x < APP_X + APP_W
+                        && y >= APP_Y
+                        && y < APP_Y + APP_H
+                }
+            };
+            if inside {
+                return Some(*win);
+            }
+        }
+        None
+    }
+
+    /// Click inside the File Manager window: only its close circle
+    /// does anything (the listing is read-only).
+    fn handle_fm_click(&mut self, x: i32, y: i32) -> bool {
+        let close_x = FM_X + 12;
+        let close_y = FM_Y + 16;
+        let dist_sq = (x - close_x) * (x - close_x) + (y - close_y) * (y - close_y);
+        if dist_sq < 36 {
+            // Within 6px radius
+            println!("[desktop] Closing file manager window");
+            self.filemanager_open = false;
+            return true; // Redraw needed
+        }
+        false
+    }
+
+    /// Click inside the browser window: close circle, Go button,
+    /// URL-bar focus, or drop focus when clicking elsewhere in it.
+    fn handle_browser_click(&mut self, x: i32, y: i32) -> bool {
+        let close_x = BROWSER_X + 12;
+        let close_y = BROWSER_Y + 16;
+        let dist_sq = (x - close_x) * (x - close_x) + (y - close_y) * (y - close_y);
+        if dist_sq < 36 {
+            // Within 6px radius
+            println!("[desktop] Closing browser window");
+            self.browser_open = false;
+            self.browser_url_focused = false;
+            return true; // Redraw needed
+        }
+
+        // Go button: navigate to the URL in the bar
+        if x >= BROWSER_GO_X && x < BROWSER_GO_X + BROWSER_GO_W as i32 &&
+           y >= BROWSER_GO_Y && y < BROWSER_GO_Y + BROWSER_GO_H as i32 {
+            self.browser_navigate();
+            return true;
+        }
+
+        // Address bar: focus it for typing
+        if x >= BROWSER_URL_X && x < BROWSER_URL_X + BROWSER_URL_W as i32 &&
+           y >= BROWSER_URL_Y && y < BROWSER_URL_Y + BROWSER_URL_H as i32 {
+            if !self.browser_url_focused {
+                self.browser_url_focused = true;
+                return true; // Redraw to show cursor
+            }
+            return false;
+        }
+
+        // Click elsewhere inside the browser window: drop URL focus
+        if self.browser_url_focused {
+            self.browser_url_focused = false;
+            return true;
+        }
+        false
+    }
+
     /// Handle mouse click (now launches apps on single click)
     pub fn handle_click(&mut self, x: i32, y: i32) -> bool {
-        // App window (Stage 11) is topmost: close, toolbar buttons,
-        // row selection and the paint canvas are handled here first.
-        if self.app_window.is_some() {
-            if self.handle_app_click(x, y) {
-                return true;
-            }
-        }
-        // Check if clicking file manager close button (when it is open)
-        if self.filemanager_open {
-            let close_x = FM_X + 12;
-            let close_y = FM_Y + 16;
-            let dist_sq = (x - close_x) * (x - close_x) + (y - close_y) * (y - close_y);
-            if dist_sq < 36 { // Within 6px radius
-                println!("[desktop] Closing file manager window");
-                self.filemanager_open = false;
-                return true; // Redraw needed
-            }
+        // Clicking a visible part of a window raises it (TK-10),
+        // then the click goes to that window alone: a covered
+        // window never receives a click meant for the one on top.
+        if let Some(win) = self.top_window_at(x, y) {
+            self.raise(win);
+            return match win {
+                WinId::Browser => self.handle_browser_click(x, y),
+                WinId::FileManager => self.handle_fm_click(x, y),
+                WinId::App => self.handle_app_click(x, y),
+            };
         }
 
-        // Check if clicking browser close button (when browser is open)
-        if self.browser_open {
-            let close_x = BROWSER_X + 12;
-            let close_y = BROWSER_Y + 16;
-            let dist_sq = (x - close_x) * (x - close_x) + (y - close_y) * (y - close_y);
-            if dist_sq < 36 { // Within 6px radius
-                println!("[desktop] Closing browser window");
-                self.browser_open = false;
-                self.browser_url_focused = false;
-                return true; // Redraw needed
-            }
-
-            // Go button: navigate to the URL in the bar
-            if x >= BROWSER_GO_X && x < BROWSER_GO_X + BROWSER_GO_W as i32 &&
-               y >= BROWSER_GO_Y && y < BROWSER_GO_Y + BROWSER_GO_H as i32 {
-                self.browser_navigate();
-                return true;
-            }
-
-            // Address bar: focus it for typing
-            if x >= BROWSER_URL_X && x < BROWSER_URL_X + BROWSER_URL_W as i32 &&
-               y >= BROWSER_URL_Y && y < BROWSER_URL_Y + BROWSER_URL_H as i32 {
-                if !self.browser_url_focused {
-                    self.browser_url_focused = true;
-                    return true; // Redraw to show cursor
-                }
-                return false;
-            }
-
-            // Click elsewhere inside the browser window: drop URL focus
-            if x >= BROWSER_X && x < BROWSER_X + BROWSER_WIDTH as i32 &&
-               y >= BROWSER_Y && y < BROWSER_Y + BROWSER_HEIGHT as i32 {
-                if self.browser_url_focused {
-                    self.browser_url_focused = false;
-                    return true;
-                }
-                return false;
-            }
-        }
-        
         // Check dock icons first (launch on single click).
         // Clone the action first: opening an app window needs
         // &mut self, which cannot coexist with the &self borrow
@@ -1120,6 +1195,8 @@ impl DesktopUI {
                         if app_name == "browser" {
                             println!("[desktop] Opening browser window");
                             self.browser_open = true;  // Use UI's own browser flag
+                            // TK-10: a newly opened window comes to the front.
+                            self.raise(WinId::Browser);
                             if self.browser_url.is_empty() {
                                 // Default to the on-disk smoke-test page
                                 // and actually load it (TK-09): prefilling
@@ -1138,6 +1215,8 @@ impl DesktopUI {
                         } else if app_name == "filemanager" {
                             println!("[desktop] Opening file manager window");
                             self.filemanager_open = true;
+                            // TK-10: a newly opened window comes to the front.
+                            self.raise(WinId::FileManager);
                             self.filemanager_entries =
                                 crate::fs::boot_disk::list_dir("/").unwrap_or_default();
                             return true; // Redraw needed
