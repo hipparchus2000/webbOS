@@ -780,8 +780,19 @@ fn process_command(cmd: &[u8]) {
                 }
             }
             None => {
-                println!("Usage: write <path> <text>");
-                println!("Example: write /test.txt hello world");
+                if rest.is_empty() {
+                    println!("Usage: write <path> <text>");
+                    println!("Example: write /test.txt hello world");
+                } else {
+                    // TK-16: bare `write <path>` (no text) creates an
+                    // empty file instead of printing Usage — the
+                    // filesystem already supports 0-byte files
+                    // (Notepad saves them), the shell just refused to
+                    // ask for one.
+                    if crate::fs::boot_disk::write_file(rest, &[]) {
+                        println!("Wrote 0 bytes to {}", rest);
+                    }
+                }
             }
         }
         return;

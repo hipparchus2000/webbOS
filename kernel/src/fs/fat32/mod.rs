@@ -863,6 +863,43 @@ impl Fat32Fs {
             || matches!(c, '$' | '%' | '\'' | '-' | '_' | '@' | '~' | '`' | '!' | '(' | ')' | '{' | '}' | '^' | '#' | '&')
     }
 
+    /// TK-16: plain-English reason a filename was rejected by the
+    /// 8.3 rules, for the serial shell (which used to print only the
+    /// debug `InvalidArgument`). Returns None when the name is a
+    /// valid 8.3 name. Mirrors `to_83_name`'s checks.
+    pub fn name_error(name: &str) -> Option<String> {
+        let (stem, ext) = match name.rfind('.') {
+            Some(dot) if dot > 0 => (&name[..dot], &name[dot + 1..]),
+            _ => (name, ""),
+        };
+        if stem.is_empty() {
+            return Some(String::from("no filename given"));
+        }
+        if stem.chars().count() > 8 {
+            return Some(alloc::format!(
+                "name '{}' is too long: the part before the dot is {} characters, the limit is 8",
+                stem,
+                stem.chars().count()
+            ));
+        }
+        if ext.chars().count() > 3 {
+            return Some(alloc::format!(
+                "extension '{}' is too long: {} characters, the limit is 3",
+                ext,
+                ext.chars().count()
+            ));
+        }
+        for c in stem.chars().chain(ext.chars()) {
+            if !Self::is_83_char(c) {
+                return Some(alloc::format!(
+                    "character '{}' is not allowed in filenames",
+                    c
+                ));
+            }
+        }
+        None
+    }
+
     /// Split "/dir/file.txt" into (parent directory cluster, file name).
     /// Parent "" or "/" is the root cluster.
     fn split_parent(&self, path: &str) -> FsResult<(u32, String)> {

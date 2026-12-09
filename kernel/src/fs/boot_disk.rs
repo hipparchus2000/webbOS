@@ -99,7 +99,24 @@ pub fn write_file(path: &str, data: &[u8]) -> bool {
     match fs.write_file(path, data) {
         Ok(()) => true,
         Err(e) => {
-            println!("[boot_disk] write_file {} failed: {:?}", path, e);
+            // TK-16: a rejected filename used to print only the debug
+            // `InvalidArgument`, which says nothing to a user. State
+            // the 8.3 rule in plain English instead.
+            if e == crate::fs::FsError::InvalidArgument {
+                let name = path.trim_matches('/').rsplit('/').next().unwrap_or("");
+                match crate::fs::fat32::Fat32Fs::name_error(name) {
+                    Some(reason) => println!(
+                        "[boot_disk] write_file {} failed: {} (filenames must be 8.3: up to 8 characters, a dot, up to 3 for the extension)",
+                        path, reason
+                    ),
+                    None => println!(
+                        "[boot_disk] write_file {} failed: invalid path (filenames must be 8.3: up to 8 characters, a dot, up to 3 for the extension)",
+                        path
+                    ),
+                }
+            } else {
+                println!("[boot_disk] write_file {} failed: {:?}", path, e);
+            }
             false
         }
     }
