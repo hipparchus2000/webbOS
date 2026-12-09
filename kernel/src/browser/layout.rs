@@ -37,6 +37,11 @@ pub struct LayoutBox {
     pub text: Option<String>,
     /// Styles
     pub styles: LayoutStyles,
+    /// Path of the DOM element this box renders (TK-22 click
+    /// hit-testing); text boxes carry their parent element's path.
+    /// None for the root box itself when it has no DOM path... the
+    /// root is the `<html>` element, so it is `Some("")`.
+    pub dom_path: Option<String>,
 }
 
 /// Box type
@@ -156,7 +161,7 @@ pub struct LayoutTree {
 
 /// Perform layout on document
 pub fn layout(document: &Document, viewport_width: u32, viewport_height: u32) -> Result<LayoutTree, BrowserError> {
-    let mut root_box = build_layout_tree(&document.root, &LayoutStyles::default())?;
+    let mut root_box = build_layout_tree(&document.root, &LayoutStyles::default(), "")?;
     
     // Calculate layout
     let containing_block = Dimensions {
@@ -185,7 +190,7 @@ struct Dimensions {
 /// back to `LayoutStyles::default()` — black text — so `color: white`
 /// on <body> never reached <p>. `display` and `background-color` are
 /// NOT inherited (they start fresh per element, as in CSS).
-fn build_layout_tree(element: &Element, inherited: &LayoutStyles) -> Result<LayoutBox, BrowserError> {
+fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str) -> Result<LayoutBox, BrowserError> {
     let box_type = determine_box_type(element);
 
     let styles = compute_styles(element, inherited);
@@ -204,13 +209,19 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles) -> Result<Layo
         children: Vec::new(),
         text: None,
         styles,
+        dom_path: Some(String::from(dom_path)),
     };
 
     // Build children
-    for child in &element.children {
+    for (i, child) in element.children.iter().enumerate() {
         match child {
             Node::Element(elem) => {
-                let child_box = build_layout_tree(elem, &layout_box.styles)?;
+                let child_path = if dom_path.is_empty() {
+                    alloc::format!("{}", i)
+                } else {
+                    alloc::format!("{}/{}", dom_path, i)
+                };
+                let child_box = build_layout_tree(elem, &layout_box.styles, &child_path)?;
                 if child_box.box_type != BoxType::None {
                     layout_box.children.push(child_box);
                 }
@@ -231,6 +242,9 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles) -> Result<Layo
                         children: Vec::new(),
                         text: Some(text.clone()),
                         styles: layout_box.styles.clone(),
+                        // A text run belongs to its parent element
+                        // for click hit-testing.
+                        dom_path: Some(String::from(dom_path)),
                     };
                     layout_box.children.push(text_box);
                 }

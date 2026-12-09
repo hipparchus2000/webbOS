@@ -186,7 +186,26 @@ impl<'a> Tokenizer<'a> {
                     } else {
                         // Start tag
                         let (tag, attrs) = self.parse_start_tag();
-                        tokens.push(Token::StartTag(tag, attrs));
+                        let is_raw = tag == "script" || tag == "style";
+                        tokens.push(Token::StartTag(tag.clone(), attrs));
+                        if is_raw {
+                            // Raw text until the matching end tag:
+                            // script/style content is not HTML, and
+                            // JS routinely contains `<` (e.g.
+                            // `i < 5`), which the tag parser would
+                            // otherwise chew into bogus attributes —
+                            // and, with a char it cannot consume as
+                            // a name, loop forever growing the attrs
+                            // Vec until the heap is exhausted
+                            // (TK-22: 192KB alloc panic on the first
+                            // JS test page). The end tag itself is
+                            // left for the main loop to tokenize.
+                            let end = if tag == "script" { "</script" } else { "</style" };
+                            let text = self.consume_raw_until(end);
+                            if !text.trim().is_empty() {
+                                tokens.push(Token::Text(text));
+                            }
+                        }
                     }
                 } else {
                     // Text content
@@ -202,6 +221,33 @@ impl<'a> Tokenizer<'a> {
 
         tokens.push(Token::EOF);
         tokens
+    }
+
+    /// Consume raw text until `end` (case-insensitive, e.g.
+    /// `"</script"`), without consuming `end` itself.
+    fn consume_raw_until(&mut self, end: &str) -> String {
+        let mut result = String::new();
+        let end_bytes = end.as_bytes();
+        while self.pos < self.input.len() {
+            if self.input[self.pos] == b'<' {
+                let mut matches = true;
+                for (i, &b) in end_bytes.iter().enumerate() {
+                    match self.input.get(self.pos + i) {
+                        Some(&c) if c.to_ascii_lowercase() == b => {}
+                        _ => {
+                            matches = false;
+                            break;
+                        }
+                    }
+                }
+                if matches {
+                    break;
+                }
+            }
+            result.push(self.input[self.pos] as char);
+            self.pos += 1;
+        }
+        result
     }
 
     fn parse_tag_name(&mut self) -> String {
@@ -233,6 +279,14 @@ impl<'a> Tokenizer<'a> {
             }
 
             let name = self.parse_attr_name();
+            // Progress guard: a char that is not a name char, `=`,
+            // `>` or `/` (e.g. `+` in a malformed tag) would
+            // otherwise loop forever pushing empty attributes and
+            // grow the attrs Vec until the heap is exhausted.
+            if name.is_empty() && !matches!(self.peek(), Some(b'=')) {
+                self.next();
+                continue;
+            }
             let value = if self.peek() == Some(b'=') {
                 self.next(); // consume '='
                 self.parse_attr_value()
@@ -503,4 +557,386 @@ pub fn create_test_document() -> Document {
         scripts: Vec::new(),
         stylesheets: Vec::new(),
     }
+}
+
+/// ---- DOM helpers for the JavaScript engine (TK-22) ----
+///
+/// Elements are addressed by *path*: slash-separated indices into
+/// `children` from the document root — `""` is the root `<html>`
+/// element, `"0/2"` is the third child of the first child, and so
+/// on. Paths are resolved fresh on every access.
+
+/// Navigate from an element by a relative path of child indices.
+pub fn element_at_in<'a>(elem: &'a Element, rel: &str) -> Option<&'a Element> {
+    if rel.is_empty() {
+        return Some(elem);
+    }
+    let mut cur = elem;
+    for part in rel.split('/') {
+        let i: usize = part.parse().ok()?;
+        match cur.children.get(i)? {
+            Node::Element(e) => cur = e,
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+/// Mutable version of `element_at_in`.
+pub fn element_at_in_mut<'a>(elem: &'a mut Element, rel: &str) -> Option<&'a mut Element> {
+    if rel.is_empty() {
+        return Some(elem);
+    }
+    let mut cur = elem;
+    for part in rel.split('/') {
+        let i: usize = part.parse().ok()?;
+        match cur.children.get_mut(i)? {
+            Node::Element(e) => cur = e,
+            _ => return None,
+        }
+    }
+    Some(cur)
+}
+
+/// The element at an absolute path from the document root.
+pub fn element_at<'a>(doc: &'a Document, path: &str) -> Option<&'a Element> {
+    element_at_in(&doc.root, path)
+}
+
+/// Mutable version of `element_at`.
+pub fn element_at_mut<'a>(doc: &'a mut Document, path: &str) -> Option<&'a mut Element> {
+    element_at_in_mut(&mut doc.root, path)
+}
+
+/// Set an attribute (replace if present, else append).
+pub fn set_attr(elem: &mut Element, name: &str, value: &str) {
+    for (k, v) in elem.attributes.iter_mut() {
+        if k == name {
+            *v = String::from(value);
+            return;
+        }
+    }
+    elem.attributes.push((String::from(name), String::from(value)));
+}
+
+/// All text under an element, recursively.
+pub fn text_content(elem: &Element) -> String {
+    let mut out = String::new();
+    for child in &elem.children {
+        match child {
+            Node::Text(t) => out.push_str(t),
+            Node::Element(e) => out.push_str(&text_content(e)),
+            Node::Comment(_) => {}
+        }
+    }
+    out
+}
+
+/// Replace an element's children with a single text node.
+pub fn set_text_content(elem: &mut Element, text: &str) {
+    elem.children = alloc::vec![Node::Text(String::from(text))];
+}
+
+/// Serialize an element (with its children) to HTML.
+pub fn serialize_element(elem: &Element) -> String {
+    let mut out = String::from("<");
+    out.push_str(&elem.tag);
+    for (k, v) in &elem.attributes {
+        out.push(' ');
+        out.push_str(k);
+        out.push_str("=\"");
+        out.push_str(&escape_attr(v));
+        out.push('"');
+    }
+    out.push('>');
+    out.push_str(&serialize_children(elem));
+    const VOID: &[&str] = &[
+        "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr",
+    ];
+    if !VOID.contains(&elem.tag.as_str()) {
+        out.push_str("</");
+        out.push_str(&elem.tag);
+        out.push('>');
+    }
+    out
+}
+
+/// Serialize an element's children to HTML.
+pub fn serialize_children(elem: &Element) -> String {
+    let mut out = String::new();
+    for child in &elem.children {
+        match child {
+            Node::Element(e) => out.push_str(&serialize_element(e)),
+            Node::Text(t) => out.push_str(&escape_text(t)),
+            Node::Comment(c) => {
+                out.push_str("<!--");
+                out.push_str(c);
+                out.push_str("-->");
+            }
+        }
+    }
+    out
+}
+
+fn escape_text(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn escape_attr(s: &str) -> String {
+    let mut out = String::new();
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Parse an HTML fragment (for `innerHTML = ...`) into nodes, by
+/// parsing it wrapped in `<html><body>...</body></html>` and taking
+/// the body's children.
+pub fn parse_fragment(html: &str) -> Vec<Node> {
+    let wrapped = alloc::format!("<html><body>{}</body></html>", html);
+    match parse(wrapped.as_bytes()) {
+        Ok(mut doc) => {
+            for child in doc.root.children.drain(..) {
+                if let Node::Element(e) = child {
+                    if e.tag == "body" {
+                        return e.children;
+                    }
+                }
+            }
+            Vec::new()
+        }
+        Err(_) => Vec::new(),
+    }
+}
+
+/// Child path: parent path + node index within the parent.
+fn child_path_str(parent: &str, index: usize) -> String {
+    if parent.is_empty() {
+        alloc::format!("{}", index)
+    } else {
+        alloc::format!("{}/{}", parent, index)
+    }
+}
+
+/// One compound selector: optional tag, optional #id, .classes.
+struct Compound {
+    tag: Option<String>,
+    id: Option<String>,
+    classes: Vec<String>,
+}
+
+fn parse_compound(s: &str) -> Compound {
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    let mut tag = String::new();
+    while i < bytes.len() && bytes[i] != b'#' && bytes[i] != b'.' {
+        tag.push(bytes[i] as char);
+        i += 1;
+    }
+    let tag = if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_ascii_lowercase())
+    };
+    let mut id = None;
+    let mut classes = Vec::new();
+    while i < bytes.len() {
+        let kind = bytes[i];
+        i += 1;
+        let mut name = String::new();
+        while i < bytes.len() && bytes[i] != b'#' && bytes[i] != b'.' {
+            name.push(bytes[i] as char);
+            i += 1;
+        }
+        if kind == b'#' {
+            id = Some(name);
+        } else {
+            classes.push(name);
+        }
+    }
+    Compound { tag, id, classes }
+}
+
+fn matches_compound(elem: &Element, c: &Compound) -> bool {
+    if let Some(t) = &c.tag {
+        if t != "*" && elem.tag != *t {
+            return false;
+        }
+    }
+    if let Some(id) = &c.id {
+        if elem.get_attr("id") != Some(id.as_str()) {
+            return false;
+        }
+    }
+    if !c.classes.is_empty() {
+        let class_attr = elem.get_attr("class").unwrap_or("");
+        let have: Vec<&str> = class_attr.split_whitespace().collect();
+        for want in &c.classes {
+            if !have.contains(&want.as_str()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Does `elem` (with `ancestors` outermost-first) match a
+/// whitespace-separated descendant selector?
+fn matches_chain(elem: &Element, ancestors: &[&Element], compounds: &[Compound]) -> bool {
+    if compounds.is_empty() {
+        return false;
+    }
+    if !matches_compound(elem, &compounds[compounds.len() - 1]) {
+        return false;
+    }
+    // Earlier compounds must match ancestors, nearest first.
+    let mut anc = ancestors.len();
+    for c in compounds[..compounds.len() - 1].iter().rev() {
+        let mut found = false;
+        while anc > 0 {
+            anc -= 1;
+            if matches_compound(ancestors[anc], c) {
+                found = true;
+                break;
+            }
+        }
+        if !found {
+            return false;
+        }
+    }
+    true
+}
+
+/// Walk all descendant elements of `elem` (not `elem` itself),
+/// calling `visit` with each element, its path, and its ancestors.
+fn walk_descendants<'a>(
+    elem: &'a Element,
+    base: &str,
+    ancestors: &mut Vec<&'a Element>,
+    visit: &mut dyn FnMut(&'a Element, String, &[&'a Element]),
+) {
+    for (i, child) in elem.children.iter().enumerate() {
+        if let Node::Element(e) = child {
+            let p = child_path_str(base, i);
+            visit(e, p.clone(), ancestors);
+            ancestors.push(e);
+            walk_descendants(e, &p, ancestors, visit);
+            ancestors.pop();
+        }
+    }
+}
+
+/// All descendants of `elem` matching `selector` (`#id`, `.class`,
+/// `tag`, `tag#id`, `tag.class`, descendant chains), in document
+/// order. Paths are relative to `base`.
+pub fn query_all_from(elem: &Element, base: &str, selector: &str) -> Vec<String> {
+    let compounds: Vec<Compound> = selector.split_whitespace().map(parse_compound).collect();
+    let mut out = Vec::new();
+    let mut ancestors: Vec<&Element> = Vec::new();
+    walk_descendants(elem, base, &mut ancestors, &mut |e, p, anc| {
+        if matches_chain(e, anc, &compounds) {
+            out.push(p);
+        }
+    });
+    out
+}
+
+/// All descendants of `elem` with the given tag (`*` matches all).
+pub fn get_by_tag_from(elem: &Element, base: &str, tag: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut ancestors: Vec<&Element> = Vec::new();
+    walk_descendants(elem, base, &mut ancestors, &mut |e, p, _| {
+        if tag == "*" || e.tag == tag {
+            out.push(p);
+        }
+    });
+    out
+}
+
+/// All descendants of `elem` with the given class.
+pub fn get_by_class_from(elem: &Element, base: &str, class: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut ancestors: Vec<&Element> = Vec::new();
+    walk_descendants(elem, base, &mut ancestors, &mut |e, p, _| {
+        let have: Vec<&str> = e.get_attr("class").unwrap_or("").split_whitespace().collect();
+        if have.contains(&class) {
+            out.push(p);
+        }
+    });
+    out
+}
+
+/// First descendant of `elem` with the given id.
+pub fn find_by_id_from(elem: &Element, base: &str, id: &str) -> Option<String> {
+    fn search(elem: &Element, base: &str, id: &str) -> Option<String> {
+        for (i, child) in elem.children.iter().enumerate() {
+            if let Node::Element(e) = child {
+                let p = child_path_str(base, i);
+                if e.get_attr("id") == Some(id) {
+                    return Some(p.clone());
+                }
+                if let Some(found) = search(e, &p, id) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    search(elem, base, id)
+}
+
+/// First descendant of `elem` with the given tag.
+pub fn find_first_tag_from(elem: &Element, base: &str, tag: &str) -> Option<String> {
+    fn search(elem: &Element, base: &str, tag: &str) -> Option<String> {
+        for (i, child) in elem.children.iter().enumerate() {
+            if let Node::Element(e) = child {
+                let p = child_path_str(base, i);
+                if e.tag == tag {
+                    return Some(p.clone());
+                }
+                if let Some(found) = search(e, &p, tag) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    search(elem, base, tag)
+}
+
+/// Document-wide versions (base path `""`, i.e. the root).
+pub fn query_all(doc: &Document, selector: &str) -> Vec<String> {
+    query_all_from(&doc.root, "", selector)
+}
+
+pub fn get_by_tag(doc: &Document, tag: &str) -> Vec<String> {
+    get_by_tag_from(&doc.root, "", tag)
+}
+
+pub fn get_by_class(doc: &Document, class: &str) -> Vec<String> {
+    get_by_class_from(&doc.root, "", class)
+}
+
+pub fn find_by_id(doc: &Document, id: &str) -> Option<String> {
+    find_by_id_from(&doc.root, "", id)
+}
+
+pub fn find_first_tag(doc: &Document, tag: &str) -> Option<String> {
+    find_first_tag_from(&doc.root, "", tag)
 }

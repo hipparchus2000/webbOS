@@ -215,6 +215,21 @@ pub fn process_tcp_packet(src: Ipv4Address, dst: Ipv4Address, data: &[u8]) {
     if let Some(conn) = connections.get_mut(&id) {
         // Handle based on state
         handle_packet(conn, &header, payload);
+        // A connection that reached Closed (the LastAck -> Closed
+        // transition above) is done: drop it from the table, or its
+        // 128KB of rx/tx buffers leak forever (TK-22: every HTTP
+        // fetch leaked one connection until the heap was exhausted
+        // and the 4th fetch panicked on a 64KB alloc). Only once its
+        // rx_buffer is drained, though — the reader may not have
+        // consumed the response yet, and removing the entry makes
+        // recv() report EOF (state None) on unread data, which the
+        // HTTP client sees as a truncated response (InvalidResponse).
+        // TimeWait has no timer in this stack, so it is reaped on
+        // the next connect() instead (see reap_terminal()).
+        let drained = connections.get(&id).map(|c| c.rx_buffer.is_empty()).unwrap_or(false);
+        if drained && connections.get(&id).map(|c| c.state) == Some(TcpState::Closed) {
+            connections.remove(&id);
+        }
     } else {
         // Check for listening socket
         let listening = LISTENING_SOCKETS.lock();
@@ -463,9 +478,28 @@ pub fn connect(remote_addr: Ipv4Address, remote_port: Port) -> Result<Connection
 
     conn.seq_num = conn.seq_num.wrapping_add(1);
 
+    // Reap connections stuck in terminal states (Closed/TimeWait)
+    // before allocating a new one: there is no timer to expire
+    // TimeWait, and without this every closed connection leaks its
+    // 128KB of buffers (see process_tcp_packet). With sequential
+    // HTTP fetches this keeps at most one dead connection around.
+    reap_terminal();
+
     CONNECTIONS.lock().insert(id, conn);
 
     Ok(id)
+}
+
+/// Drop connections in terminal states (Closed, TimeWait) from the
+/// table, freeing their rx/tx buffers. Called when a new connection
+/// is created, since nothing else reaps them. Only entries whose
+/// rx_buffer is already drained: an unread response must survive
+/// until its reader consumes it (see process_tcp_packet).
+fn reap_terminal() {
+    let mut connections = CONNECTIONS.lock();
+    connections.retain(|_, c| {
+        !(matches!(c.state, TcpState::Closed | TcpState::TimeWait) && c.rx_buffer.is_empty())
+    });
 }
 
 /// Current state of a connection, if it exists.

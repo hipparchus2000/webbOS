@@ -6,6 +6,7 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use alloc::sync::Arc;
 use spin::Mutex;
 use lazy_static::lazy_static;
 
@@ -55,8 +56,13 @@ impl BrowserConfig {
 pub struct Browser {
     /// Browser configuration
     pub config: BrowserConfig,
-    /// Current document
-    pub document: Option<html::Document>,
+    /// Current document (shared with the JS context, so scripts
+    /// mutate the live DOM by reference).
+    pub document: Option<Arc<Mutex<html::Document>>>,
+    /// JavaScript context for the current page, created on navigate
+    /// and shared across all <script> blocks in order (TK-22), so
+    /// functions and globals survive between scripts.
+    pub js: Option<js::JsContext>,
     /// Current URL
     pub current_url: String,
     /// Page title
@@ -71,6 +77,7 @@ impl Browser {
         Self {
             config: BrowserConfig::default(),
             document: None,
+            js: None,
             current_url: String::new(),
             title: String::from("New Tab"),
             render_context: render::RenderContext::new(),
@@ -92,9 +99,22 @@ impl Browser {
         match parsed_url.content_type() {
             ContentType::Html => {
                 println!("[browser] navigate: parsing HTML...");
+                // Free the old page (document, layout tree, JS
+                // context) before parsing the new one: the heap is
+                // tight once the 3MB page framebuffer is allocated
+                // (~600KB free after hello.html), and the new parse
+                // + JS engine + new layout must fit in it. The fetch
+                // already succeeded, so a failure from here is a
+                // failed navigation, not a lost page.
+                self.document = None;
+                self.render_context.layout_tree = None;
+                self.js = None;
                 let document = html::parse(&content)?;
                 println!("[browser] navigate: parsed OK");
-                self.document = Some(document);
+                let document = Arc::new(Mutex::new(document));
+                self.document = Some(document.clone());
+                // Fresh JS context per page, sharing the document.
+                self.js = Some(js::JsContext::with_dom(document));
                 
                 // Apply CSS if enabled
                 if self.config.css_enabled {
@@ -233,29 +253,64 @@ impl Browser {
 
     /// Apply stylesheets to document
     fn apply_stylesheets(&mut self) -> Result<(), BrowserError> {
-        if let Some(ref mut doc) = self.document {
-            css::apply_styles(doc)?;
+        if let Some(ref doc) = self.document {
+            css::apply_styles(&mut doc.lock())?;
         }
         Ok(())
     }
 
-    /// Execute JavaScript in document
+    /// Execute JavaScript in document, in order, in the page's
+    /// shared context (TK-22). A failing script is logged and the
+    /// next block still runs, like a real browser; the `load` event
+    /// fires on `window` afterwards.
     fn execute_scripts(&mut self) -> Result<(), BrowserError> {
-        if let Some(ref doc) = self.document {
-            for script in &doc.scripts {
-                js::execute(&script.content)?;
+        let Some(doc_rc) = self.document.clone() else {
+            return Ok(());
+        };
+        // Clone the script bodies first: running a script mutates
+        // the document, which would fight the borrow.
+        let scripts: Vec<Vec<u8>> = doc_rc.lock().scripts.iter().map(|s| s.content.clone()).collect();
+        let Some(ctx) = self.js.as_mut() else {
+            return Ok(());
+        };
+        for script in &scripts {
+            if let Err(e) = ctx.run(script) {
+                println!("[browser] script failed: {:?}", e);
             }
         }
+        ctx.fire_load();
         Ok(())
     }
 
     /// Perform layout
     fn layout(&mut self) -> Result<(), BrowserError> {
         if let Some(ref doc) = self.document {
-            let tree = layout::layout(doc, self.config.viewport_width, self.config.viewport_height)?;
+            let tree = layout::layout(&doc.lock(), self.config.viewport_width, self.config.viewport_height)?;
             self.render_context.layout_tree = Some(tree);
         }
         Ok(())
+    }
+
+    /// Dispatch a click at page coordinates (x, y) in the rendered
+    /// viewport (TK-22): find the deepest layout box containing the
+    /// point, run its click handlers, then re-layout and re-render
+    /// so DOM changes show up. Returns whether a handler ran.
+    pub fn dispatch_click_at(&mut self, x: f32, y: f32) -> bool {
+        let path = self
+            .render_context
+            .layout_tree
+            .as_ref()
+            .and_then(|tree| find_click_path(&tree.root, x, y, 0.0, 0.0));
+        let Some(path) = path else {
+            return false;
+        };
+        let handled = match self.js.as_mut() {
+            Some(ctx) => ctx.dispatch_click(&path),
+            None => false,
+        };
+        let _ = self.layout();
+        let _ = self.render();
+        handled
     }
 
     /// Render to framebuffer
@@ -278,6 +333,27 @@ impl Browser {
         }
         Ok(())
     }
+}
+
+/// Deepest layout box containing (x, y), as a DOM path. Box
+/// coordinates are relative to their parent, so the ancestors'
+/// offsets accumulate on the way down; children are tried first
+/// (deepest wins), later siblings first.
+fn find_click_path(b: &layout::LayoutBox, x: f32, y: f32, ox: f32, oy: f32) -> Option<String> {
+    if b.box_type == layout::BoxType::None {
+        return None;
+    }
+    let ax = b.x + ox;
+    let ay = b.y + oy;
+    for child in b.children.iter().rev() {
+        if let Some(p) = find_click_path(child, x, y, ax, ay) {
+            return Some(p);
+        }
+    }
+    if x >= ax && x < ax + b.width && y >= ay && y < ay + b.height {
+        return b.dom_path.clone();
+    }
+    None
 }
 
 /// URL structure
@@ -440,6 +516,17 @@ pub fn navigate(url: &str) -> Result<(), BrowserError> {
     }
 }
 
+/// Dispatch a click at page coordinates in the rendered viewport
+/// (TK-22). Used by the desktop browser window for clicks inside
+/// the page area.
+pub fn dispatch_click_at(x: f32, y: f32) -> bool {
+    if let Some(ref mut browser) = *BROWSER.lock() {
+        browser.dispatch_click_at(x, y)
+    } else {
+        false
+    }
+}
+
 /// Get current page title
 pub fn get_title() -> String {
     if let Some(ref browser) = *BROWSER.lock() {
@@ -481,7 +568,7 @@ pub fn print_stats() {
         println!("  WebAssembly: {}", if browser.config.wasm_enabled { "enabled" } else { "disabled" });
         
         if let Some(ref doc) = browser.document {
-            println!("  Document elements: {}", doc.element_count());
+            println!("  Document elements: {}", doc.lock().element_count());
         }
     } else {
         println!("  Browser not initialized");

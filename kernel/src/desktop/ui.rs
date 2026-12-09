@@ -607,8 +607,8 @@ impl DesktopUI {
             driver.draw_text("Features:", bx + 40, content_y + 80, palette::TEXT_BLACK, 1);
             driver.draw_text("- HTML5 parsing engine", bx + 60, content_y + 100, 0xFF666666, 1);
             driver.draw_text("- CSS3 styling support", bx + 60, content_y + 120, 0xFF666666, 1);
-            driver.draw_text("- JavaScript interpreter", bx + 60, content_y + 140, 0xFF666666, 1);
-            driver.draw_text("- WebAssembly runtime", bx + 60, content_y + 160, 0xFF666666, 1);
+            driver.draw_text("- JavaScript with DOM and events", bx + 60, content_y + 140, 0xFF666666, 1);
+            driver.draw_text("- WebAssembly parsing only (no execution yet)", bx + 60, content_y + 160, 0xFF666666, 1);
         }
 
         // Navigation buttons
@@ -1281,6 +1281,22 @@ impl DesktopUI {
                 return true; // Redraw to show cursor
             }
             return false;
+        }
+
+        // Click inside the page area (below the URL bar): dispatch
+        // to the JS engine (TK-22) — the deepest element at the
+        // point gets a click event, and the page re-renders if the
+        // DOM changed. The page framebuffer is blitted at
+        // (bx, by+80), so page coordinates are relative to that.
+        let content_y = by + 80;
+        if y >= content_y {
+            let px = x - bx;
+            let py = y - content_y;
+            if px >= 0 && px < BROWSER_WIDTH as i32 && py >= 0 && py < (BROWSER_HEIGHT - 80) as i32 {
+                crate::browser::dispatch_click_at(px as f32, py as f32);
+                self.browser_url_focused = false;
+                return true; // Redraw (the page may have re-rendered)
+            }
         }
 
         // Click elsewhere inside the browser window: drop URL focus
