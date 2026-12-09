@@ -223,6 +223,37 @@ impl VesaDriver {
         let y0 = y.max(0);
         let x1 = (x + w as i32).min(self.info.width as i32);
         let y1 = (y + h as i32).min(self.info.height as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        // Fast path (TK2-13): direct slice indexing on the backbuffer
+        // while a frame is in progress (32bpp only), like fill_rect()
+        // and blit_clipped(). The old code did get_pixel()+set_pixel()
+        // per pixel — two function calls with bounds checks and
+        // checked arithmetic each — so the 1000x700 browser shadow
+        // alone cost ~700k such calls per desktop draw, and a new
+        // window took ~3.5 s to appear with the browser open (vs
+        // <=0.7 s without it). The blend reads the already-drawn
+        // content beneath the shadow, which the backbuffer holds.
+        if self.in_frame && self.info.bytes_per_pixel == 4 {
+            if let Some(buf) = self.backbuffer.as_mut() {
+                let stride = self.info.width as usize;
+                for py in y0..y1 {
+                    let start = (py as usize) * stride + (x0 as usize);
+                    let end = (py as usize) * stride + (x1 as usize);
+                    if end <= buf.len() {
+                        for px in &mut buf[start..end] {
+                            let dst = *px;
+                            let r = ((dst >> 16) & 0xFF) >> 1;
+                            let g = ((dst >> 8) & 0xFF) >> 1;
+                            let b = (dst & 0xFF) >> 1;
+                            *px = 0xFF000000 | (r << 16) | (g << 8) | b;
+                        }
+                    }
+                }
+                return;
+            }
+        }
         for py in y0..y1 {
             for px in x0..x1 {
                 let dst = self.get_pixel(px as u32, py as u32);
