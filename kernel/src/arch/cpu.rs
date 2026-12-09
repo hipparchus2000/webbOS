@@ -191,10 +191,33 @@ pub fn reboot() -> ! {
 }
 
 /// Shutdown the system (if supported by hardware)
+///
+/// TK2-03: the old implementation was just a `cli; hlt` loop, which
+/// halts the CPU but never signals the power hardware, so QEMU kept
+/// running with the desktop still up. A real power-off needs the ACPI
+/// PM1 control register: write SLP_TYP=7 (S5, soft off) with SLP_EN
+/// to PM1a_CNT_BLK. The port depends on the machine, and this kernel
+/// does not parse ACPI tables, so try the known QEMU/Bochs ports in
+/// turn — writing 0x2000 to a port that is not the PM register is
+/// harmless here, and a successful write powers off before we return.
+/// If none of them works, fall back to the halt loop.
 pub fn shutdown() -> ! {
     unsafe {
-        // Try ACPI shutdown (simplified - should use proper ACPI)
-        // For now, just halt
+        // QEMU (piix/q35 with SeaBIOS or OVMF): PM1a_CNT_BLK at 0x604.
+        core::arch::asm!(
+            "out dx, ax",
+            in("dx") 0x604u16,
+            in("ax") 0x2000u16,
+            options(nomem, nostack, preserves_flags)
+        );
+        // Bochs: PM1a_CNT_BLK at 0xB004.
+        core::arch::asm!(
+            "out dx, ax",
+            in("dx") 0xB004u16,
+            in("ax") 0x2000u16,
+            options(nomem, nostack, preserves_flags)
+        );
+        // Last resort: halt the CPU.
         loop {
             core::arch::asm!("cli; hlt", options(nomem, nostack));
         }
