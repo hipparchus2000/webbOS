@@ -47,6 +47,10 @@ pub struct LayoutBox {
     /// True when this box — or, for a text box, its parent element —
     /// is an `<a>` (TK2-25): the renderer draws it as a link.
     pub is_link: bool,
+    /// Tag of the DOM element this box renders (TK2-23): the table
+    /// layout needs to know which boxes are <table>/<tr>/<td>.
+    /// Text boxes carry their parent element's tag.
+    pub tag: String,
 }
 
 /// Marker drawn before a list item (TK2-24)
@@ -226,6 +230,7 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str
         dom_path: Some(String::from(dom_path)),
         list_marker: None,
         is_link: element.tag == "a",
+        tag: element.tag.clone(),
     };
 
     // Build children
@@ -267,6 +272,7 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str
                             dom_path: Some(child_path.clone()),
                             list_marker: None,
                             is_link: false,
+                            tag: String::from("img"),
                         });
                     }
                 }
@@ -324,6 +330,7 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str
                         // flagged — the flag is set from the direct
                         // parent element only.)
                         is_link: element.tag == "a",
+                        tag: element.tag.clone(),
                     };
                     layout_box.children.push(text_box);
                 }
@@ -474,12 +481,188 @@ fn parse_length(s: &str) -> Option<f32> {
 
 /// Calculate layout dimensions
 fn calculate_layout(layout_box: &mut LayoutBox, containing_block: &Dimensions) {
+    // TK2-23: <table> is laid out as a grid, not as stacked blocks.
+    if layout_box.tag == "table" {
+        calculate_table_layout(layout_box, containing_block);
+        return;
+    }
     match layout_box.box_type {
         BoxType::Block => calculate_block_layout(layout_box, containing_block),
         BoxType::Inline => calculate_inline_layout(layout_box, containing_block),
         BoxType::InlineBlock => calculate_inline_block_layout(layout_box, containing_block),
         BoxType::None => {}
     }
+}
+
+/// TK2-23: grid layout for <table>.
+///
+/// Rows are the <tr> children (or the <tr> children of a
+/// <thead>/<tbody>/<tfoot> wrapper, which is positioned as the row
+/// group and its <tr> at 0,0 inside it, so the render offsets still
+/// accumulate correctly). Cells are <td>/<th> children of a row.
+/// Column widths come from the widest cell in each column, row
+/// heights from the tallest cell in each row; cells in a row sit side
+/// by side, rows stack vertically. colspan/rowspan are not supported
+/// (cells are placed by index) — a cell that spans is simply laid out
+/// in its own column.
+fn calculate_table_layout(layout_box: &mut LayoutBox, containing_block: &Dimensions) {
+    layout_box.width = containing_block.width;
+    layout_box.content_width = layout_box.width
+        - layout_box.padding.horizontal()
+        - layout_box.border.horizontal()
+        - layout_box.margin.horizontal();
+
+    // Collect rows as (section_index_or_None, tr_index_within_parent).
+    // A section index of None means the row is a direct child.
+    let mut row_refs: Vec<(Option<usize>, usize)> = Vec::new();
+    for (i, child) in layout_box.children.iter().enumerate() {
+        if child.tag == "tr" {
+            row_refs.push((None, i));
+        } else if child.tag == "thead" || child.tag == "tbody" || child.tag == "tfoot" {
+            for (j, grand) in child.children.iter().enumerate() {
+                if grand.tag == "tr" {
+                    row_refs.push((Some(i), j));
+                }
+            }
+        }
+    }
+    // Measure: column widths and row heights from natural sizes.
+    let cell_pad = 4.0f32;
+    let mut col_widths: Vec<f32> = Vec::new();
+    let mut row_heights: Vec<f32> = Vec::new();
+    for (section, tr_idx) in &row_refs {
+        let tr = match section {
+            None => &layout_box.children[*tr_idx],
+            Some(s) => &layout_box.children[*s].children[*tr_idx],
+        };
+        let mut row_h = 0.0f32;
+        for (ci, cell) in tr.children.iter().enumerate() {
+            if cell.tag != "td" && cell.tag != "th" {
+                continue;
+            }
+            let w = natural_width(cell) + 2.0 * cell_pad;
+            let h = natural_height(cell) + 2.0 * cell_pad;
+            if ci >= col_widths.len() {
+                col_widths.push(w);
+            } else if w > col_widths[ci] {
+                col_widths[ci] = w;
+            }
+            if h > row_h {
+                row_h = h;
+            }
+        }
+        row_heights.push(row_h);
+    }
+
+    // Assign positions and lay out each cell's contents.
+    let mut y = layout_box.padding.top + layout_box.border.top + layout_box.margin.top;
+    for (ri, (section, tr_idx)) in row_refs.iter().enumerate() {
+        let row_h = row_heights[ri];
+        // Column x offsets.
+        let mut col_x: Vec<f32> = Vec::new();
+        let mut acc = layout_box.padding.left + layout_box.border.left;
+        for w in &col_widths {
+            col_x.push(acc);
+            acc += *w;
+        }
+        match section {
+            None => {
+                let tr = &mut layout_box.children[*tr_idx];
+                tr.x = layout_box.padding.left + layout_box.border.left;
+                tr.y = y;
+                tr.width = layout_box.content_width;
+                tr.height = row_h;
+                let mut ci = 0usize;
+                for cell in tr.children.iter_mut() {
+                    if cell.tag != "td" && cell.tag != "th" {
+                        continue;
+                    }
+                    cell.x = col_x[ci];
+                    cell.y = 0.0;
+                    cell.padding.left = cell_pad;
+                    cell.padding.top = cell_pad;
+                    let cw = col_widths[ci];
+                    let dims = Dimensions { width: cw, height: row_h };
+                    calculate_layout(cell, &dims);
+                    // calculate_layout (block) sets width from the
+                    // containing width and height from content; pin
+                    // the cell to its column/row so every cell in a
+                    // row shares the row height.
+                    cell.width = cw;
+                    cell.height = row_h;
+                    ci += 1;
+                }
+            }
+            Some(s) => {
+                let section_box = &mut layout_box.children[*s];
+                section_box.x = layout_box.padding.left + layout_box.border.left;
+                section_box.y = y;
+                section_box.width = layout_box.content_width;
+                section_box.height = row_h;
+                let tr = &mut section_box.children[*tr_idx];
+                tr.x = 0.0;
+                tr.y = 0.0;
+                tr.width = layout_box.content_width;
+                tr.height = row_h;
+                let mut ci = 0usize;
+                for cell in tr.children.iter_mut() {
+                    if cell.tag != "td" && cell.tag != "th" {
+                        continue;
+                    }
+                    cell.x = col_x[ci];
+                    cell.y = 0.0;
+                    cell.padding.left = cell_pad;
+                    cell.padding.top = cell_pad;
+                    let cw = col_widths[ci];
+                    let dims = Dimensions { width: cw, height: row_h };
+                    calculate_layout(cell, &dims);
+                    cell.width = cw;
+                    cell.height = row_h;
+                    ci += 1;
+                }
+            }
+        }
+        y += row_h;
+    }
+
+    layout_box.content_height = y;
+    layout_box.height = layout_box.content_height
+        + layout_box.padding.vertical()
+        + layout_box.border.vertical()
+        + layout_box.margin.vertical();
+}
+
+/// Natural (unconstrained) width of a box: text runs by their glyph
+/// estimate, blocks by their widest child. Used by the table layout
+/// to size columns from content, without laying anything out.
+fn natural_width(layout_box: &LayoutBox) -> f32 {
+    if let Some(ref text) = layout_box.text {
+        return text.chars().count() as f32 * layout_box.styles.font_size * 0.6;
+    }
+    let mut w = 0.0f32;
+    for child in &layout_box.children {
+        let cw = natural_width(child);
+        if cw > w {
+            w = cw;
+        }
+    }
+    w + layout_box.padding.horizontal() + layout_box.border.horizontal()
+}
+
+/// Natural height of a box: text runs one line tall, blocks the sum
+/// of their children (they stack vertically).
+fn natural_height(layout_box: &LayoutBox) -> f32 {
+    if layout_box.text.is_some() {
+        return layout_box.styles.font_size * 1.2;
+    }
+    let mut h = 0.0f32;
+    for child in &layout_box.children {
+        h += natural_height(child);
+    }
+    if h == 0.0 {
+        h = layout_box.styles.font_size * 1.2;
+    }
+    h + layout_box.padding.vertical() + layout_box.border.vertical()
 }
 
 /// Calculate block-level layout
