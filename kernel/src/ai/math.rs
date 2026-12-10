@@ -45,7 +45,16 @@ pub fn f16_to_f32(h: u16) -> f32 {
         if mant == 0 {
             sign << 31
         } else {
-            // Subnormal: normalise the mantissa.
+            // Subnormal: value = mant * 2^-24. Normalise: shift left
+            // `e` times until bit 10 is set, so the value is
+            // (1.frac) * 2^(-14-e) and the f32 exponent field is
+            // 127-14-e. (M4, issue #87: this was 127-15-e, one less,
+            // so every subnormal converted to exactly HALF its true
+            // value. Real Qwen2.5 Q4_K/Q6_K blocks routinely have
+            // subnormal `d` (~1e-5..5e-5, below the f16 normal floor
+            // 2^-14): attn_q row 0 read -11.42 instead of -0.09 and
+            // attn_v row 0 read exactly half, while token_embd row 0
+            // — normal `d` — passed, which hid it.)
             let mut e = 0i32;
             let mut m = mant;
             while m & 0x400 == 0 {
@@ -53,7 +62,7 @@ pub fn f16_to_f32(h: u16) -> f32 {
                 e += 1;
             }
             m &= 0x3FF;
-            (sign << 31) | (((127 - 15 - e) as u32) << 23) | (m << 13)
+            (sign << 31) | (((127 - 14 - e) as u32) << 23) | (m << 13)
         }
     } else if exp == 31 {
         (sign << 31) | (0xFF << 23) | (mant << 13)

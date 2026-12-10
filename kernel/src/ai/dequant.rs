@@ -15,12 +15,17 @@
 //!   `d * sc * q - dmin * m`, where `q` is a 4-bit nibble. Within each
 //!   64-element chunk the first 32 values are the low nibbles of
 //!   `qs[0..32]` and the next 32 are the high nibbles.
-//! * Q6_K, 256 elements / 210-byte block: `d: f16, ql[128], qh[64],
-//!   scales[16] (i8)`. Six-bit values are split 4+2 bits across `ql`
-//!   and `qh`; value `d * scales[s] * (q - 32)` with per-16-element
-//!   scales (`s` = 0,2,4,6 for the four 32-value lanes of the first
-//!   half of a 128 chunk, +1 for the second half of the 32, +8 for
-//!   the second 128 chunk).
+//! * Q6_K, 256 elements / 210-byte block: `ql[128], qh[64],
+//!   scales[16] (i8), d: f16` — d is LAST (llama.cpp
+//!   `block_q6_K` in ggml-common.h). M4, issue #87: the M3 code
+//!   had `d` FIRST, which the toy generator copied, so M3 passed
+//!   self-consistently — but real Q6_K files put `d` last and the
+//!   M3 layout read garbage (first real-file check caught it:
+//!   `d` read as -185.5, values ~1e5). Six-bit values are split
+//!   4+2 bits across `ql` and `qh`; value `d * scales[s] * (q - 32)`
+//!   with per-16-element scales (`s` = 0,2,4,6 for the four 32-value
+//!   lanes of the first half of a 128 chunk, +1 for the second half
+//!   of the 32, +8 for the second 128 chunk).
 //! * Q4_0, 32 elements / 18-byte block: `d: f16, qs[16]`; value
 //!   `d * (nibble - 8)` (low nibbles first, then high).
 //! * Q8_0, 32 elements / 34-byte block: `d: f16, qs[32] (i8)`;
@@ -87,14 +92,16 @@ pub fn dequant_q4k_block(block: &[u8], out: &mut [f32]) {
 }
 
 /// Dequantise one 210-byte Q6_K block into 256 f32 values.
+/// Layout (llama.cpp `block_q6_K`): ql[128], qh[64], scales[16]
+/// (i8), d: f16 LAST — not first (M4 fix, issue #87).
 pub fn dequant_q6k_block(block: &[u8], out: &mut [f32]) {
     debug_assert_eq!(block.len(), 210);
     debug_assert_eq!(out.len(), 256);
-    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-    // ql[128] at 2..130, qh[64] at 130..194, scales[16] (i8) at 194..210.
-    let mut ql_off = 2usize;
-    let mut qh_off = 130usize;
-    let mut sc_off = 194usize;
+    let d = f16_to_f32(u16::from_le_bytes([block[208], block[209]]));
+    // ql[128] at 0..128, qh[64] at 128..192, scales[16] (i8) at 192..208.
+    let mut ql_off = 0usize;
+    let mut qh_off = 128usize;
+    let mut sc_off = 192usize;
     let mut ooff = 0usize;
     for _ in 0..2 {
         for l in 0..32 {
@@ -162,12 +169,12 @@ pub fn dequant_row(ty: u32, data: &[u8], out: &mut [f32]) -> Result<(), &'static
                 *o = f32::from_le_bytes(data[i * 4..i * 4 + 4].try_into().unwrap());
             }
         }
-        1 | 29 => {
+        1 | 30 => {
             // F16 / BF16: BF16 is truncated f32, not f16 — only F16
             // is decoded here; BF16 falls through to the same path
             // only if the caller meant F16. (Real Qwen files do not
             // use BF16 weights; this arm is F16.)
-            if ty == 29 {
+            if ty == 30 {
                 return Err("BF16 weights not supported");
             }
             for (i, o) in out.iter_mut().enumerate() {
@@ -186,12 +193,12 @@ pub fn dequant_row(ty: u32, data: &[u8], out: &mut [f32]) -> Result<(), &'static
                 dequant_q8_0_block(&data[b * 34..(b + 1) * 34], &mut out[b * 32..(b + 1) * 32]);
             }
         }
-        11 => {
+        12 => {
             for b in 0..out.len() / 256 {
                 dequant_q4k_block(&data[b * 144..(b + 1) * 144], &mut out[b * 256..(b + 1) * 256]);
             }
         }
-        13 => {
+        14 => {
             for b in 0..out.len() / 256 {
                 dequant_q6k_block(&data[b * 210..(b + 1) * 210], &mut out[b * 256..(b + 1) * 256]);
             }

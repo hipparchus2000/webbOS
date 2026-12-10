@@ -94,7 +94,7 @@ pub struct TensorInfo {
     pub name: String,
     /// Dimensions as stored (innermost first in the file).
     pub dims: Vec<u64>,
-    /// ggml type id (0 F32, 1 F16, 2 Q4_0, 7 Q8_0, 11 Q4_K, ...).
+    /// ggml type id (0 F32, 1 F16, 2 Q4_0, 8 Q8_0, 12 Q4_K, 14 Q6_K, ...).
     pub ty: u32,
     /// Byte offset from the start of the tensor-data section.
     pub offset: u64,
@@ -117,43 +117,85 @@ impl TensorInfo {
 /// (elements per block, bytes per block) for the ggml types this reader
 /// knows. Returns None for types it does not know (IQ variants other
 /// than IQ4_NL, vendor types, ...).
+///
+/// Type ids are llama.cpp's ggml_type enum, WITH the removed types
+/// keeping their numbers (Q4_2=4, Q4_3=5 are reserved, support
+/// removed — "always add types at the end ... to keep backward
+/// compatibility"). M4, issue #87: the M3 table was off by one for
+/// everything from Q5_0 on (it read 11=Q4_K, 13=Q6_K, 29=BF16),
+/// which the toy writer copied, so M3 passed self-consistently —
+/// but the real Qwen file uses 12=Q4_K, 14=Q6_K (proven by the
+/// tensor-offset chain: 338/338 offsets chain exactly under this
+/// table and the total is byte-exact; under the M3 table it was
+/// 140/338). A real llama.cpp file was unreadable until this fix.
 pub fn ggml_block(ty: u32) -> Option<(u64, u64)> {
     Some(match ty {
-        0 => (1, 4),     // F32
-        1 => (1, 2),     // F16
-        2 => (32, 18),   // Q4_0
-        3 => (32, 20),   // Q4_1
-        7 => (32, 34),   // Q8_0
-        8 => (32, 36),   // Q8_1
-        9 => (256, 84),  // Q2_K
-        10 => (256, 110), // Q3_K
-        11 => (256, 144), // Q4_K
-        12 => (256, 176), // Q5_K
-        13 => (256, 210), // Q6_K
-        14 => (256, 292), // Q8_K
-        19 => (32, 18),   // IQ4_NL
-        29 => (1, 2),     // BF16
+        0 => (1, 4),      // F32
+        1 => (1, 2),      // F16
+        2 => (32, 18),    // Q4_0
+        3 => (32, 20),    // Q4_1
+        6 => (32, 22),    // Q5_0
+        7 => (32, 24),    // Q5_1
+        8 => (32, 34),    // Q8_0
+        9 => (32, 36),    // Q8_1
+        10 => (256, 84),  // Q2_K
+        11 => (256, 110), // Q3_K
+        12 => (256, 144), // Q4_K
+        13 => (256, 176), // Q5_K
+        14 => (256, 210), // Q6_K
+        15 => (256, 292), // Q8_K
+        16 => (256, 66),  // IQ2_XXS
+        17 => (256, 74),  // IQ2_XS
+        18 => (256, 98),  // IQ3_XXS
+        19 => (256, 50),  // IQ1_S
+        20 => (32, 18),   // IQ4_NL
+        21 => (256, 110), // IQ3_S
+        22 => (256, 82),  // IQ2_S
+        23 => (256, 136), // IQ4_XS
+        24 => (1, 1),     // I8
+        25 => (1, 2),     // I16
+        26 => (1, 4),     // I32
+        27 => (1, 8),     // I64
+        28 => (1, 8),     // F64
+        29 => (256, 56),  // IQ1_M
+        30 => (1, 2),     // BF16
         _ => return None,
     })
 }
 
-/// Human-readable ggml type name, or "UNKNOWN(n)".
+/// Human-readable ggml type name, or "UNKNOWN(n)" (ids per the
+/// ggml_type enum — see ggml_block; M4 fixed the off-by-one).
 pub fn ggml_type_name(ty: u32) -> String {
     match ty {
         0 => String::from("F32"),
         1 => String::from("F16"),
         2 => String::from("Q4_0"),
         3 => String::from("Q4_1"),
-        7 => String::from("Q8_0"),
-        8 => String::from("Q8_1"),
-        9 => String::from("Q2_K"),
-        10 => String::from("Q3_K"),
-        11 => String::from("Q4_K"),
-        12 => String::from("Q5_K"),
-        13 => String::from("Q6_K"),
-        14 => String::from("Q8_K"),
-        19 => String::from("IQ4_NL"),
-        29 => String::from("BF16"),
+        6 => String::from("Q5_0"),
+        7 => String::from("Q5_1"),
+        8 => String::from("Q8_0"),
+        9 => String::from("Q8_1"),
+        10 => String::from("Q2_K"),
+        11 => String::from("Q3_K"),
+        12 => String::from("Q4_K"),
+        13 => String::from("Q5_K"),
+        14 => String::from("Q6_K"),
+        15 => String::from("Q8_K"),
+        16 => String::from("IQ2_XXS"),
+        17 => String::from("IQ2_XS"),
+        18 => String::from("IQ3_XXS"),
+        19 => String::from("IQ1_S"),
+        20 => String::from("IQ4_NL"),
+        21 => String::from("IQ3_S"),
+        22 => String::from("IQ2_S"),
+        23 => String::from("IQ4_XS"),
+        24 => String::from("I8"),
+        25 => String::from("I16"),
+        26 => String::from("I32"),
+        27 => String::from("I64"),
+        28 => String::from("F64"),
+        29 => String::from("IQ1_M"),
+        30 => String::from("BF16"),
         _ => alloc::format!("UNKNOWN({})", ty),
     }
 }

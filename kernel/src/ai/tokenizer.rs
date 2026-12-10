@@ -21,10 +21,19 @@
 //! ```
 //! `encode` is textbook BPE: start from one token per byte, then
 //! repeatedly merge the lowest-rank adjacent pair present, until no
-//! adjacent pair is in the merge list. Merge lookup is a linear
-//! scan — fine at toy scale (tens of merges); the real vocab's
-//! ~150k merges will need a hash map, noted as M4 remainder.
+//! adjacent pair is in the merge list. Merge lookup is a binary
+//! search over a copy of the merges sorted by (left, right) —
+//! the toy's linear scan would have been ~150k comparisons per
+//! pair on the real vocab (M4, issue #87). The sorted copy keeps
+//! each merge's rank, so the lowest-rank rule is unchanged.
 //! `decode` concatenates token bytes (lossy UTF-8 for display).
+//!
+//! Real vocab (M4, issue #87): built from the real Qwen file by
+//! `tests/build_real_tokens.py` — 151,936 tokens, 151,387 merges,
+//! GPT-2 bytes-to-unicode decoded, merge split on the first space
+//! verified clean for every merge. Known gap: no pre-tokenizer
+//! regex (see the builder) — kernel/host agreement on the real
+//! vocab is verified, byte-exact Qwen parity is not claimed.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -35,6 +44,10 @@ pub struct Tokenizer {
     pub tokens: Vec<Vec<u8>>,
     /// Merges in rank order: (left id, right id, merged id).
     pub merges: Vec<(u32, u32, u32)>,
+    /// Same merges sorted by (left, right), each with its rank:
+    /// (left id, right id, merged id, rank). Binary-searched by
+    /// `merge_rank`; the rank is what the BPE loop orders on.
+    merges_sorted: Vec<(u32, u32, u32, usize)>,
     /// Single-byte token id per byte value, if the table has one.
     byte_token: [Option<u32>; 256],
 }
@@ -92,21 +105,51 @@ impl Tokenizer {
                 byte_token[tok[0] as usize] = Some(id as u32);
             }
         }
+        // Sorted copy for binary search: sort by (left, right, rank)
+        // and drop duplicate pairs, keeping the lowest rank.
+        let mut merges_sorted: Vec<(u32, u32, u32, usize)> = merges
+            .iter()
+            .enumerate()
+            .map(|(rank, &(a, b, out))| (a, b, out, rank))
+            .collect();
+        merges_sorted.sort_by(|x, y| {
+            (x.0, x.1, x.3).cmp(&(y.0, y.1, y.3))
+        });
+        merges_sorted.dedup_by(|next, cur| {
+            // dedup_by removes `next` when the closure is true and
+            // `next` is the later element: keep the earlier (lower
+            // rank) entry, so drop `next` when the pair matches.
+            next.0 == cur.0 && next.1 == cur.1
+        });
         Ok(Tokenizer {
             tokens,
             merges,
+            merges_sorted,
             byte_token,
         })
     }
 
-    /// Rank of the merge (left, right), or None. Lower is higher
-    /// priority (earlier in the file).
-    fn merge_rank(&self, left: u32, right: u32) -> Option<(usize, u32)> {
-        self.merges
+    /// Id of the token whose bytes are exactly `bytes`, if present
+    /// (linear scan — used for the handful of special tokens, e.g.
+    /// `<|im_start|>`, not per input byte).
+    pub fn id_of(&self, bytes: &[u8]) -> Option<u32> {
+        self.tokens
             .iter()
-            .enumerate()
-            .find(|(_, &(a, b, _))| a == left && b == right)
-            .map(|(rank, &(_, _, out))| (rank, out))
+            .position(|t| t.as_slice() == bytes)
+            .map(|i| i as u32)
+    }
+
+    /// Rank of the merge (left, right), or None. Lower is higher
+    /// priority (earlier in the file). Binary search on the sorted
+    /// copy — O(log n) even at 151,387 merges.
+    fn merge_rank(&self, left: u32, right: u32) -> Option<(usize, u32)> {
+        self.merges_sorted
+            .binary_search_by(|&(a, b, _, _)| (a, b).cmp(&(left, right)))
+            .ok()
+            .map(|i| {
+                let (_, _, out, rank) = self.merges_sorted[i];
+                (rank, out)
+            })
     }
 
     /// BPE-encode `text` into token ids. Every byte must have a

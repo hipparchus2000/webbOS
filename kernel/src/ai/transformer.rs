@@ -14,17 +14,24 @@
 //!   no output bias.
 //! * GQA: `n_head` Q heads share `n_kv` KV heads; KV head of Q head
 //!   `h` is `h * n_kv / n_head`.
-//! * RoPE on q and k. Pair layout used here is the interleaved one
-//!   (adjacent pairs, llama2.c style): `(x[2i], x[2i+1])` rotated by
-//!   `pos * rope_base^(-2i/head_dim)`. **M4 check:** llama.cpp's
-//!   Qwen2 path uses the NEOX (rotate-half) pair layout; the toy
-//!   proves the loop with the interleaved layout, and the real model
-//!   must be re-checked against llama.cpp before its output is
-//!   trusted. The host reference uses the same interleaved layout,
-//!   so M3 agreement is still a real end-to-end check of the math.
+//! * RoPE on q and k. Pair layout is NEOX (rotate-half), as
+//!   llama.cpp uses for Qwen2: pair `i` is `(x[i], x[i+head_dim/2])`
+//!   rotated by `pos * rope_base^(-2i/head_dim)`, for `i` in
+//!   `0..head_dim/2`. (M4, issue #87: the M3 toy used the interleaved
+//!   adjacent-pair layout, llama2.c style; that is WRONG for Qwen2
+//!   and would have silently corrupted real-model attention — the
+//!   toy still proves the loop end-to-end, but only with the NEOX
+//!   layout does the toy share the real model's RoPE. The host
+//!   reference in tests/make_toy_gguf.py uses the same NEOX layout,
+//!   so kernel/host agreement still checks the math. Qwen2.5 also
+//!   uses rope.freq_base 1,000,000, read from GGUF metadata, not
+//!   the toy's 10,000.)
 //! * SwiGLU FFN: `silu(gate) * up`, then `down`.
-//! * `output.weight` may be absent (tied embeddings, as in the real
-//!   Qwen2.5-1.5B): the logits then use `token_embd.weight`.
+//! * `output.weight` may be absent (tied embeddings): the logits
+//!   then use `token_embd.weight`. (M4, issue #87: the real
+//!   Qwen2.5-1.5B file is NOT tied — it has a separate
+//!   `output.weight`, Q6_K. The tied path stays for models that
+//!   need it.)
 
 use alloc::format;
 use alloc::string::String;
@@ -248,20 +255,22 @@ pub fn rmsnorm(x: &[f32], w: &[f32], out: &mut [f32]) {
     }
 }
 
-/// RoPE on one q or k vector, interleaved pairs (see module docs).
-/// `v` holds whole heads back to back, `head_dim` per head.
+/// RoPE on one q or k vector, NEOX (rotate-half) pairs (see module
+/// docs): pair `i` is `(v[i], v[i + head_dim/2])`. `v` holds whole
+/// heads back to back, `head_dim` per head.
 fn apply_rope(v: &mut [f32], head_dim: usize, pos: usize, rope_ln_base: f32) {
     let n_heads = v.len() / head_dim;
+    let half = head_dim / 2;
     for h in 0..n_heads {
         let base = h * head_dim;
-        for i in 0..head_dim / 2 {
+        for i in 0..half {
             // freq = rope_base^(-2i/head_dim)
             let freq = exp_f32(-rope_ln_base * (2 * i) as f32 / head_dim as f32);
             let (sin, cos) = sin_cos_f32(pos as f32 * freq);
-            let x0 = v[base + 2 * i];
-            let x1 = v[base + 2 * i + 1];
-            v[base + 2 * i] = x0 * cos - x1 * sin;
-            v[base + 2 * i + 1] = x0 * sin + x1 * cos;
+            let x0 = v[base + i];
+            let x1 = v[base + half + i];
+            v[base + i] = x0 * cos - x1 * sin;
+            v[base + half + i] = x0 * sin + x1 * cos;
         }
     }
 }
