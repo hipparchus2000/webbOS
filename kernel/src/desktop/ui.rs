@@ -79,6 +79,11 @@ pub struct DesktopUI {
     browser_open: bool,
     /// Text in the browser window's URL bar
     browser_url: String,
+    /// TK2-28: whether the over-long-URL warning has already been
+    /// printed for the current over-long bar (reset when the bar
+    /// shortens again, so it warns once per over-long edit, not once
+    /// per keystroke).
+    browser_url_warned: bool,
     /// Back/forward history for the browser `<`/`>` buttons (TK2-17):
     /// URLs of pages navigated away from (back) and backtracked from
     /// (forward). The engine's current_url is the page we are on.
@@ -151,6 +156,7 @@ impl DesktopUI {
             old_mouse_y: 400,
             browser_open: false,
             browser_url: String::new(),
+            browser_url_warned: false,
             browser_back: Vec::new(),
             browser_forward: Vec::new(),
             browser_url_focused: false,
@@ -575,8 +581,15 @@ impl DesktopUI {
         if self.browser_url.is_empty() {
             driver.draw_text("https://webbos.local", bx + 90, by + 48, 0xFFAAAAAA, 1);
         } else {
-            // Show the URL, plus a text cursor when focused
+            // Show the URL, plus a text cursor when focused.
+            // TK2-28: the bar is ~100 chars wide on screen; a longer
+            // URL shows its tail (the part being typed) instead of
+            // only the head.
             let mut shown = self.browser_url.clone();
+            if shown.chars().count() > 100 {
+                let skip = shown.chars().count() - 100;
+                shown = shown.chars().skip(skip).collect();
+            }
             if self.browser_url_focused {
                 shown.push('_');
             }
@@ -691,6 +704,21 @@ impl DesktopUI {
                 }
                 // Text cursor at the end of the text
                 driver.draw_text("_", x + 12, ly, palette::TEXT_BLACK, 1);
+                // TK2-40: unsaved-changes dialog over the note.
+                if app.confirm_close {
+                    let px = x + 130;
+                    let py = y + 200;
+                    driver.fill_rect(px, py, 500, 150, 0xFFFFFFFF);
+                    driver.draw_rect(px, py, 500, 150, 0xFF888888);
+                    driver.draw_text("Unsaved changes", px + 20, py + 16, palette::TEXT_BLACK, 1);
+                    driver.draw_text("Save before closing?", px + 20, py + 44, 0xFF666666, 1);
+                    for (i, label) in ["Save", "Discard", "Cancel"].iter().enumerate() {
+                        let (bx, by, bw, bh) = Self::confirm_close_buttons(x, y)[i];
+                        driver.fill_rect(bx, by, bw as u32, bh as u32, 0xFFE0E0E0);
+                        driver.draw_rect(bx, by, bw as u32, bh as u32, 0xFFCCCCCC);
+                        driver.draw_text(label, bx + 8, by + 8, palette::TEXT_BLACK, 1);
+                    }
+                }
             }
             AppKind::Terminal => {
                 self.app_toolbar_button(driver, x, y, 0, "Clear");
@@ -774,13 +802,17 @@ impl DesktopUI {
             AppKind::Paint => {
                 self.app_toolbar_button(driver, x, y, 0, "Clear");
                 self.app_toolbar_button(driver, x, y, 1, "Save");
+                // TK2-41: Open reloads /paint.ppm (button 2), so the
+                // toolbar is one button wider — swatches and the size
+                // controls shift right to match the hit-testing below.
+                self.app_toolbar_button(driver, x, y, 2, "Open");
                 // Colour swatches (buttons 2..5 are swatches, not text)
                 let swatches: [(u32, &str); 4] = [
                     (0xFF000000, "Black"), (0xFFFF0000, "Red"),
                     (0xFF0000FF, "Blue"), (0xFF00AA00, "Green"),
                 ];
                 for (i, (color, _)) in swatches.iter().enumerate() {
-                    let sx = x + 200 + (i as i32) * 28;
+                    let sx = x + 292 + (i as i32) * 28;
                     let sy = y + 38;
                     driver.fill_rect(sx, sy, 20, 24, *color);
                     if app.paint_color == *color {
@@ -791,13 +823,13 @@ impl DesktopUI {
                 // control. "-" / "+" step it by 2 (1..15); the
                 // status line moved into the canvas (below) to make
                 // room on this row.
-                driver.draw_text("Size:", x + 312, y + 44, palette::TEXT_BLACK, 1);
-                for (bx, label) in [(x + 356, "-"), (x + 404, "+")] {
+                driver.draw_text("Size:", x + 404, y + 44, palette::TEXT_BLACK, 1);
+                for (bx, label) in [(x + 448, "-"), (x + 500, "+")] {
                     driver.fill_rect(bx, y + 38, 24, 24, 0xFFE0E0E0);
                     driver.draw_rect(bx, y + 38, 24, 24, 0xFFCCCCCC);
                     driver.draw_text(label, bx + 8, y + 44, palette::TEXT_BLACK, 1);
                 }
-                driver.draw_text(&format!("{}", app.paint_size), x + 384, y + 44, palette::TEXT_BLACK, 1);
+                driver.draw_text(&format!("{}", app.paint_size), x + 476, y + 44, palette::TEXT_BLACK, 1);
                 // Canvas
                 let cx = x + 8;
                 let cy = content_y;
@@ -805,6 +837,11 @@ impl DesktopUI {
                 let ch = content_h as u32;
                 driver.fill_rect(cx, cy, cw, ch, 0xFFFFFFFF);
                 driver.draw_rect(cx, cy, cw, ch, 0xFF888888);
+                // TK2-41: the loaded painting, scaled onto the
+                // canvas, under the strokes.
+                if let Some(bg) = &app.paint_bg {
+                    driver.blit_scaled(bg, 200, 140, cx, cy, cw, ch);
+                }
                 for s in &app.strokes {
                     driver.draw_line(s.x0, s.y0, s.x1, s.y1, s.color);
                     driver.fill_circle(s.x1, s.y1, (s.size / 2).max(1), s.color);
@@ -832,6 +869,20 @@ impl DesktopUI {
         let bx = ox + 12 + idx * 90;
         let by = oy + 38;
         x >= bx && x < bx + 80 && y >= by && y < by + 24
+    }
+
+    /// TK2-40: geometry of the Notepad unsaved-changes dialog buttons
+    /// (Save / Discard / Cancel, in that order) relative to the app
+    /// window origin. The panel is 500x150 at (ox+130, oy+200); the
+    /// buttons sit on its lower row. Draw and hit-test share this so
+    /// they cannot drift apart.
+    fn confirm_close_buttons(ox: i32, oy: i32) -> [(i32, i32, i32, i32); 3] {
+        let by = oy + 200 + 90;
+        [
+            (ox + 150, by, 130, 32),
+            (ox + 310, by, 130, 32),
+            (ox + 470, by, 130, 32),
+        ]
     }
 
     fn draw_menu_bar(&self, driver: &mut VesaDriver, screen_w: u32) {
@@ -1063,10 +1114,43 @@ impl DesktopUI {
         if x < ox || x >= ox + APP_W || y < oy || y >= oy + APP_H {
             return false;
         }
+        // TK2-40: while the unsaved-changes dialog is up, only its
+        // buttons do anything — clicks elsewhere (including the close
+        // circle) leave the window open with the dialog up.
+        if app.confirm_close {
+            for (i, (bx, by, bw, bh)) in Self::confirm_close_buttons(ox, oy).iter().enumerate() {
+                if x >= *bx && x < bx + bw && y >= *by && y < by + bh {
+                    match i {
+                        0 => {
+                            app.save_note();
+                            self.app_window = None;
+                            println!("[desktop] Notepad closed after saving");
+                        }
+                        1 => {
+                            self.app_window = None;
+                            println!("[desktop] Notepad closed, unsaved changes discarded");
+                        }
+                        _ => {
+                            app.confirm_close = false;
+                            println!("[desktop] Notepad close cancelled");
+                        }
+                    }
+                    return true;
+                }
+            }
+            return true;
+        }
         // Close button (red circle, top left)
         let dist_sq = (x - (ox + 12)) * (x - (ox + 12))
             + (y - (oy + 16)) * (y - (oy + 16));
         if dist_sq < 36 {
+            // TK2-40: an unsaved Notepad asks first instead of
+            // silently discarding the text.
+            if app.kind == AppKind::Notepad && app.note_dirty() {
+                app.confirm_close = true;
+                println!("[desktop] Notepad has unsaved changes — asking before close");
+                return true;
+            }
             println!("[desktop] Closing app window: {}", app.title());
             self.app_window = None;
             return true;
@@ -1136,15 +1220,22 @@ impl DesktopUI {
                 if Self::app_button_hit(x, y, 0, ox, oy) {
                     app.strokes.clear();
                     app.last_paint = None;
+                    // TK2-41: Clear empties the whole canvas,
+                    // including a loaded painting.
+                    app.paint_bg = None;
                     app.paint_status = String::from("Canvas cleared");
                     println!("[apps] Paint cleared");
                 } else if Self::app_button_hit(x, y, 1, ox, oy) {
                     app.save_paint();
+                } else if Self::app_button_hit(x, y, 2, ox, oy) {
+                    // TK2-41: Open reloads /paint.ppm.
+                    app.load_paint();
                 } else if y >= oy + 38 && y < oy + 62 {
-                    // Colour swatches: 4 squares starting at ox+200
+                    // Colour swatches: 4 squares starting at ox+292
+                    // (TK2-41: shifted right for the Open button).
                     let swatches: [u32; 4] = [0xFF000000, 0xFFFF0000, 0xFF0000FF, 0xFF00AA00];
                     for (i, color) in swatches.iter().enumerate() {
-                        let sx = ox + 200 + (i as i32) * 28;
+                        let sx = ox + 292 + (i as i32) * 28;
                         if x >= sx && x < sx + 20 {
                             app.paint_color = *color;
                             app.paint_status = format!("Colour #{:06X}", color & 0xFFFFFF);
@@ -1152,11 +1243,11 @@ impl DesktopUI {
                     }
                     // TK2-47: brush size "-" / "+" (same geometry as
                     // the draw above): step 2, clamped to 1..15.
-                    if x >= ox + 356 && x < ox + 380 {
+                    if x >= ox + 448 && x < ox + 472 {
                         app.paint_size = (app.paint_size - 2).max(1);
                         app.paint_status = format!("Brush size {}", app.paint_size);
                         println!("[apps] Paint brush size {}", app.paint_size);
-                    } else if x >= ox + 404 && x < ox + 428 {
+                    } else if x >= ox + 500 && x < ox + 524 {
                         app.paint_size = (app.paint_size + 2).min(15);
                         app.paint_status = format!("Brush size {}", app.paint_size);
                         println!("[apps] Paint brush size {}", app.paint_size);
@@ -1662,9 +1753,17 @@ impl DesktopUI {
                 true
             }
             32..=126 => {
-                // Printable ASCII (URL bar is ~100 chars wide at scale 1)
-                if self.browser_url.len() < 100 {
+                // Printable ASCII. TK2-28: the old 100-char cap
+                // silently truncated URLs (a 222-char URL navigated
+                // mangled and 404d with no warning). The bar now
+                // takes 512 chars, and hitting the cap prints a
+                // warning once per over-long edit.
+                if self.browser_url.len() < 512 {
                     self.browser_url.push(ascii as char);
+                    self.browser_url_warned = false;
+                } else if !self.browser_url_warned {
+                    self.browser_url_warned = true;
+                    println!("[desktop] URL too long: kept the first 512 characters");
                 }
                 true
             }

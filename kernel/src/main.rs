@@ -585,6 +585,12 @@ fn desktop_event_loop() {
 fn kernel_main() -> ! {
     let mut buffer = [0u8; 256];
     let mut pos = 0;
+    // TK2-36: command history (last 32, consecutive duplicates
+    // dropped) and escape-sequence state. Declared here, beside
+    // buffer/pos, so they persist across commands.
+    let mut history: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    let mut hist_pos: Option<usize> = None;
+    let mut esc_state: u8 = 0;
     let mut first_boot = true;
 
     loop {
@@ -650,6 +656,21 @@ fn kernel_main() -> ! {
                     b'\n' | b'\r' => {
                         println!();
                         buffer[pos] = 0;
+                        // TK2-36: remember the command for Up/Down
+                        // recall (skip empty lines and repeats of the
+                        // previous entry; cap 32).
+                        if pos > 0 {
+                            let s = alloc::string::String::from_utf8_lossy(&buffer[..pos])
+                                .into_owned();
+                            if history.last().map(|l| l.as_str()) != Some(s.as_str()) {
+                                history.push(s);
+                                if history.len() > 32 {
+                                    history.remove(0);
+                                }
+                            }
+                        }
+                        hist_pos = None;
+                        esc_state = 0;
                         process_command(&buffer[..pos]);
                         pos = 0;
                         break;
@@ -659,11 +680,76 @@ fn kernel_main() -> ! {
                             pos -= 1;
                             print!("\x08 \x08");
                         }
+                        hist_pos = None;
+                    }
+                    27 => {
+                        // TK2-36: a lone ESC used to be buffered and
+                        // prefix the next command (e.g. "\x1binfo").
+                        // Swallow it; if it starts an escape sequence
+                        // (ESC [ A / ESC O A for the arrow keys) the
+                        // sequence bytes are swallowed below instead.
+                        esc_state = 1;
+                    }
+                    c if esc_state == 1 => {
+                        // Second byte of a possible escape sequence.
+                        match c {
+                            b'[' => esc_state = 2,
+                            b'O' => esc_state = 3,
+                            // Lone ESC followed by a normal key: drop
+                            // the ESC, let the key through.
+                            _ => {
+                                esc_state = 0;
+                                if pos < buffer.len() - 1 {
+                                    buffer[pos] = c;
+                                    pos += 1;
+                                    print!("{}", c as char);
+                                }
+                                hist_pos = None;
+                            }
+                        }
+                    }
+                    c if esc_state == 2 => {
+                        // CSI sequence: ESC [ <final>. A/B recall
+                        // history; C/D (cursor keys) are ignored —
+                        // there is no cursor movement in this line
+                        // editor; parameter bytes start a longer
+                        // sequence (ESC [ 1 ~ etc.), swallowed whole.
+                        match c {
+                            b'A' => {
+                                history_recall(&mut buffer, &mut pos, &history, &mut hist_pos, -1);
+                                esc_state = 0;
+                            }
+                            b'B' => {
+                                history_recall(&mut buffer, &mut pos, &history, &mut hist_pos, 1);
+                                esc_state = 0;
+                            }
+                            b'C' | b'D' => esc_state = 0,
+                            b'0'..=b'9' | b';' => esc_state = 4,
+                            _ => esc_state = 0,
+                        }
+                    }
+                    c if esc_state == 3 => {
+                        // SS3 sequence: ESC O <final> (some terminals
+                        // send arrows this way).
+                        match c {
+                            b'A' => history_recall(&mut buffer, &mut pos, &history, &mut hist_pos, -1),
+                            b'B' => history_recall(&mut buffer, &mut pos, &history, &mut hist_pos, 1),
+                            _ => {}
+                        }
+                        esc_state = 0;
+                    }
+                    c if esc_state == 4 => {
+                        // CSI parameters: swallow until the final byte
+                        // (0x40..=0x7e).
+                        if (0x40..=0x7e).contains(&c) {
+                            esc_state = 0;
+                        }
                     }
                     c if pos < buffer.len() - 1 => {
                         buffer[pos] = c;
                         pos += 1;
                         print!("{}", c as char);
+                        hist_pos = None;
                     }
                     _ => {}
                 }
@@ -671,6 +757,79 @@ fn kernel_main() -> ! {
             
             // Halt CPU until next interrupt (saves power)
             cpu::halt();
+        }
+    }
+}
+
+/// Split a shell argument string on whitespace, honouring double
+/// quotes (TK2-31): `"a b"` is one token with the quotes removed.
+/// Unmatched quotes run to the end of the string.
+fn split_shell_tokens(s: &str) -> alloc::vec::Vec<alloc::string::String> {
+    let mut out: alloc::vec::Vec<alloc::string::String> = alloc::vec::Vec::new();
+    let mut cur = alloc::string::String::new();
+    let mut in_quotes = false;
+    let mut has = false;
+    for ch in s.chars() {
+        match ch {
+            '"' => {
+                in_quotes = !in_quotes;
+                has = true;
+            }
+            c if c.is_whitespace() && !in_quotes => {
+                if has {
+                    out.push(core::mem::take(&mut cur));
+                    has = false;
+                }
+            }
+            c => {
+                cur.push(c);
+                has = true;
+            }
+        }
+    }
+    if has {
+        out.push(cur);
+    }
+    out
+}
+
+/// TK2-36: replace the current input line with a history entry and
+/// re-echo it. `dir` is -1 for older (Up) or +1 for newer (Down);
+/// `hist_pos` is None when not browsing history. Going newer past
+/// the newest entry clears the line.
+fn history_recall(
+    buffer: &mut [u8; 256],
+    pos: &mut usize,
+    history: &[alloc::string::String],
+    hist_pos: &mut Option<usize>,
+    dir: i32,
+) {
+    if history.is_empty() {
+        return;
+    }
+    let next = match (*hist_pos, dir) {
+        (None, -1) => Some(history.len() - 1),
+        (Some(i), -1) => Some(i.saturating_sub(1)),
+        (Some(i), 1) if i + 1 < history.len() => Some(i + 1),
+        (Some(_), 1) => None,
+        _ => return,
+    };
+    // Erase the echoed line.
+    for _ in 0..*pos {
+        print!("\x08 \x08");
+    }
+    *pos = 0;
+    match next {
+        Some(i) => {
+            let text = &history[i];
+            let n = text.len().min(buffer.len() - 1);
+            buffer[..n].copy_from_slice(&text.as_bytes()[..n]);
+            *pos = n;
+            print!("{}", text.get(..n).unwrap_or(text));
+            *hist_pos = Some(i);
+        }
+        None => {
+            *hist_pos = None;
         }
     }
 }
@@ -819,25 +978,33 @@ fn process_command(cmd: &[u8]) {
     }
     if let Some(rest) = cmd_str.strip_prefix("write ") {
         let rest = rest.trim();
-        match rest.split_once(' ') {
-            Some((path, text)) => {
-                if crate::fs::boot_disk::write_file(path.trim(), text.as_bytes()) {
-                    println!("Wrote {} bytes to {}", text.len(), path.trim());
+        // TK2-31: quote-aware tokens — `write "/sp ace.txt" hi`
+        // takes the quoted path as one token, and `write /q.txt
+        // "hello world"` stores `hello world` (11 bytes), not the
+        // quotes. Unquoted input tokenises exactly as before
+        // (`write /sp ace.txt hi` still means path /sp, text
+        // "ace.txt hi").
+        let tokens = split_shell_tokens(rest);
+        match tokens.len() {
+            0 => {
+                println!("Usage: write <path> <text>");
+                println!("Example: write /test.txt hello world");
+            }
+            1 => {
+                // TK-16: bare `write <path>` (no text) creates an
+                // empty file instead of printing Usage — the
+                // filesystem already supports 0-byte files
+                // (Notepad saves them), the shell just refused to
+                // ask for one.
+                if crate::fs::boot_disk::write_file(&tokens[0], &[]) {
+                    println!("Wrote 0 bytes to {}", tokens[0]);
                 }
             }
-            None => {
-                if rest.is_empty() {
-                    println!("Usage: write <path> <text>");
-                    println!("Example: write /test.txt hello world");
-                } else {
-                    // TK-16: bare `write <path>` (no text) creates an
-                    // empty file instead of printing Usage — the
-                    // filesystem already supports 0-byte files
-                    // (Notepad saves them), the shell just refused to
-                    // ask for one.
-                    if crate::fs::boot_disk::write_file(rest, &[]) {
-                        println!("Wrote 0 bytes to {}", rest);
-                    }
+            _ => {
+                let path = &tokens[0];
+                let text = tokens[1..].join(" ");
+                if crate::fs::boot_disk::write_file(path, text.as_bytes()) {
+                    println!("Wrote {} bytes to {}", text.len(), path);
                 }
             }
         }

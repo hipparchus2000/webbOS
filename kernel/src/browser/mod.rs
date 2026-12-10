@@ -79,14 +79,28 @@ pub struct Browser {
 impl Browser {
     /// Create new browser instance
     pub fn new() -> Self {
+        let config = BrowserConfig::default();
+        let mut render_context = render::RenderContext::new();
+        // TK2-27: allocate the page framebuffer eagerly, here at
+        // browser init (boot time), instead of on the first render.
+        // The first navigation used to pay ~1 s for this 3 MB
+        // allocation (heap page faults under QEMU/TCG), so the old
+        // page stayed visible for 2.5–5 s after Go while the new one
+        // was being built. The peak heap use is unchanged — the
+        // framebuffer is kept for the browser's lifetime either way —
+        // the cost just moves to boot, where nobody is waiting on a
+        // navigation. The allocation is fallible (see
+        // init_framebuffer): if the heap cannot take it yet, render()
+        // retries lazily exactly as before.
+        render_context.init_framebuffer(config.viewport_width, config.viewport_height);
         Self {
-            config: BrowserConfig::default(),
+            config,
             document: None,
             js: None,
             current_url: String::new(),
             title: String::from("New Tab"),
             scroll_y: 0.0,
-            render_context: render::RenderContext::new(),
+            render_context,
         }
     }
 
@@ -103,6 +117,14 @@ impl Browser {
         // Fetch resource
         let content = self.fetch(&parsed_url)?;
         println!("[browser] navigate: fetched {} bytes", content.len());
+
+        // The fetch succeeded and this is an HTML page: record it
+        // now — execute_scripts() resolves relative <script src>
+        // URLs against it (TK2-21). It used to be set only at the
+        // end, after the scripts had already run.
+        if parsed_url.content_type() == ContentType::Html {
+            self.current_url = String::from(url);
+        }
         
         // Parse based on content type
         match parsed_url.content_type() {
@@ -165,7 +187,9 @@ impl Browser {
                 return Err(BrowserError::UnsupportedContentType);
             }
         }
-        
+
+        // Non-HTML navigations (CSS / JS / WASM) land here; HTML
+        // set current_url earlier (TK2-21, above).
         self.current_url = String::from(url);
         Ok(())
     }
@@ -272,17 +296,57 @@ impl Browser {
     /// shared context (TK-22). A failing script is logged and the
     /// next block still runs, like a real browser; the `load` event
     /// fires on `window` afterwards.
+    ///
+    /// TK2-21: `<script src="...">` used to be silently ignored —
+    /// the parser captured `src` but this only ever ran `content`
+    /// (empty for external scripts), with no fetch attempt and no
+    /// log line. External scripts are now fetched (relative to the
+    /// page URL in `current_url`) and run in order with the inline
+    /// ones; a fetch failure is logged and the next script still
+    /// runs. https: srcs fail the same way https: navigation does
+    /// (no TLS in the browser fetch path yet) — loudly, not silently.
     fn execute_scripts(&mut self) -> Result<(), BrowserError> {
         let Some(doc_rc) = self.document.clone() else {
             return Ok(());
         };
-        // Clone the script bodies first: running a script mutates
-        // the document, which would fight the borrow.
-        let scripts: Vec<Vec<u8>> = doc_rc.lock().scripts.iter().map(|s| s.content.clone()).collect();
+        // Resolve and fetch every script body first: running a
+        // script mutates the document (which would fight the borrow)
+        // and fetch needs &self while the JS context needs &mut self.
+        let scripts: Vec<(Option<String>, Vec<u8>)> = doc_rc
+            .lock()
+            .scripts
+            .iter()
+            .map(|s| (s.src.clone(), s.content.clone()))
+            .collect();
+        let mut bodies: Vec<Vec<u8>> = Vec::new();
+        for (src, content) in &scripts {
+            match src {
+                Some(src) => {
+                    let resolved = resolve_url(&self.current_url, src);
+                    match Url::parse(&resolved).and_then(|u| self.fetch(&u)) {
+                        Ok(bytes) => {
+                            println!(
+                                "[browser] script src fetched: {} ({} bytes)",
+                                resolved,
+                                bytes.len()
+                            );
+                            bodies.push(bytes);
+                        }
+                        Err(e) => {
+                            println!(
+                                "[browser] script src failed: {} ({:?})",
+                                resolved, e
+                            );
+                        }
+                    }
+                }
+                None => bodies.push(content.clone()),
+            }
+        }
         let Some(ctx) = self.js.as_mut() else {
             return Ok(());
         };
-        for script in &scripts {
+        for script in &bodies {
             if let Err(e) = ctx.run(script) {
                 println!("[browser] script failed: {:?}", e);
             }
@@ -399,6 +463,36 @@ fn find_click_path(b: &layout::LayoutBox, x: f32, y: f32, ox: f32, oy: f32) -> O
         return b.dom_path.clone();
     }
     None
+}
+
+/// Resolve a possibly-relative URL against a base page URL (TK2-21,
+/// for `<script src>` and any later relative fetch). Absolute URLs
+/// (with a scheme) pass through; `/abs/path` resolves against the
+/// base's scheme + authority; `rel/path` resolves against the base's
+/// directory. No `..` normalisation — the paths this is used for do
+/// not contain dot segments.
+fn resolve_url(base: &str, src: &str) -> String {
+    if src.contains("://") {
+        return String::from(src);
+    }
+    // End of the base's authority (scheme://host[:port]).
+    let authority_end = match base.find("://") {
+        Some(i) => match base[i + 3..].find('/') {
+            Some(j) => i + 3 + j,
+            None => base.len(),
+        },
+        None => 0,
+    };
+    if src.starts_with('/') {
+        alloc::format!("{}{}", &base[..authority_end], src)
+    } else {
+        match base.rfind('/') {
+            Some(i) if i >= authority_end => {
+                alloc::format!("{}{}", &base[..i + 1], src)
+            }
+            _ => alloc::format!("{}/{}", base.trim_end_matches('/'), src),
+        }
+    }
 }
 
 /// URL structure

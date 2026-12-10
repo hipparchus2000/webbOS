@@ -2807,7 +2807,14 @@ impl JsContext {
     fn call_value(&mut self, func_val: &Value, this_val: Value, args: Vec<Value>) -> Result<Value, JsErr> {
         match func_val {
             Value::Function(f) => self.call_function(f, this_val, args),
-            _ => Ok(Value::Undefined),
+            // TK2-20: calling a non-function throws a TypeError — the
+            // old arm returned Undefined, so `undefinedFn()` and
+            // `undefinedVar.foo()` (via get_member, now also throwing)
+            // both ran on silently.
+            _ => Err(JsErr::Throw(Value::String(alloc::format!(
+                "TypeError: {} is not a function",
+                func_val.type_of()
+            )))),
         }
     }
 
@@ -2917,7 +2924,12 @@ impl JsContext {
                 _ => Ok(this_val),
             }
         } else {
-            Ok(Value::Undefined)
+            // TK2-20: `new` on a non-constructor throws, like
+            // calling a non-function (see call_value above).
+            Err(JsErr::Throw(Value::String(alloc::format!(
+                "TypeError: {} is not a constructor",
+                func_val.type_of()
+            ))))
         }
     }
 }
@@ -2937,7 +2949,20 @@ impl JsContext {
     /// Get `obj.prop`. Synthesizes methods for strings, arrays,
     /// numbers and DOM nodes, and computes DOM data properties
     /// (textContent etc.) from the live document on every access.
+    ///
+    /// TK2-20: reading a property of `null` / `undefined` throws a
+    /// TypeError, like a real JS engine — the old `_` arm returned
+    /// Undefined for every unhandled receiver, so
+    /// `undefinedVar.foo()` silently evaluated to Undefined and the
+    /// block ran on past the throwing statement with no report.
     pub fn get_member(&mut self, obj: &Value, prop: &str) -> Result<Value, JsErr> {
+        if matches!(obj, Value::Null | Value::Undefined) {
+            return Err(JsErr::Throw(Value::String(alloc::format!(
+                "TypeError: Cannot read properties of {} (reading '{}')",
+                obj.type_of(),
+                prop
+            ))));
+        }
         match obj {
             Value::Object(o) => {
                 // A `style` object reads/writes the element's
@@ -3068,6 +3093,16 @@ impl JsContext {
     }
 
     pub fn get_index(&mut self, obj: &Value, idx: &Value) -> Result<Value, JsErr> {
+        // TK2-20: indexing `null` / `undefined` throws, as in
+        // get_member above — `undefinedVar[0]` is a TypeError, not
+        // Undefined.
+        if matches!(obj, Value::Null | Value::Undefined) {
+            return Err(JsErr::Throw(Value::String(alloc::format!(
+                "TypeError: Cannot read properties of {} (reading '{}')",
+                obj.type_of(),
+                idx.to_string()
+            ))));
+        }
         match obj {
             Value::Array(a) => {
                 if let Value::String(s) = idx {

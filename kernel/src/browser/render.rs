@@ -147,11 +147,27 @@ impl RenderContext {
         }
     }
     
-    /// Initialize framebuffer when needed
+    /// Initialize framebuffer when needed. TK2-27: the allocation is
+    /// fallible (try_reserve_exact, like the VESA backbuffer) — on
+    /// OOM it leaves `framebuffer` as None and render() skips drawing
+    /// instead of aborting the kernel, and the caller can retry later.
     pub fn init_framebuffer(&mut self, width: u32, height: u32) {
         self.viewport_width = width;
         self.viewport_height = height;
-        self.framebuffer = Some(Framebuffer::new(width, height));
+        if self.framebuffer.is_some() {
+            return;
+        }
+        let size = (width as usize).saturating_mul(height as usize);
+        let mut data: Vec<u32> = Vec::new();
+        if data.try_reserve_exact(size).is_err() {
+            println!(
+                "[browser] render: framebuffer alloc failed ({} KB), will retry on render",
+                size * 4 / 1024
+            );
+            return;
+        }
+        data.resize(size, 0xFFFFFFFF);
+        self.framebuffer = Some(Framebuffer { width, height, data });
     }
 }
 

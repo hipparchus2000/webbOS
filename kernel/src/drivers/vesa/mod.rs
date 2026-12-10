@@ -737,7 +737,59 @@ impl VesaDriver {
             }
         }
     }
-    
+
+    /// Blit a source buffer scaled to (dst_w, dst_h) at (dx, dy),
+    /// nearest-neighbour (TK2-41: Paint reloads a 200x140 PPM onto a
+    /// ~744x484 canvas). Same fast path as blit_clipped: row writes
+    /// straight into the backbuffer while a frame is in progress.
+    pub fn blit_scaled(&mut self, buffer: &[u32], src_w: u32, src_h: u32, dx: i32, dy: i32, dst_w: u32, dst_h: u32) {
+        if !self.initialized || src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
+            return;
+        }
+        if self.in_frame && self.info.bytes_per_pixel == 4 {
+            if let Some(buf) = self.backbuffer.as_mut() {
+                let stride = self.info.width as usize;
+                for row in 0..dst_h as i32 {
+                    let py = dy + row;
+                    if py < 0 || py >= self.info.height as i32 {
+                        continue;
+                    }
+                    let sy = ((row as u32 * src_h) / dst_h) as usize;
+                    let dst_row = (py as usize) * stride;
+                    for col in 0..dst_w as i32 {
+                        let px = dx + col;
+                        if px < 0 || px >= self.info.width as i32 {
+                            continue;
+                        }
+                        let sx = ((col as u32 * src_w) / dst_w) as usize;
+                        let src_idx = sy * src_w as usize + sx;
+                        if src_idx < buffer.len() {
+                            let dst_idx = dst_row + px as usize;
+                            if dst_idx < buf.len() {
+                                buf[dst_idx] = buffer[src_idx];
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        for row in 0..dst_h {
+            for col in 0..dst_w {
+                let sx = (col * src_w) / dst_w;
+                let sy = (row * src_h) / dst_h;
+                let src_idx = (sy * src_w + sx) as usize;
+                if src_idx < buffer.len() {
+                    let x = dx + col as i32;
+                    let y = dy + row as i32;
+                    if x >= 0 && y >= 0 {
+                        self.set_pixel(x as u32, y as u32, buffer[src_idx]);
+                    }
+                }
+            }
+        }
+    }
+
     /// Convert RGB color to pixel value
     fn color_to_pixel(&self, color: u32) -> u32 {
         match self.info.bpp {

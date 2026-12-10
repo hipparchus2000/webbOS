@@ -82,6 +82,12 @@ pub struct AppWindow {
     pub note_text: String,
     pub note_file: String,
     pub note_status: String,
+    /// Text as last saved (or loaded): Notepad is dirty while
+    /// `note_text` differs (TK2-40 — close warns instead of
+    /// silently discarding).
+    pub note_saved: String,
+    /// The unsaved-changes confirm dialog is up (TK2-40).
+    pub confirm_close: bool,
     // Terminal
     pub term_lines: Vec<String>,
     pub term_input: String,
@@ -103,6 +109,11 @@ pub struct AppWindow {
     pub paint_status: String,
     /// Last canvas point while drawing (for drag segments).
     pub last_paint: Option<(i32, i32)>,
+    /// Pixels of the saved painting, loaded from /paint.ppm
+    /// (TK2-41): always 200x140, row-major 0xAARRGGBB, drawn under
+    /// the strokes and used as the base for the next save. None when
+    /// no saved painting was found or loaded.
+    pub paint_bg: Option<Vec<u32>>,
 }
 
 impl AppWindow {
@@ -113,6 +124,8 @@ impl AppWindow {
             note_text: String::new(),
             note_file: String::from("/note.txt"),
             note_status: String::new(),
+            note_saved: String::new(),
+            confirm_close: false,
             term_lines: Vec::new(),
             term_input: String::new(),
             selected_pid: None,
@@ -127,6 +140,7 @@ impl AppWindow {
             paint_size: 5,
             paint_status: String::new(),
             last_paint: None,
+            paint_bg: None,
         };
         match kind {
             AppKind::Notepad => {
@@ -137,6 +151,8 @@ impl AppWindow {
                 } else {
                     w.note_status = String::from("New file — /note.txt");
                 }
+                // TK2-40: what is on screen matches what is saved.
+                w.note_saved = w.note_text.clone();
                 println!("[apps] Notepad opened: {}", w.note_status);
             }
             AppKind::Terminal => {
@@ -150,7 +166,9 @@ impl AppWindow {
                 w.user_status = String::from("Click a row to select a user");
             }
             AppKind::Paint => {
-                w.paint_status = String::from("Click / drag in the canvas to draw; Save writes /paint.ppm");
+                // TK2-41: reload the saved painting, if there is one,
+                // so reopening Paint after saving does not start blank.
+                w.load_paint();
             }
         }
         println!("[apps] Opened {}", kind.title());
@@ -163,10 +181,18 @@ impl AppWindow {
 
     // ---- Notepad -------------------------------------------------
 
+    /// True when the on-screen text differs from the last saved (or
+    /// loaded) version (TK2-40).
+    pub fn note_dirty(&self) -> bool {
+        self.note_text != self.note_saved
+    }
+
     pub fn save_note(&mut self) {
         let bytes = self.note_text.as_bytes();
         if crate::fs::boot_disk::write_file(&self.note_file, bytes) {
             self.note_status = format!("Saved {} ({} bytes)", self.note_file, bytes.len());
+            // TK2-40: the saved copy now matches the screen.
+            self.note_saved = self.note_text.clone();
             println!("[apps] Notepad saved {} ({} bytes)", self.note_file, bytes.len());
         } else {
             self.note_status = format!("Save FAILED: {}", self.note_file);
@@ -353,13 +379,28 @@ impl AppWindow {
     /// on the boot disk. The canvas is rendered into the small buffer
     /// by scaling the stored strokes; white background, strokes drawn
     /// with a simple Bresenham line rasteriser.
+    ///
+    /// TK2-41: the base is the loaded painting (paint_bg) when one
+    /// was loaded, not blank white — otherwise a load, a small extra
+    /// stroke, and a save would erase the loaded drawing.
     pub fn save_paint(&mut self) {
         // P6 binary PPM: the old P3 text form was ~340KB of
         // per-pixel format!() calls and stalled the desktop loop.
         const W: usize = 200;
         const H: usize = 140;
         println!("[apps] Paint saving {} strokes", self.strokes.len());
-        let mut px = vec![0xFFFFFFFFu32; W * H];
+        // TK2-41 (heap): take the loaded painting by value instead of
+        // cloning it. The heap is 8 MB and the browser framebuffer
+        // (3 MB) plus the desktop backbuffer (4 MB) leave only ~1 MB
+        // for everything else; a 112 KB clone on top of the 84 KB PPM
+        // output failed with "allocation error" after a long session
+        // (navigation churn fragments the free megabyte), panicking
+        // the kernel mid-save. Taking the buffer reuses it (it is put
+        // back below), so the save needs no second 112 KB block.
+        let mut px = match self.paint_bg.take() {
+            Some(bg) if bg.len() == W * H => bg,
+            _ => vec![0xFFFFFFFFu32; W * H],
+        };
         for s in &self.strokes {
             // Canvas geometry in ui.rs: pos.0+8 .. pos.0+APP_W-8,
             // pos.1+68 .. pos.1+APP_H-8. Scale into the PPM buffer.
@@ -375,6 +416,9 @@ impl AppWindow {
             out.push(((p >> 8) & 0xFF) as u8);
             out.push((p & 0xFF) as u8);
         }
+        // Put the painting back: the canvas still shows it, and the
+        // next save takes it again instead of allocating a fresh copy.
+        self.paint_bg = Some(px);
         println!("[apps] Paint rasterised ({} bytes), writing", out.len());
         if crate::fs::boot_disk::write_file("/paint.ppm", &out) {
             self.paint_status = format!("Saved /paint.ppm ({} bytes, {} strokes)", out.len(), self.strokes.len());
@@ -384,6 +428,45 @@ impl AppWindow {
             println!("[apps] Paint save FAILED");
         }
     }
+
+    /// Load the saved painting from /paint.ppm (TK2-41): the Open
+    /// button and the Paint constructor both come here. A missing file
+    /// is not an error (nothing saved yet); a present-but-unreadable
+    /// file is reported in the status line instead of starting blank
+    /// silently. Loading replaces the background but keeps the current
+    /// strokes (they are drawn on top of it).
+    pub fn load_paint(&mut self) {
+        match crate::fs::boot_disk::read_file("/paint.ppm") {
+            None => {
+                self.paint_bg = None;
+                self.paint_status =
+                    String::from("No saved painting yet — draw, then Save writes /paint.ppm");
+                println!("[apps] Paint: no /paint.ppm to load");
+            }
+            Some(data) => {
+                // Reuse the current painting's buffer for the parse
+                // (see parse_ppm): a fresh 112 KB allocation here
+                // panicked the kernel after a long session.
+                let mut px = self.paint_bg.take().unwrap_or_default();
+                match parse_ppm(&data, &mut px) {
+                    Some((w, h)) if w == 200 && h == 140 => {
+                        self.paint_bg = Some(px);
+                        self.paint_status = format!(
+                            "Loaded /paint.ppm ({} bytes) — Open reloads it, Clear empties the canvas",
+                            data.len()
+                        );
+                        println!("[apps] Paint loaded /paint.ppm ({} bytes)", data.len());
+                    }
+                    _ => {
+                        self.paint_bg = None;
+                        self.paint_status =
+                            String::from("Could not load /paint.ppm (not a 200x140 P6 PPM)");
+                        println!("[apps] Paint: /paint.ppm is not a 200x140 P6 PPM");
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// App window geometry, shared with `desktop::ui`.
@@ -391,6 +474,76 @@ pub const APP_X: i32 = 180;
 pub const APP_Y: i32 = 60;
 pub const APP_W: i32 = 760;
 pub const APP_H: i32 = 560;
+
+/// Parse a binary P6 PPM (`P6`, width, height, maxval, one whitespace
+/// byte, then width*height*3 RGB bytes) into 0xAARRGGBB pixels
+/// (TK2-41, the inverse of save_paint). Comments (`#` to end of line)
+/// are skipped in the header; anything malformed returns None.
+/// Parse a P6 PPM into `reuse` (TK2-41 heap: the pixel buffer is
+/// 112 KB and the heap is 8 MB with the browser framebuffer (3 MB)
+/// and the desktop backbuffer (4 MB) already in it, so a fresh
+/// allocation per load fails with "allocation error" after a long
+/// session. Reusing the previous painting's buffer — or, on the
+/// first load, growing one with try_reserve so a failure is a
+/// graceful "could not load" instead of a kernel panic — keeps the
+/// Open button safe. Returns (width, height) on success.
+fn parse_ppm(data: &[u8], reuse: &mut Vec<u32>) -> Option<(usize, usize)> {
+    fn next_token(data: &[u8], mut i: usize) -> Option<(String, usize)> {
+        // Skip whitespace and comments.
+        loop {
+            while i < data.len() && (data[i] as char).is_whitespace() {
+                i += 1;
+            }
+            if i < data.len() && data[i] == b'#' {
+                while i < data.len() && data[i] != b'\n' {
+                    i += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        let start = i;
+        while i < data.len() && !(data[i] as char).is_whitespace() && data[i] != b'#' {
+            i += 1;
+        }
+        if start == i {
+            return None;
+        }
+        Some((String::from_utf8_lossy(&data[start..i]).into_owned(), i))
+    }
+    let (magic, i) = next_token(data, 0)?;
+    if magic != "P6" {
+        return None;
+    }
+    let (w, i) = next_token(data, i)?;
+    let (h, i) = next_token(data, i)?;
+    let (maxval, mut i) = next_token(data, i)?;
+    let w: usize = w.parse().ok()?;
+    let h: usize = h.parse().ok()?;
+    if maxval != "255" || w == 0 || h == 0 || w > 2000 || h > 2000 {
+        return None;
+    }
+    // Exactly one whitespace byte separates the header from the raster.
+    if i >= data.len() || !(data[i] as char).is_whitespace() {
+        return None;
+    }
+    i += 1;
+    let need = w.checked_mul(h)?.checked_mul(3)?;
+    if data.len() < i + need {
+        return None;
+    }
+    // Reuse the caller's buffer: clear it, grow only if it is too
+    // small (try_reserve so a failure is None, not a panic).
+    reuse.clear();
+    if reuse.capacity() < w * h {
+        // Reserve only the shortfall (capacity is already counted).
+        reuse.try_reserve_exact(w * h - reuse.capacity()).ok()?;
+    }
+    for p in data[i..i + need].chunks_exact(3) {
+        reuse.push(0xFF000000 | ((p[0] as u32) << 16) | ((p[1] as u32) << 8) | (p[2] as u32));
+    }
+    Some((w, h))
+}
 
 /// Bresenham line into a u32 pixel buffer, with a square brush of
 /// `size` pixels (size is a screen-space brush; scaled down here).

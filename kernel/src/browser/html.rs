@@ -353,6 +353,11 @@ struct DomBuilder {
     stack: Vec<Element>,
     scripts: Vec<Script>,
     stylesheets: Vec<StylesheetRef>,
+    /// Top-level nodes with no parent element (TK2-26): a bare
+    /// fragment (`<h1>…</h1><p>…</p>`, no html/body wrapper) used to
+    /// drop every element here, leaving an empty `<html>`. They are
+    /// collected and wrapped in an implicit `<body>` at the end.
+    orphans: Vec<Node>,
 }
 
 impl DomBuilder {
@@ -361,6 +366,7 @@ impl DomBuilder {
             stack: Vec::new(),
             scripts: Vec::new(),
             stylesheets: Vec::new(),
+            orphans: Vec::new(),
         }
     }
 
@@ -425,6 +431,10 @@ impl DomBuilder {
                     if VOID_ELEMENTS.contains(&tag.as_str()) {
                         if let Some(parent) = self.stack.last_mut() {
                             parent.children.push(Node::Element(elem));
+                        } else {
+                            // TK2-26: a void element at the top level
+                            // of a bare fragment has no parent either.
+                            self.orphans.push(Node::Element(elem));
                         }
                     } else {
                         self.stack.push(elem);
@@ -482,12 +492,19 @@ impl DomBuilder {
                         } else if tag == "html" {
                             // Root element
                             self.stack.push(elem);
+                        } else {
+                            // TK2-26: a top-level element of a bare
+                            // fragment — keep it for the implicit body.
+                            self.orphans.push(Node::Element(elem));
                         }
                     }
                 }
                 Token::Text(text) => {
                     if let Some(parent) = self.stack.last_mut() {
                         parent.children.push(Node::Text(text.clone()));
+                    } else if !text.trim().is_empty() {
+                        // TK2-26: top-level text in a bare fragment.
+                        self.orphans.push(Node::Text(text.clone()));
                     }
                 }
                 Token::Comment(_) => {
@@ -497,12 +514,41 @@ impl DomBuilder {
             }
         }
 
-        // Get root element
-        let root = if self.stack.len() == 1 {
+        // Get root element. Unclosed elements left on the stack are
+        // folded into their parents (a document that just stops
+        // keeps what it has instead of dropping everything); a bare
+        // fragment leaves the stack empty.
+        while self.stack.len() > 1 {
+            if let Some(elem) = self.stack.pop() {
+                if let Some(parent) = self.stack.last_mut() {
+                    parent.children.push(Node::Element(elem));
+                }
+            }
+        }
+        let mut root = if self.stack.len() == 1 {
             self.stack.pop().unwrap()
         } else {
             Element::new("html")
         };
+
+        // TK2-26: wrap orphaned top-level nodes in an implicit body
+        // (a real browser does this for bare fragments), using the
+        // existing body when the document has one.
+        if !self.orphans.is_empty() {
+            let body_idx = root.children.iter().position(|c| {
+                matches!(c, Node::Element(e) if e.tag == "body")
+            });
+            let idx = match body_idx {
+                Some(i) => i,
+                None => {
+                    root.children.push(Node::Element(Element::new("body")));
+                    root.children.len() - 1
+                }
+            };
+            if let Some(Node::Element(body)) = root.children.get_mut(idx) {
+                body.children.append(&mut self.orphans);
+            }
+        }
 
         Ok(Document {
             doctype,

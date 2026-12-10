@@ -238,6 +238,38 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str
                     alloc::format!("{}/{}", dom_path, i)
                 };
                 let mut child_box = build_layout_tree(elem, &layout_box.styles, &child_path)?;
+                // TK2-22: `<img>` has no children and no text, so it
+                // laid out as an empty box and rendered nothing — not
+                // even the alt text. Give it a text child with the
+                // alt text (or a placeholder when there is none), so
+                // the line shows something. The renderer draws a text
+                // child's glyphs at its (relative) position regardless
+                // of the box's own size, and InlineBlock layout never
+                // sizes children, so no layout change is needed: the
+                // text lands at the img box's origin.
+                if elem.tag == "img" {
+                    let alt = elem.get_attr("alt").unwrap_or("[image]");
+                    if !alt.is_empty() {
+                        child_box.children.push(LayoutBox {
+                            x: 0.0,
+                            y: 0.0,
+                            width: 0.0,
+                            height: 0.0,
+                            padding: Edge::new(),
+                            border: Edge::new(),
+                            margin: Edge::new(),
+                            content_width: 0.0,
+                            content_height: 0.0,
+                            box_type: BoxType::Inline,
+                            children: Vec::new(),
+                            text: Some(String::from(alt)),
+                            styles: child_box.styles.clone(),
+                            dom_path: Some(child_path.clone()),
+                            list_marker: None,
+                            is_link: false,
+                        });
+                    }
+                }
                 if child_box.box_type != BoxType::None {
                     // TK2-24: list markers. An <li> directly under a
                     // <ul> gets a bullet, under an <ol> its 1-based
