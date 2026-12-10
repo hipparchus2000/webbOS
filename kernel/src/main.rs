@@ -1034,6 +1034,50 @@ fn process_command(cmd: &[u8]) {
         }
         return;
     }
+    // Test hook: allocate <size> MB on the heap, fill with a
+    // deterministic pattern, verify it, then free it (issue #83:
+    // proves the grown heap is actually usable at scale). Refuses
+    // cleanly when the request does not fit in the free heap —
+    // the alloc error handler panics, so never attempt an
+    // allocation the heap cannot hold.
+    if let Some(rest) = cmd_str.strip_prefix("heaptest ") {
+        let rest = rest.trim();
+        match rest.parse::<usize>() {
+            Ok(mb) if mb > 0 && mb <= 512 => {
+                let bytes = mb * 1024 * 1024;
+                let free = crate::mm::allocator::free_heap() as usize;
+                if bytes + 1024 * 1024 > free {
+                    println!("heaptest: {} MB does not fit ({} KB free)",
+                        mb, free / 1024);
+                } else {
+                    println!("heaptest: allocating {} MB ...", mb);
+                    // vec! zeroes every page (fast memset), which
+                    // already proves the whole range is mapped; then
+                    // stamp + verify one byte per page (a fault on
+                    // any unmapped page would panic here, not later).
+                    let mut data = alloc::vec![0u8; bytes];
+                    for (page, slot) in data.iter_mut().step_by(4096).enumerate() {
+                        *slot = (page % 251) as u8;
+                    }
+                    let mut bad = 0usize;
+                    let mut checksum: u64 = 0;
+                    for (page, &b) in data.iter().step_by(4096).enumerate() {
+                        if b != (page % 251) as u8 {
+                            bad += 1;
+                        }
+                        checksum = checksum.wrapping_add(b as u64);
+                    }
+                    println!("heaptest: {} MB allocated, {} mismatches, checksum {}",
+                        mb, bad, checksum);
+                    drop(data);
+                    println!("heaptest: freed, {} KB free now",
+                        crate::mm::allocator::free_heap() / 1024);
+                }
+            }
+            _ => println!("Usage: heaptest <megabytes>  (1-512)"),
+        }
+        return;
+    }
     if let Some(path) = cmd_str.strip_prefix("rm ") {
         let path = path.trim();
         if path.is_empty() {
@@ -1243,6 +1287,7 @@ fn process_command(cmd: &[u8]) {
             println!("  copy       - Copy a file (e.g., copy /a.txt /b.txt)");
             println!("  cp         - Alias for copy");
             println!("  writetest  - Write <size> pattern bytes to a file (e.g., writetest /big.txt 5000)");
+            println!("  heaptest   - Allocate <megabytes> on the heap, stamp one byte per page, verify, free");
             println!("  spawn      - Create a process (e.g., spawn testproc)");
             println!("  show       - Re-enter the graphical desktop");
             println!("  reboot     - Reboot the system");
