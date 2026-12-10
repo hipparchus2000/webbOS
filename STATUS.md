@@ -1,251 +1,79 @@
 # WebbOS Project Status
 
-## Date: 2026-01-30
+**Date:** 10 Dec 2026
 
-## Current Status: FULLY BOOTING ✅
+**Current status:** booting, desktop and browser working in QEMU.
+Tyre-kicking 2 complete (48/48). LenaOS stage M1/M2 done; M3 in
+progress; no Qwen text loop yet. No rename to LenaOS yet.
 
-The WebbOS kernel now successfully boots and reaches the interactive command prompt. All major subsystems are operational.
+The Jan/Feb 2026 status this replaces is archived as
+`STATUS-2026-01-30.md` in the work-folder `archive/` — it claimed TLS
+1.3 and HTTPS complete, an 8 MB heap, a 64 MB image and 1024×768, all
+of which are now wrong. Detailed history lives in the work-folder
+`REPORT.md` (not in this repo).
 
----
+## What works now
 
-## Boot Sequence Status
+- UEFI bootloader, kernel boot to login screen and desktop in QEMU
+  (128 MB default; 512 MB, 1 GB and 2 GB RAM also boot cleanly).
+- Desktop with 7 native Rust apps: Browser, Notepad, Paint, File
+  Manager, Task Manager, User Manager, Terminal. Rounded window
+  corners (12 px) and buttons (6 px); pictorial dock icons.
+- Browser with its own HTML/CSS/JavaScript engine (~4,855 lines).
+  Renders real pages. Not implemented: classes, async/await,
+  generators, regex, timers, fetch/XHR, modules, Proxy/Reflect,
+  Symbol/Map/Set/Promise, `document.write`.
+- FAT32 filesystem, read and write, on a 2 GB image. Drives up to
+  128 GiB usable on the IDE path; 256 GiB audited only.
+- Heap sized at boot: half of available RAM, clamped to 8–256 MB
+  (512M → 240 MB, 1024M/2048M → 256 MB, 128M → 48 MB).
+- Networking: virtio-net, DHCP, plain HTTP fetch. TLS is partial
+  (ClientHello generates, handshake not complete); HTTPS returns
+  `NetworkError`.
+- Paged/streaming GGUF weight access: a 64 MiB tensor streams in
+  4 KB pages with a 17 KB heap delta — no whole-file load.
+- Proportional (Arial-like) font for desktop UI and browser text;
+  terminal and aligned tables stay monospace.
+- Users: admin/admin, user/user; SHA-256 authentication, sessions.
 
-| Stage | Component | Status | Notes |
-|-------|-----------|--------|-------|
-| 1 | UEFI Bootloader | ✅ Working | Loads kernel, sets up page tables |
-| 2 | Kernel Entry | ✅ Working | Higher-half kernel at 0xFFFF8000... |
-| 3 | Memory Management | ✅ Working | 8MB heap, 110MB+ available |
-| 4 | Interrupts (IDT) | ✅ Working | All CPU exceptions handled |
-| 5 | VFS | ✅ Working | EXT2, FAT32 drivers loaded |
-| 6 | Process Management | ✅ Working | Scheduler initialized |
-| 7 | Syscalls | ✅ Working | System call interface ready |
-| 8 | Device Drivers | ✅ Working | Timer, PCI (6 devices found) |
-| 9 | Storage | ✅ Working | NVMe, AHCI, ATA probes complete |
-| 10 | Network Stack | ✅ Working | TCP/IP, drivers ready |
-| 11 | Browser Engine | ✅ Working | HTML, CSS, JS, WASM parsers |
-| 12 | Crypto | ✅ Working | SHA-256, ChaCha20, X25519 |
-| 13 | TLS 1.3 | ✅ Working | ChaCha20-Poly1305 cipher |
-| 14 | HTTP/HTTPS | ✅ Working | Client initialized |
-| 15 | Graphics | ✅ Working | VESA 1024x768 framebuffer |
-| 16 | Input | ✅ Working | Keyboard, mouse drivers |
-| 17 | Desktop | ✅ Working | 7 apps registered |
-| 18 | Command Prompt | ✅ Working | Interactive shell ready |
+## What does not work yet
 
-**Result:** ✅ System fully operational!
+- No Qwen text loop — M3/M4 in progress; M4's real-file check needs
+  the 1.5 B model file copied from the Pi 5.
+- No TLS / HTTPS. Proper TLS is a future stage, after V8; plan in
+  the work-folder `LENAOS_PLAN.md`.
+- No App Store (dock icon is a stub). No WebAssembly execution.
+- No LBA48 / exFAT — deferred to the very end of the todo list,
+  after TLS.
 
----
-
-## Phase Completion Status
-
-### Phase 1: Foundation - COMPLETED ✅
-
-- [x] Cargo workspace configuration
-- [x] Rust toolchain specification (nightly-2025-01-15)
-- [x] Target specifications (x86_64-unknown-none, x86_64-unknown-uefi)
-- [x] Build system (Windows 11 native + Python script)
-- [x] UEFI Bootloader with ELF loading
-- [x] Kernel entry and console output
-- [x] Memory management (paging, 8MB heap)
-- [x] Interrupt handling (IDT)
-
-### Phase 2: Kernel Core - COMPLETED ✅
-
-- [x] Process/thread management
-- [x] Context switching
-- [x] Round-robin scheduler
-- [x] System call interface
-- [x] VFS layer (EXT2, FAT32)
-- [x] Timer/RTC driver
-- [x] PCI bus enumeration
-- [x] Storage drivers (AHCI, NVMe, ATA stubs)
-
-### Phase 3: Network & Storage - COMPLETED ✅
-
-- [x] Network stack (TCP/IP)
-- [x] VirtIO network driver
-- [x] TLS 1.3 (ChaCha20-Poly1305, X25519)
-- [x] HTTP/HTTPS client
-- [x] DNS resolver
-- [x] DHCP support
-
-### Phase 4: Graphics & Desktop - COMPLETED ✅
-
-- [x] VESA framebuffer driver
-- [x] Graphics subsystem
-- [x] PS/2 keyboard driver
-- [x] PS/2 mouse driver
-- [x] Desktop environment
-- [x] Window manager
-- [x] 7 applications registered
-
-### Phase 5: Browser Engine - COMPLETED ✅
-
-- [x] HTML parser
-- [x] CSS parser
-- [x] JavaScript interpreter
-- [x] WebAssembly parser
-- [x] Layout engine
-- [x] Rendering engine (deferred allocation)
-
-### Phase 6: Security & Users - COMPLETED ✅
-
-- [x] SHA-256 password hashing
-- [x] User management (2 users: admin, user)
-- [x] Session management
-- [x] Cryptographic subsystem
-- [x] ChaCha20-Poly1305
-- [x] X25519 key exchange
-- [x] HKDF
-
-### Phase 7: App Store - NOT IMPLEMENTED ❌
-
-- [ ] Package manager
-- [ ] App repository
-- [ ] Installation system
-- [ ] Updates
-
----
-
-## System Specifications
+## System specifications
 
 | Component | Specification |
 |-----------|---------------|
 | **Architecture** | x86_64 |
 | **Boot** | UEFI |
 | **Kernel Base** | 0xFFFF800000100000 (higher half) |
-| **Stack** | 0xFFFF800000500000 (128KB) |
-| **Heap** | 8MB at 0xFFFF800040000000 |
-| **Resolution** | 1024x768 (32-bit color) |
-| **Memory** | 128MB minimum recommended |
-| **Storage** | 64MB disk image (FAT32) |
-| **Network** | VirtIO networking |
+| **Stack** | 0xFFFF800000500000 (128 KB) |
+| **Heap** | Half of available RAM, clamped to 8–256 MB |
+| **Resolution** | 1280x800 (32-bit color, QEMU screenshots) |
+| **Memory** | 128 MB default in QEMU; 512 MB / 1 GB / 2 GB also boot |
+| **Storage** | 2 GB disk image (FAT32); drives up to 128 GiB usable on IDE |
+| **Network** | VirtIO networking, plain HTTP |
 
----
+## Programme (in order)
 
-## Files Modified for Boot Fix
+M3, M4, Pi 5 port, hardening, full V8 compatability, TLS, LBA48 +
+exFAT at the very end, then approaching a big partner. See
+[TODO.md](TODO.md).
 
-### Bootloader
-- `bootloader/src/paging.rs` - 4KB page mapping for kernel (was 2MB large pages)
-- `bootloader/src/main.rs` - Fixed entry point, stack allocation at 0x500000
+## Requirements compliance
 
-### Kernel Core
-- `kernel/src/mm/mod.rs` - Increased heap from 1MB to 8MB
-- `kernel/src/drivers/pci.rs` - Fixed shift overflow in `read_config16()`
-
-### Browser/Graphics (Deferred Allocation)
-- `kernel/src/browser/render.rs` - Lazy framebuffer initialization
-- `kernel/src/browser/mod.rs` - Deferred render context init
-- `kernel/src/graphics/mod.rs` - Lazy pixel buffer allocation
-
-### Build Tools
-- `update-image.py` - New Python script for FAT32 image updates (no WSL required)
-
----
-
-## Build Process
-
-### Windows 11 (Primary Platform)
-
-```powershell
-# 1. Build bootloader
-cargo +nightly-2025-01-15 build -p bootloader --target x86_64-unknown-uefi -Z build-std=core,compiler_builtins,alloc
-
-# 2. Build kernel
-cargo +nightly-2025-01-15 build -p kernel --target x86_64-unknown-none -Z build-std=core,compiler_builtins,alloc
-
-# 3. Update disk image
-python update-image.py webbos.img "EFI/BOOT/BOOTX64.EFI" target/x86_64-unknown-uefi/debug/bootloader.efi
-python update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel
-
-# 4. Run
-qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=webbos.img -m 128M -smp 1 -nographic -serial stdio
-```
-
-### Linux/macOS
-
-Same cargo commands, but use `mcopy` instead of Python script for disk image updates.
-
----
-
-## Recently Completed
-
-1. **Icon Infrastructure** ✅ ADDED (2026-02-03)
-   - Added 8 PNG icon files to FAT32 image in `system/icons/` folder
-   - Updated Icon struct to support icon_path field
-   - Browser, File Manager, and folder icons configured with PNG paths
-   - Character-based fallback display still in use (PNG decoding not yet implemented)
-   - Created `add-files-to-image.py` script for adding files to FAT32
-
-## Current Issues
-
-1. **Mouse Cursor Freezing** 🔥 CRITICAL - Mouse works but freezes after extended movement
-   - Multiple approaches attempted (redraw, save/restore, bounds checking)
-   - Simplified cursor drawing reduces frequency but doesn't eliminate freezing
-   - May be related to lock contention or interrupt handler issues
-   - Temporarily deferred for other work
-
-2. **Kernel Entry Point Changes** - The entry point address changes with each build and must be updated in `bootloader/src/main.rs`
-
-3. **Large Allocations Deferred** - Browser framebuffer (3MB) and graphics pixel buffer (3MB) use lazy initialization to avoid allocation failures at boot
-
-## Deferred Features
-
-1. **WebAssembly Runtime** - Parser complete, but execution engine not needed for this project phase
-
-2. **App Store** - Not yet implemented (requirement #4 from urs.md)
-
----
-
-## Lines of Code
-
-| Component | Files | Code |
-|-----------|-------|------|
-| Bootloader | 3 | ~800 |
-| Kernel | 50+ | ~15,000 |
-| Shared | 3 | ~500 |
-| Scripts | 6 | ~1,400 |
-| Docs | 10 | ~3,000 |
-| Icons | 8 PNG | - |
-| **Total** | **80+** | **~20,700** |
-
----
-
-## Next Steps
-
-1. **PNG Icon Decoding** - Implement PNG decoder to display actual icons instead of characters
-   - Add no_std compatible PNG decoder library
-   - Load icon files from FAT32 filesystem
-   - Render decoded pixels in icon drawing functions
-
-2. **Fix Mouse Cursor Freezing** 🔥 CRITICAL - Resolve mouse freezing issue
-   - Investigate interrupt handler timing
-   - Consider alternative cursor rendering approaches
-   - May need to reduce update frequency or use hardware cursor
-
-3. **Test Browser** - Verify browser works and can display web pages
-
-4. **FAT32 Desktop Integration** - Show `/Desktop` folder as desktop, enable file saving
-
-5. **App Store Implementation** - Final requirement from urs.md
-5. **Real Hardware Testing** - Test on physical machines
-6. **Performance Optimization** - Profile and optimize hot paths
-
----
-
-## Requirements Compliance
-
-From original specification (urs.md):
+From the original specification (`urs.md`):
 
 | # | Requirement | Status |
 |---|-------------|--------|
 | 0 | UEFI Bootloader | ✅ Complete |
 | 1 | Minimal x64 OS | ✅ Complete |
-| 2 | Web Browser | ✅ Complete (parsers ready, runtime stubbed) |
+| 2 | Web Browser | ✅ Core complete (JS limits noted above) |
 | 3 | Login/Desktop | ✅ Complete |
-| 4 | App Store | ❌ Not Implemented |
-
-**Overall:** ~95% Complete
-
----
-
-**Last Updated:** 2026-02-03
+| 4 | App Store | ❌ Not implemented (stub) |

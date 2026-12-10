@@ -1,8 +1,13 @@
-# WebbOS - Agent Documentation
+# WebbOS — Agent Documentation
 
-**For:** Future AI agents working on this project  
-**Date:** 2026-01-30  
-**Status:** System fully booting and operational
+**For:** Future AI agents working on this project
+**Date:** 10 Dec 2026
+**Status:** Booting, desktop and browser working in QEMU; tyre-kicking
+2 complete (48/48); LenaOS stage M1/M2 done, M3 in progress.
+
+This replaces the Jan 2026 version, which was Windows/PowerShell-first
+and described a 512 MB bootloader mapping and an 8 MB heap — all now
+wrong. The current work is done on a Linux VM.
 
 ---
 
@@ -10,33 +15,31 @@
 
 ### Build Commands (Copy-Paste Ready)
 
-**Windows 11 (Primary Platform):**
-```powershell
+**Linux (current development platform):**
+```bash
 # Build
 cargo +nightly-2025-01-15 build -p bootloader --target x86_64-unknown-uefi -Z build-std=core,compiler_builtins,alloc
 cargo +nightly-2025-01-15 build -p kernel --target x86_64-unknown-none -Z build-std=core,compiler_builtins,alloc
 
 # Update disk image
-python scripts/update-image.py webbos.img "EFI/BOOT/BOOTX64.EFI" target/x86_64-unknown-uefi/debug/bootloader.efi
-python scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel
+python3 scripts/update-image.py webbos.img "EFI/BOOT/BOOTX64.EFI" target/x86_64-unknown-uefi/debug/bootloader.efi
+python3 scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel
 
-# Run
-qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=webbos.img -m 128M -smp 1 -nographic -serial stdio
+# Run (128 MB default; 512 MB, 1 GB and 2 GB also boot cleanly)
+qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=webbos.img,if=ide -m 512M -smp 1 -display none -serial stdio
 ```
 
-**One-liner:**
-```powershell
-cargo +nightly-2025-01-15 build -p bootloader --target x86_64-unknown-uefi -Z build-std=core,compiler_builtins,alloc; cargo +nightly-2025-01-15 build -p kernel --target x86_64-unknown-none -Z build-std=core,compiler_builtins,alloc; python scripts/update-image.py webbos.img "EFI/BOOT/BOOTX64.EFI" target/x86_64-unknown-uefi/debug/bootloader.efi; python scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel; qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=webbos.img -m 128M -smp 1 -nographic -serial stdio
-```
+Windows 11 was the original platform (PowerShell, `choco install
+qemu`); build commands are the same there.
 
 ---
 
 ## Development Environment
 
 ### Platform
-- **OS:** Windows 11
-- **Shell:** PowerShell
-- **No WSL Required** - Uses native Windows toolchain
+- **OS:** Linux VM (Debian; QEMU 8.2.2) — current. Windows 11 was
+  the original platform.
+- **Shell:** bash. No WSL involved.
 
 ### Required Tools
 1. **Rust** with nightly toolchain:
@@ -45,62 +48,87 @@ cargo +nightly-2025-01-15 build -p bootloader --target x86_64-unknown-uefi -Z bu
    rustup component add rust-src --toolchain nightly-2025-01-15
    rustup target add x86_64-unknown-none x86_64-unknown-uefi --toolchain nightly-2025-01-15
    ```
-
-2. **QEMU** for Windows: `choco install qemu`
-
-3. **Python 3** (usually pre-installed on Windows 11)
+   Cargo lives at `~/.cargo/bin`, not on PATH.
+2. **QEMU:** `sudo apt install qemu-system-x86` (Debian/Ubuntu).
+   QEMU can vanish after a VM/service restart — reinstall from the
+   apt cache if it does.
+3. **Python 3** for the disk-image scripts in `scripts/`.
 
 ### Toolchain Configuration
 - **Rust Toolchain:** `nightly-2025-01-15` (specified in `rust-toolchain.toml`)
 - **Kernel Target:** `x86_64-unknown-none`
 - **Bootloader Target:** `x86_64-unknown-uefi`
 
+### Environment quirks — read before you start
+- **`/tmp` is a 512 MB tmpfs** and is wiped on VM restarts. Use
+  `TMPDIR=~/workspace/.tmp` for npm/expo work, and keep 2 GB test
+  images under the work folder, not `/tmp`. Test drivers live in
+  `tests/` under the work folder, not `/tmp`.
+- **QEMU RAM:** `tests/appdriver.py` takes a `QEMU_MEM` env override
+  (default 128M). 512M / 1024M / 2048M all boot.
+- **Serial link is lossy under bursts** — match short prefixes, not
+  whole lines.
+- **QEMU mouse** is relative (PS/2); the guest mouse starts at
+  (400,300). Move in steps of ≤40 px, wait ~1.5 s after a long move
+  burst before pressing a button.
+- **Plain `git push` has no credentials in this VM.** Pushes go
+  through the GitHub connector's snapshot-push (see below).
+
 ---
 
 ## Project Structure
 
 ```
-webbOs/
+webbOS/
 ├── bootloader/          # UEFI bootloader
 │   └── src/
 │       ├── main.rs      # Entry point, kernel loading
-│       ├── paging.rs    # Page table setup
+│       ├── paging.rs    # Page table setup (0–4 GB, except heap window)
 │       └── memory.rs    # Memory allocation
 ├── kernel/              # Kernel
 │   └── src/
 │       ├── main.rs      # Kernel entry
+│       ├── ai/          # LenaOS stage: GGUF parser, streaming, transformer
 │       ├── arch/        # x86_64 specific code
-│       ├── mm/          # Memory management
+│       ├── mm/          # Memory management (heap: half of RAM, max 256 MB)
 │       ├── drivers/     # Device drivers
-│       ├── net/         # Network stack
-│       ├── browser/     # Browser engine
+│       ├── net/         # Network stack (plain HTTP; TLS partial)
+│       ├── browser/     # Browser engine (js.rs ~4,855 lines)
 │       ├── graphics/    # Graphics subsystem
-│       ├── desktop/     # Desktop environment
+│       ├── desktop/     # Desktop environment (native Rust windows)
 │       └── ...
 ├── shared/              # Shared types
 │   └── src/
 │       ├── types.rs     # PhysAddr, VirtAddr
 │       └── bootinfo.rs  # Boot protocol
 ├── scripts/             # Build and utility scripts
-│   ├── create-image.py  # Create disk image
+│   ├── create-image.py  # Create disk image (2 GB by default)
 │   ├── update-image.py  # Update disk image
-│   └── run-qemu.ps1     # QEMU launcher
-├── webbos.img           # Boot disk (FAT32)
+│   └── run-qemu.ps1     # QEMU launcher (Windows)
+├── screenshots/         # Dec 2026 QEMU screenshots (1280x800)
+├── tests/               # QEMU test drivers (appdriver.py, per-app, regression)
+├── webbos.img           # Boot disk (FAT32, 2 GB)
 └── OVMF.fd              # UEFI firmware
 ```
+
+Work-folder docs (detailed status, logs, plans) live outside this
+repo at `~/workspace/your_files/webbos-x86-work/`: `REPORT.md`,
+`ACTIVITY_LOG.md`, `TYRE_KICKING.md`, `TYRE_KICKING_2.md`,
+`LENAOS_PLAN.md`, `PI5_PORT_PLAN.md`, `FILE_AUDIT.md`. Read those
+before reusing wording or layout.
 
 ---
 
 ## Build Process
 
 ### 1. Build Bootloader
-```powershell
+```bash
 cargo +nightly-2025-01-15 build -p bootloader --target x86_64-unknown-uefi -Z build-std=core,compiler_builtins,alloc
 ```
 **Output:** `target/x86_64-unknown-uefi/debug/bootloader.efi`
 
 ### 2. Build Kernel
-```powershell
+```bash
 cargo +nightly-2025-01-15 build -p kernel --target x86_64-unknown-none -Z build-std=core,compiler_builtins,alloc
 ```
 **Output:** `target/x86_64-unknown-none/debug/kernel`
@@ -108,9 +136,9 @@ cargo +nightly-2025-01-15 build -p kernel --target x86_64-unknown-none -Z build-
 ### 3. Update Disk Image
 The disk image `webbos.img` is a FAT32 filesystem. Use the Python script:
 
-```powershell
-python scripts/update-image.py webbos.img "EFI/BOOT/BOOTX64.EFI" target/x86_64-unknown-uefi/debug/bootloader.efi
-python scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel
+```bash
+python3 scripts/update-image.py webbos.img "EFI/BOOT/BOOTX64.EFI" target/x86_64-unknown-uefi/debug/bootloader.efi
+python3 scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel
 ```
 
 **Features:**
@@ -121,15 +149,15 @@ python scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/
 - Does NOT require WSL, mtools, or mounting
 
 **First time setup:** If `webbos.img` doesn't exist, create it:
-```powershell
-python scripts/create-image.py
+```bash
+python3 scripts/create-image.py
 ```
 
 See `docs/DISK_IMAGE.md` for complete documentation.
 
 ### 4. Run in QEMU
-```powershell
-qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=webbos.img -m 128M -smp 1 -nographic -serial stdio
+```bash
+qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=webbos.img,if=ide -m 512M -smp 1 -display none -serial stdio
 ```
 
 ---
@@ -139,29 +167,24 @@ qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=webbos.img -m 128M -smp 
 ### Page Tables
 - **Kernel mapped with 4KB pages** (not 2MB large pages)
 - Kernel at physical 0x100000 is NOT 2MB aligned
-- 512MB identity + higher-half mappings for bootloader transition
+- **Bootloader maps 0–4 GB** identity and higher-half, except the
+  8–256 MB heap window at phys `0x40000000` (fixed for the >512 MB
+  boot loop, issue #80). The old "512 MB mapping" is gone.
 
 ### Memory Layout
 | Region | Address | Size |
 |--------|---------|------|
-| Kernel (phys) | 0x100000 | ~2MB |
-| Kernel (virt) | 0xFFFF800000100000 | ~2MB |
-| Stack | 0xFFFF800000500000 | 128KB |
-| Heap | 0xFFFF800040000000 | 8MB |
-| Framebuffer | 0xFFFF8000FD000000 | 3MB |
+| Kernel (phys) | 0x100000 | ~2 MB |
+| Kernel (virt) | 0xFFFF800000100000 | ~2 MB |
+| Stack | 0xFFFF800000500000 | 128 KB |
+| Heap | 0xFFFF800040000000 | Half of available RAM, clamped to 8–256 MB |
+| Framebuffer | 0xFFFF8000FD000000 | 3 MB |
 
 ### Kernel Entry Point
-The entry point **changes with each build**. The bootloader reads the ELF header, but if there are issues:
-
-```powershell
-# Check current entry point
-python -c "import struct; f=open('target/x86_64-unknown-none/debug/kernel','rb'); f.seek(0x18); print(f'0x{struct.unpack('<Q', f.read(8))[0] & 0xFFFFFF:x}')"
-```
-
-Update in `bootloader/src/main.rs`:
-```rust
-const KERNEL_ENTRY_PHYS: u64 = 0xXXXXXX; // Must match actual entry
-```
+The bootloader reads the ELF header's `e_entry` field — the entry
+point is **not** hardcoded and does not need updating per build
+(Stage 2 fix). If boot fails, check the ELF entry, not a constant
+in `bootloader/src/main.rs`.
 
 ### Large Allocations
 The browser and graphics subsystems use **deferred allocation**:
@@ -169,17 +192,48 @@ The browser and graphics subsystems use **deferred allocation**:
 - Graphics context: Pixel buffer allocated on first draw
 - This avoids 3MB allocation failures during early boot
 
+### Fonts
+- Desktop UI and browser text use a proportional (Arial-like) font,
+  derived from the same 8×8 bitmap glyphs: advance is ink width + 1 px.
+- Terminal and Task/User Manager aligned tables stay monospace,
+  where fixed-width is correct.
+
+---
+
+## Pushing Changes (snapshot-push rules)
+
+Plain `git push` has no credentials in this VM. Pushes go through
+the GitHub connector's snapshot-push of text files only:
+
+- **Snapshot-push is text-only** — it rejects binary files (no PNGs).
+  Binary screenshots go up via the GitHub web UI, then the text that
+  references them is pushed separately.
+- **Push messages list issues individually, never ranges.** GitHub
+  does not parse "Fixes #63–#72" — list each issue.
+- **Each write approval lasts ~30 minutes.** If an approval times
+  out, stop, report the exact pending step, and do not retry until
+  Jeff says retry / is present.
+- **Verify sync bases first:** remote blobs must match local
+  pre-change blobs exactly; after pushing, remote blobs must match
+  local commits exactly. Check the sync record
+  (`repo.muse-github-snapshot-sync.json` next to the work folder)
+  actually grows after each push — the push-files CLI has failed to
+  append it before; repair by hand in the same format if needed.
+- One commit per change; issue first, then fix, verify in QEMU,
+  commit, push, close.
+
 ---
 
 ## Troubleshooting
 
 ### Kernel crashes immediately after boot
-Check that `KERNEL_ENTRY_PHYS` in bootloader matches the actual kernel entry point.
+Check the ELF entry point the bootloader read, and the boot log —
+do not edit a hardcoded entry constant (there isn't one any more).
 
 ### QEMU "cannot set up guest memory"
 Kill existing QEMU processes:
-```powershell
-taskkill /F /IM qemu-system-x86_64.exe
+```bash
+pkill -f qemu-system-x86_64
 ```
 
 ### "File not found" in update-image.py
@@ -189,10 +243,14 @@ The script looks for 8.3 FAT32 names:
 
 ### Build errors
 Ensure correct toolchain:
-```powershell
+```bash
 rustup show
 rustup component add rust-src --toolchain nightly-2025-01-15
 ```
+
+### QEMU vanished / /tmp wiped after a restart
+Reinstall QEMU from the apt cache and recreate test drivers from
+`tests/` (they live in the work folder, not `/tmp`, for this reason).
 
 ---
 
@@ -208,8 +266,14 @@ rustup component add rust-src --toolchain nightly-2025-01-15
 ```
 ✓ WebbOS kernel initialized successfully!
 System is ready. Type 'help' for available commands.
-$ 
+$
 ```
+
+### Automated tests
+Test drivers in `tests/`: `appdriver.py` (serial + monitor, `QEMU_MEM`
+override), per-app tests, `test_regression.py`, and the TK2 fix tests.
+Run them on a **copy** of the image, not the live `repo/webbos.img`,
+unless the test's purpose is to update it.
 
 ---
 
@@ -224,6 +288,7 @@ $
 | Network | `kernel/src/net/` |
 | Browser | `kernel/src/browser/` |
 | Desktop | `kernel/src/desktop/` |
+| Local AI (LenaOS) | `kernel/src/ai/` (GGUF parser, streaming, transformer) |
 | Build config | `.cargo/config.toml`, `rust-toolchain.toml` |
 | **Disk image** | `scripts/create-image.py`, `scripts/update-image.py`, `docs/DISK_IMAGE.md` |
 
@@ -231,30 +296,32 @@ $
 
 ## Documentation
 
-- [docs/BUILD.md](docs/BUILD.md) - Detailed build instructions
-- [docs/RUNNING.md](docs/RUNNING.md) - How to run WebbOS
-- [STATUS.md](STATUS.md) - Current implementation status
-- [KIMI_CONTEXT.md](KIMI_CONTEXT.md) - Development history
+- [docs/BUILD.md](docs/BUILD.md) — Detailed build instructions
+- [docs/RUNNING.md](docs/RUNNING.md) — How to run WebbOS
+- [STATUS.md](STATUS.md) — Current implementation status (10 Dec 2026)
+- [TODO.md](TODO.md) — Programme of work, in order
 
 ---
 
 ## Status Summary
 
-**Current State:** ✅ FULLY BOOTING
+**Current State:** Booting, desktop and browser working in QEMU
 
-All major subsystems operational:
 - ✅ UEFI Bootloader
 - ✅ Kernel Core (memory, processes, interrupts)
-- ✅ Network Stack (TCP/IP, TLS 1.3, HTTP)
-- ✅ Browser Engine (HTML/CSS/JS/WASM parsers)
-- ✅ Desktop Environment (7 apps)
-- ✅ Graphics (VESA framebuffer)
+- ✅ Network Stack (TCP/IP, DHCP, plain HTTP; TLS partial, HTTPS not working)
+- ✅ Browser Engine (HTML/CSS/JS; classes/async/regex/timers/fetch/modules not implemented)
+- ✅ Desktop Environment (7 native apps)
+- ✅ Graphics (VESA framebuffer, 1280x800)
 - ✅ Input (PS/2 keyboard, mouse)
+- ✅ LenaOS M1 GGUF parser, M2 RAM/disk/heap/streaming
+- 🔄 M3/M4 llama in progress (no Qwen text loop yet)
 
 **Not Implemented:**
-- ❌ App Store (requirement #4 from urs.md)
-- ⚠️ WebAssembly runtime (parser complete, execution stubbed)
+- ❌ App Store (requirement #4 from urs.md — dock icon is a stub)
+- ⚠️ WebAssembly runtime (parser complete, execution deferred)
+- ❌ Proper TLS, LBA48, exFAT (future stages, in that order)
 
 ---
 
-**Last Updated:** 2026-01-30
+**Last Updated:** 10 Dec 2026

@@ -1,165 +1,103 @@
-# WebbOS TODO List
+# WebbOS TODO — programme of work
 
-**Last Updated:** 2026-02-06
+**Last updated:** 10 Dec 2026
 
----
+This is the programme in Jeff's order. The Feb 2026 list it replaces is
+superseded — most of it is done, contradicted, or overtaken by the
+December 2026 tyre-kicking and LenaOS work. Detailed status lives in
+[STATUS.md](STATUS.md) and in the work-folder `REPORT.md` /
+`LENAOS_PLAN.md` (not in this repo).
 
-## Critical Issues (Must Fix First)
+## Done ✅
 
-- [x] **Mouse Cursor Freezing** 🔥 FIXED
-  - Migrated from IRQ-driven events to timer-based atomic polling
-  - Mouse IRQ handler now only updates AtomicI32 position values
-  - Main loop polls at 40Hz timer interval
-  - Status: RESOLVED
+- [x] Tyre-kicking 1 — TK-01–TK-23 fixed, pushed, closed (9 Dec 2026)
+- [x] Tyre-kicking 2 — TK2-01–TK2-48, 48/48 fixed, pushed, closed (10 Dec 2026)
+- [x] Rounded corners — windows 12 px, buttons 6 px, issue #77 (10 Dec 2026)
+- [x] Blue-on-blue browser fix — start page white with dark text, issue #78
+- [x] LinkedIn update — post republished with the fixed screenshots,
+  webbOS added as a LinkedIn Project, Services at £75/hr (10 Dec 2026)
+- [x] Tidy-up of the work files (Stage 28, 10 Dec 2026)
+- [x] LenaOS M1 — GGUF v3 header/metadata parser + `gguf` command,
+  verified in QEMU on a tiny generated file (local commit `25b6b04`;
+  its push is being handled by the merge/push-all run Jeff approved
+  on 10 Dec 2026)
+- [x] LenaOS M2 — RAM/disk/heap/streaming, all pushed:
+  - [x] >512 MB boot loop fixed — bootloader maps 0–4 GB, 512 MB / 1 GB /
+        2 GB all boot cleanly (#80)
+  - [x] Disk image grown to 2 GB (#81)
+  - [x] Heap sized at boot — half of available RAM, clamped to 8–256 MB
+        (512M → 240 MB, 1024M/2048M → 256 MB, 128M → 48 MB) (#83)
+  - [x] Window-close 16×16 patch fixed (#79)
+  - [x] Paged/streaming GGUF weight access — 64 MiB tensor streamed in
+        4 KB pages with a 17 KB heap delta (#84)
+- [x] Pictorial dock icons — six new 64×64 icons for all 8 apps (#82)
+- [x] 128 GB drive support — FAT32 scaling, whole-FAT cache to 32,768
+  sectors, ATA LBA28 bounds enforced; 128 GiB usable on the IDE path,
+  256 GiB audited only (#85)
+- [x] Proportional fonts — Arial-like proportional font for desktop UI
+  and browser text, monospace kept for terminal and aligned tables
+  (local commit `b1e7fa1`, Fixes #86; push pending the merge run)
+- [x] README / TODO / STATUS / AGENTS rewritten to the Dec 2026 state
+  (this tidy-up, 10 Dec 2026)
 
----
+## To do, in order
 
-## High Priority
+- [ ] **M3 — Q4_K dequant + matmul + toy-model loop** (in progress)
+  - Q4_K (and Q6_K for embedding/output tensors) dequantisation to
+    f32, scalar first; a small GEMV.
+  - Toy GGUF on the host (1–2 layers, tiny dims, random weights),
+    forward pass + argmax sampling in the kernel, logits printed.
+  - Exit: toy model produces deterministic logits in QEMU; speed of
+    one forward pass measured and reported.
+- [ ] **M4 — Qwen2.5 transformer + tokenizer**
+  - 28 layers, hidden 1536, GQA (12 Q heads, 2 KV heads), RoPE,
+    RMSNorm, SwiGLU, vocab 151,936, tied embeddings.
+  - BPE tokenizer from `tokenizer.ggml.tokens` / merges in the GGUF,
+    streamed; chat template from metadata for instruct mode.
+  - KV cache; greedy sampling first, then temperature/top-p.
+  - Exit: real 1.5 B file, prompt in, tokens out on the serial
+    console — the text loop. Speed (tok/s) measured and reported.
+  - Blocked on the real model file: Jeff copies
+    `~/qwen2.5-1.5b-instruct-q4_k_m.gguf` from his Pi 5. M4 is **not**
+    a blocker for the rest of the programme — if the file is absent,
+    carry on with the other tasks.
+- [ ] **M5 — Voice in/out + tools + config** (LenaOS shape)
+  - Speech-in (whisper equivalent), speech-out (Piper equivalent),
+    tools from an editable file, config for boot-autostart and for
+    the remote-API switch (local default; keys in config, never
+    committed).
+  - Exit: boot → listening → spoken reply, offline, with a tool call.
+- [ ] **M6 — Rename to LenaOS + harden for the Pi port**
+  - Rename only once Qwen runs in webbOS, with Jeff's approval.
+- [ ] **Pi 5 port**
+  - Unified tree, HAL traits, get the Pi 5 booting cleanly, AI
+    carried over with it. LinkedIn update after the Pi port, with
+    fresh screenshots.
+- [ ] **Hardening** (after the Pi port, across all ports)
+  - Code review, security audit, expanded tests, licence audit,
+    docs, performance/memory review.
+- [ ] **Full V8 compatability** (Jeff's spelling)
+  - In common code; no actual V8 port.
+- [ ] **TLS** (proper)
+  - Plan recorded in the work-folder `LENAOS_PLAN.md`: rustls
+    preferred (no-std, TLS 1.2/1.3), hardware-seeded RNG,
+    trustworthy time for cert expiry, Mozilla root bundle as a file
+    on the image, X.509 + SAN hostname verification, wired into the
+    browser fetch path, failure cases must fail cleanly and never
+    silently fall back to plain HTTP. Weeks of work; interim is plain
+    HTTP to a local server, never presented as secure.
+- [ ] **Approaching a big partner**
 
-- [ ] **PNG Icon Display**
-  - [x] Icons added to FAT32 image (system/icons/*.png) - 8 files
-  - [x] Icon paths configured in desktop UI code
-  - [x] Created add-files-to-image.py script
-  - [ ] Implement PNG decoder (no_std compatible)
-  - [ ] Load icon files from FAT32 filesystem
-  - [ ] Render PNG icons in icon drawing functions
-  - Currently using character fallback display
+## Very end of the todo list (after TLS — future, do not start now)
 
-- [ ] **FAT32 Desktop Integration**
-  - [ ] Show `/Desktop` folder from FAT32 image as the desktop
-  - [ ] Display files and folders from `/Desktop` on desktop
-  - [ ] Enable file creation/saving to Desktop from apps
-  - [ ] Enable saving to Desktop subfolders
+- [ ] **LBA48** — ATA 48-bit addressing for drives over 128 GiB /
+  137 GB (LBA28 tops out at ~137 GB; LBA48 goes to 144 PB).
+- [ ] **exFAT** — filesystem support for large drives over 256 GB,
+  alongside LBA48. Longer-term big-drive answer is AHCI/NVMe
+  (64-bit addressing natively).
 
-- [ ] **Browser Improvements**
-  - [x] Browser launches from desktop icon click
-  - [x] Browser address bar clickable for URL entry
-  - [x] Keyboard input for typing URLs
-  - [x] Text cursor/caret in address bar (blinks at ~500ms)
-  - [x] URL navigation (Enter key loads page - logs URL)
-  - [x] **Optimized browser window redraw** 🔥 
-    - Added dirty region tracking
-    - Cursor blink only redraws address bar (not entire window)
-    - Full redraw only on open/close/major changes
-    - Separate `draw_address_bar()` and `clear_address_bar_cursor()` methods
-  - [ ] Verify browser can display web pages
-  - [ ] Test navigation (back/forward buttons)
-  - [ ] Test saving downloaded files to Desktop
+## Out of scope / deferred
 
-- [x] **App Store** ✅ COMPLETE
-  - [x] Open App Store (apps.html) when App Store icon clicked
-  - [x] Created `\apps` folder in FAT32 with apps.html
-  - [x] Added games folder (tetris.html, snake.html, pong.html)
-  - [x] Added utils folder (calculator.html, clock.html, weather.html)
-  - [x] Build process copies all apps to FAT32 image
-  - [x] App Store displays available apps with descriptions
-  - [x] Categories: Games and Utilities
-  - [ ] Architecture: Progressive Web Apps (PWA) instead of native packages (deferred)
-  - [ ] PWA manifest parsing (JSON) (deferred)
-  - [ ] Service worker support (simplified) (deferred)
-  - [ ] Install to desktop from URLs (deferred)
-
----
-
-## Medium Priority
-
-- [x] **File Manager (Files App)** ✅ COMPLETE
-  - [x] Open File Manager window when Files icon clicked
-  - [x] Basic window with title bar, path bar, file list, status bar
-  - [x] Display files with icons (📁 folder vs 📄 file)
-  - [x] Show file sizes in human-readable format (B, KB, MB, GB)
-  - [x] Click to select files (highlight in blue)
-  - [x] Double-click folders to navigate
-  - [x] Added `fs::read_dir()` API for directory listing
-  - [x] Block device wrapper for FAT32 (`block_wrapper.rs`)
-  - [x] Boot disk auto-mount at startup
-  - [x] Navigate up to parent folder ("..")
-  - [x] Delete files with Delete key (mock)
-  - [x] Open files with Enter key
-  - [x] File type detection (.txt → Notepad, .html → Browser)
-  - [x] Fixed no_std compatibility (no `format!` macro, no `std::`)
-  - [ ] Actual FAT32 filesystem integration (falls back to mock data if disk read fails)
-  - [ ] Create/rename files and folders
-  - [ ] Copy/paste/move operations
-  - [ ] File properties dialog
-
-- [ ] **Code Cleanup**
-  - [ ] Fix duplicate initialization messages (browser, crypto print twice)
-  - [ ] Auto-detect kernel entry point instead of hardcoding
-  - [ ] Remove debug print statements from browser init
-  - [ ] Consistent logging format across modules
-
-- [ ] **Desktop Polish**
-  - [ ] Window manager improvements (dragging, resizing)
-  - [ ] Better app launching feedback
-  - [ ] Desktop wallpaper/background
-
-- [ ] **Command Line Improvements**
-  - [ ] Tab completion for commands
-  - [ ] Command history (up/down arrows)
-  - [ ] Better `help` output with categories
-
----
-
-## Low Priority / Nice to Have
-
-- [ ] **Performance Optimizations**
-  - [ ] **Browser window redraw is slow** 🔥 
-    - Drawing entire browser window every frame is painful
-    - Need dirty rectangle tracking (only redraw changed regions)
-    - Consider double buffering for smoother rendering
-  - [ ] Reduce binary size
-  - [ ] Faster heap allocation
-  - [ ] Optimize graphics rendering globally (dirty rectangle tracking)
-  - [ ] Implement double buffering for smoother rendering
-
-- [ ] **Real Hardware Testing**
-  - [ ] Boot on actual hardware
-  - [ ] USB boot instructions
-  - [ ] Hardware compatibility testing
-
-- [ ] **Additional Features**
-  - [ ] Sound support (PC speaker or Intel HD Audio)
-  - [ ] More file system drivers (NTFS read-only?)
-  - [ ] USB mass storage support
-
----
-
-## Completed ✅
-
-- [x] UEFI Bootloader
-- [x] Kernel boots successfully
-- [x] Memory management (8MB heap)
-- [x] Interrupt handling
-- [x] Network stack (TCP/IP, TLS 1.3, HTTP)
-- [x] Browser engine parsers (HTML, CSS, JS)
-- [x] Desktop environment (7 apps)
-- [x] User management (2 users)
-- [x] Graphics (VESA framebuffer)
-- [x] Input (keyboard, mouse)
-- [x] Build system (Windows 11 native)
-- [x] Disk image update script (Python, no WSL)
-- [x] Login screen working
-- [x] Icon infrastructure (FAT32 storage, icon paths in code) (2026-02-03)
-- [x] Add-files-to-image.py script for FAT32 file additions (2026-02-03)
-
----
-
-## Out of Scope / Deferred
-
-- **WebAssembly Runtime** - Not needed for this project phase. Parser exists but execution engine is deferred to future work.
-
----
-
-## Questions / Research
-
-1. Should we support service workers for PWAs? (Complex)
-2. How to implement efficient dirty rectangle tracking for mouse cursor?
-3. Should browser tabs be separate processes? (Currently single-process)
-4. Network security - certificate validation? (TLS 1.3 implemented but basic)
-
----
-
-## Blocked / Waiting
-
-- None - Mouse refresh issue resolved!
+- **WebAssembly runtime** — parser exists, execution engine deferred.
+- **App Store** — dock icon is a correct stub ("coming soon"); the
+  apps/games on the image are HTML files, not a package manager.
