@@ -200,30 +200,71 @@ impl Fat32Fs {
         println!("  Total sectors: {}", total_sectors);
         println!("  Root cluster: {}", root_cluster);
 
-        // Read FAT into memory. The old cap of 256 sectors only cached the
-        // first 32768 entries — on this 64MB image (1008 FAT sectors,
-        // 129024 clusters) that left 3/4 of the FAT uncached, which write
-        // paths (cluster allocation) cannot tolerate. Cap at 2048 sectors
-        // (8MB FAT, 2M entries) so ordinary images are fully cached.
-        let fat_sectors = sectors_per_fat.min(2048) as usize;
+        // Read the WHOLE FAT into memory (issue #85). The old cap of
+        // 2048 sectors cached only the first 262,144 entries: on a
+        // 32 GiB image (FAT 4,096 sectors) half the disk was invisible
+        // — reads past the cached range silently returned 0 bytes, and
+        // allocation never saw those clusters (verified: the unfixed
+        // kernel reports "FAT cached: 262144 entries, 261758 free" on
+        // a 32 GiB image with 524,223 data clusters).
+        //
+        // Cost, at 64 KiB clusters (the largest create-image.py makes):
+        // 128 GiB -> FAT 16,383 sectors = 8 MiB. The cap below
+        // (32,768 sectors = 16 MiB, 4,194,304 entries) covers a
+        // 128 GiB FAT twice over, so the cache is never the limiter:
+        // the limiter is LBA28 addressing, which caps usable drives
+        // at 128 GiB (2^28 sectors) until LBA48 lands — very end of
+        // the todo list, after TLS, not this run. A 256 GiB FAT would
+        // also fit this cache (32,765 sectors), but its high sectors
+        // are unreachable on the IDE path today.
+        // The heap guard refuses a mount that would leave under
+        // 16 MiB of free heap, so the cache can never starve the rest
+        // of the system; a refused mount fails loudly here, it never
+        // mounts a partial FAT (which is what used to silently
+        // corrupt data).
+        const FAT_CACHE_MAX_SECTORS: u32 = 32_768;
+        const FAT_HEAP_RESERVE_BYTES: u64 = 16 * 1024 * 1024;
+        if sectors_per_fat == 0 || sectors_per_fat > FAT_CACHE_MAX_SECTORS {
+            println!("[fat32] FAT too large to cache: {} sectors (max {}); refusing mount",
+                     sectors_per_fat, FAT_CACHE_MAX_SECTORS);
+            return Err(FsError::InvalidFilesystem);
+        }
+        let fat_bytes = sectors_per_fat as u64 * bytes_per_sector as u64;
+        let free_heap = crate::mm::allocator::free_heap();
+        if fat_bytes + FAT_HEAP_RESERVE_BYTES > free_heap {
+            println!("[fat32] FAT cache needs {} MB but only {} MB heap is free ({} MB reserve); refusing mount -- this drive needs more RAM",
+                     fat_bytes / (1024 * 1024), free_heap / (1024 * 1024),
+                     FAT_HEAP_RESERVE_BYTES / (1024 * 1024));
+            return Err(FsError::InvalidFilesystem);
+        }
+        let fat_sectors = sectors_per_fat as usize;
         let fat_entries = (fat_sectors * bytes_per_sector as usize) / 4;
-        println!("[fat32] Allocating FAT buffer: {} entries ({} bytes) from {} sectors", 
+        println!("[fat32] Allocating FAT buffer: {} entries ({} bytes) from {} sectors",
                  fat_entries, fat_entries * 4, fat_sectors);
+        // Chunked read: the FAT is read in 256-sector chunks into a
+        // reusable 128 KiB buffer and converted to entries as each
+        // chunk arrives. The old code held a second whole-FAT byte
+        // buffer next to the entry Vec — at 128 GiB that would be an
+        // 8 MiB transient copy on top of the 8 MiB cache.
         let mut fat = Vec::with_capacity(fat_entries);
-        
-        let mut fat_buffer = vec![0u8; fat_sectors * bytes_per_sector as usize];
+        let mut chunk = vec![0u8; 256 * bytes_per_sector as usize];
         let fat_start = boot_sector.reserved_sectors as u64;
         println!("[fat32] Reading FAT from sector {} ({} sectors)...", fat_start, fat_sectors);
-        device.read_blocks(fat_start, fat_sectors, &mut fat_buffer)
-            .map_err(|_| FsError::IoError)?;
-        println!("[fat32] FAT read OK");
-
-        for i in 0..fat_entries {
-            let entry = unsafe {
-                core::ptr::read_unaligned(fat_buffer.as_ptr().add(i * 4) as *const u32)
-            } & 0x0FFFFFFF;
-            fat.push(entry);
+        let mut sectors_read = 0usize;
+        while sectors_read < fat_sectors {
+            let n = (fat_sectors - sectors_read).min(256);
+            let nbytes = n * bytes_per_sector as usize;
+            device.read_blocks(fat_start + sectors_read as u64, n, &mut chunk[..nbytes])
+                .map_err(|_| FsError::IoError)?;
+            for i in 0..nbytes / 4 {
+                let entry = unsafe {
+                    core::ptr::read_unaligned(chunk.as_ptr().add(i * 4) as *const u32)
+                } & 0x0FFFFFFF;
+                fat.push(entry);
+            }
+            sectors_read += n;
         }
+        println!("[fat32] FAT read OK");
 
         // Free-cluster count for the FSInfo hint (entries 0/1 are reserved).
         let free_clusters = fat.iter().skip(2).filter(|e| **e == FAT_ENTRY_FREE).count() as u32;
