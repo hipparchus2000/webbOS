@@ -40,7 +40,18 @@ def create_fat32_image(output_path, size_mb=64, label="WEBBOS"):
     # Calculate sizes
     size_bytes = size_mb * 1024 * 1024
     bytes_per_sector = 512
+    # Sectors per cluster: the kernel caches at most 2048 FAT sectors
+    # (kernel/src/fs/fat32/mod.rs), i.e. 262,144 FAT entries, so the
+    # cluster count must stay under that or files past the cached
+    # range become unreadable/unwritable. 1-sector clusters are fine
+    # at 64MB (131k clusters) but a 2GB image would need ~4M entries.
+    # Pick the smallest power-of-two cluster size that keeps the
+    # cluster count under ~250k (2GB -> 32 sectors/cluster = 16KB,
+    # ~131k clusters, FAT ~1025 sectors).
     sectors_per_cluster = 1
+    total_sectors_all = size_bytes // bytes_per_sector
+    while total_sectors_all // sectors_per_cluster > 250_000:
+        sectors_per_cluster *= 2
     sectors_per_fat = 0  # Will calculate
     num_fats = 2
     reserved_sectors = 32
@@ -66,6 +77,7 @@ def create_fat32_image(output_path, size_mb=64, label="WEBBOS"):
     
     print(f"Creating {size_mb}MB FAT32 image...")
     print(f"  Total sectors: {total_sectors}")
+    print(f"  Sectors per cluster: {sectors_per_cluster}")
     print(f"  Sectors per FAT: {sectors_per_fat}")
     print(f"  Data clusters: {clusters}")
     
