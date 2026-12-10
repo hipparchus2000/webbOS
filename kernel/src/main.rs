@@ -417,7 +417,7 @@ fn desktop_event_loop() {
     let mut last_click_x: i32 = 0;
     let mut last_click_y: i32 = 0;
     let mut last_button_state: u8 = 0;
-    const DOUBLE_CLICK_TIME: u64 = 50; // ~500ms at 100 ticks/second (was 30)
+    const DOUBLE_CLICK_TIME: u64 = 500; // ~500 ms at the PIT's nominal 1000 Hz (the old comment said 100 ticks/s — wrong; the PIT is programmed for 1000 Hz in drivers/timer.rs, so the old value of 50 was ~50 ms, far too short for a human double-click, and 150 was ~150 ms). A click also triggers a full desktop redraw, and under QEMU/TCG that redraw can take ~0.7 s before the loop consumes the next press, so the window must cover both the human gap and one redraw cycle (TK2-30).
     const DOUBLE_CLICK_DIST: i32 = 20; // 20 pixels radius (was 10)
 
     loop {

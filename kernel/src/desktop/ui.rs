@@ -99,6 +99,11 @@ pub struct DesktopUI {
     /// TK2-29: rows scrolled past the top of the File Manager
     /// listing (0 = top). Clamped to entries - visible rows.
     fm_scroll: usize,
+    /// TK2-30: directory the File Manager is showing ("/" at open).
+    fm_path: String,
+    /// TK2-30: selected row, as a display-row index (row 0 is ".."
+    /// when the path is not "/"). None when nothing is selected.
+    fm_selected: Option<usize>,
     /// One native app window (Stage 11: Notepad / Terminal / Task
     /// Manager / User Manager / Paint). `None` when no app is open.
     /// The `DesktopManager` HTML apps are not drawn; see apps.rs.
@@ -166,6 +171,8 @@ impl DesktopUI {
             filemanager_open: false,
             filemanager_entries: Vec::new(),
             fm_scroll: 0,
+            fm_path: String::from("/"),
+            fm_selected: None,
             app_window: None,
             // Same order as the old fixed draw order: browser at the
             // back, File Manager in the middle, app window on top.
@@ -651,11 +658,56 @@ impl DesktopUI {
     /// entries start at fy+48, 20 px per row, 8 px bottom margin.
     const FM_VISIBLE_ROWS: usize = (FM_HEIGHT as usize - 48 - 8) / 20;
 
+    /// TK2-30: rows shown in the File Manager listing, including
+    /// the ".." row when the path is not "/".
+    fn fm_display_count(&self) -> usize {
+        self.filemanager_entries.len() + usize::from(self.fm_path != "/")
+    }
+
+    /// TK2-30: name shown on display row `idx` (".." for row 0
+    /// when the path is not "/"), or None when out of range.
+    fn fm_row_name(&self, idx: usize) -> Option<String> {
+        if self.fm_path != "/" {
+            if idx == 0 {
+                return Some(String::from(".."));
+            }
+            return self.filemanager_entries.get(idx - 1).cloned();
+        }
+        self.filemanager_entries.get(idx).cloned()
+    }
+
+    /// TK2-30: display-row index of the point (x, y) in the
+    /// listing area, or None when the click is outside it.
+    fn fm_row_at(&self, y: i32) -> Option<usize> {
+        let (_, fy) = self.fm_pos;
+        let rel = y - (fy + 48);
+        if rel < 0 || rel >= (Self::FM_VISIBLE_ROWS as i32) * 20 {
+            return None;
+        }
+        let idx = self.fm_scroll + (rel / 20) as usize;
+        if idx < self.fm_display_count() {
+            Some(idx)
+        } else {
+            None
+        }
+    }
+
+    /// TK2-30: show directory `path` in the File Manager: reload
+    /// the listing, reset scroll and selection.
+    fn fm_navigate(&mut self, path: &str) {
+        self.fm_path = String::from(path);
+        self.filemanager_entries =
+            crate::fs::boot_disk::list_dir(path).unwrap_or_default();
+        self.fm_scroll = 0;
+        self.fm_selected = None;
+        println!("[desktop] File Manager navigated to {}", path);
+    }
+
     /// TK2-29: clamp `fm_scroll` to the entries that exist, and
     /// move it by `delta` rows (negative = up). Always leaves the
     /// last page full when the listing is longer than the window.
     fn fm_scroll_by(&mut self, delta: isize) {
-        let max = self.filemanager_entries.len().saturating_sub(Self::FM_VISIBLE_ROWS);
+        let max = self.fm_display_count().saturating_sub(Self::FM_VISIBLE_ROWS);
         let cur = self.fm_scroll as isize;
         let next = (cur + delta).clamp(0, max as isize);
         self.fm_scroll = next as usize;
@@ -670,7 +722,7 @@ impl DesktopUI {
         let track_x = fx + FM_WIDTH as i32 - 16;
         let track_y = fy + 40;
         let track_h = FM_HEIGHT as i32 - 48;
-        let total = self.filemanager_entries.len();
+        let total = self.fm_display_count();
         let visible = Self::FM_VISIBLE_ROWS;
         if total <= visible {
             return (track_x, track_y, track_h, track_y, track_h);
@@ -696,27 +748,31 @@ impl DesktopUI {
         driver.fill_rect(fx, fy, FM_WIDTH, 32, palette::WINDOW_TITLE);
         driver.draw_rect(fx, fy, FM_WIDTH, FM_HEIGHT, 0xFF888888);
         let title = format!(
-            "File Manager - / ({} entries)", self.filemanager_entries.len());
+            "File Manager - {} ({} entries)", self.fm_path, self.filemanager_entries.len());
         driver.draw_text(&title, fx + 40, fy + 10, palette::TEXT_BLACK, 1);
         // Close (red)
         driver.fill_circle(fx + 12, fy + 16, 6, 0xFFFF5F56);
 
-        // Entries, one per line, from the scroll offset.
+        // Entries, one per line, from the scroll offset. Row 0 is
+        // ".." when the path is not "/" (TK2-30); the selected row
+        // is highlighted.
         let mut y = fy + 48;
-        for name in self.filemanager_entries.iter()
-            .skip(self.fm_scroll).take(Self::FM_VISIBLE_ROWS)
-        {
-            driver.draw_text(name, fx + 20, y, palette::TEXT_BLACK, 1);
+        for idx in self.fm_scroll..(self.fm_scroll + Self::FM_VISIBLE_ROWS) {
+            let Some(name) = self.fm_row_name(idx) else { break };
+            if self.fm_selected == Some(idx) {
+                driver.fill_rect(fx + 8, y - 2, FM_WIDTH - 32, 18, 0xFFCCE5FF);
+            }
+            driver.draw_text(&name, fx + 20, y, palette::TEXT_BLACK, 1);
             y += 20;
         }
-        if self.filemanager_entries.is_empty() {
+        if self.fm_display_count() == 0 {
             driver.draw_text("(empty or not mounted)", fx + 20, fy + 48, 0xFF666666, 1);
         }
 
         // Scrollbar (TK2-29): only when the listing is longer
         // than the window. The thumb shows where the visible
         // page sits in the whole listing.
-        if self.filemanager_entries.len() > Self::FM_VISIBLE_ROWS {
+        if self.fm_display_count() > Self::FM_VISIBLE_ROWS {
             let (tx, ty, th, hy, hh) = self.fm_scrollbar();
             driver.fill_rect(tx, ty, 10, th as u32, 0xFFE8E8E8);
             driver.draw_rect(tx, ty, 10, th as u32, 0xFFCCCCCC);
@@ -1451,7 +1507,9 @@ impl DesktopUI {
 
     /// Click inside the File Manager window: the close circle
     /// closes it; a click on the scrollbar track pages up/down
-    /// (TK2-29). Row clicks do nothing yet — see TK2-30.
+    /// (TK2-29); a click on a row selects it, and a click on the
+    /// ".." row goes up a directory (TK2-30). Double-click on a
+    /// directory row navigates into it (see handle_double_click).
     fn handle_fm_click(&mut self, x: i32, y: i32) -> bool {
         let close_x = self.fm_pos.0 + 12;
         let close_y = self.fm_pos.1 + 16;
@@ -1465,7 +1523,7 @@ impl DesktopUI {
         // TK2-29: scrollbar track — click above the thumb to page
         // up, below it to page down. Only when the listing is
         // longer than the window.
-        if self.filemanager_entries.len() > Self::FM_VISIBLE_ROWS {
+        if self.fm_display_count() > Self::FM_VISIBLE_ROWS {
             let (tx, ty, th, hy, hh) = self.fm_scrollbar();
             if x >= tx && x < tx + 10 && y >= ty && y < ty + th {
                 if y < hy {
@@ -1476,7 +1534,46 @@ impl DesktopUI {
                 return true; // Redraw needed
             }
         }
+        // TK2-30: row click — select the row, or go up on "..".
+        if let Some(idx) = self.fm_row_at(y) {
+            if let Some(name) = self.fm_row_name(idx) {
+                if name == ".." {
+                    let parent = match self.fm_path.rfind('/') {
+                        Some(0) | None => String::from("/"),
+                        Some(i) => self.fm_path[..i].to_string(),
+                    };
+                    self.fm_navigate(&parent);
+                } else {
+                    self.fm_selected = Some(idx);
+                    println!("[desktop] File Manager selected {}", name);
+                }
+                return true; // Redraw needed
+            }
+        }
         false
+    }
+
+    /// TK2-30: double-click inside the File Manager window: a
+    /// directory row navigates into that directory; a file row
+    /// just stays selected (no viewer yet).
+    fn handle_fm_double_click(&mut self, x: i32, y: i32) -> bool {
+        let Some(idx) = self.fm_row_at(y) else { return false };
+        let Some(name) = self.fm_row_name(idx) else { return false };
+        if name == ".." {
+            return false; // ".." navigates on single click
+        }
+        let child = if self.fm_path == "/" {
+            format!("/{}", name)
+        } else {
+            format!("{}/{}", self.fm_path, name)
+        };
+        if crate::fs::boot_disk::is_dir(&child) {
+            self.fm_navigate(&child);
+            return true; // Redraw needed
+        }
+        self.fm_selected = Some(idx);
+        println!("[desktop] File Manager selected {}", name);
+        true
     }
 
     /// Click inside the browser window: close circle, Go button,
@@ -1628,9 +1725,7 @@ impl DesktopUI {
                             self.filemanager_open = true;
                             // TK-10: a newly opened window comes to the front.
                             self.raise(WinId::FileManager);
-                            self.filemanager_entries =
-                                crate::fs::boot_disk::list_dir("/").unwrap_or_default();
-                            self.fm_scroll = 0; // TK2-29: reopened at the top
+                            self.fm_navigate("/"); // TK2-30: root, scroll/selection reset
                             return true; // Redraw needed
                         }
                     }
@@ -1793,7 +1888,7 @@ impl DesktopUI {
             && self.z_order.last() == Some(&WinId::FileManager)
         {
             use crate::drivers::input as input;
-            let max = self.filemanager_entries.len()
+            let max = self.fm_display_count()
                 .saturating_sub(Self::FM_VISIBLE_ROWS) as isize;
             let delta: Option<isize> = match ascii {
                 input::KEY_DOWN => Some(1),
@@ -1863,8 +1958,14 @@ impl DesktopUI {
     }
 
     pub fn handle_double_click(&mut self, x: i32, y: i32) -> bool {
-        // Double-click now does the same as single-click for simplicity
-        // In the future this could do something different (e.g., open properties)
+        // TK2-30: a double-click on a File Manager row navigates
+        // into a directory; everywhere else a double-click is
+        // still just a single click.
+        if let Some(WinId::FileManager) = self.top_window_at(x, y) {
+            if self.handle_fm_double_click(x, y) {
+                return true;
+            }
+        }
         self.handle_click(x, y)
     }
 
