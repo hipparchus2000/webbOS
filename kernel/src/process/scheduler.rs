@@ -164,7 +164,13 @@ pub unsafe fn schedule_next() {
 /// # Safety
 /// This function is unsafe because it may trigger a context switch.
 pub unsafe fn timer_tick() {
-    let mut scheduler = SCHEDULER.lock();
+    // TK2-39: this runs in IRQ context, so it must never spin on the
+    // scheduler lock — the interrupted code may hold it (e.g. the
+    // `scheduler` command holds it while printing). If contended,
+    // skip this tick; at 1000 Hz losing one is noise.
+    let Some(mut scheduler) = SCHEDULER.try_lock() else {
+        return;
+    };
 
     scheduler.ticks += 1;
 
@@ -177,11 +183,17 @@ pub unsafe fn timer_tick() {
         scheduler.time_slice -= 1;
     }
 
-    // If time slice expired, schedule next thread
-    if scheduler.time_slice == 0 && scheduler.has_runnable() {
-        drop(scheduler);
-        schedule_next();
-    }
+    // TK2-39, second half: do NOT call schedule_next() from here.
+    // It takes blocking locks (SCHEDULER, then THREADS) and never
+    // actually switches context (TODO in schedule_next), so from IRQ
+    // context it buys nothing and can spin forever on a lock the
+    // interrupted code holds — and the extra per-tick work measurably
+    // slowed the desktop loop (ESC exit took >1 s, so the serial
+    // command typed after it was discarded as "typed while the
+    // desktop was up" and the regression test's writetest leg failed
+    // 2/2 on this kernel while passing on the Batch 1 kernel). The
+    // tick count above is the fix for the reported bug; preemptive
+    // switching stays a TODO for the scheduler, as before.
 }
 
 /// Yield the current thread

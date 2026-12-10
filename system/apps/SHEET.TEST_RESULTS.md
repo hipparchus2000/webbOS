@@ -2,7 +2,7 @@
 
 ## Test Files Created
 
-1. **sheet.tests.md** - Comprehensive test case documentation
+1. **sheettest.md** - Comprehensive test case documentation
 2. **sheet.test.html** - Automated test runner with browser-based testing
 
 ## Bugs Found and Fixed

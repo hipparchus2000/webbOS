@@ -263,9 +263,16 @@ extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFr
     unsafe {
         // Send EOI FIRST to prevent interrupt loss if handler hangs/panics
         send_eoi(0);
-        
+
         // Increment tick count
         TIMER_TICKS += 1;
+
+        // TK2-39: this handler used to only bump TIMER_TICKS, so
+        // `time` reported thousands of ticks while `scheduler`
+        // reported 0 — the scheduler's own counter lives in
+        // timer_tick(), which nothing ever called (timer.rs even
+        // says "called from interrupts.rs"). Drive it here.
+        crate::drivers::timer::timer_interrupt();
     }
 }
 

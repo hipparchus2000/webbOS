@@ -67,7 +67,15 @@ pub fn mount_boot_disk() -> bool {
     match Fat32Fs::new(Box::new(BootDiskWrapper(disk))) {
         Ok(fs) => {
             println!("[boot_disk] FAT32 mounted on boot disk");
-            *MOUNTED_FS.lock() = Some(Arc::new(fs));
+            let fs = Arc::new(fs);
+            // TK2-37: the boot disk was mounted only in this
+            // module's own global, never registered with the VFS,
+            // so `vfs` reported "Mount points: 0" while the disk
+            // was mounted and usable. Register it at "/" (the VFS
+            // open path is a stub with no callers, so this only
+            // affects the mount table / `vfs` reporting).
+            let _ = crate::fs::mount("/", fs.clone());
+            *MOUNTED_FS.lock() = Some(fs);
             true
         }
         Err(e) => {
@@ -183,15 +191,26 @@ pub fn copy_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
 }
 
 /// List names in a directory on the boot disk ("" or "/" is the root).
+/// Quiet on failure (no debug line): TK2-48 — `ls` on a file printed
+/// a `[boot_disk] list_dir … failed: NotDirectory` debug line before
+/// the shell's own plain error. Callers that need the reason can use
+/// `is_dir` / `is_file` to tell a file from a missing path.
 pub fn list_dir(path: &str) -> Option<Vec<alloc::string::String>> {
     let fs = MOUNTED_FS.lock().clone()?;
     match fs.list_dir(path) {
         Ok(names) => Some(names),
-        Err(e) => {
-            println!("[boot_disk] list_dir {} failed: {:?}", path, e);
-            None
-        }
+        Err(_) => None,
     }
+}
+
+/// True when `path` names a regular file on the boot disk. Quiet on
+/// failure (no debug line): TK2-48 — lets the shell tell "not a
+/// directory" from "no such file" after a list fails.
+pub fn is_file(path: &str) -> bool {
+    let Some(fs) = MOUNTED_FS.lock().clone() else {
+        return false;
+    };
+    fs.read_file(path).is_ok()
 }
 
 /// True when `path` names a directory on the boot disk. Quiet on

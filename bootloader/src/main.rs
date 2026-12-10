@@ -11,7 +11,6 @@
 extern crate alloc;
 
 use alloc::vec::Vec;
-use core::fmt::Write as _;
 use uefi::boot::{allocate_pages, AllocateType, MemoryType};
 use uefi::mem::memory_map::{MemoryMap, MemoryMapOwned};
 use uefi::proto::media::file::{File, FileAttribute, FileMode};
@@ -46,8 +45,35 @@ pub(crate) fn boot_log(args: core::fmt::Arguments) {
     // are gone — the one post-exit print ("Jumping to kernel") is
     // simply dropped, as the uefi crate's own _print drops it.
     if BOOT_SERVICES_ACTIVE.load(core::sync::atomic::Ordering::SeqCst) {
+        // TK2-44: format the whole line FIRST, then emit it with a
+        // single output_string call (retried). The old code streamed
+        // it through write_fmt, and a transient OVMF console failure
+        // on any chunk aborted the rest of the line — write_fmt stops
+        // at the first Err — so lines tore mid-format: the literal
+        // labels printed, the formatted values and the newline never
+        // did, and the whole kernel-load banner ran together on one
+        // row (one bad boot in the TK2 pass; a later reboot printed
+        // fine, so it is the same transient failure TK-01 saw).
+        // A single call can still fail, but it fails whole, and the
+        // retry usually recovers it. "\r\n" is appended here:
+        // output_string does no newline conversion (unlike the
+        // uefi crate's write_str, which we no longer use).
+        use alloc::string::String;
+        use core::fmt::Write as _;
+        let mut s = String::new();
+        if write!(s, "{}", args).is_err() {
+            return;
+        }
+        s.push_str("\r\n");
+        let Ok(text) = CString16::try_from(s.as_str()) else {
+            return;
+        };
         system::with_stdout(|stdout| {
-            let _ = stdout.write_fmt(args);
+            for _ in 0..3 {
+                if stdout.output_string(text.as_ref()).is_ok() {
+                    break;
+                }
+            }
         });
     }
     // After exit_boot_services there is no stdout; silently drop, as
@@ -60,10 +86,12 @@ static BOOT_SERVICES_ACTIVE: core::sync::atomic::AtomicBool =
 
 macro_rules! boot_println {
     () => {
-        crate::boot_log(core::format_args!("\n"))
+        crate::boot_log(core::format_args!(""))
     };
     ($($arg:tt)*) => {
-        crate::boot_log(core::format_args!("{}\n", core::format_args!($($arg)*)))
+        // One call per line; boot_log appends the "\r\n" and emits
+        // the whole line in a single output_string (see TK2-44).
+        crate::boot_log(core::format_args!($($arg)*))
     };
 }
 

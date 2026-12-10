@@ -351,11 +351,30 @@ pub fn set_context(ctx: GraphicsContext) {
 }
 
 /// Print graphics info
+///
+/// TK2-38: the context was created at 1024x768 with a deferred
+/// (empty) pixel buffer before the VESA driver knew the real mode,
+/// so this used to report "1024x768, 0 KB" while `vesa` reported
+/// the live 1280x800 mode. Report the live VESA framebuffer when
+/// it is up; fall back to the context otherwise.
 pub fn print_info() {
+    let vesa = crate::drivers::vesa::driver().lock();
+    if vesa.is_initialized() {
+        let info = vesa.info();
+        println!("Graphics Information:");
+        println!("  Resolution: {}x{}", info.width, info.height);
+        println!("  Buffer size: {} KB", info.size / 1024);
+        return;
+    }
+    drop(vesa);
     if let Some(ref ctx) = *GRAPHICS_CONTEXT.lock() {
         println!("Graphics Information:");
         println!("  Resolution: {}x{}", ctx.width(), ctx.height());
-        println!("  Buffer size: {} KB", ctx.pixels().len() * 4 / 1024);
+        if ctx.pixels().is_empty() {
+            println!("  Buffer size: 0 KB (not allocated yet)");
+        } else {
+            println!("  Buffer size: {} KB", ctx.pixels().len() * 4 / 1024);
+        }
     } else {
         println!("Graphics context not initialized");
     }

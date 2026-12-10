@@ -787,7 +787,17 @@ impl DesktopUI {
                         driver.draw_rect(sx, sy, 20, 24, 0xFFFFFFFF);
                     }
                 }
-                driver.draw_text(&app.paint_status, x + 320, y + 44, 0xFF666666, 1);
+                // TK2-47: brush size was fixed at 5 px with no
+                // control. "-" / "+" step it by 2 (1..15); the
+                // status line moved into the canvas (below) to make
+                // room on this row.
+                driver.draw_text("Size:", x + 312, y + 44, palette::TEXT_BLACK, 1);
+                for (bx, label) in [(x + 356, "-"), (x + 404, "+")] {
+                    driver.fill_rect(bx, y + 38, 24, 24, 0xFFE0E0E0);
+                    driver.draw_rect(bx, y + 38, 24, 24, 0xFFCCCCCC);
+                    driver.draw_text(label, bx + 8, y + 44, palette::TEXT_BLACK, 1);
+                }
+                driver.draw_text(&format!("{}", app.paint_size), x + 384, y + 44, palette::TEXT_BLACK, 1);
                 // Canvas
                 let cx = x + 8;
                 let cy = content_y;
@@ -800,6 +810,8 @@ impl DesktopUI {
                     driver.fill_circle(s.x1, s.y1, (s.size / 2).max(1), s.color);
                     driver.fill_circle(s.x0, s.y0, (s.size / 2).max(1), s.color);
                 }
+                // Status line at the foot of the canvas (TK2-47).
+                driver.draw_text(&app.paint_status, x + 12, y + h as i32 - 20, 0xFF666666, 1);
             }
         }
     }
@@ -826,8 +838,9 @@ impl DesktopUI {
         // Menu bar background
         driver.fill_rect(0, 0, screen_w, self.menu_bar_height, palette::MENU_BAR_BG);
 
-        // Apple logo (W for Webb)
-        driver.draw_text("W", 10, 6, palette::MENU_BAR_TEXT, 1);
+        // TK2-45: the full title, not a lone "W" — "WebbOS" is 6
+        // chars at 8 px, 48 px, and the clock starts at the right.
+        driver.draw_text("WebbOS", 10, 6, palette::MENU_BAR_TEXT, 1);
 
         // TK-15: show the real time from the CMOS RTC instead of the
         // hardcoded "12:00" placeholder. QEMU's RTC is UTC, which is
@@ -901,13 +914,19 @@ impl DesktopUI {
         // Draw embedded icon if available based on icon_path
         let icon_drawn = if let Some(ref path) = icon.icon_path {
             if path.contains("globe") {
-                self.draw_rgba_icon(driver, icon.x, icon.y,
+                // TK2-45: the embedded icons are 64x64 but the dock
+                // tile is 48x48 — drawing them 1:1 overflowed the
+                // tile and neighbouring tiles clipped the artwork.
+                // Scale down to fit, centred in the tile.
+                self.draw_rgba_icon_fit(driver, icon.x, icon.y,
+                    icon.width, icon.height,
                     embedded_icons::GLOBE_ICON_DATA,
                     embedded_icons::GLOBE_ICON_WIDTH,
                     embedded_icons::GLOBE_ICON_HEIGHT);
                 true
             } else if path.contains("filemanager") {
-                self.draw_rgba_icon(driver, icon.x, icon.y,
+                self.draw_rgba_icon_fit(driver, icon.x, icon.y,
+                    icon.width, icon.height,
                     embedded_icons::FILEMANAGER_ICON_DATA,
                     embedded_icons::FILEMANAGER_ICON_WIDTH,
                     embedded_icons::FILEMANAGER_ICON_HEIGHT);
@@ -929,6 +948,40 @@ impl DesktopUI {
         // Label (below icon)
         let label_x = icon.x + (icon.width as i32 / 2) - ((icon.label.len() as i32 * 4));
         driver.draw_text(&icon.label, label_x, icon.y + icon.height as i32 + 4, palette::TEXT_WHITE, 1);
+    }
+
+    /// Draw an RGBA icon scaled down to fit a box (never scaled up),
+    /// centred in it. Nearest-neighbour sampling; transparent pixels
+    /// (alpha <= 128) are skipped, as in `draw_rgba_icon`.
+    fn draw_rgba_icon_fit(&self, driver: &mut VesaDriver, x: i32, y: i32, max_w: u32, max_h: u32, data: &[u8], width: u32, height: u32) {
+        let (dw, dh) = if width > max_w || height > max_h {
+            // Scale to fit, keeping the aspect ratio.
+            let (sw, sh) = if width * max_h > height * max_w {
+                (max_w, height * max_w / width.max(1))
+            } else {
+                (width * max_h / height.max(1), max_h)
+            };
+            (sw.max(1), sh.max(1))
+        } else {
+            (width, height)
+        };
+        let ox = x + ((max_w as i32 - dw as i32) / 2).max(0);
+        let oy = y + ((max_h as i32 - dh as i32) / 2).max(0);
+        for dy in 0..dh {
+            for dx in 0..dw {
+                let sx = (dx * width / dw.max(1)) as usize;
+                let sy = (dy * height / dh.max(1)) as usize;
+                let idx = ((sy * width as usize + sx) * 4) as usize;
+                if idx + 3 >= data.len() {
+                    continue;
+                }
+                let (r, g, b, a) = (data[idx], data[idx + 1], data[idx + 2], data[idx + 3]);
+                if a > 128 {
+                    let color = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                    driver.set_pixel((ox + dx as i32) as u32, (oy + dy as i32) as u32, color | 0xFF000000);
+                }
+            }
+        }
     }
 
     /// Draw an RGBA icon from embedded data
@@ -1096,6 +1149,17 @@ impl DesktopUI {
                             app.paint_color = *color;
                             app.paint_status = format!("Colour #{:06X}", color & 0xFFFFFF);
                         }
+                    }
+                    // TK2-47: brush size "-" / "+" (same geometry as
+                    // the draw above): step 2, clamped to 1..15.
+                    if x >= ox + 356 && x < ox + 380 {
+                        app.paint_size = (app.paint_size - 2).max(1);
+                        app.paint_status = format!("Brush size {}", app.paint_size);
+                        println!("[apps] Paint brush size {}", app.paint_size);
+                    } else if x >= ox + 404 && x < ox + 428 {
+                        app.paint_size = (app.paint_size + 2).min(15);
+                        app.paint_status = format!("Brush size {}", app.paint_size);
+                        println!("[apps] Paint brush size {}", app.paint_size);
                     }
                 } else if x >= ox + 8 && x < ox + APP_W - 8
                     && y >= content_y && y < oy + APP_H - 8

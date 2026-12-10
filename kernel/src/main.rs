@@ -282,6 +282,13 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
         println!("[vesa] No valid framebuffer");
     }
 
+    // TK2-38: the graphics context was created (1024x768, buffer
+    // deferred) before the VESA driver knew the real mode, so
+    // `graphics` reported stale values. Resize it to the live mode.
+    if fb_info.is_valid() {
+        graphics::set_context(graphics::GraphicsContext::new(fb_info.width, fb_info.height));
+    }
+
     // Initialize user management
     println!("\n[users] Initializing user management...");
     users::init();
@@ -776,7 +783,15 @@ fn process_command(cmd: &[u8]) {
                     println!("  {}", name);
                 }
             }
-            None => println!("ls: cannot list {}", path),
+            // TK2-48: list_dir used to print a debug line before this
+            // plain error (and a file is not a missing directory).
+            None => {
+                if crate::fs::boot_disk::is_file(path) {
+                    println!("ls: {}: Not a directory", path);
+                } else {
+                    println!("ls: cannot list {}", path);
+                }
+            }
         }
         return;
     }
@@ -899,6 +914,26 @@ fn process_command(cmd: &[u8]) {
         } else {
             match crate::fs::boot_disk::create_dir(path) {
                 Ok(()) => println!("Created directory {}", path),
+                // TK2-43: the old message blamed the 8.3 rule for
+                // every failure. A missing parent is NotFound, not a
+                // bad name — say which it is.
+                Err(crate::fs::FsError::NotFound) => {
+                    let parent = match path.rfind('/') {
+                        Some(idx) if idx > 0 => &path[..idx],
+                        _ => "/",
+                    };
+                    if !crate::fs::boot_disk::is_dir(parent) {
+                        println!("mkdir: cannot create directory '{}': No such file or directory (parent {} does not exist)", path, parent);
+                    } else {
+                        println!("mkdir: cannot create directory '{}': No such file or directory", path);
+                    }
+                }
+                Err(crate::fs::FsError::InvalidArgument) => {
+                    println!("mkdir failed: {} (names are 8.3)", path)
+                }
+                Err(crate::fs::FsError::AlreadyExists) => {
+                    println!("mkdir: {}: File exists", path)
+                }
                 Err(e) => println!("mkdir failed: {:?} (names are 8.3)", e),
             }
         }
@@ -1036,9 +1071,13 @@ fn process_command(cmd: &[u8]) {
             println!("  rm         - Delete a file (e.g., rm /test.txt)");
             println!("  rename     - Rename/move a file or dir (e.g., rename /a.txt /b.txt)");
             println!("  mv         - Alias for rename");
+            println!("  move       - Alias for rename");
             println!("  mkdir      - Create a directory (e.g., mkdir /newdir)");
             println!("  copy       - Copy a file (e.g., copy /a.txt /b.txt)");
             println!("  cp         - Alias for copy");
+            println!("  writetest  - Write <size> pattern bytes to a file (e.g., writetest /big.txt 5000)");
+            println!("  spawn      - Create a process (e.g., spawn testproc)");
+            println!("  show       - Re-enter the graphical desktop");
             println!("  reboot     - Reboot the system");
             println!("  shutdown   - Shutdown the system");
         }
