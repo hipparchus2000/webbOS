@@ -86,10 +86,11 @@ def read_fat(f, bpb):
     f.seek(bpb['reserved_sectors'] * bpb['bytes_per_sector'])
     fat_data = bytearray(f.read(fat_size))
 
-    entries = []
-    for i in range(0, len(fat_data), 4):
-        entry = struct.unpack('<I', fat_data[i:i+4])[0] & 0x0FFFFFFF
-        entries.append(entry)
+    # Bulk-unpack: the old per-entry struct.unpack loop took ~2 s per
+    # call on a 128 GiB image (~2.1M entries) and read_fat is called
+    # several times per update, so a kernel update would take minutes.
+    entries = [e & 0x0FFFFFFF for e in
+               struct.unpack(f'<{len(fat_data) // 4}I', fat_data)]
     return entries, fat_data
 
 

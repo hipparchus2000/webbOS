@@ -39,18 +39,29 @@ def create_fat32_image(output_path, size_mb=64, label="WEBBOS"):
     """
     # Calculate sizes
     size_bytes = size_mb * 1024 * 1024
+    if size_mb > 131072:
+        raise ValueError(
+            f"Image size {size_mb} MB exceeds the 128 GiB supported maximum "
+            "(131072 MB): LBA28 addressing tops out at 2^28 sectors "
+            "(~137 GB), so larger drives need LBA48 — very end of the "
+            "todo list, after TLS (see issue #85)")
     bytes_per_sector = 512
-    # Sectors per cluster: the kernel caches at most 2048 FAT sectors
-    # (kernel/src/fs/fat32/mod.rs), i.e. 262,144 FAT entries, so the
-    # cluster count must stay under that or files past the cached
+    # Sectors per cluster: the kernel caches the whole FAT up to 32768
+    # sectors (kernel/src/fs/fat32/mod.rs), i.e. ~4.2M FAT entries, so
+    # the cluster count must stay under that or files past the cached
     # range become unreadable/unwritable. 1-sector clusters are fine
     # at 64MB (131k clusters) but a 2GB image would need ~4M entries.
     # Pick the smallest power-of-two cluster size that keeps the
     # cluster count under ~250k (2GB -> 32 sectors/cluster = 16KB,
     # ~131k clusters, FAT ~1025 sectors).
+    # Cap at 128 sectors/cluster (64 KiB): the FAT32 spec allows at
+    # most 128 sectors per cluster, and the old uncapped rule picked
+    # 2048 sectors/cluster (1 MiB) at 128 GiB — out of spec and up to
+    # 1 MiB wasted per small file. With the cap, 128 GiB needs
+    # ~2.1M clusters and a ~16,385-sector FAT, inside the kernel cache.
     sectors_per_cluster = 1
     total_sectors_all = size_bytes // bytes_per_sector
-    while total_sectors_all // sectors_per_cluster > 250_000:
+    while total_sectors_all // sectors_per_cluster > 250_000 and sectors_per_cluster < 128:
         sectors_per_cluster *= 2
     sectors_per_fat = 0  # Will calculate
     num_fats = 2
@@ -81,9 +92,14 @@ def create_fat32_image(output_path, size_mb=64, label="WEBBOS"):
     print(f"  Sectors per FAT: {sectors_per_fat}")
     print(f"  Data clusters: {clusters}")
     
-    # Create blank image
+    # Create blank image, sparse: the old code wrote
+    # b'\x00' * size_bytes, allocating the whole image in host RAM
+    # (128 GiB at the supported maximum — instant OOM). truncate()
+    # leaves unwritten extents as holes that read back as zeros and
+    # take no disk space; only the boot sector / FATs / files written
+    # below actually allocate blocks.
     with open(output_path, 'wb') as f:
-        f.write(b'\x00' * size_bytes)
+        f.truncate(size_bytes)
     
     # Write boot sector
     with open(output_path, 'r+b') as f:
@@ -177,11 +193,12 @@ def read_fat(f, bpb):
     fat_size = bpb['sectors_per_fat'] * bpb['bytes_per_sector']
     f.seek(bpb['reserved_sectors'] * bpb['bytes_per_sector'])
     fat_data = bytearray(f.read(fat_size))
-    
-    entries = []
-    for i in range(0, len(fat_data), 4):
-        entry = struct.unpack('<I', fat_data[i:i+4])[0] & 0x0FFFFFFF
-        entries.append(entry)
+
+    # Bulk-unpack: the old per-entry struct.unpack loop took ~2 s per
+    # call on a 128 GiB image (~2.1M entries) and read_fat is called
+    # once per file added, so image creation would take minutes.
+    entries = [e & 0x0FFFFFFF for e in
+               struct.unpack(f'<{len(fat_data) // 4}I', fat_data)]
     return entries, fat_data
 
 

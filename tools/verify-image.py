@@ -19,9 +19,40 @@ Example:
 import struct
 import sys
 
+class LazyImage:
+    """On-demand view of an image file: `data[a:b]` seeks and reads
+    just that range instead of loading the whole image into RAM.
+    The old code did `data = f.read()` — impossible on a 128 GiB
+    image. Only slices are used by the code below (and `len()` is
+    unused), so this minimal stand-in covers every access."""
+    def __init__(self, f):
+        self.f = f
+        self.f.seek(0, 2)
+        self.size = self.f.tell()
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, stop, _ = key.indices(self.size)
+            if stop <= start:
+                return b''
+            self.f.seek(start)
+            return self.f.read(stop - start)
+        self.f.seek(key)
+        b = self.f.read(1)
+        return b[0] if b else 0
+
+
 def read_fat32_image(image_path):
-    with open(image_path, 'rb') as f:
-        data = f.read()
+    # Plain open, not `with`: the body below runs at function level
+    # (it was never inside the old `with` block — that only worked
+    # because f.read() had already loaded the whole image). LazyImage
+    # needs the handle open for every access; this is a short-lived
+    # CLI tool, so the handle closes at process exit.
+    f = open(image_path, 'rb')
+    data = LazyImage(f)
     
     # Check MBR
     print("=== MBR (Sector 0) ===")
