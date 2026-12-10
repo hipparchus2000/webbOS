@@ -830,16 +830,38 @@ impl DesktopUI {
             AppKind::Terminal => {
                 self.app_toolbar_button(driver, x, y, 0, "Clear");
                 let max_lines = ((content_h - 24) / 14) as usize;
-                let start = app.term_lines.len().saturating_sub(max_lines);
+                let total = app.term_lines.len();
+                // TK2-42: scroll-back. term_scroll = lines hidden
+                // below the visible window; 0 = following the tail
+                // (as before). The prompt is replaced by a hint
+                // while scrolled up, since it lives at the tail.
+                let max_scroll = total.saturating_sub(max_lines);
+                let scroll = app.term_scroll.min(max_scroll);
+                let start = total.saturating_sub(max_lines + scroll);
                 let mut ly = content_y + 8;
-                for line in app.term_lines.iter().skip(start) {
+                for line in app.term_lines.iter().skip(start).take(max_lines) {
                     let shown: String = line.chars().take(((w as i32 - 24) / 8) as usize).collect();
                     driver.draw_text(&shown, x + 12, ly, palette::TEXT_BLACK, 1);
                     ly += 14;
                 }
-                let prompt = format!("$ {}", app.term_input);
-                driver.draw_text(&prompt, x + 12, ly, palette::TEXT_BLACK, 1);
-                driver.draw_text("_", x + 12 + (prompt.len() as i32) * 8, ly, palette::TEXT_BLACK, 1);
+                if scroll > 0 {
+                    driver.draw_text(
+                        "^ scrolled back — PgDn to return to the prompt",
+                        x + 12, ly, 0xFF666666, 1);
+                } else {
+                    let prompt = format!("$ {}", app.term_input);
+                    driver.draw_text(&prompt, x + 12, ly, palette::TEXT_BLACK, 1);
+                    driver.draw_text("_", x + 12 + (prompt.len() as i32) * 8, ly, palette::TEXT_BLACK, 1);
+                }
+                // Scrollbar: only when there is more than a
+                // screenful. The thumb shows where the visible
+                // page sits in the whole scrollback.
+                if total > max_lines {
+                    let (tx, ty, th, hy, hh) = app.term_scrollbar();
+                    driver.fill_rect(tx, ty, 10, th as u32, 0xFFE8E8E8);
+                    driver.draw_rect(tx, ty, 10, th as u32, 0xFFCCCCCC);
+                    driver.fill_rect(tx + 1, hy, 8, hh as u32, 0xFF888888);
+                }
             }
             AppKind::TaskManager => {
                 self.app_toolbar_button(driver, x, y, 0, "Refresh");
@@ -1273,7 +1295,20 @@ impl DesktopUI {
             AppKind::Terminal => {
                 if Self::app_button_hit(x, y, 0, ox, oy) {
                     app.term_lines.clear();
+                    app.term_scroll = 0;
                     println!("[apps] Terminal cleared");
+                } else if app.term_lines.len() > crate::desktop::apps::AppWindow::term_max_lines() {
+                    // TK2-42: scrollbar track — click above the
+                    // thumb to page up, below it to page down.
+                    let (tx, ty, th, hy, hh) = app.term_scrollbar();
+                    if x >= tx && x < tx + 10 && y >= ty && y < ty + th {
+                        let page = crate::desktop::apps::AppWindow::term_max_lines() as isize;
+                        if y < hy {
+                            app.term_scroll_by(page);
+                        } else if y >= hy + hh {
+                            app.term_scroll_by(-page);
+                        }
+                    }
                 }
                 true
             }
@@ -1879,6 +1914,31 @@ impl DesktopUI {
         // Stage 11: an open app window has keyboard focus first.
         if self.app_window.is_some() && self.handle_app_key(ascii) {
             return true;
+        }
+        // TK2-42: arrow / page keys scroll the Terminal's
+        // scroll-back when it is open. (Checked after the app
+        // window, so typing still goes to the Terminal — its key
+        // handler ignores these codes — and before the browser, so
+        // they do not scroll the page underneath.)
+        if let Some(app) = &mut self.app_window {
+            if app.kind == crate::desktop::apps::AppKind::Terminal {
+                use crate::drivers::input as input;
+                let max_lines = crate::desktop::apps::AppWindow::term_max_lines() as isize;
+                let max_scroll = app.term_max_scroll() as isize;
+                let delta: Option<isize> = match ascii {
+                    input::KEY_DOWN => Some(-1),
+                    input::KEY_UP => Some(1),
+                    input::KEY_PGDN => Some(-max_lines),
+                    input::KEY_PGUP => Some(max_lines),
+                    input::KEY_HOME => Some(max_scroll - app.term_scroll as isize),
+                    input::KEY_END => Some(-(app.term_scroll as isize)),
+                    _ => None,
+                };
+                if let Some(delta) = delta {
+                    app.term_scroll_by(delta);
+                    return true; // Consumed, even at the limit
+                }
+            }
         }
         // TK2-29: arrow / page keys scroll the File Manager listing
         // when it is the top window. (Checked before the browser, so

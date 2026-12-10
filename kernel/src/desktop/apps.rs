@@ -91,6 +91,10 @@ pub struct AppWindow {
     // Terminal
     pub term_lines: Vec<String>,
     pub term_input: String,
+    /// TK2-42: lines scrolled up from the tail (0 = following the
+    /// tail, as before). Set by the scroll keys / scrollbar; reset
+    /// to 0 whenever a command runs, so new output is visible.
+    pub term_scroll: usize,
     // Task Manager
     pub selected_pid: Option<u64>,
     pub task_status: String,
@@ -128,6 +132,7 @@ impl AppWindow {
             confirm_close: false,
             term_lines: Vec::new(),
             term_input: String::new(),
+            term_scroll: 0,
             selected_pid: None,
             task_status: String::new(),
             selected_user: None,
@@ -208,6 +213,9 @@ impl AppWindow {
     /// `process_command` prints straight to the serial port, which a
     /// window cannot capture).
     pub fn run_terminal_command(&mut self, cmd: &str) {
+        // TK2-42: new output follows the tail — a scrolled-up view
+        // snaps back so the command's output is visible.
+        self.term_scroll = 0;
         let cmd = cmd.trim();
         self.term_lines.push(format!("$ {}", cmd));
         if cmd.is_empty() {
@@ -292,6 +300,50 @@ impl AppWindow {
             self.term_lines.drain(..excess);
         }
         println!("[apps] Terminal ran: {}", cmd);
+    }
+
+    /// TK2-42: lines of output visible at once in the Terminal
+    /// window: content_h = APP_H - 76, one line per 14 px, minus
+    /// one line for the prompt. (Matches the draw code in ui.rs.)
+    pub fn term_max_lines() -> usize {
+        ((APP_H - 76 - 24) / 14) as usize
+    }
+
+    /// TK2-42: furthest `term_scroll` can go — the oldest line at
+    /// the top of the window.
+    pub fn term_max_scroll(&self) -> usize {
+        self.term_lines.len().saturating_sub(Self::term_max_lines())
+    }
+
+    /// TK2-42: move the scroll-back view by `delta` lines
+    /// (positive = up, towards older output), clamped to what
+    /// exists. Always leaves the last page full.
+    pub fn term_scroll_by(&mut self, delta: isize) {
+        let max = self.term_max_scroll();
+        let cur = self.term_scroll as isize;
+        let next = (cur + delta).clamp(0, max as isize);
+        self.term_scroll = next as usize;
+        println!("[desktop] Terminal scroll to {}", self.term_scroll);
+    }
+
+    /// TK2-42: scrollbar geometry (track x/y/h, thumb y/h), in
+    /// screen pixels. Same shape as the File Manager's (TK2-29):
+    /// the track runs the full height of the text area; the thumb
+    /// is sized by visible/total.
+    pub fn term_scrollbar(&self) -> (i32, i32, i32, i32, i32) {
+        let track_x = self.pos.0 + APP_W - 14;
+        let track_y = self.pos.1 + 68 + 8;
+        let track_h = (Self::term_max_lines() * 14) as i32;
+        let total = self.term_lines.len();
+        let visible = Self::term_max_lines();
+        if total <= visible {
+            return (track_x, track_y, track_h, track_y, track_h);
+        }
+        let max = total - visible;
+        let thumb_h = ((track_h as usize * visible) / total).max(16) as i32;
+        let scroll = self.term_scroll.min(max);
+        let thumb_y = track_y + ((track_h - thumb_h) * scroll as i32) / max as i32;
+        (track_x, track_y, track_h, thumb_y, thumb_h)
     }
 
     // ---- Task Manager --------------------------------------------
