@@ -17,6 +17,7 @@ use core::arch::naked_asm;
 use webbos_shared::bootinfo::BootInfo;
 
 mod arch;
+mod ai;
 mod mm;
 mod console;
 mod panic;
@@ -954,6 +955,70 @@ fn process_command(cmd: &[u8]) {
         }
         return;
     }
+    if let Some(path) = cmd_str.strip_prefix("gguf ") {
+        // LenaOS M1: inspect a GGUF model file (header + metadata +
+        // tensor table only — no weights are loaded; see kernel/src/ai/).
+        let path = path.trim();
+        if path.is_empty() {
+            println!("Usage: gguf <path>");
+            println!("Example: gguf /tiny.gguf");
+        } else {
+            match crate::fs::boot_disk::read_file(path) {
+                Some(data) => match ai::gguf::parse(&data) {
+                    Ok(file) => ai::gguf::print_summary(&file, data.len()),
+                    Err(e) => println!("[gguf] parse failed: {}", e),
+                },
+                None => println!("gguf: cannot read {}", path),
+            }
+        }
+        return;
+    }
+    if cmd_str == "ai" || cmd_str.starts_with("ai ") {
+        // LenaOS M3: `ai toy ...` / `ai gen ...` / `ai dequant ...` —
+        // all logic in kernel/src/ai/cmd.rs; weights stream, never
+        // whole-file. Bare `ai` prints the usage.
+        let rest = cmd_str.strip_prefix("ai ").unwrap_or("");
+        ai::handle_command(rest.trim());
+        return;
+    }
+    // LenaOS M2 (issue #84): stream a GGUF file's header + one
+    // tensor in pages, without loading the file into the heap.
+    // `ggufstream <path> [tensor#]` parses the header from disk via
+    // a paged file, prints the summary, then streams the tensor in
+    // 4 KB pages with a checksum — and reports free heap before and
+    // after, so the bounded-heap claim is visible, not assumed.
+    if let Some(rest) = cmd_str.strip_prefix("ggufstream ") {
+        let rest = rest.trim();
+        let (path, tensor) = match rest.split_once(' ') {
+            Some((p, n)) => (p.trim(), n.trim().parse::<usize>().unwrap_or(0)),
+            None => (rest, 0),
+        };
+        if path.is_empty() {
+            println!("Usage: ggufstream <path> [tensor#]");
+            println!("Example: ggufstream /tiny.gguf 0");
+        } else {
+            let free_before = ai::stream::heap_free();
+            println!("[ggufstream] heap free before: {} KB", free_before / 1024);
+            match ai::stream::GgufStream::open(path) {
+                Ok(mut stream) => {
+                    ai::gguf::print_summary(&stream.parsed, stream.file_size as usize);
+                    println!("[ggufstream] heap free after header: {} KB",
+                        ai::stream::heap_free() / 1024);
+                    match stream.stream_tensor(tensor) {
+                        Ok((bytes, pages, sum, xor)) => {
+                            println!("[ggufstream] tensor {} streamed: {} bytes in {} page(s), sum {:#x}, xor {:#x}",
+                                tensor, bytes, pages, sum, xor);
+                            println!("[ggufstream] heap free after stream: {} KB",
+                                ai::stream::heap_free() / 1024);
+                        }
+                        Err(e) => println!("[ggufstream] tensor {} stream failed: {}", tensor, e),
+                    }
+                }
+                Err(e) => println!("[ggufstream] open failed: {}", e),
+            }
+        }
+        return;
+    }
     if let Some(path) = cmd_str.strip_prefix("cat ") {
         let path = path.trim();
         if path.is_empty() {
@@ -1277,6 +1342,9 @@ fn process_command(cmd: &[u8]) {
             println!("  browser    - Show browser engine status");
             println!("  navigate   - Navigate to URL (e.g., navigate file:///test.html)");
             println!("  ls         - List files on the boot disk (e.g., ls /)");
+            println!("  gguf       - Inspect a GGUF model file (e.g., gguf /tiny.gguf)");
+            println!("  ggufstream - Stream a GGUF file in pages, no whole-file load (e.g., ggufstream /tiny.gguf 0)");
+            println!("  ai         - Local AI: ai toy <path> [steps] [token], ai gen <path> [steps] [temp] [top_p] [seed] [start], ai dequant <path> <tensor> [row]");
             println!("  cat        - Print a file (e.g., cat /hello.html)");
             println!("  write      - Write a file (e.g., write /test.txt hello world)");
             println!("  rm         - Delete a file (e.g., rm /test.txt)");

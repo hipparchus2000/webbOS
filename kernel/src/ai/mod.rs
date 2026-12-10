@@ -14,5 +14,21 @@
 //! over the FAT32 file, no whole-file load) and tensor data is read in
 //! 4 KB pages via `GgufStream::read_tensor` / `stream_tensor`, so the
 //! heap stays bounded no matter how large the model file is.
+//!
+//! Milestone 3: `math` (f16/exp/sin/cos/ln), `dequant` (Q4_K, Q6_K,
+//! Q4_0, Q8_0, F32, F16 block dequantisation), `matmul` (streaming
+//! GEMV, one row at a time), `transformer` (Qwen2 forward pass:
+//! RMSNorm, GQA + RoPE, SwiGLU, KV cache, greedy sampling) and `cmd`
+//! (`ai toy` / `ai dequant` serial commands). Scalar f32 throughout;
+//! no CUDA, no SIMD yet — the M3 speed measurement decides whether
+//! SSE2 is worth it.
+pub mod cmd;
+pub mod dequant;
 pub mod gguf;
+pub mod math;
+pub mod matmul;
 pub mod stream;
+pub mod tokenizer;
+pub mod transformer;
+
+pub use cmd::handle_command;
