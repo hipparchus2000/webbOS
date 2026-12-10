@@ -296,11 +296,35 @@ pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
             )?;
         }
         
-        // Map a large region of physical memory to higher half
-        // This covers 0-512MB mapped at 0xFFFF800000000000
-        // Use 2MB large pages for efficiency
-        for i in 0..256u64 { // 256 * 2MB = 512MB
+        // Map a large region of physical memory to higher half.
+        // This covers 0-4GB mapped at 0xFFFF800000000000, with 2MB
+        // large pages — EXCEPT the kernel heap window (see below).
+        // The 4GB reach is required, not cosmetic (found 10 Dec
+        // 2026): the kernel walks these tables through the offset
+        // mapping (phys + KERNEL_BASE) whenever it maps a page, and
+        // OVMF puts the bootloader's own page tables anywhere in
+        // RAM — with only a 512MB window the walk faulted on a
+        // table at phys 0x3df93000 (#PF, CR2 0xffff80003df93800,
+        // triple fault, boot loop) at -m 1024M. The same fault hit
+        // the bootloader's own identity address first (RIP
+        // 0x3df27799): the identity map below is what fixes that
+        // one; this map is what fixes the kernel-side walk.
+        // HEAP HOLE: the kernel heap lives at virt
+        // 0xFFFF800040000000 (phys 0x40000000, 8MB — must match
+        // HEAP_START/HEAP_SIZE in kernel/src/mm/mod.rs) and the
+        // kernel maps it itself with 4KB pages via map_to, which
+        // errors ParentEntryHugePage when the parent PD entry is
+        // already a 2MB huge page. So the four 2MB pages covering
+        // the heap are left unmapped here; map_to creates a fresh
+        // PT for them. (Tried first with the heap huge-mapped:
+        // "heap initialization failed: ParentEntryHugePage".)
+        const HEAP_PHYS_START: u64 = 0x40000000;
+        const HEAP_PHYS_SIZE: u64 = 8 * 1024 * 1024;
+        for i in 0..2048u64 { // 2048 * 2MB = 4GB
             let phys = i * 0x200000;
+            if phys >= HEAP_PHYS_START && phys < HEAP_PHYS_START + HEAP_PHYS_SIZE {
+                continue; // kernel heap: kernel maps it with 4KB pages
+            }
             let virt = 0xFFFF_8000_0000_0000 + phys;
             manager.map_large_page(
                 virt,
@@ -308,10 +332,18 @@ pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
                 flags::PRESENT | flags::WRITABLE,
             )?;
         }
-        
-        // Also identity map the same 512MB region
-        // This ensures the bootloader can continue executing after page table switch
-        for i in 0..256u64 {
+
+        // Identity-map 0-4GB. This ensures the bootloader can
+        // continue executing after the page table switch: after
+        // `mov cr3` the next fetch is at the bootloader's own
+        // identity address, and with -m 1024M+ OVMF places the
+        // image above 512MB (0x3df27799 observed) — with only a
+        // 512MB identity window that fetch faulted, triple-faulted
+        // and reset, looping the boot 4-5 times without ever
+        // reaching the kernel (found 10 Dec 2026). 4GB covers any
+        // OVMF image placement below 4GB; entries for RAM that is
+        // not installed are harmless (only touched if accessed).
+        for i in 0..2048u64 { // 2048 * 2MB = 4GB
             let phys = i * 0x200000;
             manager.map_large_page(
                 phys,
