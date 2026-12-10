@@ -18,8 +18,24 @@ pub const PHYSICAL_MEMORY_OFFSET: u64 = KERNEL_BASE;
 
 /// Kernel heap start address
 pub const HEAP_START: u64 = KERNEL_BASE + 0x40000000; // 1GB after kernel base
-/// Initial kernel heap size
-pub const HEAP_SIZE: u64 = 8 * 1024 * 1024; // 8MB heap for browser and apps
+/// Maximum kernel heap size (issue #83). The heap is a page-mapped
+/// region, so this is not structural: the bootloader leaves the whole
+/// window at phys 0x40000000 unmapped in its 2MB-page map
+/// (`bootloader/src/paging.rs` HEAP_PHYS_SIZE, must match this), and
+/// the kernel maps as much of it as the RAM allows with 4KB pages.
+/// The heap actually used is half of the available RAM, clamped to
+/// [HEAP_MIN_SIZE, HEAP_MAX_SIZE] and rounded down to a 2MB boundary
+/// (so it always covers whole bootloader 2MB pages): 8 MB minimum so
+/// a small-RAM boot keeps the old heap, 256 MB maximum. Half of RAM
+/// leaves the other half for page tables, the framebuffer, DMA and
+/// whatever the kernel maps later; frames are handed out lowest-first
+/// by BootInfoFrameAllocator, so heap and page-table frames always
+/// sit below phys 0x40000000 and never inside the bootloader's hole.
+pub const HEAP_MAX_SIZE: u64 = 256 * 1024 * 1024; // 256MB max heap
+/// Minimum kernel heap size (the old fixed size)
+pub const HEAP_MIN_SIZE: u64 = 8 * 1024 * 1024; // 8MB heap minimum
+/// Heap size chosen at boot (set by `init`, read by `print_stats`)
+pub static mut HEAP_SIZE_BYTES: u64 = HEAP_MIN_SIZE;
 
 /// Global bump allocator for early boot
 static mut BUMP_ALLOCATOR: Option<bump::BumpAllocator> = None;
@@ -73,13 +89,21 @@ pub unsafe fn init(boot_info: &'static BootInfo) {
     // Initialize frame allocator
     let mut frame_allocator = BootInfoFrameAllocator::init(memory_map);
     
-    // Initialize heap
-    allocator::init_heap(&mut mapper, &mut frame_allocator)
+    // Initialize heap, sized from the RAM actually installed
+    // (issue #83): half of available RAM, clamped to
+    // [HEAP_MIN_SIZE, HEAP_MAX_SIZE], 2MB-aligned.
+    let heap_size = {
+        let half = total_memory / 2;
+        let clamped = half.clamp(HEAP_MIN_SIZE, HEAP_MAX_SIZE);
+        clamped & !((2 * 1024 * 1024) - 1)
+    };
+    allocator::init_heap(&mut mapper, &mut frame_allocator, heap_size)
         .expect("heap initialization failed");
-    
-    println!("  Heap initialized: {} KB at {:016X}", 
-        HEAP_SIZE / 1024, 
-        HEAP_START
+
+    println!("  Heap initialized: {} KB at {:016X} ({} MB available)",
+        heap_size / 1024,
+        HEAP_START,
+        total_memory / (1024 * 1024)
     );
     
     // Map framebuffer region if present
@@ -133,11 +157,12 @@ unsafe fn map_framebuffer(
 /// Print memory statistics
 pub fn print_stats() {
     println!("Memory Statistics:");
-    
+
     let used = allocator::used_heap();
     let free = allocator::free_heap();
-    let total = HEAP_SIZE;
-    
+    // SAFETY: written once by `init` before any other code reads it.
+    let total = unsafe { HEAP_SIZE_BYTES };
+
     println!("  Heap: {} KB used / {} KB total ({} KB free)",
         used / 1024,
         total / 1024,

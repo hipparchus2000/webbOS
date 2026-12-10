@@ -2,22 +2,24 @@
 
 use linked_list_allocator::LockedHeap;
 use crate::arch::paging::{Page, PageTableFlags, BootInfoFrameAllocator, OffsetPageTable, MapToError};
-use super::{HEAP_SIZE, HEAP_START};
+use super::{HEAP_START, HEAP_SIZE_BYTES};
 
 /// Global heap allocator
 #[global_allocator]
 static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
-/// Initialize the kernel heap
-/// 
+/// Initialize the kernel heap, mapping `heap_size` bytes at HEAP_START
+/// with 4KB pages (issue #83: sized from installed RAM, not fixed).
+///
 /// # Safety
 /// Must be called exactly once during kernel initialization
 pub fn init_heap(
     mapper: &mut OffsetPageTable,
     frame_allocator: &mut BootInfoFrameAllocator,
+    heap_size: u64,
 ) -> Result<(), MapToError> {
     let heap_start = HEAP_START;
-    let heap_end = heap_start + HEAP_SIZE - 1;
+    let heap_end = heap_start + heap_size - 1;
     let heap_start_page = Page::containing_address(heap_start);
     let heap_end_page = Page::containing_address(heap_end);
     
@@ -40,7 +42,9 @@ pub fn init_heap(
     }
 
     unsafe {
-        ALLOCATOR.lock().init(HEAP_START as *mut u8, HEAP_SIZE as usize);
+        ALLOCATOR.lock().init(HEAP_START as *mut u8, heap_size as usize);
+        // Record the size chosen at boot for `mm::print_stats`.
+        HEAP_SIZE_BYTES = heap_size;
     }
 
     Ok(())

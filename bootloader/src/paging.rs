@@ -310,16 +310,25 @@ pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
         // 0x3df27799): the identity map below is what fixes that
         // one; this map is what fixes the kernel-side walk.
         // HEAP HOLE: the kernel heap lives at virt
-        // 0xFFFF800040000000 (phys 0x40000000, 8MB — must match
-        // HEAP_START/HEAP_SIZE in kernel/src/mm/mod.rs) and the
-        // kernel maps it itself with 4KB pages via map_to, which
-        // errors ParentEntryHugePage when the parent PD entry is
-        // already a 2MB huge page. So the four 2MB pages covering
-        // the heap are left unmapped here; map_to creates a fresh
-        // PT for them. (Tried first with the heap huge-mapped:
-        // "heap initialization failed: ParentEntryHugePage".)
+        // 0xFFFF800040000000 (phys 0x40000000, up to HEAP_MAX_SIZE —
+        // must match HEAP_START/HEAP_MAX_SIZE in kernel/src/mm/mod.rs)
+        // and the kernel maps it itself with 4KB pages via map_to,
+        // which errors ParentEntryHugePage when the parent PD entry is
+        // already a 2MB huge page. So the 2MB pages covering the
+        // whole maximum heap window are left unmapped here; map_to
+        // creates fresh PTs for them. (Tried first with the heap
+        // huge-mapped: "heap initialization failed:
+        // ParentEntryHugePage".) The window is the MAXIMUM heap:
+        // the kernel sizes its heap from the RAM actually installed
+        // (half of available RAM, clamped to the maximum), so on a
+        // small-RAM boot most of this window stays unused — the
+        // unmapped pages cost nothing but address space.
+        // Invariant the kernel relies on: heap frames are handed out
+        // lowest-first by BootInfoFrameAllocator and the heap is at
+        // most half of RAM, so heap and page-table frames always sit
+        // below phys 0x40000000 and are never inside this hole.
         const HEAP_PHYS_START: u64 = 0x40000000;
-        const HEAP_PHYS_SIZE: u64 = 8 * 1024 * 1024;
+        const HEAP_PHYS_SIZE: u64 = 256 * 1024 * 1024;
         for i in 0..2048u64 { // 2048 * 2MB = 4GB
             let phys = i * 0x200000;
             if phys >= HEAP_PHYS_START && phys < HEAP_PHYS_START + HEAP_PHYS_SIZE {

@@ -137,12 +137,15 @@ impl PhysFrame {
 /// A FrameAllocator that returns usable frames from the bootloader's memory map.
 pub struct BootInfoFrameAllocator {
     memory_map: &'static [webbos_shared::types::MemoryRegion],
-    next: usize,
+    /// Index of the memory-map region the next allocation comes from.
+    region_idx: usize,
+    /// Byte offset from the start of that region of the next frame.
+    region_offset: u64,
 }
 
 impl BootInfoFrameAllocator {
     /// Create a FrameAllocator from the passed memory map.
-    /// 
+    ///
     /// # Safety
     /// This function is unsafe because the caller must guarantee that the passed
     /// memory map is valid. The main requirement is that all frames that are marked
@@ -150,27 +153,36 @@ impl BootInfoFrameAllocator {
     pub unsafe fn init(memory_map: &'static [webbos_shared::types::MemoryRegion]) -> Self {
         BootInfoFrameAllocator {
             memory_map,
-            next: 0,
+            region_idx: 0,
+            region_offset: 0,
         }
     }
 
-    /// Returns an iterator over the usable frames specified in the memory map.
-    fn usable_frames(&self) -> impl Iterator<Item = PhysFrame> + '_ {
-        self.memory_map
-            .iter()
-            .filter(|r| matches!(r.region_type, webbos_shared::types::MemoryRegionType::Available))
-            .flat_map(|r| {
-                let start = r.base.as_u64();
-                let end = start + r.size.as_u64();
-                (start..end).step_by(PAGE_SIZE).map(|addr| PhysFrame::containing_address(PhysAddr::new(addr)))
-            })
-    }
-
     /// Allocate a frame
+    ///
+    /// Frames come out in exactly the order `usable_frames` used to
+    /// yield them (memory-map order, ascending within a region) —
+    /// lowest first, which the heap growth in `mm` relies on (heap
+    /// and page-table frames must stay below phys 0x40000000, the
+    /// bootloader's heap window). The old implementation re-scanned
+    /// the whole map with `usable_frames().nth(next)` on every call
+    /// (O(n^2) overall); with a 256 MB heap that is ~65k frames and
+    /// the rescan dominates boot time, so the cursor is kept here
+    /// and each call is O(1) amortised.
     pub fn allocate_frame(&mut self) -> Option<PhysFrame> {
-        let frame = self.usable_frames().nth(self.next);
-        self.next += 1;
-        frame
+        loop {
+            let region = self.memory_map.get(self.region_idx)?;
+            if !matches!(region.region_type, webbos_shared::types::MemoryRegionType::Available)
+                || self.region_offset >= region.size.as_u64()
+            {
+                self.region_idx += 1;
+                self.region_offset = 0;
+                continue;
+            }
+            let addr = region.base.as_u64() + self.region_offset;
+            self.region_offset += PAGE_SIZE as u64;
+            return Some(PhysFrame::containing_address(PhysAddr::new(addr)));
+        }
     }
 }
 
