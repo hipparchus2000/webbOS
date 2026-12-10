@@ -16,6 +16,7 @@ use spin::Mutex;
 use lazy_static::lazy_static;
 
 use crate::fs::fat32::Fat32Fs;
+use crate::fs::fat32::PagedFile;
 use crate::storage::{BlockDevice, StorageError};
 use crate::println;
 
@@ -93,6 +94,21 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
         Ok(data) => Some(data),
         Err(e) => {
             println!("[boot_disk] read_file {} failed: {:?}", path, e);
+            None
+        }
+    }
+}
+
+/// Open a file for paged/streaming reads (LenaOS M2). Unlike
+/// `read_file` this never loads the file into the heap — the returned
+/// cursor reads one cluster at a time from disk. Returns None if the
+/// disk is not mounted or the file cannot be opened.
+pub fn open_paged(path: &str) -> Option<PagedFile> {
+    let fs = MOUNTED_FS.lock().clone()?;
+    match fs.open_paged(path) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            println!("[boot_disk] open_paged {} failed: {:?}", path, e);
             None
         }
     }

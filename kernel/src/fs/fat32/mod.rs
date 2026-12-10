@@ -3,6 +3,7 @@
 //! Implementation of the FAT32 filesystem.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::boxed::Box;
@@ -1243,6 +1244,30 @@ impl Fat32Fs {
         Ok(buf)
     }
 
+    /// Open a file for paged/streaming reads, e.g. a GGUF model file.
+    /// Unlike `read_file` this never loads the file into the heap: the
+    /// returned `PagedFile` keeps one cluster-sized sliding window
+    /// (16 KB on the 2 GB image) plus the shared FAT cache, and reads
+    /// on demand. The FS is held by `Arc` so the file stays valid as
+    /// long as the cursor lives. Rejects directories.
+    pub fn open_paged(self: &Arc<Self>, path: &str) -> FsResult<PagedFile> {
+        let entry = self.lookup(path)?;
+        if entry.attrs & ATTR_DIRECTORY != 0 {
+            return Err(FsError::IsDirectory);
+        }
+        let bpc = self.bytes_per_cluster as usize;
+        Ok(PagedFile {
+            fs: Arc::clone(self),
+            start_cluster: Self::entry_to_cluster(&entry),
+            size: entry.size as u64,
+            pos: 0,
+            cur_cluster: Self::entry_to_cluster(&entry),
+            cur_index: 0,
+            window: vec![0u8; bpc],
+            window_index: None,
+        })
+    }
+
     /// Convert FAT attributes to FileType
     fn attrs_to_file_type(attrs: u8) -> FileType {
         if attrs & ATTR_DIRECTORY != 0 {
@@ -1250,6 +1275,135 @@ impl Fat32Fs {
         } else {
             FileType::Regular
         }
+    }
+}
+
+/// A cursor for paged/streaming reads of one FAT32 file (LenaOS M2).
+///
+/// The file's bytes stay on disk; only one cluster is held in memory
+/// at a time (the `window`), plus the filesystem's shared FAT cache.
+/// Sequential reads are O(1) amortised: the cursor walks the cluster
+/// chain forward and only re-reads a cluster when the read position
+/// leaves it. A backwards seek rewinds the cursor to the first cluster
+/// and walks forward again — random access is supported, sequential
+/// access is the fast path the GGUF streamer uses.
+pub struct PagedFile {
+    fs: Arc<Fat32Fs>,
+    start_cluster: u32,
+    size: u64,
+    /// Next byte to read (file offset).
+    pos: u64,
+    /// Cluster number holding `window` (`cur_index`-th cluster of the
+    /// file, 0-based).
+    cur_cluster: u32,
+    cur_index: u32,
+    /// One cluster of file data, or stale when `window_index` is None.
+    window: Vec<u8>,
+    window_index: Option<u32>,
+}
+
+impl PagedFile {
+    /// File size in bytes (from the directory entry).
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    /// Current read position (file offset of the next byte).
+    pub fn pos(&self) -> u64 {
+        self.pos
+    }
+
+    /// Cluster size in bytes (the window size / heap cost of this file).
+    pub fn bytes_per_cluster(&self) -> usize {
+        self.window.len()
+    }
+
+    /// Move the read position. Clamped to the file size; the window is
+    /// reloaded lazily on the next read (a backwards move rewinds the
+    /// chain walk to the first cluster).
+    pub fn seek(&mut self, offset: u64) {
+        self.pos = offset.min(self.size);
+    }
+
+    /// Load the `index`-th cluster of the file into the window.
+    /// No-op when it is already loaded. Returns Ok(false) when the
+    /// cluster chain ends before `index` (truncated/corrupt file);
+    /// the caller treats that as end-of-data.
+    fn ensure_window(&mut self, index: u32) -> FsResult<bool> {
+        if self.window_index == Some(index) {
+            return Ok(true);
+        }
+        if index < self.cur_index || self.window_index.is_none() && self.cur_index != 0 {
+            // Backwards seek (or first load after a rewind): restart
+            // from the first cluster.
+            self.cur_cluster = self.start_cluster;
+            self.cur_index = 0;
+        }
+        // Walk forward along the chain to the wanted cluster.
+        while self.cur_index < index {
+            match self.fs.next_cluster(self.cur_cluster) {
+                Some(next) => {
+                    self.cur_cluster = next;
+                    self.cur_index += 1;
+                }
+                None => return Ok(false),
+            }
+        }
+        self.fs.read_cluster(self.cur_cluster, &mut self.window)?;
+        self.window_index = Some(index);
+        Ok(true)
+    }
+
+    /// Read up to `buf.len()` bytes from the current position,
+    /// advancing it. Returns the number of bytes read (0 at EOF, or
+    /// short if the cluster chain ends early). Never allocates.
+    pub fn read(&mut self, buf: &mut [u8]) -> FsResult<usize> {
+        let bpc = self.window.len() as u64;
+        if bpc == 0 || buf.is_empty() || self.pos >= self.size {
+            return Ok(0);
+        }
+        let mut out = 0usize;
+        while out < buf.len() && self.pos < self.size {
+            let index = (self.pos / bpc) as u32;
+            if !self.ensure_window(index)? {
+                break;
+            }
+            let off = (self.pos % bpc) as usize;
+            let avail = (self.window.len() - off)
+                .min(buf.len() - out)
+                .min((self.size - self.pos) as usize);
+            buf[out..out + avail]
+                .copy_from_slice(&self.window[off..off + avail]);
+            self.pos += avail as u64;
+            out += avail;
+        }
+        Ok(out)
+    }
+
+    /// Read exactly `buf.len()` bytes or fail (short read = IoError).
+    /// The streaming GGUF parser uses this: a header field cut off by
+    /// EOF is a truncated file, not a partial value.
+    pub fn read_exact(&mut self, buf: &mut [u8]) -> FsResult<()> {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = self.read(&mut buf[filled..])?;
+            if n == 0 {
+                return Err(FsError::IoError);
+            }
+            filled += n;
+        }
+        Ok(())
+    }
+
+    /// Read up to `buf.len()` bytes starting at file `offset`
+    /// (pread-style: the position is set first, then `read` runs).
+    /// Returns 0 when `offset` is at or past EOF.
+    pub fn read_at(&mut self, offset: u64, buf: &mut [u8]) -> FsResult<usize> {
+        if offset >= self.size {
+            return Ok(0);
+        }
+        self.seek(offset);
+        self.read(buf)
     }
 }
 
