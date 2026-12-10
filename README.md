@@ -23,6 +23,24 @@ A web browser operating system that boots directly into a desktop environment wi
 - **🎮 Input** - PS/2 keyboard and mouse support
 - **🖼️ Graphics** - VESA framebuffer 1024x768 @ 32-bit color
 
+## 📸 Screenshots
+
+The December 2026 build running in QEMU (1280×800). Windows have rounded corners (12 px) and buttons (6 px); the browser page is white with dark text so it stands out from the blue desktop.
+
+![Browser](screenshots/linkedin-2026-12-10-browser-rounded-corners.png)
+*Browser — white page, dark text, blue heading*
+
+![Notepad](screenshots/linkedin-2026-12-10-notepad-rounded-corners.png)
+*Notepad*
+
+![File Manager](screenshots/linkedin-2026-12-10-file-manager-rounded-corners.png)
+*File Manager listing the boot disk (6 entries)*
+
+![Desktop and dock](screenshots/linkedin-2026-12-10-desktop-dock-rounded-corners.png)
+*Desktop with the dock bar*
+
+More screenshots from the December 2026 tyre-kicking passes (including Terminal, Task Manager, User Manager, Paint and the login screen) are in `screenshots/`.
+
 ## 🚀 Quick Start
 
 ### Prerequisites
