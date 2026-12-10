@@ -134,7 +134,7 @@ impl LoginScreen {
         let title = "WebbOS Login";
         let title_x = rect_x + 20;
         let title_y = rect_y + 30;
-        driver.draw_text(title, title_x, title_y, palette::TEXT_PRIMARY, 2);
+        driver.draw_text_prop(title, title_x, title_y, palette::TEXT_PRIMARY, 2);
 
         // TK-21: the old instruction line printed the default
         // credentials in plain text. A login screen must not do that,
@@ -145,11 +145,11 @@ impl LoginScreen {
         let input_h = 24;
 
         // Draw username field
-        driver.draw_text("Username:", rect_x + 20, rect_y + 130, palette::TEXT_PRIMARY, 1);
+        driver.draw_text_prop("Username:", rect_x + 20, rect_y + 130, palette::TEXT_PRIMARY, 1);
         let username_bg = if self.focused_field == Field::Username { palette::INPUT_BORDER_FOCUS } else { palette::INPUT_BORDER };
         driver.fill_rect(input_x, rect_y + 125, input_w, input_h, colors::WHITE);
         driver.draw_rect(input_x, rect_y + 125, input_w, input_h, username_bg);
-        driver.draw_text(&self.username, input_x + 8, rect_y + 132, palette::TEXT_PRIMARY, 1);
+        driver.draw_text_prop(&self.username, input_x + 8, rect_y + 132, palette::TEXT_PRIMARY, 1);
         // Draw cursor if focused
         if self.focused_field == Field::Username {
             let cursor_x = input_x + 8 + (self.username.len() as i32 * 8);
@@ -157,13 +157,13 @@ impl LoginScreen {
         }
 
         // Draw password field
-        driver.draw_text("Password:", rect_x + 20, rect_y + 170, palette::TEXT_PRIMARY, 1);
+        driver.draw_text_prop("Password:", rect_x + 20, rect_y + 170, palette::TEXT_PRIMARY, 1);
         let password_bg = if self.focused_field == Field::Password { palette::INPUT_BORDER_FOCUS } else { palette::INPUT_BORDER };
         driver.fill_rect(input_x, rect_y + 165, input_w, input_h, colors::WHITE);
         driver.draw_rect(input_x, rect_y + 165, input_w, input_h, password_bg);
         // Use bullets for password display
         let bullets: alloc::string::String = (0..self.password.len()).map(|_| '•').collect();
-        driver.draw_text(&bullets, input_x + 8, rect_y + 172, palette::TEXT_PRIMARY, 1);
+        driver.draw_text_prop(&bullets, input_x + 8, rect_y + 172, palette::TEXT_PRIMARY, 1);
         // Draw cursor if focused
         if self.focused_field == Field::Password {
             let cursor_x = input_x + 8 + (self.password.len() as i32 * 8);
@@ -178,19 +178,19 @@ impl LoginScreen {
         let btn_color = if self.focused_field == Field::Button { palette::BUTTON_HOVER } else { palette::BUTTON_BG };
         driver.fill_rect(btn_x, btn_y, btn_w, btn_h, btn_color);
         driver.draw_rect(btn_x, btn_y, btn_w, btn_h, palette::INPUT_BORDER);
-        driver.draw_text("LOGIN", btn_x + 25, btn_y + 10, palette::BUTTON_TEXT, 1);
+        driver.draw_text_prop("LOGIN", btn_x + 25, btn_y + 10, palette::BUTTON_TEXT, 1);
 
         // TK-13: visible error after a failed login, in the strip
         // between the button (ends rect_y+242) and the hint box (+260).
         driver.fill_rect(rect_x + 20, rect_y + 244, 360, 14, palette::CARD_BG);
         if self.login_failed {
-            driver.draw_text("Incorrect username or password", rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
+            driver.draw_text_prop("Incorrect username or password", rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
         }
 
         // Draw hint box
         driver.fill_rect(rect_x + 20, rect_y + 260, 360, 24, palette::HINT_BG);
         driver.draw_rect(rect_x + 20, rect_y + 260, 360, 24, palette::HINT_BORDER);
-        driver.draw_text("Tab: switch field  |  Enter: submit", rect_x + 30, rect_y + 267, palette::TEXT_SECONDARY, 1);
+        driver.draw_text_prop("Tab: switch field  |  Enter: submit", rect_x + 30, rect_y + 267, palette::TEXT_SECONDARY, 1);
 
         // TK2-15: flip the finished frame to the visible framebuffer.
         driver.present();
@@ -233,7 +233,7 @@ impl LoginScreen {
         let username_bg = if self.focused_field == Field::Username { palette::INPUT_BORDER_FOCUS } else { palette::INPUT_BORDER };
         driver.fill_rect(input_x, rect_y + 125, input_w, input_h, colors::WHITE);
         driver.draw_rect(input_x, rect_y + 125, input_w, input_h, username_bg);
-        driver.draw_text(&self.username, input_x + 8, rect_y + 132, palette::TEXT_PRIMARY, 1);
+        driver.draw_text_prop(&self.username, input_x + 8, rect_y + 132, palette::TEXT_PRIMARY, 1);
         if self.focused_field == Field::Username {
             let cursor_x = input_x + 8 + (self.username.len() as i32 * 8);
             driver.fill_rect(cursor_x, rect_y + 128, 2, 18, palette::TEXT_PRIMARY);
@@ -245,7 +245,7 @@ impl LoginScreen {
         driver.draw_rect(input_x, rect_y + 165, input_w, input_h, password_bg);
         // Use bullets for password display
         let bullets: alloc::string::String = (0..self.password.len()).map(|_| '•').collect();
-        driver.draw_text(&bullets, input_x + 8, rect_y + 172, palette::TEXT_PRIMARY, 1);
+        driver.draw_text_prop(&bullets, input_x + 8, rect_y + 172, palette::TEXT_PRIMARY, 1);
         if self.focused_field == Field::Password {
             let cursor_x = input_x + 8 + (self.password.len() as i32 * 8);
             driver.fill_rect(cursor_x, rect_y + 168, 2, 18, palette::TEXT_PRIMARY);
@@ -259,14 +259,14 @@ impl LoginScreen {
         let btn_color = if self.focused_field == Field::Button { palette::BUTTON_HOVER } else { palette::BUTTON_BG };
         driver.fill_rect(btn_x, btn_y, btn_w, btn_h, btn_color);
         driver.draw_rect(btn_x, btn_y, btn_w, btn_h, palette::INPUT_BORDER);
-        driver.draw_text("LOGIN", btn_x + 25, btn_y + 10, palette::BUTTON_TEXT, 1);
+        driver.draw_text_prop("LOGIN", btn_x + 25, btn_y + 10, palette::BUTTON_TEXT, 1);
 
         // TK-13: repaint the error strip too, so a stale error is
         // cleared as soon as the user starts retyping (redraw_fields
         // is what handle_key calls after every keystroke).
         driver.fill_rect(rect_x + 20, rect_y + 244, 360, 14, palette::CARD_BG);
         if self.login_failed {
-            driver.draw_text("Incorrect username or password", rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
+            driver.draw_text_prop("Incorrect username or password", rect_x + 20, rect_y + 246, palette::ERROR_TEXT, 1);
         }
     }
 
@@ -332,7 +332,7 @@ impl LoginScreen {
         // Text (with padding)
         let text_x = x + 12;
         let text_y = y + (h as i32 - 8) / 2; // Vertically centered (8 = char height)
-        driver.draw_text(text, text_x, text_y, palette::TEXT_PRIMARY, 1);
+        driver.draw_text_prop(text, text_x, text_y, palette::TEXT_PRIMARY, 1);
         
         // Draw cursor if focused
         if focused {
@@ -352,7 +352,7 @@ impl LoginScreen {
         let text_width = text.len() as i32 * 8 * 2; // scale 2
         let text_x = x + (w as i32 - text_width) / 2;
         let text_y = y + (h as i32 - 8 * 2) / 2; // Vertically centered
-        driver.draw_text(text, text_x, text_y, palette::BUTTON_TEXT, 2);
+        driver.draw_text_prop(text, text_x, text_y, palette::BUTTON_TEXT, 2);
         
         // Focus indicator
         if focused {

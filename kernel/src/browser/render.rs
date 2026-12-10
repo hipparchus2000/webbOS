@@ -270,10 +270,11 @@ fn render_box(layout_box: &LayoutBox, framebuffer: &mut Framebuffer, offset_x: f
 
         render_text(framebuffer, text, text_x, text_y, layout_box.styles.font_size, text_color);
         if underline {
-            let char_width = (layout_box.styles.font_size * 0.6) as i32;
+            // Underline spans the measured (proportional, #86) width,
+            // not a fixed per-char width.
             let char_height = (layout_box.styles.font_size * 1.2) as i32;
-            let text_width = text.chars().count() as i32 * char_width;
-            framebuffer.fill_rect(text_x, text_y + char_height - 2, text_width as u32, 1, text_color);
+            let text_width = crate::browser::layout::measure_text_width(text, layout_box.styles.font_size) as i32;
+            framebuffer.fill_rect(text_x, text_y + char_height - 2, text_width.max(0) as u32, 1, text_color);
         }
     }
 
@@ -285,14 +286,21 @@ fn render_box(layout_box: &LayoutBox, framebuffer: &mut Framebuffer, offset_x: f
     Ok(())
 }
 
-/// Render text (simplified bitmap font)
+/// Render text in the proportional font (#86): each glyph advances
+/// by its own width (`prop_advance`, in 1/8-cell units, scaled by
+/// `font_size * 0.6 / 8` px per unit) — the same sum the layout
+/// engine measures with `measure_text_width`, so a run renders
+/// exactly as wide as layout said it would. `x` is the ink start
+/// of the first glyph.
 fn render_text(framebuffer: &mut Framebuffer, text: &str, x: i32, y: i32, font_size: f32, color: u32) {
     let char_width = (font_size * 0.6) as i32;
     let char_height = (font_size * 1.2) as i32;
-    
-    for (i, ch) in text.chars().enumerate() {
-        let char_x = x + (i as i32 * char_width);
-        render_char(framebuffer, ch, char_x, y, char_width, char_height, color);
+    let unit = font_size * 0.6 / 8.0;
+
+    let mut char_x = x as f32;
+    for ch in text.chars() {
+        render_char(framebuffer, ch, char_x as i32, y, char_width, char_height, color);
+        char_x += crate::drivers::vesa::prop_advance(ch) as f32 * unit;
     }
 }
 
@@ -306,8 +314,15 @@ fn render_text(framebuffer: &mut Framebuffer, text: &str, x: i32, y: i32, font_s
 /// Characters with no glyph in the table render blank.
 fn render_char(framebuffer: &mut Framebuffer, ch: char, x: i32, y: i32, width: i32, height: i32, color: u32) {
     let bitmap = crate::drivers::vesa::get_char_bitmap(ch);
+    let (left, _ink_width) = crate::drivers::vesa::glyph_ink_bounds(ch);
+    if _ink_width == 0 {
+        return;
+    }
     let sx = (width / 8).max(1);
     let sy = (height / 8).max(1);
+    // Proportional (#86): `x` is the glyph's ink start, so shift the
+    // bitmap left by its blank left columns.
+    let x = x - (left as i32) * sx;
     // TK2-06: write glyph pixels by direct indexing, not via
     // set_pixel (a bounds-checked call per pixel). A page holds
     // thousands of glyphs; the call overhead dominated render time.

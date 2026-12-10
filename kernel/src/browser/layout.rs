@@ -632,12 +632,22 @@ fn calculate_table_layout(layout_box: &mut LayoutBox, containing_block: &Dimensi
         + layout_box.margin.vertical();
 }
 
+/// Width of `text` at `font_size` in the proportional font (#86):
+/// the sum of the per-glyph advances from the VESA driver, scaled
+/// so one monospace cell (`font_size * 0.6` px, 8 advance units)
+/// stays the reference. The renderer uses exactly this sum, so
+/// layout and rendering cannot disagree about a text run's width.
+pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
+    let units: u32 = text.chars().map(crate::drivers::vesa::prop_advance).sum();
+    units as f32 * font_size * 0.6 / 8.0
+}
+
 /// Natural (unconstrained) width of a box: text runs by their glyph
 /// estimate, blocks by their widest child. Used by the table layout
 /// to size columns from content, without laying anything out.
 fn natural_width(layout_box: &LayoutBox) -> f32 {
     if let Some(ref text) = layout_box.text {
-        return text.chars().count() as f32 * layout_box.styles.font_size * 0.6;
+        return measure_text_width(text, layout_box.styles.font_size);
     }
     let mut w = 0.0f32;
     for child in &layout_box.children {
@@ -713,13 +723,13 @@ fn calculate_block_layout(layout_box: &mut LayoutBox, containing_block: &Dimensi
 
 /// Calculate inline layout
 fn calculate_inline_layout(layout_box: &mut LayoutBox, containing_block: &Dimensions) {
-    // Simple inline layout - just estimate text size
+    // Simple inline layout - text size from the proportional font
+    // (#86; this used `text.len()` — byte length, not chars — times
+    // a fixed per-char width, so it also miscounted non-ASCII text).
     if let Some(ref text) = layout_box.text {
-        // Rough estimate: 8 pixels per character
-        let char_width = layout_box.styles.font_size * 0.6;
         let char_height = layout_box.styles.font_size * 1.2;
-        
-        layout_box.content_width = text.len() as f32 * char_width;
+
+        layout_box.content_width = measure_text_width(text, layout_box.styles.font_size);
         layout_box.content_height = char_height;
     } else {
         layout_box.content_width = 0.0;

@@ -751,6 +751,52 @@ impl VesaDriver {
             cx += (8 * scale) as i32;
         }
     }
+
+    /// Draw one character with the proportional font: the glyph is
+    /// shifted left so its ink starts at `x`, and the caller advances
+    /// by `prop_advance(ch) * scale`. Same bitmaps as `draw_char`,
+    /// so this is Arial-like spacing on the existing glyphs, not a
+    /// new typeface — a full TrueType renderer is out of scope (#86).
+    pub fn draw_char_prop(&mut self, ch: char, x: i32, y: i32, color: u32, scale: u32) {
+        let (left, width) = glyph_ink_bounds(ch);
+        if width == 0 {
+            return;
+        }
+        let bitmap = get_char_bitmap(ch);
+        for row in 0..8usize {
+            for col in 0..8usize {
+                if bitmap[row] & (1 << (7 - col)) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            self.set_pixel(
+                                (x as u32) + ((col - left as usize) as u32) * scale + sx,
+                                (y as u32) + (row as u32) * scale + sy,
+                                color
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Draw text with the proportional font (variable advance per
+    /// glyph). This is the font for desktop UI / browser text; the
+    /// monospace `draw_text` stays for the terminal and for aligned
+    /// tables, where fixed-width is correct.
+    pub fn draw_text_prop(&mut self, text: &str, x: i32, y: i32, color: u32, scale: u32) {
+        let mut cx = x;
+        for ch in text.chars() {
+            self.draw_char_prop(ch, cx, y, color, scale);
+            cx += (prop_advance(ch) * scale) as i32;
+        }
+    }
+
+    /// Width in pixels of `text` in the proportional font at `scale`.
+    pub fn prop_text_width(&self, text: &str, scale: u32) -> i32 {
+        let _ = self;
+        text.chars().map(|ch| (prop_advance(ch) * scale) as i32).sum()
+    }
     
     /// Blit buffer to screen (for double buffering)
     pub fn blit(&mut self, buffer: &[u32], x: u32, y: u32, w: u32, h: u32) {
@@ -915,6 +961,58 @@ fn integer_sqrt(n: i32) -> i32 {
     x as i32
 }
 
+/// Ink bounds of a glyph: `(left_column, ink_width)` over the 8
+/// columns of its bitmap, `(0, 0)` when the glyph is blank (space,
+/// or a character with no glyph). The proportional font (#86) is
+/// derived from this, so layout and rendering share one source of
+/// truth for glyph widths instead of a second hand-kept table.
+pub(crate) fn glyph_ink_bounds(ch: char) -> (u8, u8) {
+    let bitmap = get_char_bitmap(ch);
+    let mut left = 8u8;
+    let mut right = 0u8;
+    for row in 0..8usize {
+        for col in 0..8usize {
+            if bitmap[row] & (1 << (7 - col)) != 0 {
+                if (col as u8) < left {
+                    left = col as u8;
+                }
+                if (col as u8) > right {
+                    right = col as u8;
+                }
+            }
+        }
+    }
+    if left > right {
+        (0, 0)
+    } else {
+        (left, right - left + 1)
+    }
+}
+
+/// Proportional advance of one glyph, in pixels at scale 1 (the
+/// monospace cell is 8). Blank glyphs keep the full cell so unknown
+/// characters do not collapse; a space is 3 px, narrow glyphs
+/// (`i`, `l`, `f`, `I`, `.`, `!`, `|`, … — ink 2–4 px wide) advance
+/// 3–5 px, ordinary glyphs (ink 6 px) 7 px, and the widest (`m`,
+/// `*` — ink 8 px) 9 px. So e.g. `iiii` is 20 px, `mmmm` is 36 px,
+/// where monospace gives 32 px for both.
+pub(crate) fn prop_advance(ch: char) -> u32 {
+    if ch == ' ' {
+        return 3;
+    }
+    let (_left, width) = glyph_ink_bounds(ch);
+    if width == 0 {
+        8
+    } else {
+        (width as u32) + 1
+    }
+}
+
+/// Width in pixels of `text` in the proportional font at `scale`.
+pub fn prop_text_width(text: &str, scale: u32) -> i32 {
+    text.chars().map(|ch| (prop_advance(ch) * scale) as i32).sum()
+}
+
 /// Get 8x8 bitmap for character.
 /// `pub(crate)` so the browser renderer (TK-04) can use the same real
 /// glyphs instead of its filled-rectangle placeholder.
@@ -1056,6 +1154,13 @@ pub fn fill_rect(x: i32, y: i32, w: u32, h: u32, color: u32) {
 /// Draw text
 pub fn draw_text(text: &str, x: i32, y: i32, color: u32, scale: u32) {
     VESA_DRIVER.lock().draw_text(text, x, y, color, scale);
+}
+
+/// Draw text with the proportional font (variable advance per glyph,
+/// #86). Desktop UI / browser text; terminal and aligned tables keep
+/// the monospace `draw_text`.
+pub fn draw_text_prop(text: &str, x: i32, y: i32, color: u32, scale: u32) {
+    VESA_DRIVER.lock().draw_text_prop(text, x, y, color, scale);
 }
 
 /// Print VESA info

@@ -626,7 +626,7 @@ impl DesktopUI {
         // behind them, so they promised controls that did not exist —
         // leaving only the red close circle, as on app windows, so
         // the title goes back to bx+40, clear of it).
-        driver.draw_text("WebbOS Browser", bx + 40, by + 10, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop("WebbOS Browser", bx + 40, by + 10, palette::TEXT_BLACK, 1);
 
         // Traffic light button: close (red) only. TK2-12 removed the
         // yellow (minimise) and green (maximise) circles — no such
@@ -650,7 +650,7 @@ impl DesktopUI {
             if self.browser_url_focused { 0xFF4488FF } else { 0xFFCCCCCC }
         );
         if self.browser_url.is_empty() {
-            driver.draw_text("https://webbos.local", bx + 90, by + 48, 0xFFAAAAAA, 1);
+            driver.draw_text_prop("https://webbos.local", bx + 90, by + 48, 0xFFAAAAAA, 1);
         } else {
             // Show the URL, plus a text cursor when focused.
             // TK2-28: the bar is ~100 chars wide on screen; a longer
@@ -664,7 +664,7 @@ impl DesktopUI {
             if self.browser_url_focused {
                 shown.push('_');
             }
-            driver.draw_text(&shown, bx + 90, by + 48, 0xFF333333, 1);
+            driver.draw_text_prop(&shown, bx + 90, by + 48, 0xFF333333, 1);
         }
 
         // Go button (rounded, like the other buttons)
@@ -677,7 +677,7 @@ impl DesktopUI {
             0xFFCCCCCC,
             0xFFE0E0E0
         );
-        driver.draw_text("Go", go_x + 20, go_y + 8, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop("Go", go_x + 20, go_y + 8, palette::TEXT_BLACK, 1);
 
         // Content area: blit the rendered page if one is loaded,
         // otherwise show the welcome message.
@@ -690,23 +690,23 @@ impl DesktopUI {
             );
         });
         if page_drawn.is_none() {
-            driver.draw_text("Welcome to WebbOS Browser!", bx + 40, content_y, palette::TEXT_BLACK, 2);
-            driver.draw_text("A minimal web browser built into the OS", bx + 40, content_y + 40, 0xFF666666, 1);
+            driver.draw_text_prop("Welcome to WebbOS Browser!", bx + 40, content_y, palette::TEXT_BLACK, 2);
+            driver.draw_text_prop("A minimal web browser built into the OS", bx + 40, content_y + 40, 0xFF666666, 1);
 
             // Some demo content
-            driver.draw_text("Features:", bx + 40, content_y + 80, palette::TEXT_BLACK, 1);
-            driver.draw_text("- HTML5 parsing engine", bx + 60, content_y + 100, 0xFF666666, 1);
-            driver.draw_text("- CSS3 styling support", bx + 60, content_y + 120, 0xFF666666, 1);
-            driver.draw_text("- JavaScript with DOM and events", bx + 60, content_y + 140, 0xFF666666, 1);
-            driver.draw_text("- WebAssembly parsing only (no execution yet)", bx + 60, content_y + 160, 0xFF666666, 1);
+            driver.draw_text_prop("Features:", bx + 40, content_y + 80, palette::TEXT_BLACK, 1);
+            driver.draw_text_prop("- HTML5 parsing engine", bx + 60, content_y + 100, 0xFF666666, 1);
+            driver.draw_text_prop("- CSS3 styling support", bx + 60, content_y + 120, 0xFF666666, 1);
+            driver.draw_text_prop("- JavaScript with DOM and events", bx + 60, content_y + 140, 0xFF666666, 1);
+            driver.draw_text_prop("- WebAssembly parsing only (no execution yet)", bx + 60, content_y + 160, 0xFF666666, 1);
         }
 
         // Navigation buttons (rounded)
         driver.fill_rounded_rect_border(bx + 10, by + 40, 30, 28, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
-        driver.draw_text("<", bx + 20, by + 48, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop("<", bx + 20, by + 48, palette::TEXT_BLACK, 1);
 
         driver.fill_rounded_rect_border(bx + 45, by + 40, 30, 28, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
-        driver.draw_text(">", bx + 55, by + 48, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop(">", bx + 55, by + 48, palette::TEXT_BLACK, 1);
 
         // The page blit above is rectangular: restore the corner
         // cutouts so the window keeps its rounded corners.
@@ -807,7 +807,7 @@ impl DesktopUI {
         driver.fill_rounded_rect_top(fx + 1, fy + 1, FM_WIDTH - 2, 32, WINDOW_RADIUS - 1, palette::WINDOW_TITLE);
         let title = format!(
             "File Manager - {} ({} entries)", self.fm_path, self.filemanager_entries.len());
-        driver.draw_text(&title, fx + 40, fy + 10, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop(&title, fx + 40, fy + 10, palette::TEXT_BLACK, 1);
         // Close (red)
         driver.fill_circle(fx + 12, fy + 16, 6, 0xFFFF5F56);
 
@@ -820,11 +820,11 @@ impl DesktopUI {
             if self.fm_selected == Some(idx) {
                 driver.fill_rect(fx + 8, y - 2, FM_WIDTH - 32, 18, 0xFFCCE5FF);
             }
-            driver.draw_text(&name, fx + 20, y, palette::TEXT_BLACK, 1);
+            driver.draw_text_prop(&name, fx + 20, y, palette::TEXT_BLACK, 1);
             y += 20;
         }
         if self.fm_display_count() == 0 {
-            driver.draw_text("(empty or not mounted)", fx + 20, fy + 48, 0xFF666666, 1);
+            driver.draw_text_prop("(empty or not mounted)", fx + 20, fy + 48, 0xFF666666, 1);
         }
 
         // Scrollbar (TK2-29): only when the listing is longer
@@ -851,7 +851,7 @@ impl DesktopUI {
         driver.fill_rounded_rect_blend(x + 4, y + 4, w, h, WINDOW_RADIUS);
         driver.fill_rounded_rect_border(x, y, w, h, WINDOW_RADIUS, 0xFF888888, palette::WINDOW_BG);
         driver.fill_rounded_rect_top(x + 1, y + 1, w - 2, 32, WINDOW_RADIUS - 1, palette::WINDOW_TITLE);
-        driver.draw_text(app.title(), x + 40, y + 10, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop(app.title(), x + 40, y + 10, palette::TEXT_BLACK, 1);
         driver.fill_circle(x + 12, y + 16, 6, 0xFFFF5F56);
 
         let content_y = y + 68;
@@ -859,29 +859,35 @@ impl DesktopUI {
         match app.kind {
             AppKind::Notepad => {
                 self.app_toolbar_button(driver, x, y, 0, "Save");
-                driver.draw_text(&app.note_status, x + 110, y + 44, 0xFF666666, 1);
-                let lines = wrap_lines(&app.note_text, ((w as i32 - 24) / 8) as usize);
+                driver.draw_text_prop(&app.note_status, x + 110, y + 44, 0xFF666666, 1);
+                // Proportional wrap (#86): the width is in pixels,
+                // not characters — a proportional line fits more
+                // narrow glyphs than wide ones.
+                let lines = wrap_lines(&app.note_text, (w as i32 - 24) as usize);
                 let mut ly = content_y + 8;
                 for line in lines.iter().take(((content_h - 16) / 14) as usize) {
-                    driver.draw_text(line, x + 12, ly, palette::TEXT_BLACK, 1);
+                    driver.draw_text_prop(line, x + 12, ly, palette::TEXT_BLACK, 1);
                     ly += 14;
                 }
                 // Text cursor at the end of the text
-                driver.draw_text("_", x + 12, ly, palette::TEXT_BLACK, 1);
+                driver.draw_text_prop("_", x + 12, ly, palette::TEXT_BLACK, 1);
                 // TK2-40: unsaved-changes dialog over the note.
                 if app.confirm_close {
                     let px = x + 130;
                     let py = y + 200;
                     driver.fill_rounded_rect_border(px, py, 500, 150, 8, 0xFF888888, 0xFFFFFFFF);
-                    driver.draw_text("Unsaved changes", px + 20, py + 16, palette::TEXT_BLACK, 1);
-                    driver.draw_text("Save before closing?", px + 20, py + 44, 0xFF666666, 1);
+                    driver.draw_text_prop("Unsaved changes", px + 20, py + 16, palette::TEXT_BLACK, 1);
+                    driver.draw_text_prop("Save before closing?", px + 20, py + 44, 0xFF666666, 1);
                     for (i, label) in ["Save", "Discard", "Cancel"].iter().enumerate() {
                         let (bx, by, bw, bh) = Self::confirm_close_buttons(x, y)[i];
                         driver.fill_rounded_rect_border(bx, by, bw as u32, bh as u32, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
-                        driver.draw_text(label, bx + 8, by + 8, palette::TEXT_BLACK, 1);
+                        driver.draw_text_prop(label, bx + 8, by + 8, palette::TEXT_BLACK, 1);
                     }
                 }
             }
+            // Terminal stays monospace (#86): fixed-width is
+            // correct here — columns align and the prompt cursor
+            // is placed by `prompt.len() * 8`.
             AppKind::Terminal => {
                 self.app_toolbar_button(driver, x, y, 0, "Clear");
                 let max_lines = ((content_h - 24) / 14) as usize;
@@ -921,14 +927,16 @@ impl DesktopUI {
             AppKind::TaskManager => {
                 self.app_toolbar_button(driver, x, y, 0, "Refresh");
                 self.app_toolbar_button(driver, x, y, 1, "End Task");
-                driver.draw_text(&app.task_status, x + 200, y + 44, 0xFF666666, 1);
+                driver.draw_text_prop(&app.task_status, x + 200, y + 44, 0xFF666666, 1);
                 let procs = crate::process::list_processes();
-                driver.draw_text(
+                driver.draw_text_prop(
                     &format!("Processes: {}   Heap: {} used / {} free",
                         procs.len(),
                         crate::mm::allocator::used_heap(),
                         crate::mm::allocator::free_heap()),
                     x + 12, content_y + 8, palette::TEXT_BLACK, 1);
+                // Task table header/rows stay monospace (#86):
+                // the columns are aligned by character position.
                 driver.draw_text("PID  State  Name        Threads", x + 12, content_y + 28, palette::TEXT_BLACK, 1);
                 let mut ly = content_y + 48;
                 for p in procs.iter().take(((content_h - 56) / 20) as usize) {
@@ -947,10 +955,10 @@ impl DesktopUI {
                 // (the scheduler does not switch contexts yet), so
                 // inventing rows for them would be fake. The note
                 // stops a user wondering where everything else is.
-                driver.draw_text(
+                driver.draw_text_prop(
                     "Desktop + serial shell run on the kernel main thread,",
                     x + 12, ly + 8, 0xFF666666, 1);
-                driver.draw_text(
+                driver.draw_text_prop(
                     "not as separate processes. Use spawn <name> to create one.",
                     x + 12, ly + 24, 0xFF666666, 1);
             }
@@ -958,8 +966,10 @@ impl DesktopUI {
                 self.app_toolbar_button(driver, x, y, 0, "Add User");
                 self.app_toolbar_button(driver, x, y, 1, "Activate");
                 self.app_toolbar_button(driver, x, y, 2, "Delete");
-                driver.draw_text(&app.user_status, x + 290, y + 44, 0xFF666666, 1);
+                driver.draw_text_prop(&app.user_status, x + 290, y + 44, 0xFF666666, 1);
                 let users = crate::users::list_users();
+                // User table header/rows stay monospace (#86),
+                // same reason as the task table.
                 driver.draw_text("ID    Username      Type   Status    Home", x + 12, content_y + 8, palette::TEXT_BLACK, 1);
                 let mut ly = content_y + 28;
                 for u in users.iter().take(((content_h - 56) / 20) as usize) {
@@ -978,7 +988,7 @@ impl DesktopUI {
                 if app.add_stage > 0 {
                     let label = if app.add_stage == 1 { "New username: " } else { "New password: " };
                     let value = if app.add_stage == 1 { &app.add_username } else { &app.add_password };
-                    driver.draw_text(
+                    driver.draw_text_prop(
                         &format!("{}{}_  (Enter when done, 4+ chars)", label, value),
                         x + 12, y + h as i32 - 24, palette::TEXT_BLACK, 1);
                 }
@@ -1007,12 +1017,12 @@ impl DesktopUI {
                 // control. "-" / "+" step it by 2 (1..15); the
                 // status line moved into the canvas (below) to make
                 // room on this row.
-                driver.draw_text("Size:", x + 404, y + 44, palette::TEXT_BLACK, 1);
+                driver.draw_text_prop("Size:", x + 404, y + 44, palette::TEXT_BLACK, 1);
                 for (bx, label) in [(x + 448, "-"), (x + 500, "+")] {
                     driver.fill_rounded_rect_border(bx, y + 38, 24, 24, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
-                    driver.draw_text(label, bx + 8, y + 44, palette::TEXT_BLACK, 1);
+                    driver.draw_text_prop(label, bx + 8, y + 44, palette::TEXT_BLACK, 1);
                 }
-                driver.draw_text(&format!("{}", app.paint_size), x + 476, y + 44, palette::TEXT_BLACK, 1);
+                driver.draw_text_prop(&format!("{}", app.paint_size), x + 476, y + 44, palette::TEXT_BLACK, 1);
                 // Canvas
                 let cx = x + 8;
                 let cy = content_y;
@@ -1031,7 +1041,7 @@ impl DesktopUI {
                     driver.fill_circle(s.x0, s.y0, (s.size / 2).max(1), s.color);
                 }
                 // Status line at the foot of the canvas (TK2-47).
-                driver.draw_text(&app.paint_status, x + 12, y + h as i32 - 20, 0xFF666666, 1);
+                driver.draw_text_prop(&app.paint_status, x + 12, y + h as i32 - 20, 0xFF666666, 1);
             }
         }
     }
@@ -1042,7 +1052,7 @@ impl DesktopUI {
         let bx = x + 12 + idx * 90;
         let by = y + 38;
         driver.fill_rounded_rect_border(bx, by, 80, 24, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
-        driver.draw_text(label, bx + 8, by + 6, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop(label, bx + 8, by + 6, palette::TEXT_BLACK, 1);
     }
 
     /// Hit-test one toolbar button (same geometry as the draw above).
@@ -1071,9 +1081,10 @@ impl DesktopUI {
         // Menu bar background
         driver.fill_rect(0, 0, screen_w, self.menu_bar_height, palette::MENU_BAR_BG);
 
-        // TK2-45: the full title, not a lone "W" — "WebbOS" is 6
-        // chars at 8 px, 48 px, and the clock starts at the right.
-        driver.draw_text("WebbOS", 10, 6, palette::MENU_BAR_TEXT, 1);
+        // TK2-45: the full title, not a lone "W" — "WebbOS" is
+        // 43 px in the proportional font (#86), and the clock
+        // starts at the right.
+        driver.draw_text_prop("WebbOS", 10, 6, palette::MENU_BAR_TEXT, 1);
 
         // TK-15: show the real time from the CMOS RTC instead of the
         // hardcoded "12:00" placeholder. QEMU's RTC is UTC, which is
@@ -1091,7 +1102,7 @@ impl DesktopUI {
         time_buf[3] = b'0' + rtc.minute / 10;
         time_buf[4] = b'0' + rtc.minute % 10;
         let time_str = core::str::from_utf8(&time_buf).unwrap_or("12:00");
-        driver.draw_text(time_str, (screen_w - 60) as i32, 6, palette::MENU_BAR_TEXT, 1);
+        driver.draw_text_prop(time_str, (screen_w - 60) as i32, 6, palette::MENU_BAR_TEXT, 1);
     }
 
     fn draw_dock(&self, driver: &mut VesaDriver, screen_w: u32, screen_h: u32) {
@@ -1204,8 +1215,8 @@ impl DesktopUI {
         }
 
         // Label (below icon)
-        let label_x = icon.x + (icon.width as i32 / 2) - ((icon.label.len() as i32 * 4));
-        driver.draw_text(&icon.label, label_x, icon.y + icon.height as i32 + 4, palette::TEXT_WHITE, 1);
+        let label_x = icon.x + (icon.width as i32 / 2) - (crate::drivers::vesa::prop_text_width(&icon.label, 1) / 2);
+        driver.draw_text_prop(&icon.label, label_x, icon.y + icon.height as i32 + 4, palette::TEXT_WHITE, 1);
     }
 
     /// Draw an RGBA icon scaled down to fit a box (never scaled up),
@@ -1301,8 +1312,8 @@ impl DesktopUI {
         }
 
         // Label (below icon)
-        let label_x = icon.x + (icon.width as i32 / 2) - ((icon.label.len() as i32 * 4));
-        driver.draw_text(&icon.label, label_x, icon.y + icon.height as i32 - 12, palette::TEXT_WHITE, 1);
+        let label_x = icon.x + (icon.width as i32 / 2) - (crate::drivers::vesa::prop_text_width(&icon.label, 1) / 2);
+        driver.draw_text_prop(&icon.label, label_x, icon.y + icon.height as i32 - 12, palette::TEXT_WHITE, 1);
     }
 
 
@@ -2110,8 +2121,9 @@ impl DesktopUI {
 }
 
 
-/// Wrap `text` to lines of at most `width` characters (hard wrap;
-/// newlines in the text are kept as line breaks).
+/// Wrap `text` to lines of at most `width` pixels in the
+/// proportional font (#86; hard wrap, newlines kept as line breaks).
+/// A line breaks before the glyph that would overflow it.
 fn wrap_lines(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out: Vec<String> = Vec::new();
@@ -2121,11 +2133,15 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
             continue;
         }
         let mut cur = String::new();
+        let mut cur_w = 0usize;
         for ch in raw.chars() {
-            cur.push(ch);
-            if cur.chars().count() >= width {
+            let adv = crate::drivers::vesa::prop_advance(ch) as usize;
+            if !cur.is_empty() && cur_w + adv > width {
                 out.push(core::mem::take(&mut cur));
+                cur_w = 0;
             }
+            cur.push(ch);
+            cur_w += adv;
         }
         out.push(cur);
     }
