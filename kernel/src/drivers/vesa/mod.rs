@@ -218,6 +218,12 @@ impl VesaDriver {
     /// as opaque black (the alpha byte is ignored) — hence the black
     /// rectangles during redraws. Blending halves each destination
     /// channel instead, so the shadow darkens without blacking out.
+    ///
+    /// Rounded corners: `fill_rounded_rect` / `fill_rounded_rect_top`
+    /// / `fill_rounded_rect_blend` below share one corner rule —
+    /// `rounded_rect_inset` — so a window's background, its title
+    /// bar and its shadow all agree on where the curve sits, and a
+    /// caller can restore exactly the corner cutout pixels.
     pub fn fill_rect_blend(&mut self, x: i32, y: i32, w: u32, h: u32) {
         let x0 = x.max(0);
         let y0 = y.max(0);
@@ -265,6 +271,94 @@ impl VesaDriver {
         }
     }
     
+    /// Horizontal inset of row `row` (0-based from the top of a
+    /// `h`-tall rect) for a rounded corner of radius `r`: rows
+    /// inside the corner arcs start further in, middle rows start
+    /// at 0. The corner arc is the circle of radius `r` centred
+    /// `r` px in from the corner; the inset is rounded to the
+    /// nearest whole pixel (at most 1 px of overhang on the top
+    /// row, invisible at these sizes). `r` is clamped to half the
+    /// smaller side, so a tiny rect degrades to a full round.
+    pub(crate) fn rounded_rect_inset(row: i32, h: i32, r: i32) -> i32 {
+        let r = r.max(0).min(h / 2);
+        if r == 0 {
+            return 0;
+        }
+        // Distance of this row from the nearest horizontal edge,
+        // in rows (0 = the edge row itself).
+        let d = if row < r {
+            row
+        } else if row >= h - r {
+            h - 1 - row
+        } else {
+            return 0;
+        };
+        // Circle: at `d` rows in from the edge, the arc has moved
+        // in by r - sqrt(r^2 - (r-1-d)^2) px.
+        let t = (r - 1 - d).max(0);
+        r - integer_sqrt(r * r - t * t)
+    }
+
+    /// Fill a rounded rectangle: each row is a `fill_rect` clipped
+    /// by `rounded_rect_inset`, so the backbuffer fast path applies
+    /// per row. Radius is clamped to half the smaller side.
+    pub fn fill_rounded_rect(&mut self, x: i32, y: i32, w: u32, h: u32, r: i32, color: u32) {
+        let r = r.max(0).min((w as i32 / 2).min(h as i32 / 2));
+        for row in 0..h as i32 {
+            let inset = Self::rounded_rect_inset(row, h as i32, r);
+            let rw = w as i32 - 2 * inset;
+            if rw > 0 {
+                self.fill_rect(x + inset, y + row, rw as u32, 1, color);
+            }
+        }
+    }
+
+    /// Fill a rectangle with rounded top corners and square bottom
+    /// corners (a window title bar): the top `r` rows use the
+    /// rounded inset, the rest are full width.
+    pub fn fill_rounded_rect_top(&mut self, x: i32, y: i32, w: u32, h: u32, r: i32, color: u32) {
+        let r = r.max(0).min((w as i32 / 2).min(h as i32 / 2));
+        for row in 0..h as i32 {
+            let inset = if row < r {
+                Self::rounded_rect_inset(row, h as i32, r)
+            } else {
+                0
+            };
+            let rw = w as i32 - 2 * inset;
+            if rw > 0 {
+                self.fill_rect(x + inset, y + row, rw as u32, 1, color);
+            }
+        }
+    }
+
+    /// Fill a rounded rectangle with a 1 px border: the outer
+    /// rounded rect in `border`, then the inner one (inset 1 px,
+    /// radius one less) in `fill`. Buttons and window frames use
+    /// this so the border follows the curve instead of poking out
+    /// of the corners as a square `draw_rect` would.
+    pub fn fill_rounded_rect_border(
+        &mut self, x: i32, y: i32, w: u32, h: u32, r: i32, border: u32, fill: u32,
+    ) {
+        self.fill_rounded_rect(x, y, w, h, r, border);
+        if w > 2 && h > 2 {
+            self.fill_rounded_rect(x + 1, y + 1, w - 2, h - 2, (r - 1).max(0), fill);
+        }
+    }
+
+    /// Rounded version of `fill_rect_blend`: the 50% shadow only
+    /// inside the rounded shape, so a window shadow does not paint
+    /// square corners behind a rounded window.
+    pub fn fill_rounded_rect_blend(&mut self, x: i32, y: i32, w: u32, h: u32, r: i32) {
+        let r = r.max(0).min((w as i32 / 2).min(h as i32 / 2));
+        for row in 0..h as i32 {
+            let inset = Self::rounded_rect_inset(row, h as i32, r);
+            let rw = w as i32 - 2 * inset;
+            if rw > 0 {
+                self.fill_rect_blend(x + inset, y + row, rw as u32, 1);
+            }
+        }
+    }
+
     /// Initialize with boot-provided framebuffer info
     pub fn init(&mut self, width: u32, height: u32, bpp: u8, phys_addr: u64) {
         self.init_with_virt_addr(width, height, bpp, phys_addr, 0);

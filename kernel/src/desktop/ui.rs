@@ -148,6 +148,13 @@ const FM_WIDTH: u32 = 500;
 const FM_HEIGHT: u32 = 400;
 const FM_X: i32 = 200;
 const FM_Y: i32 = 100;
+/// Rounded corners (next step after TK2): windows and the dock bar
+/// use a 12 px radius, buttons a 6 px radius. The VESA driver
+/// primitives (`fill_rounded_rect`, `fill_rounded_rect_top`,
+/// `fill_rounded_rect_border`) share one corner rule, so a window's
+/// background, title bar, shadow and border all agree on the curve.
+const WINDOW_RADIUS: i32 = 12;
+const BUTTON_RADIUS: i32 = 6;
 
 impl DesktopUI {
     pub fn new() -> Self {
@@ -518,6 +525,43 @@ impl DesktopUI {
         palette::DESKTOP_BG
     }
 
+    /// Pixels in the corner cutouts of a rounded rect
+    /// (x, y, w, h, r), with the colours currently in the frame —
+    /// what is behind the window (desktop, or a window beneath it
+    /// in the z-order). A window that blits a rectangular page over
+    /// its own corners (the browser) restores these after painting,
+    /// so the blit does not square the corners off again.
+    /// `fill_rounded_rect` itself never paints the cutouts, so
+    /// windows whose content stays inside the rect do not need this.
+    fn corner_cutout_pixels(driver: &VesaDriver, x: i32, y: i32, w: i32, h: i32, r: i32) -> Vec<(i32, i32, u32)> {
+        let mut out = Vec::new();
+        for row in 0..h {
+            let inset = VesaDriver::rounded_rect_inset(row, h, r);
+            if inset == 0 {
+                continue;
+            }
+            for px in 0..inset {
+                let (lx, rx) = (x + px, x + w - 1 - px);
+                let py = y + row;
+                if lx >= 0 && py >= 0 {
+                    out.push((lx, py, driver.get_pixel(lx as u32, py as u32)));
+                }
+                if rx >= 0 && py >= 0 {
+                    out.push((rx, py, driver.get_pixel(rx as u32, py as u32)));
+                }
+            }
+        }
+        out
+    }
+
+    fn restore_cutout_pixels(driver: &mut VesaDriver, pxs: &[(i32, i32, u32)]) {
+        for &(x, y, c) in pxs {
+            if x >= 0 && y >= 0 {
+                driver.set_pixel(x as u32, y as u32, c);
+            }
+        }
+    }
+
     /// Draw browser window
     fn draw_browser_window(&self, driver: &mut VesaDriver) {
         // TK-11: the window moves, so geometry is local, not the constants.
@@ -531,33 +575,35 @@ impl DesktopUI {
         // Window shadow (optional, simple darkening)
         // TK-02: blended shadow — the old raw shadow fill was written
         // unblended and read as opaque black, blacking the frame out.
-        driver.fill_rect_blend(bx + 4, by + 4, BROWSER_WIDTH, BROWSER_HEIGHT);
+        driver.fill_rounded_rect_blend(bx + 4, by + 4, BROWSER_WIDTH, BROWSER_HEIGHT, WINDOW_RADIUS);
 
-        // Window background
-        driver.fill_rect(
+        // Rounded corners: the page blit below is rectangular and
+        // would paint over the bottom corners. Save what is behind
+        // the window *after* the shadow, so the restore puts the
+        // shadowed desktop back (the shadow legitimately darkens
+        // the bottom-right cutout) instead of erasing the shadow.
+        let cutouts = Self::corner_cutout_pixels(driver, bx, by, BROWSER_WIDTH as i32, BROWSER_HEIGHT as i32, WINDOW_RADIUS);
+
+        // Window background + 1 px border, both rounded.
+        driver.fill_rounded_rect_border(
             bx,
             by,
             BROWSER_WIDTH,
             BROWSER_HEIGHT,
+            WINDOW_RADIUS,
+            0xFF888888,
             palette::WINDOW_BG
         );
 
-        // Title bar
-        driver.fill_rect(
-            bx,
-            by,
-            BROWSER_WIDTH,
+        // Title bar: rounded top corners, square bottom edge, inset
+        // 1 px so the border ring shows around it.
+        driver.fill_rounded_rect_top(
+            bx + 1,
+            by + 1,
+            BROWSER_WIDTH - 2,
             32,
+            WINDOW_RADIUS - 1,
             palette::WINDOW_TITLE
-        );
-
-        // Window border
-        driver.draw_rect(
-            bx,
-            by,
-            BROWSER_WIDTH,
-            BROWSER_HEIGHT,
-            0xFF888888
         );
 
         // Title text (TK-17: was bx+72 to clear the green
@@ -607,20 +653,15 @@ impl DesktopUI {
             driver.draw_text(&shown, bx + 90, by + 48, 0xFF333333, 1);
         }
 
-        // Go button
-        driver.fill_rect(
+        // Go button (rounded, like the other buttons)
+        driver.fill_rounded_rect_border(
             go_x,
             go_y,
             BROWSER_GO_W,
             BROWSER_GO_H,
+            BUTTON_RADIUS,
+            0xFFCCCCCC,
             0xFFE0E0E0
-        );
-        driver.draw_rect(
-            go_x,
-            go_y,
-            BROWSER_GO_W,
-            BROWSER_GO_H,
-            0xFFCCCCCC
         );
         driver.draw_text("Go", go_x + 20, go_y + 8, palette::TEXT_BLACK, 1);
 
@@ -646,12 +687,16 @@ impl DesktopUI {
             driver.draw_text("- WebAssembly parsing only (no execution yet)", bx + 60, content_y + 160, 0xFF666666, 1);
         }
 
-        // Navigation buttons
-        driver.fill_rect(bx + 10, by + 40, 30, 28, 0xFFE0E0E0);
+        // Navigation buttons (rounded)
+        driver.fill_rounded_rect_border(bx + 10, by + 40, 30, 28, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
         driver.draw_text("<", bx + 20, by + 48, palette::TEXT_BLACK, 1);
 
-        driver.fill_rect(bx + 45, by + 40, 30, 28, 0xFFE0E0E0);
+        driver.fill_rounded_rect_border(bx + 45, by + 40, 30, 28, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
         driver.draw_text(">", bx + 55, by + 48, palette::TEXT_BLACK, 1);
+
+        // The page blit above is rectangular: restore the corner
+        // cutouts so the window keeps its rounded corners.
+        Self::restore_cutout_pixels(driver, &cutouts);
     }
 
     /// TK2-29: rows of the File Manager listing visible at once:
@@ -740,13 +785,12 @@ impl DesktopUI {
     /// Entries are loaded when the window is opened.
     fn draw_filemanager_window(&self, driver: &mut VesaDriver) {
         let (fx, fy) = self.fm_pos;
-        // Window shadow + background
+        // Window shadow + background + border, all rounded.
         // TK-02: blended shadow (see browser window above).
-        driver.fill_rect_blend(fx + 4, fy + 4, FM_WIDTH, FM_HEIGHT);
-        driver.fill_rect(fx, fy, FM_WIDTH, FM_HEIGHT, palette::WINDOW_BG);
-        // Title bar
-        driver.fill_rect(fx, fy, FM_WIDTH, 32, palette::WINDOW_TITLE);
-        driver.draw_rect(fx, fy, FM_WIDTH, FM_HEIGHT, 0xFF888888);
+        driver.fill_rounded_rect_blend(fx + 4, fy + 4, FM_WIDTH, FM_HEIGHT, WINDOW_RADIUS);
+        driver.fill_rounded_rect_border(fx, fy, FM_WIDTH, FM_HEIGHT, WINDOW_RADIUS, 0xFF888888, palette::WINDOW_BG);
+        // Title bar: rounded top corners, square bottom edge.
+        driver.fill_rounded_rect_top(fx + 1, fy + 1, FM_WIDTH - 2, 32, WINDOW_RADIUS - 1, palette::WINDOW_TITLE);
         let title = format!(
             "File Manager - {} ({} entries)", self.fm_path, self.filemanager_entries.len());
         driver.draw_text(&title, fx + 40, fy + 10, palette::TEXT_BLACK, 1);
@@ -790,10 +834,9 @@ impl DesktopUI {
         let w = APP_W as u32;
         let h = APP_H as u32;
         // TK-02: blended shadow (see browser window above).
-        driver.fill_rect_blend(x + 4, y + 4, w, h);
-        driver.fill_rect(x, y, w, h, palette::WINDOW_BG);
-        driver.fill_rect(x, y, w, 32, palette::WINDOW_TITLE);
-        driver.draw_rect(x, y, w, h, 0xFF888888);
+        driver.fill_rounded_rect_blend(x + 4, y + 4, w, h, WINDOW_RADIUS);
+        driver.fill_rounded_rect_border(x, y, w, h, WINDOW_RADIUS, 0xFF888888, palette::WINDOW_BG);
+        driver.fill_rounded_rect_top(x + 1, y + 1, w - 2, 32, WINDOW_RADIUS - 1, palette::WINDOW_TITLE);
         driver.draw_text(app.title(), x + 40, y + 10, palette::TEXT_BLACK, 1);
         driver.fill_circle(x + 12, y + 16, 6, 0xFFFF5F56);
 
@@ -815,14 +858,12 @@ impl DesktopUI {
                 if app.confirm_close {
                     let px = x + 130;
                     let py = y + 200;
-                    driver.fill_rect(px, py, 500, 150, 0xFFFFFFFF);
-                    driver.draw_rect(px, py, 500, 150, 0xFF888888);
+                    driver.fill_rounded_rect_border(px, py, 500, 150, 8, 0xFF888888, 0xFFFFFFFF);
                     driver.draw_text("Unsaved changes", px + 20, py + 16, palette::TEXT_BLACK, 1);
                     driver.draw_text("Save before closing?", px + 20, py + 44, 0xFF666666, 1);
                     for (i, label) in ["Save", "Discard", "Cancel"].iter().enumerate() {
                         let (bx, by, bw, bh) = Self::confirm_close_buttons(x, y)[i];
-                        driver.fill_rect(bx, by, bw as u32, bh as u32, 0xFFE0E0E0);
-                        driver.draw_rect(bx, by, bw as u32, bh as u32, 0xFFCCCCCC);
+                        driver.fill_rounded_rect_border(bx, by, bw as u32, bh as u32, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
                         driver.draw_text(label, bx + 8, by + 8, palette::TEXT_BLACK, 1);
                     }
                 }
@@ -954,8 +995,7 @@ impl DesktopUI {
                 // room on this row.
                 driver.draw_text("Size:", x + 404, y + 44, palette::TEXT_BLACK, 1);
                 for (bx, label) in [(x + 448, "-"), (x + 500, "+")] {
-                    driver.fill_rect(bx, y + 38, 24, 24, 0xFFE0E0E0);
-                    driver.draw_rect(bx, y + 38, 24, 24, 0xFFCCCCCC);
+                    driver.fill_rounded_rect_border(bx, y + 38, 24, 24, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
                     driver.draw_text(label, bx + 8, y + 44, palette::TEXT_BLACK, 1);
                 }
                 driver.draw_text(&format!("{}", app.paint_size), x + 476, y + 44, palette::TEXT_BLACK, 1);
@@ -987,8 +1027,7 @@ impl DesktopUI {
 
         let bx = x + 12 + idx * 90;
         let by = y + 38;
-        driver.fill_rect(bx, by, 80, 24, 0xFFE0E0E0);
-        driver.draw_rect(bx, by, 80, 24, 0xFFCCCCCC);
+        driver.fill_rounded_rect_border(bx, by, 80, 24, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
         driver.draw_text(label, bx + 8, by + 6, palette::TEXT_BLACK, 1);
     }
 
@@ -1046,22 +1085,17 @@ impl DesktopUI {
         let dock_x = (screen_w - dock_width) / 2;
         let dock_y = screen_h - self.dock_height - 8;
 
-        // Dock background (rounded rectangle - simplified as rectangle)
-        driver.fill_rect(
+        // Dock background: rounded, as the old comment promised
+        // ("rounded rectangle - simplified as rectangle") — the
+        // 12 px radius matches the windows above it.
+        driver.fill_rounded_rect_border(
             dock_x as i32,
             dock_y as i32,
             dock_width,
             self.dock_height,
+            WINDOW_RADIUS,
+            palette::DOCK_BORDER,
             palette::DOCK_BG
-        );
-
-        // Dock border
-        driver.draw_rect(
-            dock_x as i32,
-            dock_y as i32,
-            dock_width,
-            self.dock_height,
-            palette::DOCK_BORDER
         );
 
         // Draw dock icons
