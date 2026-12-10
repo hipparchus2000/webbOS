@@ -96,6 +96,9 @@ pub struct DesktopUI {
     /// Root-directory names shown in the File Manager window, loaded
     /// when it is opened.
     filemanager_entries: Vec<String>,
+    /// TK2-29: rows scrolled past the top of the File Manager
+    /// listing (0 = top). Clamped to entries - visible rows.
+    fm_scroll: usize,
     /// One native app window (Stage 11: Notepad / Terminal / Task
     /// Manager / User Manager / Paint). `None` when no app is open.
     /// The `DesktopManager` HTML apps are not drawn; see apps.rs.
@@ -162,6 +165,7 @@ impl DesktopUI {
             browser_url_focused: false,
             filemanager_open: false,
             filemanager_entries: Vec::new(),
+            fm_scroll: 0,
             app_window: None,
             // Same order as the old fixed draw order: browser at the
             // back, File Manager in the middle, app window on top.
@@ -643,8 +647,44 @@ impl DesktopUI {
         driver.draw_text(">", bx + 55, by + 48, palette::TEXT_BLACK, 1);
     }
 
+    /// TK2-29: rows of the File Manager listing visible at once:
+    /// entries start at fy+48, 20 px per row, 8 px bottom margin.
+    const FM_VISIBLE_ROWS: usize = (FM_HEIGHT as usize - 48 - 8) / 20;
+
+    /// TK2-29: clamp `fm_scroll` to the entries that exist, and
+    /// move it by `delta` rows (negative = up). Always leaves the
+    /// last page full when the listing is longer than the window.
+    fn fm_scroll_by(&mut self, delta: isize) {
+        let max = self.filemanager_entries.len().saturating_sub(Self::FM_VISIBLE_ROWS);
+        let cur = self.fm_scroll as isize;
+        let next = (cur + delta).clamp(0, max as isize);
+        self.fm_scroll = next as usize;
+        println!("[desktop] File Manager scroll to {}", self.fm_scroll);
+    }
+
+    /// TK2-29: scrollbar geometry (track x/y/h, thumb y/h), in
+    /// window-relative pixels. The track runs the full height of
+    /// the listing area; the thumb is sized by visible/total.
+    fn fm_scrollbar(&self) -> (i32, i32, i32, i32, i32) {
+        let (fx, fy) = self.fm_pos;
+        let track_x = fx + FM_WIDTH as i32 - 16;
+        let track_y = fy + 40;
+        let track_h = FM_HEIGHT as i32 - 48;
+        let total = self.filemanager_entries.len();
+        let visible = Self::FM_VISIBLE_ROWS;
+        if total <= visible {
+            return (track_x, track_y, track_h, track_y, track_h);
+        }
+        let max = total - visible;
+        let thumb_h = ((track_h as usize * visible) / total).max(20) as i32;
+        let thumb_y = track_y + ((track_h - thumb_h) * self.fm_scroll as i32) / max as i32;
+        (track_x, track_y, track_h, thumb_y, thumb_h)
+    }
+
     /// Draw the File Manager window: a plain listing of the boot disk
-    /// root (read-only view for now — no navigation, open, or delete).
+    /// root. TK2-29: the listing scrolls — keyboard Up/Down/PageUp/
+    /// PageDown/Home/End when the window is on top, or click the
+    /// scrollbar track to page — so every entry is reachable.
     /// Entries are loaded when the window is opened.
     fn draw_filemanager_window(&self, driver: &mut VesaDriver) {
         let (fx, fy) = self.fm_pos;
@@ -655,21 +695,32 @@ impl DesktopUI {
         // Title bar
         driver.fill_rect(fx, fy, FM_WIDTH, 32, palette::WINDOW_TITLE);
         driver.draw_rect(fx, fy, FM_WIDTH, FM_HEIGHT, 0xFF888888);
-        driver.draw_text("File Manager - /", fx + 40, fy + 10, palette::TEXT_BLACK, 1);
+        let title = format!(
+            "File Manager - / ({} entries)", self.filemanager_entries.len());
+        driver.draw_text(&title, fx + 40, fy + 10, palette::TEXT_BLACK, 1);
         // Close (red)
         driver.fill_circle(fx + 12, fy + 16, 6, 0xFFFF5F56);
 
-        // Entries, one per line
+        // Entries, one per line, from the scroll offset.
         let mut y = fy + 48;
-        for name in &self.filemanager_entries {
-            if y + 16 > fy + FM_HEIGHT as i32 - 8 {
-                break; // No scrolling yet; stop at the window edge
-            }
+        for name in self.filemanager_entries.iter()
+            .skip(self.fm_scroll).take(Self::FM_VISIBLE_ROWS)
+        {
             driver.draw_text(name, fx + 20, y, palette::TEXT_BLACK, 1);
             y += 20;
         }
         if self.filemanager_entries.is_empty() {
             driver.draw_text("(empty or not mounted)", fx + 20, fy + 48, 0xFF666666, 1);
+        }
+
+        // Scrollbar (TK2-29): only when the listing is longer
+        // than the window. The thumb shows where the visible
+        // page sits in the whole listing.
+        if self.filemanager_entries.len() > Self::FM_VISIBLE_ROWS {
+            let (tx, ty, th, hy, hh) = self.fm_scrollbar();
+            driver.fill_rect(tx, ty, 10, th as u32, 0xFFE8E8E8);
+            driver.draw_rect(tx, ty, 10, th as u32, 0xFFCCCCCC);
+            driver.fill_rect(tx + 1, hy, 8, hh as u32, 0xFF888888);
         }
     }
 
@@ -1398,8 +1449,9 @@ impl DesktopUI {
         None
     }
 
-    /// Click inside the File Manager window: only its close circle
-    /// does anything (the listing is read-only).
+    /// Click inside the File Manager window: the close circle
+    /// closes it; a click on the scrollbar track pages up/down
+    /// (TK2-29). Row clicks do nothing yet — see TK2-30.
     fn handle_fm_click(&mut self, x: i32, y: i32) -> bool {
         let close_x = self.fm_pos.0 + 12;
         let close_y = self.fm_pos.1 + 16;
@@ -1409,6 +1461,20 @@ impl DesktopUI {
             println!("[desktop] Closing file manager window");
             self.filemanager_open = false;
             return true; // Redraw needed
+        }
+        // TK2-29: scrollbar track — click above the thumb to page
+        // up, below it to page down. Only when the listing is
+        // longer than the window.
+        if self.filemanager_entries.len() > Self::FM_VISIBLE_ROWS {
+            let (tx, ty, th, hy, hh) = self.fm_scrollbar();
+            if x >= tx && x < tx + 10 && y >= ty && y < ty + th {
+                if y < hy {
+                    self.fm_scroll_by(-(Self::FM_VISIBLE_ROWS as isize));
+                } else if y >= hy + hh {
+                    self.fm_scroll_by(Self::FM_VISIBLE_ROWS as isize);
+                }
+                return true; // Redraw needed
+            }
         }
         false
     }
@@ -1564,6 +1630,7 @@ impl DesktopUI {
                             self.raise(WinId::FileManager);
                             self.filemanager_entries =
                                 crate::fs::boot_disk::list_dir("/").unwrap_or_default();
+                            self.fm_scroll = 0; // TK2-29: reopened at the top
                             return true; // Redraw needed
                         }
                     }
@@ -1717,6 +1784,30 @@ impl DesktopUI {
         // Stage 11: an open app window has keyboard focus first.
         if self.app_window.is_some() && self.handle_app_key(ascii) {
             return true;
+        }
+        // TK2-29: arrow / page keys scroll the File Manager listing
+        // when it is the top window. (Checked before the browser, so
+        // the keys go to the window on top; with the browser on top
+        // they scroll the page as before.)
+        if self.filemanager_open
+            && self.z_order.last() == Some(&WinId::FileManager)
+        {
+            use crate::drivers::input as input;
+            let max = self.filemanager_entries.len()
+                .saturating_sub(Self::FM_VISIBLE_ROWS) as isize;
+            let delta: Option<isize> = match ascii {
+                input::KEY_DOWN => Some(1),
+                input::KEY_UP => Some(-1),
+                input::KEY_PGDN => Some(Self::FM_VISIBLE_ROWS as isize),
+                input::KEY_PGUP => Some(-(Self::FM_VISIBLE_ROWS as isize)),
+                input::KEY_HOME => Some(-(self.fm_scroll as isize)),
+                input::KEY_END => Some(max - self.fm_scroll as isize),
+                _ => None,
+            };
+            if let Some(delta) = delta {
+                self.fm_scroll_by(delta);
+                return true; // Consumed, even at the limit
+            }
         }
         // TK2-06: arrow / page keys scroll the browser page when it
         // is open. (Checked after the app window, so an open app keeps
