@@ -295,7 +295,7 @@ impl DesktopUI {
     }
 
     /// Draw the entire desktop
-    pub fn draw(&self, driver: &mut VesaDriver) {
+    pub fn draw(&mut self, driver: &mut VesaDriver) {
         // TK-02: render the whole frame into the off-screen backbuffer
         // and flip it in one bulk copy, so a screendump (or a user)
         // never sees the half-drawn / black intermediate state. If the
@@ -342,6 +342,20 @@ impl DesktopUI {
 
         // Draw dock
         self.draw_dock(driver, screen_w, screen_h);
+
+        // Issue #79: refresh the cursor save-under buffer from the
+        // freshly drawn frame BEFORE drawing the cursor on top.
+        // draw() repaints the whole frame (e.g. after a window
+        // closes), but the save buffer still held the pixels from
+        // before the redraw; the next mouse move then restored that
+        // stale 16x16 patch — the dead window's title bar and red
+        // close circle — straight onto the visible framebuffer, and
+        // nothing ever repainted it. Saving here keeps the buffer
+        // in sync with what is actually shown: while a frame is in
+        // progress get_pixel reads the backbuffer, i.e. the frame
+        // without the cursor, which is exactly what "under the
+        // cursor" means.
+        self.save_under_cursor(driver);
 
         // Draw mouse cursor (always on top)
         self.draw_mouse_cursor(driver);
@@ -2121,12 +2135,13 @@ pub fn show() {
 
     {
         let mut desktop = DESKTOP_UI.lock();
+        // draw() now refreshes the cursor save-under buffer and
+        // draws the cursor itself (issue #79): a separate save here
+        // would read the visible framebuffer AFTER present, i.e.
+        // with the cursor arrow already in it, and store the cursor
+        // as its own "under" pixels.
         desktop.draw(&mut driver);
-        
-        // Initial save of area under cursor
-        desktop.save_under_cursor(&mut driver);
-        desktop.draw_mouse_cursor(&mut driver);
-        
+
         println!("[desktop_ui] Desktop drawn, ready for interaction");
     }
 }
