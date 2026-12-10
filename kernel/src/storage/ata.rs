@@ -35,6 +35,12 @@ const STATUS_DRDY: u8 = 0x40; // Drive ready
 const STATUS_DRQ: u8 = 0x08;  // Data request
 const STATUS_ERR: u8 = 0x01;  // Error
 
+/// LBA28 address limit (issue #85): 2^28 sectors = 137,438,953,472
+/// bytes (~137 GB). A 128 GiB drive is 268,435,456 sectors, so every
+/// one of its sectors is addressable — it just fits. Anything past
+/// this needs LBA48 (very end of the todo list, after TLS).
+const LBA28_MAX_SECTORS: u64 = 1 << 28;
+
 /// ATA drive structure
 pub struct AtaDrive {
     base_port: u16,
@@ -306,6 +312,17 @@ impl BlockDevice for AtaDrive {
             return Ok(());
         }
 
+        // LBA28 (issue #85): the drive is addressed with 28-bit LBAs,
+        // so sectors at or past 2^28 (~137 GB) are unreachable; the old
+        // code truncated the LBA to its low 28 bits in
+        // read_sectors_lba28 and silently hit the wrong sectors.
+        // Refuse loudly instead. (LBA48 support is future work —
+        // very end of the todo list, after TLS — so 128 GiB is the
+        // largest usable drive on this path for now.)
+        if start.checked_add(count as u64).map_or(true, |end| end > LBA28_MAX_SECTORS) {
+            return Err(StorageError::InvalidArgument);
+        }
+
         // LBA28 sector-count register is a u8: 0 means 256 sectors to the
         // hardware, but read_sectors_lba28() rejects count == 0, so a
         // 256-sector request used to fail here (256 as u8 == 0). Chunk at
@@ -334,6 +351,12 @@ impl BlockDevice for AtaDrive {
     fn write_blocks(&self, start: u64, count: usize, buf: &[u8]) -> Result<(), StorageError> {
         if count == 0 {
             return Ok(());
+        }
+
+        // See read_blocks: refuse LBAs past the LBA28 limit instead of
+        // wrapping onto the wrong sectors.
+        if start.checked_add(count as u64).map_or(true, |end| end > LBA28_MAX_SECTORS) {
+            return Err(StorageError::InvalidArgument);
         }
 
         // See read_blocks: LBA28 count is a u8, so chunk at 255 (256 as
