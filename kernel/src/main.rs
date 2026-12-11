@@ -981,6 +981,14 @@ fn process_command(cmd: &[u8]) {
         ai::handle_command(rest.trim());
         return;
     }
+    if cmd_str == "audio" || cmd_str.starts_with("audio ") {
+        // LenaOS M5 (issue #88): `audio info`, `audio probe`,
+        // `audio tone [freq [ms [hda|ac97|auto]]]` — all logic in
+        // kernel/src/drivers/audio/. Bare `audio` prints the status.
+        let rest = cmd_str.strip_prefix("audio ").unwrap_or("");
+        drivers::audio::handle_command(rest.trim());
+        return;
+    }
     // LenaOS M2 (issue #84): stream a GGUF file's header + one
     // tensor in pages, without loading the file into the heap.
     // `ggufstream <path> [tensor#]` parses the header from disk via
@@ -1345,6 +1353,7 @@ fn process_command(cmd: &[u8]) {
             println!("  gguf       - Inspect a GGUF model file (e.g., gguf /tiny.gguf)");
             println!("  ggufstream - Stream a GGUF file in pages, no whole-file load (e.g., ggufstream /tiny.gguf 0)");
             println!("  ai         - Local AI: ai toy <path> [steps] [token], ai gen <path> [steps] [temp] [top_p] [seed] [start], ai dequant <path> <tensor> [row]");
+            println!("  audio      - Audio: audio info, audio probe, audio tone [freq_hz [dur_ms [hda|ac97|auto]]]");
             println!("  cat        - Print a file (e.g., cat /hello.html)");
             println!("  write      - Write a file (e.g., write /test.txt hello world)");
             println!("  rm         - Delete a file (e.g., rm /test.txt)");

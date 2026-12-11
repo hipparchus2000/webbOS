@@ -92,6 +92,8 @@ impl PciDevice {
             (0x01, 0x08) => "NVMe Controller",
             (0x02, 0x00) => "Ethernet Controller",
             (0x03, 0x00) => "VGA Controller",
+            (0x04, 0x01) => "AC97 Audio Controller",
+            (0x04, 0x03) => "HDA Controller",
             (0x06, 0x01) => "ISA Bridge",
             (0x06, 0x04) => "PCI-to-PCI Bridge",
             _ => "Unknown Device",
