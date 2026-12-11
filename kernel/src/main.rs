@@ -17,23 +17,41 @@ use core::arch::naked_asm;
 use webbos_shared::bootinfo::BootInfo;
 
 mod arch;
+#[path = "common/ai/mod.rs"]
 mod ai;
+#[path = "common/mm/mod.rs"]
 mod mm;
+#[path = "common/console/mod.rs"]
 mod console;
+#[path = "common/panic.rs"]
 mod panic;
+#[path = "common/process/mod.rs"]
 mod process;
+#[path = "common/syscall/mod.rs"]
 mod syscall;
+#[path = "common/fs/mod.rs"]
 mod fs;
+#[path = "common/drivers/mod.rs"]
 mod drivers;
+#[path = "common/net/mod.rs"]
 mod net;
+#[path = "common/browser/mod.rs"]
 mod browser;
+#[path = "common/storage/mod.rs"]
 mod storage;
+#[path = "common/crypto/mod.rs"]
 mod crypto;
+#[path = "common/tls/mod.rs"]
 mod tls;
+#[path = "common/graphics/mod.rs"]
 mod graphics;
+#[path = "common/testing/mod.rs"]
 mod testing;
+#[path = "common/users/mod.rs"]
 mod users;
+#[path = "common/desktop/mod.rs"]
 mod desktop;
+#[path = "common/login_screen.rs"]
 mod login_screen;
 
 use arch::cpu;

@@ -89,7 +89,8 @@ webbOS/
 │   └── src/
 │       ├── main.rs      # Kernel entry
 │       ├── ai/          # LenaOS stage: GGUF parser, streaming, transformer
-│       ├── arch/        # x86_64 specific code
+│       ├── arch/        # shim re-exporting arch/x86_64/ (Stage 51)
+│       ├── common/      # shared kernel subsystems (Stage 51)
 │       ├── mm/          # Memory management (heap: half of RAM, max 256 MB)
 │       ├── drivers/     # Device drivers
 │       ├── net/         # Network stack (plain HTTP; TLS partial)
@@ -283,7 +284,7 @@ unless the test's purpose is to update it.
 |------|-------|
 | Kernel boot | `kernel/src/main.rs` |
 | Memory mgmt | `kernel/src/mm/mod.rs`, `kernel/src/mm/allocator.rs` |
-| Page tables | `bootloader/src/paging.rs`, `kernel/src/arch/paging.rs` |
+| Page tables | `bootloader/src/paging.rs`, `arch/x86_64/paging.rs` |
 | Drivers | `kernel/src/drivers/` |
 | Network | `kernel/src/net/` |
 | Browser | `kernel/src/browser/` |

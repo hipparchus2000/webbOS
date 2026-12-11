@@ -12,6 +12,12 @@ pub const BOOTINFO_MAGIC: u64 = 0x1BAD_B002_0B0B_0055;
 /// Boot protocol version
 pub const BOOTINFO_VERSION: u32 = 1;
 
+/// Offset of page_table_addr field in BootInfo structure
+/// Used by assembly code to locate page tables
+/// Calculated using core::mem::offset_of for accuracy
+pub const BOOTINFO_PAGE_TABLE_OFFSET: usize =
+    core::mem::offset_of!(BootInfo, page_table_addr);
+
 /// Boot information structure passed from bootloader to kernel
 /// 
 /// # Safety
@@ -49,6 +55,8 @@ pub struct BootInfo {
     pub stack_top: VirtAddr,
     /// Stack size
     pub stack_size: u64,
+    /// Physical address of page table (P4/top-level)
+    pub page_table_addr: Option<PhysAddr>,
 }
 
 impl BootInfo {
@@ -189,6 +197,7 @@ mod tests {
             bootloader_name: PhysAddr::new(0),
             stack_top: VirtAddr::new(0),
             stack_size: 0,
+            page_table_addr: None,
         };
 
         assert!(bootinfo.verify());

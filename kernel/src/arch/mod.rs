@@ -1,8 +1,10 @@
-//! Architecture-specific code
+//! x86_64 architecture code.
 //!
-//! Currently supports x86_64 only.
+//! The code itself lives in `arch/x86_64/` (repo root) since Stage 51:
+//! this module only re-exports it, so `crate::arch::*` keeps working
+//! for the rest of the kernel. See `arch/x86_64/README.md`.
 
-pub mod cpu;
-pub mod interrupts;
-pub mod paging;
-pub mod gdt;
+#[path = "../../../arch/x86_64/mod.rs"]
+pub mod x86_64;
+
+pub use x86_64::*;

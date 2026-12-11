@@ -215,6 +215,10 @@ fn main() -> Status {
         (*boot_info_ptr).bootloader_name = PhysAddr::new(b"WebbOS Bootloader\0".as_ptr() as u64);
         (*boot_info_ptr).stack_top = stack_top;
         (*boot_info_ptr).stack_size = KERNEL_STACK_SIZE;
+        // The x86 bootloader builds the kernel page tables (unlike the
+        // Pi bootloader, which runs MMU-off and leaves this None);
+        // record the PML4 address so the kernel can find them.
+        (*boot_info_ptr).page_table_addr = Some(_page_tables);
     }
 
     // Convert memory map to kernel format
