@@ -1,9 +1,10 @@
-// FAT32 file reader for the boot disk.
+// Boot-disk file access (FAT32 or exFAT, Stage 64).
 //
 // The boot disk is the first registered block device (usually the ATA
-// drive QEMU presents the webbos.img on). We mount it once as FAT32
-// and keep the filesystem in a global, so the browser's file://
-// fetcher (and anything else) can read files off it, e.g. /hello.html.
+// drive QEMU presents the webbos.img on). We mount it once — FAT32,
+// or exFAT when sector 0 carries the "EXFAT   " signature — and keep
+// the filesystem in a global, so the browser's file:// fetcher (and
+// anything else) can read files off it, e.g. /hello.html.
 //
 // Previously this was a stub returning None, and the FAT32 mount in
 // kernel_entry was disabled because of the ATA 256-sector read bug
@@ -17,8 +18,130 @@ use lazy_static::lazy_static;
 
 use crate::fs::fat32::Fat32Fs;
 use crate::fs::fat32::PagedFile;
+use crate::fs::exfat::ExFatFs;
 use crate::storage::{BlockDevice, StorageError};
 use crate::println;
+
+/// The mounted boot filesystem: FAT32 or exFAT (Stage 64). The
+/// FAT32 path is untouched by the exFAT addition — dispatch below
+/// keeps each filesystem's own methods, since the two types differ
+/// (FAT32 has PagedFile streaming; exFAT does not, in this stage).
+#[derive(Clone)]
+enum MountedFs {
+    Fat32(Arc<Fat32Fs>),
+    ExFat(Arc<ExFatFs>),
+}
+
+impl MountedFs {
+    fn read_file(&self, path: &str) -> Result<Vec<u8>, crate::fs::FsError> {
+        match self {
+            MountedFs::Fat32(fs) => fs.read_file(path),
+            MountedFs::ExFat(fs) => fs.read_file(path),
+        }
+    }
+
+    fn write_file(&self, path: &str, data: &[u8]) -> Result<(), crate::fs::FsError> {
+        match self {
+            MountedFs::Fat32(fs) => fs.write_file(path, data),
+            MountedFs::ExFat(fs) => fs.write_file(path, data),
+        }
+    }
+
+    fn delete_file(&self, path: &str) -> Result<(), crate::fs::FsError> {
+        match self {
+            MountedFs::Fat32(fs) => fs.delete_file(path),
+            MountedFs::ExFat(fs) => fs.delete_file(path),
+        }
+    }
+
+    fn rename_file(&self, src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
+        match self {
+            MountedFs::Fat32(fs) => fs.rename_file(src, dst),
+            MountedFs::ExFat(fs) => fs.rename_file(src, dst),
+        }
+    }
+
+    fn create_dir(&self, path: &str) -> Result<(), crate::fs::FsError> {
+        match self {
+            MountedFs::Fat32(fs) => fs.create_dir(path),
+            MountedFs::ExFat(fs) => fs.create_dir(path),
+        }
+    }
+
+    fn copy_file(&self, src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
+        match self {
+            MountedFs::Fat32(fs) => fs.copy_file(src, dst),
+            MountedFs::ExFat(fs) => fs.copy_file(src, dst),
+        }
+    }
+
+    fn list_dir(&self, path: &str) -> Result<Vec<alloc::string::String>, crate::fs::FsError> {
+        match self {
+            MountedFs::Fat32(fs) => fs.list_dir(path),
+            MountedFs::ExFat(fs) => fs.list_dir(path),
+        }
+    }
+}
+
+lazy_static! {
+    static ref MOUNTED_FS: Mutex<Option<MountedFs>> = Mutex::new(None);
+}
+
+/// Mount the boot disk, FAT32 or exFAT. Call once, after
+/// storage::init(). Returns true if the mount succeeded. Detection
+/// reads sector 0: an "EXFAT   " signature at offset 3 mounts as
+/// exFAT, anything else tries FAT32 (whose own mount validation
+/// refuses a non-FAT32 volume loudly).
+pub fn mount_boot_disk() -> bool {
+    let disk = match crate::storage::boot_disk::get_boot_disk() {
+        Some(d) => d,
+        None => {
+            println!("[boot_disk] No boot disk available, cannot mount");
+            return false;
+        }
+    };
+
+    // Probe sector 0 for the exFAT signature.
+    let mut probe = [0u8; 512];
+    let is_exfat = disk.read_blocks(0, 1, &mut probe).is_ok()
+        && &probe[3..11] == b"EXFAT   ";
+    if is_exfat {
+        return match ExFatFs::new(Box::new(BootDiskWrapper(disk))) {
+            Ok(fs) => {
+                println!("[boot_disk] exFAT mounted on boot disk");
+                let fs = Arc::new(fs);
+                let fs_dyn: Arc<dyn crate::fs::FileSystem> = fs.clone();
+                let _ = crate::fs::mount("/", fs_dyn);
+                *MOUNTED_FS.lock() = Some(MountedFs::ExFat(fs));
+                true
+            }
+            Err(e) => {
+                println!("[boot_disk] exFAT mount failed: {:?}", e);
+                false
+            }
+        };
+    }
+
+    match Fat32Fs::new(Box::new(BootDiskWrapper(disk))) {
+        Ok(fs) => {
+            println!("[boot_disk] FAT32 mounted on boot disk");
+            let fs = Arc::new(fs);
+            // TK2-37: the boot disk was mounted only in this
+            // module's own global, never registered with the VFS,
+            // so `vfs` reported "Mount points: 0" while the disk
+            // was mounted and usable. Register it at "/" (the VFS
+            // open path is a stub with no callers, so this only
+            // affects the mount table / `vfs` reporting).
+            let _ = crate::fs::mount("/", fs.clone());
+            *MOUNTED_FS.lock() = Some(MountedFs::Fat32(fs));
+            true
+        }
+        Err(e) => {
+            println!("[boot_disk] FAT32 mount failed: {:?}", e);
+            false
+        }
+    }
+}
 
 /// Wrapper so Arc<storage::boot_disk::BootDisk> can be used as a
 /// Box<dyn BlockDevice> for the FAT32 driver.
@@ -50,42 +173,6 @@ impl BlockDevice for BootDiskWrapper {
     }
 }
 
-lazy_static! {
-    static ref MOUNTED_FS: Mutex<Option<Arc<Fat32Fs>>> = Mutex::new(None);
-}
-
-/// Mount the boot disk as FAT32. Call once, after storage::init().
-/// Returns true if the mount succeeded.
-pub fn mount_boot_disk() -> bool {
-    let disk = match crate::storage::boot_disk::get_boot_disk() {
-        Some(d) => d,
-        None => {
-            println!("[boot_disk] No boot disk available, cannot mount FAT32");
-            return false;
-        }
-    };
-
-    match Fat32Fs::new(Box::new(BootDiskWrapper(disk))) {
-        Ok(fs) => {
-            println!("[boot_disk] FAT32 mounted on boot disk");
-            let fs = Arc::new(fs);
-            // TK2-37: the boot disk was mounted only in this
-            // module's own global, never registered with the VFS,
-            // so `vfs` reported "Mount points: 0" while the disk
-            // was mounted and usable. Register it at "/" (the VFS
-            // open path is a stub with no callers, so this only
-            // affects the mount table / `vfs` reporting).
-            let _ = crate::fs::mount("/", fs.clone());
-            *MOUNTED_FS.lock() = Some(fs);
-            true
-        }
-        Err(e) => {
-            println!("[boot_disk] FAT32 mount failed: {:?}", e);
-            false
-        }
-    }
-}
-
 /// Read a whole file from the boot disk, e.g. "/hello.html".
 /// Returns None if the disk is not mounted or the file is not found.
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
@@ -102,9 +189,15 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
 /// Open a file for paged/streaming reads (LenaOS M2). Unlike
 /// `read_file` this never loads the file into the heap — the returned
 /// cursor reads one cluster at a time from disk. Returns None if the
-/// disk is not mounted or the file cannot be opened.
+/// disk is not mounted or the file cannot be opened. FAT32 only in
+/// this stage: exFAT has no PagedFile cursor yet, so it returns None
+/// there (callers fall back to `read_file`).
 pub fn open_paged(path: &str) -> Option<PagedFile> {
     let fs = MOUNTED_FS.lock().clone()?;
+    let MountedFs::Fat32(fs) = fs else {
+        println!("[boot_disk] open_paged {} failed: paged reads are FAT32-only in this stage", path);
+        return None;
+    };
     match fs.open_paged(path) {
         Ok(f) => Some(f),
         Err(e) => {
@@ -125,8 +218,9 @@ pub fn write_file(path: &str, data: &[u8]) -> bool {
         Err(e) => {
             // TK-16: a rejected filename used to print only the debug
             // `InvalidArgument`, which says nothing to a user. State
-            // the 8.3 rule in plain English instead.
-            if e == crate::fs::FsError::InvalidArgument {
+            // the 8.3 rule in plain English instead — FAT32 only;
+            // exFAT names are UTF-16 and have no 8.3 rule.
+            if e == crate::fs::FsError::InvalidArgument && matches!(fs, MountedFs::Fat32(_)) {
                 let name = path.trim_matches('/').rsplit('/').next().unwrap_or("");
                 match crate::fs::fat32::Fat32Fs::name_error(name) {
                     Some(reason) => println!(

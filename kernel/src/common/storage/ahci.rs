@@ -338,7 +338,10 @@ impl AhciPort {
         Err(StorageError::Timeout)
     }
 
-    /// Read sectors
+    /// Read sectors. Stage 64 audit: AHCI already speaks 48-bit
+    /// addressing — the FIS below is READ DMA EXT (0x25) with the
+    /// full LBA in lba0..lba5 and a 16-bit count, so there is no
+    /// LBA28 cap on this path and nothing to change for LBA48.
     fn read_sectors(&self, lba: u64, count: u16, buf: &mut [u8]) -> Result<(), StorageError> {
         if count == 0 || count > 256 {
             return Err(StorageError::InvalidArgument);
@@ -391,7 +394,8 @@ impl AhciPort {
         Ok(())
     }
 
-    /// Write sectors
+    /// Write sectors. Stage 64 audit: WRITE DMA EXT (0x35), same
+    /// 48-bit LBA as the read path — no LBA28 cap here either.
     fn write_sectors(&self, lba: u64, count: u16, buf: &[u8]) -> Result<(), StorageError> {
         if count == 0 || count > 256 {
             return Err(StorageError::InvalidArgument);
@@ -489,6 +493,13 @@ impl BlockDevice for AhciPort {
             return Ok(());
         }
 
+        // HARDENING (Stage 60): refuse a buffer too short for the
+        // request instead of panicking on a slice index in the chunking
+        // below. (SDHCI already had this check.)
+        if count.checked_mul(512).map_or(true, |need| buf.len() < need) {
+            return Err(StorageError::InvalidArgument);
+        }
+
         // AHCI can handle up to 65536 sectors at once
         let max_count = 256; // Be conservative for now
         
@@ -513,6 +524,11 @@ impl BlockDevice for AhciPort {
     fn write_blocks(&self, start: u64, count: usize, buf: &[u8]) -> Result<(), StorageError> {
         if count == 0 {
             return Ok(());
+        }
+
+        // HARDENING (Stage 60): see read_blocks.
+        if count.checked_mul(512).map_or(true, |need| buf.len() < need) {
+            return Err(StorageError::InvalidArgument);
         }
 
         let max_count = 256;

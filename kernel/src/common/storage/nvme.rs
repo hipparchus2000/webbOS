@@ -413,7 +413,9 @@ impl NvmeController {
         Ok(())
     }
 
-    /// Read sectors
+    /// Read sectors. Stage 64 audit: NVMe carries the LBA as a
+    /// 64-bit value in cdw10/cdw11, so there is no LBA28 (or LBA48)
+    /// cap on this path and nothing to change for large drives.
     fn read_sectors(&mut self, lba: u64, count: u16, buf: *mut u8) -> Result<(), StorageError> {
         if count == 0 || count > 256 {
             return Err(StorageError::InvalidArgument);
@@ -446,7 +448,8 @@ impl NvmeController {
         Ok(())
     }
 
-    /// Write sectors
+    /// Write sectors. Stage 64 audit: 64-bit LBA, same as the read
+    /// path — no addressing cap on NVMe.
     fn write_sectors(&mut self, lba: u64, count: u16, buf: *const u8) -> Result<(), StorageError> {
         if count == 0 || count > 256 {
             return Err(StorageError::InvalidArgument);
@@ -535,6 +538,17 @@ impl BlockDevice for NvmeNamespace {
             return Ok(());
         }
 
+        // HARDENING (Stage 60): refuse a buffer too short for the
+        // request instead of panicking on a slice index in the chunking
+        // below — or, worse, DMA-ing `count * sector_size` bytes into
+        // a shorter buffer. (SDHCI already had this check.)
+        if count
+            .checked_mul(self.sector_size as usize)
+            .map_or(true, |need| buf.len() < need)
+        {
+            return Err(StorageError::InvalidArgument);
+        }
+
         // NVMe can handle up to 65535 LBAs in a single command
         let max_count = 256; // Be conservative
         
@@ -561,6 +575,14 @@ impl BlockDevice for NvmeNamespace {
     fn write_blocks(&self, start: u64, count: usize, buf: &[u8]) -> Result<(), StorageError> {
         if count == 0 {
             return Ok(());
+        }
+
+        // HARDENING (Stage 60): see read_blocks.
+        if count
+            .checked_mul(self.sector_size as usize)
+            .map_or(true, |need| buf.len() < need)
+        {
+            return Err(StorageError::InvalidArgument);
         }
 
         let max_count = 256;

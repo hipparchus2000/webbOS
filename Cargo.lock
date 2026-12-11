@@ -53,6 +53,9 @@ dependencies = [
 name = "kernel-pi"
 version = "0.1.0"
 dependencies = [
+ "lazy_static",
+ "linked_list_allocator",
+ "spin",
  "webbos-shared",
 ]
 

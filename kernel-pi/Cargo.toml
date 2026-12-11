@@ -11,6 +11,11 @@ path = "src/main.rs"
 
 [dependencies]
 webbos-shared = { path = "../shared" }
+linked_list_allocator = "0.10"
+# SEAM 2: the common VFS/FAT32 code (included via #[path]) uses
+# spin::Mutex and lazy_static — same versions as the x86 kernel.
+spin = { version = "0.9", default-features = false, features = ["use_ticket_mutex", "lazy"] }
+lazy_static = { version = "1.4", features = ["spin_no_std"] }
 
 [features]
 # Exactly one board feature must be enabled; build.sh passes it.

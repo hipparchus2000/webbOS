@@ -21,6 +21,9 @@ impl BoardTrait for Board {
     const CPU: &'static str = "Cortex-A53";
 
     const PERIPHERAL_BASE: u64 = 0x3F00_0000;
+    const PERIPHERAL_SIZE: u64 = 0x0100_0000; // 16 MiB: 0x3F000000-0x40000000
+    const EXTRA_DEVICE_BASE: u64 = 0x4000_0000; // QA7 local intc
+    const EXTRA_DEVICE_SIZE: u64 = 0x0100_0000; // 16 MiB
     const UART0_BASE: u64 = 0x3F20_1000;
     const UART_CLOCK_HZ: u32 = 48_000_000;
     const MAILBOX_BASE: u64 = 0x3F00_B880;
@@ -29,6 +32,7 @@ impl BoardTrait for Board {
     const SDHOST_BASE: u64 = 0x3F20_2000;
     const SDHCI_BASE: u64 = 0x3F30_0000; // EMMC
     const USB_BASE: u64 = 0x3F98_0000; // DWC2 OTG
+    const SYSTEM_TIMER_BASE: u64 = 0x3F00_3000;
     const RAM_SIZE_FALLBACK: u64 = 0x4000_0000; // 1 GiB
     const FRAMEBUFFER_VIA: FramebufferRoute = FramebufferRoute::Mailbox;
 }

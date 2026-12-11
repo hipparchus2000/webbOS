@@ -13,6 +13,7 @@ use lazy_static::lazy_static;
 pub mod html;
 pub mod css;
 pub mod js;
+pub mod regex;
 pub mod wasm;
 pub mod layout;
 pub mod render;
@@ -146,6 +147,11 @@ impl Browser {
                 self.document = Some(document.clone());
                 // Fresh JS context per page, sharing the document.
                 self.js = Some(js::JsContext::with_dom(document));
+                // Stage 61 (fetch/XHR): the page URL is the base
+                // for relative fetch() / XHR URLs.
+                if let Some(js) = self.js.as_mut() {
+                    js.base_url = String::from(url);
+                }
                 
                 // Apply CSS if enabled
                 if self.config.css_enabled {
@@ -209,13 +215,12 @@ impl Browser {
     /// The old version was a placeholder returning an empty page, so the
     /// browser could never load anything from the network.
     fn fetch_http(&self, url: &Url, tls: bool) -> Result<Vec<u8>, BrowserError> {
-        if tls {
-            // The TLS stack is not wired into the browser fetch path yet.
-            // Say so instead of silently fetching plain HTTP for an
-            // https: URL (which is what the HTTP client used to do).
-            println!("[browser] https: not supported yet (no TLS in browser fetch)");
-            return Err(BrowserError::NetworkError);
-        }
+        // Stage 62: https now goes through the real TLS 1.3 client
+        // (net::http::get -> request_https). The old code rejected
+        // https here even after TLS landed in fetch()/XHR, so the
+        // desktop browser could not navigate to an https: URL at all.
+        // A TLS failure is a NetworkError, never a silent downgrade.
+        let scheme = if tls { "https" } else { "http" };
 
         // Bring the network up if it isn't (DHCP, blocks up to ~10s).
         if !crate::net::get_config().is_configured() {
@@ -226,10 +231,12 @@ impl Browser {
             }
         }
 
-        let mut full = if url.port == 80 || url.port == 0 {
-            alloc::format!("http://{}{}", url.host, url.path)
+        let mut full = if (tls && (url.port == 443 || url.port == 0))
+            || (!tls && (url.port == 80 || url.port == 0))
+        {
+            alloc::format!("{}://{}{}", scheme, url.host, url.path)
         } else {
-            alloc::format!("http://{}:{}{}", url.host, url.port, url.path)
+            alloc::format!("{}://{}:{}{}", scheme, url.host, url.port, url.path)
         };
         if !url.query.is_empty() {
             full = alloc::format!("{}?{}", full, url.query);
@@ -312,14 +319,20 @@ impl Browser {
         // Resolve and fetch every script body first: running a
         // script mutates the document (which would fight the borrow)
         // and fetch needs &self while the JS context needs &mut self.
-        let scripts: Vec<(Option<String>, Vec<u8>)> = doc_rc
+        // Stage 63 (modules): keep each script's type and its URL
+        // — a module script runs as a module under its own URL
+        // (external: the resolved src; inline: the page URL with a
+        // per-script fragment, so two inline modules do not share
+        // one module record).
+        let scripts: Vec<(Option<String>, Vec<u8>, bool)> = doc_rc
             .lock()
             .scripts
             .iter()
-            .map(|s| (s.src.clone(), s.content.clone()))
+            .map(|s| (s.src.clone(), s.content.clone(), s.is_module))
             .collect();
-        let mut bodies: Vec<Vec<u8>> = Vec::new();
-        for (src, content) in &scripts {
+        let mut bodies: Vec<(Vec<u8>, bool, String)> = Vec::new();
+        let mut inline_n = 0usize;
+        for (src, content, is_module) in &scripts {
             match src {
                 Some(src) => {
                     let resolved = resolve_url(&self.current_url, src);
@@ -330,7 +343,7 @@ impl Browser {
                                 resolved,
                                 bytes.len()
                             );
-                            bodies.push(bytes);
+                            bodies.push((bytes, *is_module, resolved));
                         }
                         Err(e) => {
                             println!(
@@ -340,14 +353,26 @@ impl Browser {
                         }
                     }
                 }
-                None => bodies.push(content.clone()),
+                None => {
+                    let url = if *is_module {
+                        inline_n += 1;
+                        alloc::format!("{}#inline{}", self.current_url, inline_n)
+                    } else {
+                        self.current_url.clone()
+                    };
+                    bodies.push((content.clone(), *is_module, url));
+                }
             }
         }
         let Some(ctx) = self.js.as_mut() else {
             return Ok(());
         };
-        for script in &bodies {
-            if let Err(e) = ctx.run(script) {
+        for (script, is_module, url) in &bodies {
+            if *is_module {
+                if let Err(e) = ctx.run_as_module(script, url) {
+                    println!("[browser] module script failed: {:?} ({})", e, url);
+                }
+            } else if let Err(e) = ctx.run(script) {
                 println!("[browser] script failed: {:?}", e);
             }
         }
@@ -469,11 +494,15 @@ fn find_click_path(b: &layout::LayoutBox, x: f32, y: f32, ox: f32, oy: f32) -> O
 /// for `<script src>` and any later relative fetch). Absolute URLs
 /// (with a scheme) pass through; `/abs/path` resolves against the
 /// base's scheme + authority; `rel/path` resolves against the base's
-/// directory. No `..` normalisation — the paths this is used for do
-/// not contain dot segments.
-fn resolve_url(base: &str, src: &str) -> String {
+/// directory. Stage 63 (modules): the result is dot-segment
+/// normalised (`.` / `..` collapsed) — without it, a relative
+/// import resolved against a URL that already contains a `.`
+/// segment grows a longer URL every hop (`/p/./mod-f.js` →
+/// `/p/././mod-f.js` → …), so a circular import never hits the
+/// module cache and recurses until the stack overflows (GPF).
+pub(crate) fn resolve_url(base: &str, src: &str) -> String {
     if src.contains("://") {
-        return String::from(src);
+        return normalize_url(src);
     }
     // End of the base's authority (scheme://host[:port]).
     let authority_end = match base.find("://") {
@@ -483,7 +512,7 @@ fn resolve_url(base: &str, src: &str) -> String {
         },
         None => 0,
     };
-    if src.starts_with('/') {
+    let joined = if src.starts_with('/') {
         alloc::format!("{}{}", &base[..authority_end], src)
     } else {
         match base.rfind('/') {
@@ -492,7 +521,49 @@ fn resolve_url(base: &str, src: &str) -> String {
             }
             _ => alloc::format!("{}/{}", base.trim_end_matches('/'), src),
         }
+    };
+    normalize_url(&joined)
+}
+
+/// Collapse `.` and `..` path segments (RFC 3986 dot-segment
+/// removal), leaving the scheme + authority untouched. A trailing
+/// slash is preserved.
+fn normalize_url(url: &str) -> String {
+    let authority_end = match url.find("://") {
+        Some(i) => match url[i + 3..].find('/') {
+            Some(j) => i + 3 + j,
+            None => return String::from(url),
+        },
+        None => 0,
+    };
+    let (head, path) = url.split_at(authority_end);
+    let mut out: Vec<&str> = Vec::new();
+    for seg in path.split('/') {
+        match seg {
+            "." => {}
+            ".." => {
+                // Pop the last real segment, never the leading
+                // empty marker (cannot go above the root).
+                if out.len() > 1 {
+                    out.pop();
+                }
+            }
+            "" => {
+                // Empty segments come from `//` or a leading /
+                // trailing `/`; keep exactly one leading marker
+                // so an absolute path stays absolute.
+                if out.is_empty() {
+                    out.push("");
+                }
+            }
+            s => out.push(s),
+        }
     }
+    let mut result = alloc::format!("{}{}", head, out.join("/"));
+    if path.ends_with('/') && !result.ends_with('/') {
+        result.push('/');
+    }
+    result
 }
 
 /// URL structure
@@ -656,6 +727,21 @@ pub fn navigate(url: &str) -> Result<(), BrowserError> {
         browser.navigate(url)
     } else {
         Err(BrowserError::Unknown)
+    }
+}
+
+/// Stage 61 — fire due JS timers on the current page (setTimeout /
+/// setInterval). Called from the desktop and serial event loops; a
+/// callback that ran re-layouts and re-renders the page. No-op when
+/// there is no page or no timer is due.
+pub fn poll_timers() {
+    if let Some(ref mut browser) = *BROWSER.lock() {
+        if let Some(ctx) = browser.js.as_mut() {
+            if ctx.pump_timers() {
+                let _ = browser.layout();
+                let _ = browser.render();
+            }
+        }
     }
 }
 

@@ -103,7 +103,13 @@ static ALLOCATOR: uefi::allocator::Allocator = uefi::allocator::Allocator;
 const KERNEL_LOAD_ADDR: PhysAddr = PhysAddr::new(0x100000); // 1MB mark
 
 /// Stack size for kernel
-const KERNEL_STACK_SIZE: u64 = 128 * 1024; // 128KB
+/// Stage 63 (private fields): 512 KB, up from 128 KB — the JS
+/// engine's unoptimized eval frames are large (a private-getter
+/// call inside a method, ~18 nested eval/call frames, overflowed
+/// the 128 KB stack and faulted with a clobbered return address).
+/// Keep in sync with the paging.rs stack mapping and the
+/// kernel entry's stack_top.
+const KERNEL_STACK_SIZE: u64 = 512 * 1024; // 512KB
 
 /// Kernel entry point (set during load_kernel)
 static mut KERNEL_ENTRY_POINT: u64 = 0;
@@ -356,12 +362,47 @@ fn load_kernel() -> uefi::Result<usize> {
     
     boot_println!("ELF entry point: {:#x}", elf_header.e_entry);
     boot_println!("Program headers: {} at offset {:#x}", elf_header.e_phnum, elf_header.e_phoff);
-    
+
+    // HARDENING (Stage 60): the ELF header and program headers come
+    // from kernel.elf on the FAT32 boot disk — untrusted input. The
+    // old code built a phdr slice from `e_phoff`/`e_phnum` with no
+    // bounds check (a huge e_phnum read past the file buffer), copied
+    // each segment from `p_offset`/`p_filesz` with no check against
+    // the file size, and computed `dest_addr + memsz` with a wrapping
+    // add — so a crafted header could copy past the buffer, write
+    // over the temp file buffer itself, or wrap `max_addr` and make
+    // the image reservation underflow. `file_size` is known here, so
+    // every range is checked against it with checked arithmetic.
+    if elf_header.e_phentsize as usize != core::mem::size_of::<Elf64Phdr>() {
+        boot_println!("ERROR: Bad program header size");
+        return Err(uefi::Error::new(Status::LOAD_ERROR, ()));
+    }
+    let phdr_bytes = match (elf_header.e_phnum as usize)
+        .checked_mul(core::mem::size_of::<Elf64Phdr>())
+    {
+        Some(n) => n,
+        None => {
+            boot_println!("ERROR: Program header count overflows");
+            return Err(uefi::Error::new(Status::LOAD_ERROR, ()));
+        }
+    };
+    let phdr_end = match (elf_header.e_phoff as usize).checked_add(phdr_bytes) {
+        Some(n) => n,
+        None => {
+            boot_println!("ERROR: Program header offset overflows");
+            return Err(uefi::Error::new(Status::LOAD_ERROR, ()));
+        }
+    };
+    if phdr_end > file_size {
+        boot_println!("ERROR: Program headers past end of kernel file");
+        return Err(uefi::Error::new(Status::LOAD_ERROR, ()));
+    }
+
     // Store entry point for later use
     unsafe {
         KERNEL_ENTRY_POINT = elf_header.e_entry;
     }
-    
+
     // Load each program segment at the correct physical address
     let phdr_table = unsafe {
         core::slice::from_raw_parts(
@@ -369,8 +410,13 @@ fn load_kernel() -> uefi::Result<usize> {
             elf_header.e_phnum as usize,
         )
     };
-    
+
     let mut max_addr = 0usize;
+    // The temp file buffer itself: no segment may load over it (the
+    // copy reads from it). Its address is only known here, so the
+    // overlap check lives in the loop, not in a constant.
+    let file_buf_start = temp_pages.as_ptr() as usize;
+    let file_buf_end = file_buf_start + file_size;
     
     for phdr in phdr_table {
         if phdr.p_type == PT_LOAD {
@@ -388,7 +434,43 @@ fn load_kernel() -> uefi::Result<usize> {
             let src_offset = phdr.p_offset as usize;
             let filesz = phdr.p_filesz as usize;
             let memsz = phdr.p_memsz as usize;
-            
+
+            // HARDENING (Stage 60): validate this segment before
+            // copying. The file range must lie inside kernel.elf, and
+            // the destination must lie in [KERNEL_LOAD_ADDR, 0x40000000)
+            // — the kernel links at 0x100000 and the heap window starts
+            // at phys 0x40000000 (see AGENTS.md) — and must not overlap
+            // the temp file buffer the copy reads from. All with
+            // checked arithmetic; a bad segment fails the load loudly
+            // instead of corrupting memory.
+            let file_end = match src_offset.checked_add(filesz) {
+                Some(n) => n,
+                None => {
+                    boot_println!("ERROR: Segment file range overflows");
+                    return Err(uefi::Error::new(Status::LOAD_ERROR, ()));
+                }
+            };
+            if file_end > file_size {
+                boot_println!("ERROR: Segment file range past end of kernel file");
+                return Err(uefi::Error::new(Status::LOAD_ERROR, ()));
+            }
+            let dest_end = match dest_addr.checked_add(memsz) {
+                Some(n) => n,
+                None => {
+                    boot_println!("ERROR: Segment destination overflows");
+                    return Err(uefi::Error::new(Status::LOAD_ERROR, ()));
+                }
+            };
+            if dest_addr < KERNEL_LOAD_ADDR.as_u64() as usize || dest_end > 0x40000000 {
+                boot_println!("ERROR: Segment destination {:#x}..{:#x} outside kernel window",
+                    dest_addr, dest_end);
+                return Err(uefi::Error::new(Status::LOAD_ERROR, ()));
+            }
+            if dest_addr < file_buf_end && dest_end > file_buf_start {
+                boot_println!("ERROR: Segment destination overlaps the kernel file buffer");
+                return Err(uefi::Error::new(Status::LOAD_ERROR, ()));
+            }
+
             boot_println!("Loading segment: src={:#x} -> dest={:#x} (phys), size={:#x}/{:#x}",
                 src_offset, dest_addr, filesz, memsz);
             
@@ -404,9 +486,11 @@ fn load_kernel() -> uefi::Result<usize> {
                 }
             }
             
-            // Track highest physical address
-            if dest_addr + memsz > max_addr {
-                max_addr = dest_addr + memsz;
+            // Track highest physical address (dest_end is the checked
+            // sum from the validation above — the old `dest_addr + memsz`
+            // wrapped on a crafted header).
+            if dest_end > max_addr {
+                max_addr = dest_end;
             }
         }
     }
@@ -421,7 +505,14 @@ fn load_kernel() -> uefi::Result<usize> {
     // below the page-table allocation address.
     // NOTE: load_kernel returns max_addr, the highest loaded end address
     // (not a byte count), so the image spans [KERNEL_LOAD_ADDR, max_addr).
-    let image_pages = (max_addr - KERNEL_LOAD_ADDR.as_u64() as usize + 0xFFF) / 0x1000;
+    // HARDENING (Stage 60): refuse an ELF with no PT_LOAD segments at
+    // all, and use a saturating subtract — the old `max_addr -
+    // KERNEL_LOAD_ADDR` underflowed (panicked) when max_addr stayed 0.
+    if max_addr == 0 {
+        boot_println!("ERROR: No loadable segments in kernel file");
+        return Err(uefi::Error::new(Status::LOAD_ERROR, ()));
+    }
+    let image_pages = (max_addr.saturating_sub(KERNEL_LOAD_ADDR.as_u64() as usize) + 0xFFF) / 0x1000;
     match allocate_pages(
         AllocateType::Address(KERNEL_LOAD_ADDR.as_u64()),
         MemoryType::LOADER_DATA,
@@ -506,30 +597,48 @@ fn get_rsdp_addr() -> Option<PhysAddr> {
     None
 }
 
-/// Allocate kernel stack at fixed physical address 0x500000
+/// Allocate kernel stack at fixed physical address 0x2000000
 /// 
-/// The kernel expects the stack at virtual address 0xFFFF_8000_0050_0000,
-/// so we allocate it at physical address 0x500000 to match.
+/// The kernel expects the stack at virtual address 0xFFFF_8000_0200_0000,
+/// so we allocate it at physical address 0x2000000 to match.
+///
+/// Stage 61 (V8 compatability): moved from 0x500000 — the kernel image
+/// (mostly .bss) grew past 0x500000 when the JS engine gained Promises,
+/// so the image reservation and the stack allocation collided and the
+/// boot died with NOT_FOUND / Out of Resources. 0x600000 leaves the
+/// image ~5 MB of room [0x100000, 0x600000).
+///
+/// Stage 64 (LBA48 + exFAT): moved from 0x600000 — the Stage 63 image
+/// already ended at ~0x59D3E9, ~11 KB below the stack, and the exFAT
+/// filesystem adds more .text/.bss than that headroom holds. The first
+/// try, 0x800000, is NOT free: OVMF reserves [0x800000, 0x808000) as
+/// ACPI NVS (plus more ACPI NVS up to 0x900000), so the fixed alloc
+/// failed NOT_FOUND at 128M. 0x2000000 (32 MB) sits inside the large
+/// CONVENTIONAL run [0x1780000, 0x3b6c000) at 128M, clear of the
+/// firmware's low reservations and of the image, and leaves the image
+/// ~31 MB of room [0x100000, 0x2000000). Verified at 128M/512M/2048M
+/// (see Stage 64 test log); if OVMF ever moves its reservations, the
+/// failure is a loud NOT_FOUND at boot, not silent corruption.
 fn allocate_stack() -> uefi::Result<VirtAddr, ()> {
     let pages = ((KERNEL_STACK_SIZE as usize) + 0xFFF) / 0x1000;
     
-    // Allocate at fixed address 0x500000 (5MB)
-    // This matches the virtual address 0xFFFF_8000_0050_0000 in higher half
+    // Allocate at fixed address 0x2000000 (32MB)
+    // This matches the virtual address 0xFFFF_8000_0200_0000 in higher half
     let stack_pages = allocate_pages(
-        AllocateType::Address(0x500000),
+        AllocateType::Address(0x2000000),
         MemoryType::LOADER_DATA,
         pages,
     )?;
     
     // Verify we got the address we requested
-    if stack_pages.as_ptr() as u64 != 0x500000 {
+    if stack_pages.as_ptr() as u64 != 0x2000000 {
         boot_println!("WARNING: Stack allocated at unexpected address: {:p}", stack_pages);
         // Continue anyway, but the stack might not work correctly
     }
     
     // Stack grows down, so return top of allocated region
-    // Virtual address is at 0xFFFF_8000_0000_0000 + 0x500000 + stack size
-    let stack_top_virt = 0xFFFF_8000_0000_0000u64 + 0x500000 + (pages as u64 * 0x1000);
+    // Virtual address is at 0xFFFF_8000_0000_0000 + 0x2000000 + stack size
+    let stack_top_virt = 0xFFFF_8000_0000_0000u64 + 0x2000000 + (pages as u64 * 0x1000);
     Ok(VirtAddr::new(stack_top_virt))
 }
 

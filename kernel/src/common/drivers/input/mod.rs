@@ -1,11 +1,21 @@
 //! Input Subsystem
 //!
 //! Handles keyboard and mouse input for WebbOS.
-//! 
+//!
 //! ARCHITECTURE:
 //! - Mouse IRQ: Minimal - just updates atomic X/Y position
 //! - Timer (20Hz): Polls mouse position, generates events, handles printing
 //! This avoids mutex contention and deadlock in IRQ handlers.
+//!
+//! aarch64: there is no PS/2 controller and no x86 I/O ports. The
+//! port helpers below return 0 / no-op, and the PS/2 driver inits
+//! return early (see `KeyboardDriver::init` / `MouseDriver::init`)
+//! — `MouseDriver::init` must not run at all, because `wait_read`
+//! spins until status bit 0 sets and a stubbed 0 read would spin
+//! forever. The Pi input path is USB HID (kernel-pi), not this
+//! driver. The port helpers stay public because `virtio_net` uses
+//! them for legacy virtio port I/O; on aarch64 PCI enumeration is
+//! empty, so that probe never reaches a port access.
 
 use spin::Mutex;
 use lazy_static::lazy_static;
@@ -16,18 +26,29 @@ use crate::println;
 // Port I/O functions
 #[inline]
 pub unsafe fn inb(port: u16) -> u8 {
-    let result: u8;
-    core::arch::asm!(
-        "in al, dx",
-        in("dx") port,
-        out("al") result,
-        options(nomem, nostack)
-    );
-    result
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = port;
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let result: u8;
+        core::arch::asm!(
+            "in al, dx",
+            in("dx") port,
+            out("al") result,
+            options(nomem, nostack)
+        );
+        result
+    }
 }
 
 #[inline]
 pub unsafe fn outb(port: u16, value: u8) {
+    #[cfg(target_arch = "aarch64")]
+    let _ = (port, value);
+    #[cfg(target_arch = "x86_64")]
     core::arch::asm!(
         "out dx, al",
         in("dx") port,
@@ -38,18 +59,29 @@ pub unsafe fn outb(port: u16, value: u8) {
 
 #[inline]
 pub unsafe fn inw(port: u16) -> u16 {
-    let result: u16;
-    core::arch::asm!(
-        "in ax, dx",
-        in("dx") port,
-        out("ax") result,
-        options(nomem, nostack)
-    );
-    result
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = port;
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let result: u16;
+        core::arch::asm!(
+            "in ax, dx",
+            in("dx") port,
+            out("ax") result,
+            options(nomem, nostack)
+        );
+        result
+    }
 }
 
 #[inline]
 pub unsafe fn outw(port: u16, value: u16) {
+    #[cfg(target_arch = "aarch64")]
+    let _ = (port, value);
+    #[cfg(target_arch = "x86_64")]
     core::arch::asm!(
         "out dx, ax",
         in("dx") port,
@@ -65,18 +97,29 @@ pub unsafe fn outw(port: u16, value: u16) {
 /// never worked at all (zero packets on the wire).
 #[inline]
 pub unsafe fn inl(port: u16) -> u32 {
-    let result: u32;
-    core::arch::asm!(
-        "in eax, dx",
-        in("dx") port,
-        out("eax") result,
-        options(nomem, nostack)
-    );
-    result
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = port;
+        return 0;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let result: u32;
+        core::arch::asm!(
+            "in eax, dx",
+            in("dx") port,
+            out("eax") result,
+            options(nomem, nostack)
+        );
+        result
+    }
 }
 
 #[inline]
 pub unsafe fn outl(port: u16, value: u32) {
+    #[cfg(target_arch = "aarch64")]
+    let _ = (port, value);
+    #[cfg(target_arch = "x86_64")]
     core::arch::asm!(
         "out dx, eax",
         in("dx") port,
@@ -211,22 +254,34 @@ impl KeyboardDriver {
     }
     
     pub fn init(&mut self) {
-        println!("[input] Initializing keyboard...");
+        // aarch64: no PS/2 keyboard. The stubbed port reads would
+        // be harmless here (the drain loop exits on a 0 status), but
+        // there is no keyboard to initialise and the "IRQ1 unmasked"
+        // log would be a lie — return before touching anything.
+        #[cfg(target_arch = "aarch64")]
+        {
+            println!("[input] aarch64: no PS/2 keyboard — skipping");
+            return;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            println!("[input] Initializing keyboard...");
 
-        unsafe {
-            let ctrl = inb(0x61);
-            outb(0x61, ctrl | 0x80);
-            outb(0x61, ctrl & 0x7F);
+            unsafe {
+                let ctrl = inb(0x61);
+                outb(0x61, ctrl | 0x80);
+                outb(0x61, ctrl & 0x7F);
 
-            while inb(0x64) & 0x01 != 0 {
-                inb(0x60);
+                while inb(0x64) & 0x01 != 0 {
+                    inb(0x60);
+                }
+
+                // Unmask IRQ1 (keyboard interrupt)
+                crate::arch::interrupts::unmask_irq(1);
             }
 
-            // Unmask IRQ1 (keyboard interrupt)
-            crate::arch::interrupts::unmask_irq(1);
+            println!("[input] Keyboard initialized and IRQ1 unmasked");
         }
-
-        println!("[input] Keyboard initialized and IRQ1 unmasked");
     }
     
     pub fn handle_interrupt(&mut self) -> Option<InputEvent> {
@@ -462,49 +517,61 @@ impl MouseDriver {
     const PS2_ERROR: u8 = 0xFC;
     
     pub fn init(&mut self) {
-        println!("[input] Initializing mouse...");
-
-        unsafe {
-            // Enable mouse port
-            self.wait_write();
-            outb(0x64, 0xA8);
-
-            // Read command byte
-            self.wait_write();
-            outb(0x64, 0x20);
-            self.wait_read();
-            let status = (inb(0x60) | 2) & 0xDF;
-
-            // Write command byte (enable mouse interrupt)
-            self.wait_write();
-            outb(0x64, 0x60);
-            self.wait_write();
-            outb(0x60, status);
-
-            // Set defaults (0xF6)
-            let defaults_ok = self.write_with_ack(0xF6);
-            if !defaults_ok {
-                println!("[mouse] Warning: Set defaults command failed");
-            }
-
-            // Enable streaming (0xF4) - must succeed for mouse to work
-            let streaming_ok = self.write_with_ack(0xF4);
-            if !streaming_ok {
-                println!("[mouse] Warning: Enable streaming command failed! Mouse may not work.");
-                // Don't try to reset here - it can cause more problems
-                // Just continue and hope the mouse works anyway
-            }
-
-            // Unmask IRQ2 (cascade from slave PIC) and IRQ12 (mouse)
-            crate::arch::interrupts::unmask_irq(2);
-            crate::arch::interrupts::unmask_irq(12);
+        // aarch64: no PS/2 mouse — MUST return before touching the
+        // ports. `wait_read()` below spins until status bit 0 sets,
+        // and with stubbed port reads (always 0) it would spin
+        // forever. USB HID is the Pi input path (kernel-pi).
+        #[cfg(target_arch = "aarch64")]
+        {
+            println!("[input] aarch64: no PS/2 mouse — skipping");
+            return;
         }
+        #[cfg(target_arch = "x86_64")]
+        {
+            println!("[input] Initializing mouse...");
 
-        println!("[input] Mouse initialized and IRQ12 unmasked");
-        
-        // Enable diagnostic mode for first 10 packets to help debug
-        self.diagnostic_mode = true;
-        self.diagnostic_packets_remaining = 10;
+            unsafe {
+                // Enable mouse port
+                self.wait_write();
+                outb(0x64, 0xA8);
+
+                // Read command byte
+                self.wait_write();
+                outb(0x64, 0x20);
+                self.wait_read();
+                let status = (inb(0x60) | 2) & 0xDF;
+
+                // Write command byte (enable mouse interrupt)
+                self.wait_write();
+                outb(0x64, 0x60);
+                self.wait_write();
+                outb(0x60, status);
+
+                // Set defaults (0xF6)
+                let defaults_ok = self.write_with_ack(0xF6);
+                if !defaults_ok {
+                    println!("[mouse] Warning: Set defaults command failed");
+                }
+
+                // Enable streaming (0xF4) - must succeed for mouse to work
+                let streaming_ok = self.write_with_ack(0xF4);
+                if !streaming_ok {
+                    println!("[mouse] Warning: Enable streaming command failed! Mouse may not work.");
+                    // Don't try to reset here - it can cause more problems
+                    // Just continue and hope the mouse works anyway
+                }
+
+                // Unmask IRQ2 (cascade from slave PIC) and IRQ12 (mouse)
+                crate::arch::interrupts::unmask_irq(2);
+                crate::arch::interrupts::unmask_irq(12);
+            }
+
+            println!("[input] Mouse initialized and IRQ12 unmasked");
+
+            // Enable diagnostic mode for first 10 packets to help debug
+            self.diagnostic_mode = true;
+            self.diagnostic_packets_remaining = 10;
+        }
     }
     
     /// Write command to mouse and wait for ACK, with retry on RESEND
@@ -744,8 +811,11 @@ pub fn init() {
     // Initialize last position from current position
     LAST_MOUSE_X.store(MOUSE_X.load(Ordering::Relaxed), Ordering::Relaxed);
     LAST_MOUSE_Y.store(MOUSE_Y.load(Ordering::Relaxed), Ordering::Relaxed);
-    
+
+    #[cfg(target_arch = "x86_64")]
     println!("[input] Input subsystem ready (timer-based mouse polling)");
+    #[cfg(target_arch = "aarch64")]
+    println!("[input] Input subsystem ready (no PS/2 on aarch64 — no keyboard/mouse)");
 }
 
 // Separate static drivers for interrupt handlers

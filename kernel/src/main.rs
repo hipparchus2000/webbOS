@@ -469,6 +469,9 @@ fn desktop_event_loop() {
             // loops). Cheap: a no-op when no interface has packets.
             net::poll();
 
+            // Stage 61: fire due JS timers on the current page.
+            browser::poll_timers();
+
             // Poll mouse from timer (reads atomic position, generates events)
             if let Some(event) = drivers::input::poll_mouse_from_timer() {
                 EVENT_COUNT.fetch_add(1, Ordering::Relaxed);
@@ -642,6 +645,8 @@ fn kernel_main() -> ! {
             // traffic (DHCP/DNS/TCP) is handled at the serial prompt too.
             if key_opt.is_none() {
                 net::poll();
+                // Stage 61: fire due JS timers on the current page.
+                browser::poll_timers();
             }
 
             if let Some(c) = key_opt {
@@ -878,6 +883,39 @@ fn fetch_url(url: &str) {
     }
 }
 
+/// Stage 62: `tls <host>[:port]` — run a real TLS 1.3 handshake
+/// and report the negotiated suite + peer certificate. Network is
+/// brought up first, exactly like fetch_url(). Any failure is
+/// reported loudly; there is no plaintext retry.
+fn run_tls_test(host: &str) {
+    if !net::get_config().is_configured() {
+        println!("No IP configured, trying DHCP...");
+        if !net::dhcp::start_dhcp() {
+            println!("DHCP failed, configuring network with static IP...");
+            let config = net::NetworkConfig {
+                ip: net::Ipv4Address::from_octets(10, 0, 2, 15),
+                netmask: net::Ipv4Address::from_octets(255, 255, 255, 0),
+                gateway: net::Ipv4Address::from_octets(10, 0, 2, 2),
+                dns: net::Ipv4Address::from_octets(8, 8, 8, 8),
+            };
+            net::set_config(config);
+        }
+    }
+    match tls::connect(host) {
+        Ok(conn) => {
+            println!("[tls] TLS OK: {:?}, server {}", conn.cipher_suite(), conn.server_name());
+            if let Some(leaf) = &conn.leaf_cert {
+                println!("[tls] peer cert CN={}", leaf.common_name);
+                println!("[tls] peer cert not_after (unix)={}", leaf.not_after);
+                if !leaf.san_dns.is_empty() {
+                    println!("[tls] peer cert SAN DNS: {:?}", leaf.san_dns);
+                }
+            }
+        }
+        Err(e) => println!("[tls] TLS FAILED: {:?}", e),
+    }
+}
+
 /// TK-07: `ping <host>` — 4 real ICMP echo requests via the net
 /// stack, with per-packet RTT or an honest timeout. The network is
 /// brought up first, exactly like fetch_url().
@@ -931,6 +969,15 @@ fn process_command(cmd: &[u8]) {
             println!("Example: fetch http://neverssl.com/");
         } else {
             fetch_url(url);
+        }
+        return;
+    }
+    if let Some(host) = cmd_str.strip_prefix("tls ") {
+        let host = host.trim();
+        if host.is_empty() {
+            println!("Usage: tls <host>[:port]  (e.g., tls 10.0.2.2:8443)");
+        } else {
+            run_tls_test(host);
         }
         return;
     }
@@ -1353,7 +1400,8 @@ fn process_command(cmd: &[u8]) {
             println!("  ping       - Ping a host (e.g., ping 10.0.2.2)");
             println!("  netstat    - Show network connections");
             println!("  storage    - Show storage devices");
-            println!("  tls        - Test TLS connection");
+            println!("  tls        - TLS 1.3 handshake test (e.g., tls 10.0.2.2:8443)");
+            println!("  tlsanchor  - Show the TEST-ONLY TLS trust anchor fingerprint");
             println!("  http       - HTTP client usage");
             println!("  fetch      - Fetch a URL (e.g., fetch http://example.com)");
             println!("  graphics   - Show graphics info");
@@ -1434,7 +1482,15 @@ fn process_command(cmd: &[u8]) {
             storage::print_devices();
         }
         "tls" => {
-            let _ = tls::connect("example.com");
+            println!("Usage: tls <host>[:port]  (e.g., tls 10.0.2.2:8443)");
+            println!("Runs a real TLS 1.3 handshake; a bad certificate or");
+            println!("failed handshake is reported, never silently retried.");
+        }
+        "tlsanchor" => {
+            println!("[tls] TEST-ONLY trust anchor (local test server CA):");
+            println!("[tls]   SHA-256: {}", crate::tls::test_ca::TEST_CA_SHA256_HEX);
+            println!("[tls]   This CA is NOT a real trust anchor. Public hosts");
+            println!("[tls]   are NOT trusted until a real root bundle is added.");
         }
         "http" => {
             println!("Usage: http <url>");
@@ -1547,9 +1603,10 @@ fn process_command(cmd: &[u8]) {
 }
 
 /// Kernel entry trampoline
-/// 
+///
 /// This is the actual entry point from the bootloader.
 /// It sets up the stack and calls kernel_entry.
+#[cfg(target_arch = "x86_64")]
 #[naked]
 #[no_mangle]
 #[repr(align(16))]
@@ -1572,9 +1629,12 @@ pub unsafe extern "C" fn _start() -> ! {
         // 0xFFFF8000FFFFFFFF (a return address whose low 32 bits had become
         // 0xFFFFFFFF), faulting in render() on 8 Dec 2026. The 320x240
         // framebuffer (300KB) never reached the stack, which is why it
-        // worked. Top = 0x500000 + 128KB, matching the bootloader's stack
-        // allocation (allocate_stack) and boot_info.stack_top; keep them
-        // in sync if either changes.
+        // worked. Top = 0x2000000 + 512KB (Stage 64: the stack moved from
+        // 0x600000 — the Stage 63 image ended ~11 KB below it and exFAT
+        // grows the image past it; 0x800000 was tried first and is ACPI
+        // NVS, not free), matching the
+        // bootloader's stack allocation (allocate_stack) and
+        // boot_info.stack_top; keep them in sync if either changes.
         "mov rsp, {stack_top}",
         
         // Clear frame pointer
@@ -1590,7 +1650,39 @@ pub unsafe extern "C" fn _start() -> ! {
         "hlt",
         "jmp 2b",
         
-        stack_top = const 0xFFFF_8000_0000_0000u64 + 0x520000u64, // Top of the bootloader's 128KB stack at 0x500000
+        stack_top = const 0xFFFF_8000_0000_0000u64 + 0x2080000u64, // Top of the bootloader's 512KB stack at 0x2000000 (Stage 64; was 0x600000/0x680000)
+        kernel_entry = sym kernel_entry,
+    );
+}
+
+/// Kernel entry trampoline for aarch64 (Stage 65: full-kernel build).
+///
+/// The BootInfo pointer arrives in x0 (AAPCS); preserve it, set up
+/// a stack, call kernel_entry. Stack top 0x500000 matches the
+/// kernel-pi boot stack (see `arch/aarch64/common/kernel-mm/`).
+/// NOTE: this is a build-stage entry point only — the full kernel
+/// has no aarch64 linker script / Pi boot protocol yet (it links
+/// with the default layout and kernel-pi remains the Pi boot
+/// vehicle), so this has not been booted and the address is a
+/// placeholder until that wiring exists.
+#[cfg(target_arch = "aarch64")]
+#[naked]
+#[no_mangle]
+pub unsafe extern "C" fn _start() -> ! {
+    naked_asm!(
+        // Save boot info pointer (in x0 from the bootloader)
+        "mov x19, x0",
+        // Set up kernel stack: 0x500000 = 0x50 << 16 (movz; the
+        // value is not a valid logical-immediate for `mov sp, #imm`)
+        "movz x0, #0x50, lsl #16",
+        "mov sp, x0",
+        // Restore boot info pointer and call kernel entry
+        "mov x0, x19",
+        "bl {kernel_entry}",
+        // Should never return, but halt just in case
+        "1:",
+        "wfi",
+        "b 1b",
         kernel_entry = sym kernel_entry,
     );
 }

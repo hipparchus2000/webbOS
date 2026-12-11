@@ -354,15 +354,13 @@ pub fn public_key_from_private(private_key: &mut PrivateKey) -> PublicKey {
     x25519_ladder(private_key, &BASE_POINT)
 }
 
-/// Generate a key pair
+/// Generate a key pair from the hardware RNG. The previous version
+/// used a fixed deterministic "private key" (i*7+13) — every
+/// handshake reused the same X25519 secret, which is not a key
+/// exchange at all.
 pub fn generate_keypair() -> (PrivateKey, PublicKey) {
     let mut private_key = [0u8; 32];
-
-    // Generate random private key
-    // In a real implementation, use a CSPRNG
-    for (i, byte) in private_key.iter_mut().enumerate() {
-        *byte = (i * 7 + 13) as u8;
-    }
+    crate::crypto::rng::fill_bytes(&mut private_key);
 
     let public_key = public_key_from_private(&mut private_key);
     (private_key, public_key)

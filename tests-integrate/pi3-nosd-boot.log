@@ -1,0 +1,220 @@
+
+╔═══════════════════════════════════════╗
+║      WebbOS Pi Bootloader             ║
+║      Version 0.1.0                    ║
+╚═══════════════════════════════════════╝
+
+DTB address: 0x0000000000000100
+ERROR: Invalid DTB magic!
+Memory: base=0x0000000000000000 size=0x0000000040000000
+Framebuffer: 1024x768 @ 0x000000003E000000
+Loading kernel...
+ELF kernel detected
+ELF entry point: 0x00000000002433D0
+Loading segment: dest=0x0000000000200000 size=573316
+Loading segment: dest=0x000000000028C000 size=91248
+Loading segment: dest=0x00000000002A3000 size=368
+Kernel entry: 0x00000000002433D0
+Boot info prepared
+Jumping to kernel...
+
+AKERNELSX
+[pi] WebbOS Pi bring-up kernel
+[pi] Board: Raspberry Pi 3 Model B (BCM2837, Cortex-A53)
+[pi] BootInfo: magic=0x1badb0020b0b0055 version=1
+[pi] Kernel: phys=PhysAddr(1048576) size=14680064 bytes
+[pi] Stack: top=VirtAddr(18446603336226439168) size=128 KB
+[pi] Memory map: 2 entries
+[pi] UART0: 0x3f201000  Mailbox: 0x3f00b880
+[pi] Peripherals: 0x3f000000  GIC dist: 0x0
+[pi] Bootloader: WebbOS-Pi-Bootloader
+
+[cpu] Initializing...
+[cpu] CPU features detected
+
+[interrupts] Installing exception vectors...
+[Interrupts] Initializing ARM64 interrupt handling...
+[intc] QA7 local interrupt controller up: base=0x40000000
+[Interrupts] Interrupt handling initialized
+[MMU] RAM size from BootInfo: 0x40000000 bytes
+[MMU] Building TTBR0 identity map...
+[MMU] RAM 0..0x40000000 Normal, peripherals 0x3f000000 (+0x1000000) Device
+[MMU] Extra Device window 0x40000000 (+0x1000000)
+[MMU] MMU enabled (TTBR0 identity map, caches on)
+[MMU] self-test PASS (RAM R/W ok, UART FR=0x90)
+
+[pi] Raspberry Pi 3 Model B boot OK — core up, entering shell
+[pi] (MMU on; TTBR0 identity map, caches on)
+
+[heap] Initializing...
+  Total available memory: 1024 MB
+  Heap initialized: 262144 KB at 0x1000000 (1024 MB available)
+[heap] self-test PASS (Box + Vec + 1 MiB alloc/free ok)
+Memory Statistics:
+  Heap: 0x1000000  0 KB used / 262144 KB total (262144 KB free)
+
+[timer] Initializing...
+[timer] Generic timer: CNTFRQ=62500000 Hz, CNTVCT=16144824
+[ctx] self-test: switching to test thread...
+[ctx] test thread running on its own stack
+[ctx] self-test PASS (switched to test thread and back)
+[systimer] BCM2835 system timer tick armed: 1 s on compare 1 (CLO=261860)
+[interrupts] IRQs unmasked (DAIF clear)
+
+[fs] Initializing VFS...
+[vfs] Initializing virtual file system...
+[ext2] EXT2 filesystem driver initialized
+[fat32] FAT32 filesystem driver initialized
+[vfs] VFS initialized
+
+[storage-test] Starting (SD card + FAT32)...
+[storage] Initializing Pi storage subsystem...
+[sd] SDHCI base 0x3f300000
+[sdhci] init at base 0x3f300000
+[sdhci] capabilities 0x052134b4 (base clock 52 MHz)
+[sdhci] present state 0x01fa0000
+[sdhci] no card present
+[storage] No SD card: NoMedia
+[storage-test] FAIL: no storage device
+[pi] storage test did not pass — continuing without storage
+[pi_fb] Initializing Pi framebuffer...
+[pi_fb] Requested: 1024x768 @ 32bpp
+[pi_fb] Framebuffer allocated:
+[pi_fb]   Address: 0x3c100000 (bus 0x3c100000)
+[pi_fb]   Size: 3072 KB  Pitch: 4096 bytes
+[pi_fb]   Resolution: 1024x768 @ 32bpp
+[gfx] test pattern drawn, readback 7/7 colour bars OK
+[usb] Initializing USB subsystem...
+[usb/dwc_otg] Initializing DWC OTG USB controller...
+[usb/dwc_otg] Base address: 0x3F980000
+[usb/dwc_otg] HWCFG2 = 0x250DC016, op_mode = 6
+[usb/dwc_otg] Resetting core...
+[usb/dwc_otg] Initializing host mode...
+[usb/dwc_otg] Host mode initialized
+[usb/dwc_otg] Core initialized, waiting for device connection...
+[usb/hid] Initializing HID driver...
+[usb/hid] HID driver initialized
+[usb] USB subsystem initialized
+[usb] Waiting for device connection...
+[input] input window open for 20 s — type on the USB keyboard or the serial console
+[input] window closed: 0 USB events, 0 serial events (0 raw serial bytes), keyboard connected: false
+
+[process] Initializing...
+[process] Initializing process management...
+[scheduler] Initializing round-robin scheduler...
+[scheduler] Scheduler initialized
+[process] Process management initialized
+
+[users] Initializing user management...
+[users] Initializing user management system...
+[users] 2 users configured
+[users]   - admin (admin)
+[users]   - user (user)
+
+[pi] WebbOS Pi integrated kernel initialized (core + storage + gfx/input + top slice)
+[pi] System is ready. Type 'help' for available commands.
+
+[pi] Serial shell ready. Type 'help' for available commands.
+[pi] (Pi integrated: core + storage + gfx/input + top slice on aarch64)
+[pi] $ 
+[pi] heartbeat 24
+[pi] $ 
+[pi] heartbeat 25
+[pi] $ 
+[pi] heartbeat 26
+[pi] $ 
+[pi] heartbeat 27
+[pi] $ 
+[pi] heartbeat 28
+[pi] $ 
+[pi] heartbeat 29
+[pi] $ 
+[pi] heartbeat 30
+[pi] $ 
+[pi] heartbeat 31
+[pi] $ 
+[pi] heartbeat 32
+[pi] $ 
+[pi] heartbeat 33
+[pi] $ 
+[pi] heartbeat 34
+[pi] $ 
+[pi] heartbeat 35
+[pi] $ 
+[pi] heartbeat 36
+[pi] $ 
+[pi] heartbeat 37
+[pi] $ 
+[pi] heartbeat 38
+[pi] $ 
+[pi] heartbeat 39
+[pi] $ 
+[pi] heartbeat 40
+[pi] $ 
+[pi] heartbeat 41
+[pi] $ 
+[pi] heartbeat 42
+[pi] $ 
+[pi] heartbeat 43
+[pi] $ 
+[pi] heartbeat 44
+[pi] $ 
+[pi] heartbeat 45
+[pi] $ help
+Available commands (Pi slice):
+  help       - Show this help message
+  info       - Show system information
+  memory     - Show memory statistics
+  processes  - Show process list (ps also works)
+  scheduler  - Show scheduler statistics
+  vfs        - Show VFS statistics
+  users      - List user accounts
+  sessions   - List active sessions
+  login      - Login (e.g. login admin admin)
+  storage    - Show storage devices
+  time       - Show time/timers
+  test       - Run test suite
+  spawn      - Create a process (e.g. spawn testproc)
+  heaptest   - Allocate <megabytes> on the heap, stamp, verify, free
+  heartbeat  - Toggle the 1 s heartbeat
+  timer      - Generic timer + IRQ status
+  uptime     - Seconds since boot
+  reboot     - Reboot the system
+  shutdown   - Shut down (halt)
+Gated out until other seams land: pci, network, desktop,
+  browser, ls/cat/write, gguf/ai, audio — see PORT-TOP-AUDIT.md
+[pi] $ 
+[pi] heartbeat 46
+[pi] $ 
+[pi] heartbeat 47
+[pi] $ 
+[pi] heartbeat 48
+[pi] $ 
+[pi] heartbeat 49
+[pi] $ storage
+Block Devices:
+[pi] $ 
+[pi] heartbeat 50
+[pi] $ 
+[pi] heartbeat 51
+[pi] $ 
+[pi] heartbeat 52
+[pi] $ 
+[pi] heartbeat 53
+[pi] $ memory
+Memory Statistics:
+  Heap: 0x1000000  10 KB used / 262144 KB total (262133 KB free)
+  Mapping: TTBR0 identity map (virt == phys)
+[pi] $ 
+[pi] heartbeat 54
+[pi] $ 
+[pi] heartbeat 55
+[pi] $ 
+[pi] heartbeat 56
+[pi] $ 
+[pi] heartbeat 57
+[pi] $ 
+[pi] heartbeat 58
+[pi] $ 
+[pi] heartbeat 59
+[pi] $ qemu-system-aarch64: terminating on signal 15 from pid 30284 (python3)

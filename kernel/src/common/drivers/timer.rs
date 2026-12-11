@@ -1,6 +1,13 @@
 //! Programmable Interval Timer (PIT) and APIC Timer
 //!
 //! Provides timing services and preemptive scheduling.
+//!
+//! aarch64: no PIT, no CMOS RTC. `init` is a log line only — the
+//! tick count comes from the ARM generic timer via
+//! `arch::interrupts::get_timer_ticks` (milliseconds since boot,
+//! same 1000 Hz units `elapsed_ms` / `sleep_ms` assume), and
+//! `read_rtc` returns all zeros (year 2000). A real Pi RTC /
+//! timer-IRQ tick is future work, alongside the intc wiring.
 
 use crate::println;
 
@@ -11,44 +18,51 @@ const TIMER_FREQUENCY: u32 = 1000;
 
 /// Initialize the timer
 pub fn init() {
-    println!("[timer] Initializing PIT timer at {}Hz...", TIMER_FREQUENCY);
+    #[cfg(target_arch = "x86_64")]
+    {
+        println!("[timer] Initializing PIT timer at {}Hz...", TIMER_FREQUENCY);
 
-    unsafe {
-        // Timer handler is now registered in interrupts::init()
-        crate::println!("[timer] Timer handler already registered in interrupts module");
-        
-        // Calculate PIT divisor
-        let divisor = PIT_FREQUENCY / TIMER_FREQUENCY;
-        
-        // Set PIT channel 0 to mode 3 (square wave generator)
-        // Command: 0b00110110 = Channel 0, Access mode: lobyte/hibyte, Mode 3, Binary
-        core::arch::asm!(
-            "mov al, 0x36",
-            "out 0x43, al",
-            options(nomem, nostack)
-        );
+        unsafe {
+            // Timer handler is now registered in interrupts::init()
+            crate::println!("[timer] Timer handler already registered in interrupts module");
 
-        // Set divisor
-        let low = (divisor & 0xFF) as u8;
-        let high = ((divisor >> 8) & 0xFF) as u8;
-        
-        core::arch::asm!(
-            "out 0x40, al",
-            in("al") low,
-            options(nomem, nostack)
-        );
-        
-        core::arch::asm!(
-            "out 0x40, al",
-            in("al") high,
-            options(nomem, nostack)
-        );
+            // Calculate PIT divisor
+            let divisor = PIT_FREQUENCY / TIMER_FREQUENCY;
 
-        // Unmask IRQ0 (timer interrupt)
-        crate::arch::interrupts::unmask_irq(0);
+            // Set PIT channel 0 to mode 3 (square wave generator)
+            // Command: 0b00110110 = Channel 0, Access mode: lobyte/hibyte, Mode 3, Binary
+            core::arch::asm!(
+                "mov al, 0x36",
+                "out 0x43, al",
+                options(nomem, nostack)
+            );
+
+            // Set divisor
+            let low = (divisor & 0xFF) as u8;
+            let high = ((divisor >> 8) & 0xFF) as u8;
+
+            core::arch::asm!(
+                "out 0x40, al",
+                in("al") low,
+                options(nomem, nostack)
+            );
+
+            core::arch::asm!(
+                "out 0x40, al",
+                in("al") high,
+                options(nomem, nostack)
+            );
+
+            // Unmask IRQ0 (timer interrupt)
+            crate::arch::interrupts::unmask_irq(0);
+        }
+
+        println!("[timer] PIT timer initialized and IRQ0 unmasked");
     }
-
-    println!("[timer] PIT timer initialized and IRQ0 unmasked");
+    #[cfg(target_arch = "aarch64")]
+    {
+        println!("[timer] aarch64: no PIT — ticks from the ARM generic timer (see arch/aarch64/interrupts.rs)");
+    }
 }
 
 /// Get current tick count
@@ -114,27 +128,38 @@ pub fn read_rtc() -> RtcTime {
 
 /// Read CMOS register
 unsafe fn read_cmos(reg: u8) -> u8 {
-    // Select register
-    core::arch::asm!(
-        "out 0x70, al",
-        in("al") reg,
-        options(nomem, nostack)
-    );
-    
-    // Small delay
-    for _ in 0..100 {
-        core::arch::asm!("nop", options(nomem, nostack));
+    // aarch64: no CMOS RTC — reads return 0, so read_rtc reports
+    // 2000-01-01 00:00:00 (TLS expiry checks fail closed on that
+    // date; a real Pi RTC read is future work).
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = reg;
+        return 0;
     }
-    
-    // Read value
-    let val: u8;
-    core::arch::asm!(
-        "in al, 0x71",
-        out("al") val,
-        options(nomem, nostack)
-    );
-    
-    val
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Select register
+        core::arch::asm!(
+            "out 0x70, al",
+            in("al") reg,
+            options(nomem, nostack)
+        );
+
+        // Small delay
+        for _ in 0..100 {
+            core::arch::asm!("nop", options(nomem, nostack));
+        }
+
+        // Read value
+        let val: u8;
+        core::arch::asm!(
+            "in al, 0x71",
+            out("al") val,
+            options(nomem, nostack)
+        );
+
+        val
+    }
 }
 
 /// Convert BCD to binary

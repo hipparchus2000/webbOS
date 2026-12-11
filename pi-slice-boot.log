@@ -1,0 +1,297 @@
+
+╔═══════════════════════════════════════╗
+║      WebbOS Pi Bootloader             ║
+║      Version 0.1.0                    ║
+╚═══════════════════════════════════════╝
+
+DTB address: 0x0000000000000100
+ERROR: Invalid DTB magic!
+Memory: base=0x0000000000000000 size=0x0000000040000000
+Framebuffer: 1024x768 @ 0x000000003E000000
+Loading kernel...
+ELF kernel detected
+ELF entry point: 0x00000000002329B0
+Loading segment: dest=0x0000000000200000 size=409476
+Loading segment: dest=0x0000000000264000 size=62584
+Loading segment: dest=0x0000000000274000 size=32
+Kernel entry: 0x00000000002329B0
+Boot info prepared
+Jumping to kernel...
+
+AKERNELSX
+[pi] WebbOS Pi bring-up kernel
+[pi] Board: Raspberry Pi 3 Model B (BCM2837, Cortex-A53)
+[pi] BootInfo: magic=0x1badb0020b0b0055 version=1
+[pi] Kernel: phys=PhysAddr(1048576) size=14680064 bytes
+[pi] Stack: top=VirtAddr(18446603336226439168) size=128 KB
+[pi] Memory map: 2 entries
+[pi] UART0: 0x3f201000  Mailbox: 0x3f00b880
+[pi] Peripherals: 0x3f000000  GIC dist: 0x0
+[pi] Bootloader: WebbOS-Pi-Bootloader
+
+[cpu] Initializing...
+[cpu] CPU features detected
+
+[interrupts] Installing exception vectors...
+[Interrupts] Initializing ARM64 interrupt handling...
+[Interrupts] Interrupt handling initialized
+[MMU] RAM size from BootInfo: 0x40000000 bytes
+[MMU] Building TTBR0 identity map...
+[MMU] RAM 0..0x40000000 Normal, peripherals 0x3f000000 (+0x1000000) Device
+[MMU] Extra Device window 0x40000000 (+0x1000000)
+[MMU] MMU enabled (TTBR0 identity map, caches on)
+[MMU] self-test PASS (RAM R/W ok, UART FR=0x90)
+
+[pi] Raspberry Pi 3 Model B boot OK — heartbeat running
+[pi] (MMU on; TTBR0 identity map, caches on)
+[heap] Pi slice heap: 16 MiB at 0x1000000
+
+[storage] Initializing...
+[storage] Initializing storage subsystem (Pi slice: no block devices yet)...
+[boot_disk] Initializing boot disk...
+[boot_disk] No block devices available, boot disk not initialized
+[storage] Storage subsystem initialized (0 device(s))
+
+[fs] Initializing VFS...
+[vfs] Initializing virtual file system...
+[ext2] EXT2 filesystem driver initialized
+[fat32] FAT32 filesystem driver initialized
+[vfs] VFS initialized
+
+[process] Initializing...
+[process] Initializing process management...
+[scheduler] Initializing round-robin scheduler...
+[scheduler] Scheduler initialized
+[process] Process management initialized
+
+[users] Initializing user management...
+[users] Initializing user management system...
+[users] 2 users configured
+[users]   - admin (admin)
+[users]   - user (user)
+
+[pi] WebbOS Pi slice initialized (common crypto/fs/users/process/testing on aarch64)
+
+[pi] Serial shell ready. Type 'help' for available commands.
+[pi] (Pi slice: common crypto/fs/users/process/testing running on aarch64)
+[pi] $ 
+>>> SENT: help
+help
+Available commands (Pi slice):
+  help       - Show this help message
+  info       - Show system information
+  memory     - Show memory statistics
+  processes  - Show process list (ps also works)
+  scheduler  - Show scheduler statistics
+  vfs        - Show VFS statistics
+  users      - List user accounts
+  sessions   - List active sessions
+  login      - Login (e.g. login admin admin)
+  storage    - Show storage devices
+  time       - Show time/timers
+  test       - Run test suite
+  spawn      - Create a process (e.g. spawn testproc)
+  heaptest   - Allocate <megabytes> on the heap, stamp, verify, free
+  reboot     - Reboot the system
+  shutdown   - Shut down (halt)
+Gated out until other seams land: pci, network, desktop,
+  browser, ls/cat/write, gguf/ai, audio — see PORT-TOP-AUDIT.md
+[pi] $ 
+>>> SENT: info
+info
+System Information:
+  OS: WebbOS v0.1.0 (Pi slice)
+  Architecture: aarch64
+  Board: Raspberry Pi 3 Model B (BCM2837, Cortex-A53)
+  CPU Implementer: ARM (0x41)
+  CPU Part: Cortex-A53 (0xD03)
+  CPU Revision: r0p4
+[pi] $ 
+>>> SENT: memory
+memory
+Memory Statistics (Pi slice heap):
+  Heap window: 0x1000000 - 0x2000000 (16 MiB)
+  Heap total: 16777216 bytes (16384 KiB)
+  Heap used:  12016 bytes (11 KiB)
+  Heap free:  16765200 bytes (16372 KiB)
+  Mapping: TTBR0 identity map (virt == phys)
+[pi] $ 
+>>> SENT: processes
+processes
+PID  State    Name         Threads
+---  -----    ----         -------
+  0  NEW      idle         0
+
+TID  PID  State    Priority
+---  ---  -----    --------
+  0    0  RDY      0
+[pi] $ 
+>>> SENT: users
+users
+
+User Accounts:
+ID     Username         Type       Status       Home
+----------------------------------------------------------------------
+1000   admin            admin      active       /home/admin
+1001   user             user       active       /home/user
+[pi] $ 
+>>> SENT: login admin admin
+login admin admin
+[users] User 'admin' logged in (session 1)
+Logged in as admin (session 1)
+[pi] $ 
+>>> SENT: sessions
+sessions
+
+Active Sessions:
+Session ID   User ID  Username         Start Time
+------------------------------------------------------------
+1            1000     admin            0
+[pi] $ 
+>>> SENT: vfs
+vfs
+VFS Statistics:
+  Mount points: 0
+[pi] $ 
+>>> SENT: storage
+storage
+Block Devices:
+Idx  Name             Block Size   Blocks           Size (MB)
+----------------------------------------------------------------------
+  (none — SD driver not yet ported; STORAGE seam)
+[pi] $ 
+>>> SENT: time
+time
+Timer Statistics (Pi generic timer, CNTVCT):
+  Ticks: 38815
+  Elapsed: 38s
+  Frequency: 1000Hz (ticks are ms)
+  Counter freq: 62500000 Hz
+  RTC: none on Pi (read_rtc is a stub)
+[pi] $ 
+>>> SENT: heaptest 2
+heaptest 2
+[heaptest] Allocating 2 MiB...
+
+>>> SENT: test
+
+>>> SENT: spawn testproc
+[heaptest] 2097152 bytes stamped, 0 bad pages, heap used 12400 -> 2109552 bytes
+[heaptest] Freed; heap used now 12400 bytes
+[heaptest] PASS
+[pi] $ 
+[pi] heartbeat (shell idle, 52290 ms up)
+[pi] $ test
+
+
+╔════════════════════════════════════════════════════════════╗
+║                 WebbOS Test Suite                          ║
+╚════════════════════════════════════════════════════════════╝
+
+╔════════════════════════════════════════════════════════════╗
+║              Memory Management Test Suite              ║
+╚════════════════════════════════════════════════════════════╝
+  ✓ Frame allocator basic 
+  ✓ Frame allocator exhausted 
+  ✓ Heap allocation 
+  ✓ Heap deallocation 
+  ✓ Heap reallocation 
+  ✓ Page table creation 
+  ✓ Virtual to physical mapping 
+
+╔════════════════════════════════════════════════════════════╗
+║                    Test Summary                            ║
+╠════════════════════════════════════════════════════════════╣
+║  Total:     7  Passed:   7  Failed:   0  Skipped:   0  ║
+╚════════════════════════════════════════════════════════════╝
+
+╔════════════════════════════════════════════════════════════╗
+║              Process Management Test Suite              ║
+╚════════════════════════════════════════════════════════════╝
+  ✓ Process creation 
+  ✓ Thread creation 
+  ✓ Context switching 
+  ✓ Scheduler initialization 
+  ✓ Round-robin scheduling 
+  ✓ Priority queues 
+
+╔════════════════════════════════════════════════════════════╗
+║                    Test Summary                            ║
+╠════════════════════════════════════════════════════════════╣
+║  Total:     6  Passed:   6  Failed:   0  Skipped:   0  ║
+╚════════════════════════════════════════════════════════════╝
+
+╔════════════════════════════════════════════════════════════╗
+║              Network Stack Test Suite              ║
+╚════════════════════════════════════════════════════════════╝
+  ✓ Socket creation 
+  ✓ Socket bind 
+  ⊘ Socket connect 
+  ✓ IPv4 packet creation 
+  ✓ TCP segment creation 
+  ✓ UDP datagram creation 
+  ✓ ARP cache 
+  ✓ DNS parsing 
+
+╔════════════════════════════════════════════════════════════╗
+║                    Test Summary                            ║
+╠════════════════════════════════════════════════════════════╣
+║  Total:     8  Passed:   7  Failed:   0  Skipped:   1  ║
+╚════════════════════════════════════════════════════════════╝
+
+╔════════════════════════════════════════════════════════════╗
+║              Cryptography Test Suite              ║
+╚════════════════════════════════════════════════════════════╝
+  ✓ SHA-256 
+  ✓ SHA-384 
+  ✓ ChaCha20 
+  ✓ Poly1305 
+  ✓ HKDF 
+  ✓ X25519 
+  ✓ TLS ClientHello 
+  ✓ TLS key schedule 
+
+╔════════════════════════════════════════════════════════════╗
+║                    Test Summary                            ║
+╠════════════════════════════════════════════════════════════╣
+║  Total:     8  Passed:   8  Failed:   0  Skipped:   0  ║
+╚════════════════════════════════════════════════════════════╝
+
+╔════════════════════════════════════════════════════════════╗
+║              Virtual Filesystem Test Suite              ║
+╚════════════════════════════════════════════════════════════╝
+  ✓ VFS mount 
+  ✓ VFS open 
+  ✓ VFS read 
+  ✓ VFS write 
+  ✓ EXT2 superblock 
+  ✓ EXT2 inode 
+  ✓ FAT32 boot sector 
+  ✓ FAT32 directory 
+
+╔════════════════════════════════════════════════════════════╗
+║                    Test Summary                            ║
+╠════════════════════════════════════════════════════════════╣
+║  Total:     8  Passed:   8  Failed:   0  Skipped:   0  ║
+╚════════════════════════════════════════════════════════════╝
+[pi] $ spawn testproc
+[process] Created process 1:1 (testproc)
+Created process 1 (testproc)
+[pi] $ 
+>>> SENT: processes
+processes
+PID  State    Name         Threads
+---  -----    ----         -------
+  0  NEW      idle         0
+  1  RDY      testproc     1
+
+TID  PID  State    Priority
+---  ---  -----    --------
+  0    0  RDY      0
+  1    1  RDY      16
+[pi] $ 
+>>> SENT: bogus
+bogus
+Unknown command: bogus
+Type 'help' for available commands.
+[pi] $ 

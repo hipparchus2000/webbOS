@@ -1,0 +1,98 @@
+
+╔═══════════════════════════════════════╗
+║      WebbOS Pi Bootloader             ║
+║      Version 0.1.0                    ║
+╚═══════════════════════════════════════╝
+
+DTB address: 0x0000000000000100
+ERROR: Invalid DTB magic!
+Memory: base=0x0000000000000000 size=0x0000000040000000
+Framebuffer: 1024x768 @ 0x000000003E000000
+Loading kernel...
+ELF kernel detected
+ELF entry point: 0x000000000020EC70
+Loading segment: dest=0x0000000000200000 size=159620
+Loading segment: dest=0x0000000000227000 size=31224
+Kernel entry: 0x000000000020EC70
+Boot info prepared
+Jumping to kernel...
+
+AKERNELSX
+[pi] WebbOS Pi bring-up kernel
+[pi] Board: Raspberry Pi 3 Model B (BCM2837, Cortex-A53)
+[pi] BootInfo: magic=0x1badb0020b0b0055 version=1
+[pi] Kernel: phys=PhysAddr(1048576) size=14680064 bytes
+[pi] Stack: top=VirtAddr(18446603336226439168) size=128 KB
+[pi] Memory map: 2 entries
+[pi] UART0: 0x3f201000  Mailbox: 0x3f00b880
+[pi] Peripherals: 0x3f000000  GIC dist: 0x0
+[pi] Bootloader: WebbOS-Pi-Bootloader
+
+[cpu] Initializing...
+[cpu] CPU features detected
+
+[interrupts] Installing exception vectors...
+[Interrupts] Initializing ARM64 interrupt handling...
+[Interrupts] Interrupt handling initialized
+[MMU] RAM size from BootInfo: 0x40000000 bytes
+[MMU] Building TTBR0 identity map...
+[MMU] RAM 0..0x40000000 Normal, peripherals 0x3f000000 (+0x1000000) Device
+[MMU] Extra Device window 0x40000000 (+0x1000000)
+[MMU] MMU enabled (TTBR0 identity map, caches on)
+[MMU] self-test PASS (RAM R/W ok, UART FR=0x90)
+[pi_fb] Initializing Pi framebuffer...
+[pi_fb] Requested: 1024x768 @ 32bpp
+[pi_fb] Framebuffer allocated:
+[pi_fb]   Address: 0x3c100000 (bus 0x3c100000)
+[pi_fb]   Size: 3072 KB  Pitch: 4096 bytes
+[pi_fb]   Resolution: 1024x768 @ 32bpp
+[gfx] test pattern drawn, readback 7/7 colour bars OK
+[usb] Initializing USB subsystem...
+[usb/dwc_otg] Initializing DWC OTG USB controller...
+[usb/dwc_otg] Base address: 0x3F980000
+[usb/dwc_otg] HWCFG2 = 0x250DC016, op_mode = 6
+[usb/dwc_otg] Resetting core...
+[usb/dwc_otg] Initializing host mode...
+[usb/dwc_otg] Host mode initialized
+[usb/dwc_otg] Core initialized, waiting for device connection...
+[usb/hid] Initializing HID driver...
+[usb/hid] HID driver initialized
+[usb] USB subsystem initialized
+[usb] Waiting for device connection...
+[input] input window open for 20 s — type on the USB keyboard or the serial console
+[usb] Device connected!
+[usb/dwc_otg] Resetting port...
+[usb/dwc_otg] Port reset complete, port enabled
+[usb] Device at address 1: class=9, subclass=0, protocol=0
+[usb/hub] Enumerating hub at address 1 (depth 0)
+[usb/hub] Hub: 8 ports, characteristics=0x000a, power-on delay=1x2ms
+[usb/hub] port 1: device connected (status=0x0101)
+[usb/hub] port 1: device at address 2
+[usb] Device at address 2: class=0, subclass=0, protocol=0
+[usb/hid] Enumerating HID device at address 2
+[usb/hid] Device: class=0, subclass=0, protocol=0
+[usb/hid] Found interface 0: class=3, subclass=1, protocol=1
+[usb/hid] Found HID descriptor for interface Some(0)
+[usb/hid] Found Keyboard endpoint: 129, max_packet=8
+[usb/hid] Set protocol to boot
+[usb/hid] Keyboard connected at address 2
+[usb/hub] Hub at address 1 done
+[usb/dwc_otg] Port interrupt: HPRT=0x0002000D
+[input] serial key: ascii=A (0x41)
+[input] serial key: ascii=B (0x42)
+[usb/hid] report 8 bytes: 00 00 0b 00 00 00 00 00
+[input] USB key: ascii=h (0x68) keycode=0x0b mods=0x10
+[usb/hid] report 8 bytes: 00 00 00 00 00 00 00 00
+[usb/hid] report 8 bytes: 00 00 08 00 00 00 00 00
+[input] USB key: ascii=e (0x65) keycode=0x08 mods=0x10
+[usb/hid] report 8 bytes: 00 00 00 00 00 00 00 00
+[usb/hid] report 8 bytes: 00 00 0f 00 00 00 00 00
+[input] USB key: ascii=l (0x6c) keycode=0x0f mods=0x10
+[input] window closed: 6 USB events, 2 serial events (2 raw serial bytes), keyboard connected: true
+
+[pi] Raspberry Pi 3 Model B boot OK — heartbeat running
+[pi] (MMU on; TTBR0 identity map, caches on)
+[pi] heartbeat 1
+[pi] heartbeat 2
+[pi] heartbeat 3
+

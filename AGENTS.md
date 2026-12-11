@@ -93,7 +93,7 @@ webbOS/
 │       ├── common/      # shared kernel subsystems (Stage 51)
 │       ├── mm/          # Memory management (heap: half of RAM, max 256 MB)
 │       ├── drivers/     # Device drivers
-│       ├── net/         # Network stack (plain HTTP; TLS partial)
+│       ├── net/         # Network stack (HTTP + HTTPS via TLS 1.3, Stage 62)
 │       ├── browser/     # Browser engine (js.rs ~4,855 lines)
 │       ├── graphics/    # Graphics subsystem
 │       ├── desktop/     # Desktop environment (native Rust windows)
@@ -310,7 +310,7 @@ unless the test's purpose is to update it.
 
 - ✅ UEFI Bootloader
 - ✅ Kernel Core (memory, processes, interrupts)
-- ✅ Network Stack (TCP/IP, DHCP, plain HTTP; TLS partial, HTTPS not working)
+- ✅ Network Stack (TCP/IP, DHCP, HTTP + HTTPS via TLS 1.3, Stage 62: ChaCha20-Poly1305/X25519, TEST-ONLY local CA — public hosts NOT trusted; rustls proved unbuildable on this target)
 - ✅ Browser Engine (HTML/CSS/JS; classes/async/regex/timers/fetch/modules not implemented)
 - ✅ Desktop Environment (7 native apps)
 - ✅ Graphics (VESA framebuffer, 1280x800)
@@ -321,7 +321,7 @@ unless the test's purpose is to update it.
 **Not Implemented:**
 - ❌ App Store (requirement #4 from urs.md — dock icon is a stub)
 - ⚠️ WebAssembly runtime (parser complete, execution deferred)
-- ❌ Proper TLS, LBA48, exFAT (future stages, in that order)
+- ❌ LBA48, exFAT (future stages, in that order — after V8 gaps)
 
 ---
 

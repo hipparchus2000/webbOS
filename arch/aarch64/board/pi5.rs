@@ -42,6 +42,9 @@ impl BoardTrait for Board {
     const CPU: &'static str = "Cortex-A76";
 
     const PERIPHERAL_BASE: u64 = 0x107C_0000_00; // BCM2712 on-SoC window
+    const PERIPHERAL_SIZE: u64 = 0x0400_0000; // 64 MiB: 0x107C000000-0x1080000000 (holds GIC 0x107FFF8000)
+    const EXTRA_DEVICE_BASE: u64 = 0x1F00_0000_00; // RP1 southbridge
+    const EXTRA_DEVICE_SIZE: u64 = 0x0400_0000; // 64 MiB: 0x1F00000000-0x1F04000000
     const UART0_BASE: u64 = 0x107D_0010_00; // BCM2712 PL011 UART0 (debug)
     const UART_CLOCK_HZ: u32 = 48_000_000; // donor value; unverified on HW
     const MAILBOX_BASE: u64 = 0x107C_0138_80; // SoC window + 0x13880
@@ -50,6 +53,7 @@ impl BoardTrait for Board {
     const SDHOST_BASE: u64 = 0; // no SDHOST block on Pi 5; SD is SDHCI
     const SDHCI_BASE: u64 = 0x107C_FFF0_00; // SDIO1 (SD card slot)
     const USB_BASE: u64 = 0; // RP1 xHCI (see RP1_XHCI_BASE), no SoC base
+    const SYSTEM_TIMER_BASE: u64 = 0x107C_0030_00;
     const RAM_SIZE_FALLBACK: u64 = 0x4000_0000; // 1 GiB
     const FRAMEBUFFER_VIA: FramebufferRoute = FramebufferRoute::Mailbox;
 }

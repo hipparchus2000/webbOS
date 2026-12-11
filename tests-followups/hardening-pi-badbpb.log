@@ -1,0 +1,157 @@
+
+╔═══════════════════════════════════════╗
+║      WebbOS Pi Bootloader             ║
+║      Version 0.1.0                    ║
+╚═══════════════════════════════════════╝
+
+DTB address: 0x0000000000000100
+ERROR: Invalid DTB magic!
+Memory: base=0x0000000000000000 size=0x0000000040000000
+Framebuffer: 1024x768 @ 0x000000003E000000
+Loading kernel...
+ELF kernel detected
+ELF entry point: 0x000000000025CEA0
+Loading segment: dest=0x0000000000200000 size=866180
+Loading segment: dest=0x00000000002D4000 size=152928
+Loading segment: dest=0x00000000002FA000 size=368
+Kernel entry: 0x000000000025CEA0
+Boot info prepared
+Jumping to kernel...
+
+AKERNELSX
+[pi] WebbOS Pi bring-up kernel
+[pi] Board: Raspberry Pi 3 Model B (BCM2837, Cortex-A53)
+[pi] BootInfo: magic=0x1badb0020b0b0055 version=1
+[pi] Kernel: phys=PhysAddr(1048576) size=14680064 bytes
+[pi] Stack: top=VirtAddr(18446603336226439168) size=128 KB
+[pi] Memory map: 2 entries
+[pi] UART0: 0x3f201000  Mailbox: 0x3f00b880
+[pi] Peripherals: 0x3f000000  GIC dist: 0x0
+[pi] Bootloader: WebbOS-Pi-Bootloader
+
+[cpu] Initializing...
+[cpu] CPU features detected
+
+[interrupts] Installing exception vectors...
+[Interrupts] Initializing ARM64 interrupt handling...
+[intc] QA7 local interrupt controller up: base=0x40000000
+[Interrupts] Interrupt handling initialized
+[MMU] RAM size from BootInfo: 0x40000000 bytes
+[MMU] Building TTBR0 identity map...
+[MMU] RAM 0..0x40000000 Normal, peripherals 0x3f000000 (+0x1000000) Device
+[MMU] Extra Device window 0x40000000 (+0x1000000)
+[MMU] MMU enabled (TTBR0 identity map, caches on)
+[MMU] self-test PASS (RAM R/W ok, UART FR=0x90)
+
+[pi] Raspberry Pi 3 Model B boot OK — core up, entering shell
+[pi] (MMU on; TTBR0 identity map, caches on)
+
+[heap] Initializing...
+  Total available memory: 1024 MB
+  Heap initialized: 262144 KB at 0x1000000 (1024 MB available)
+[heap] self-test PASS (Box + Vec + 1 MiB alloc/free ok)
+Memory Statistics:
+  Heap: 0x1000000  0 KB used / 262144 KB total (262144 KB free)
+
+[timer] Initializing...
+[timer] Generic timer: CNTFRQ=62500000 Hz, CNTVCT=18488527
+[ctx] self-test: switching to test thread...
+[ctx] test thread running on its own stack
+[ctx] self-test PASS (switched to test thread and back)
+[systimer] BCM2835 system timer tick armed: 1 s on compare 1 (CLO=310191)
+[interrupts] IRQs unmasked (DAIF clear)
+
+[fs] Initializing VFS...
+[vfs] Initializing virtual file system...
+[ext2] EXT2 filesystem driver initialized
+[fat32] FAT32 filesystem driver initialized
+[vfs] VFS initialized
+
+[storage-test] Starting (SD card + FAT32)...
+[storage] Initializing Pi storage subsystem...
+[sd] SDHCI base 0x3f300000
+[sdhci] init at base 0x3f300000
+[sdhci] capabilities 0x052134b4 (base clock 52 MHz)
+[sdhci] present state 0x01ff0000
+[sdhci] power on, clock 400 kHz
+[sdhci] SD version 2+: true
+[sdhci] card ready, OCR 0x80ffff00, high capacity: false
+[sdhci] RCA 0x4567
+[sdhci] CSD 00260032 5f59e03f ffffdfff 92600000
+[sdhci] capacity 131072 blocks (64 MiB)
+[sdhci] 4-bit bus: on
+[sdhci] init OK
+[storage] SD card: 131072 blocks of 512 bytes (64 MiB)
+[storage] Registered block device 0: sd0 (131072 blocks, 64 MiB)
+[boot_disk] Initializing boot disk...
+[boot_disk] Using device 0 as boot disk
+[boot_disk] Boot disk initialized
+[storage] Storage subsystem initialized
+[fat32] Reading boot sector...
+[fat32] About to read block 0...
+[fat32] read_blocks succeeded
+[fat32] Boot sector read OK
+[fat32] BPB bytes_per_sector 0 != device block size 512; refusing mount
+[boot_disk] FAT32 mount failed: InvalidFilesystem
+[storage-test] FAIL: FAT32 mount failed
+[pi] storage test did not pass — continuing without storage
+[pi_fb] Initializing Pi framebuffer...
+[pi_fb] Requested: 1024x768 @ 32bpp
+[pi_fb] Framebuffer allocated:
+[pi_fb]   Address: 0x3c100000 (bus 0x3c100000)
+[pi_fb]   Size: 3072 KB  Pitch: 4096 bytes
+[pi_fb]   Resolution: 1024x768 @ 32bpp
+[gfx] test pattern drawn, readback 7/7 colour bars OK
+[usb] Initializing USB subsystem...
+[usb/dwc_otg] Initializing DWC OTG USB controller...
+[usb/dwc_otg] Base address: 0x3F980000
+[usb/dwc_otg] HWCFG2 = 0x250DC016, op_mode = 6
+[usb/dwc_otg] Resetting core...
+[usb/dwc_otg] Initializing host mode...
+[usb/dwc_otg] Host mode initialized
+[usb/dwc_otg] Core initialized, waiting for device connection...
+[usb/hid] Initializing HID driver...
+[usb/hid] HID driver initialized
+[usb] USB subsystem initialized
+[usb] Waiting for device connection...
+[input] input window open for 20 s — type on the USB keyboard or the serial console
+[usb] Device connected!
+[usb/dwc_otg] Resetting port...
+[usb/dwc_otg] Port reset complete, port enabled
+[usb] Device at address 1: class=9, subclass=0, protocol=0
+[usb/hub] Enumerating hub at address 1 (depth 0)
+[usb/hub] Hub: 8 ports, characteristics=0x000a, power-on delay=1x2ms
+[usb/hub] port 1: device connected (status=0x0101)
+[usb/hub] port 1: device at address 2
+[usb] Device at address 2: class=0, subclass=0, protocol=0
+[usb/hid] Enumerating HID device at address 2
+[usb/hid] Device: class=0, subclass=0, protocol=0
+[usb/hid] Found interface 0: class=3, subclass=1, protocol=1
+[usb/hid] Found HID descriptor for interface Some(0)
+[usb/hid] Found Keyboard endpoint: 129, max_packet=8
+[usb/hid] Set protocol to boot
+[usb/hid] Keyboard connected at address 2
+[usb/hub] Hub at address 1 done
+[usb/dwc_otg] Port interrupt: HPRT=0x0002000D
+[input] window closed: 0 USB events, 0 serial events (0 raw serial bytes), keyboard connected: true
+
+[process] Initializing...
+[process] Initializing process management...
+[scheduler] Initializing round-robin scheduler...
+[scheduler] Scheduler initialized
+[process] Process management initialized
+
+[users] Initializing user management...
+[users] Initializing user management system...
+[users] 2 users configured
+[users]   - admin (admin)
+[users]   - user (user)
+
+[pi] WebbOS Pi integrated kernel initialized (core + storage + gfx/input + top slice)
+[pi] System is ready. Type 'help' for available commands.
+
+[pi] Serial shell ready. Type 'help' for available commands.
+[pi] (Pi integrated: core + storage + gfx/input + top slice on aarch64)
+[pi] $ 
+[pi] heartbeat 24
+[pi] $ qemu-system-aarch64: terminating on signal 15 from pid 15621 (python3)

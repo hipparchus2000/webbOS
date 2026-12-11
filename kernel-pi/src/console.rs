@@ -10,6 +10,31 @@
 
 use core::fmt;
 
+/// Console initialisation (SEAM 1).
+///
+/// The early serial output (`serial::early_write_byte`) already
+/// configures the PL011 lazily on first use, so `println!` works
+/// from the first instruction of `kernel_entry`. `init()` makes that
+/// explicit for common code: it (re-)initialises the PL011 through
+/// the `hal::Pl011` driver with the board's UART clock, so the
+/// console is a real `hal::Serial` device, not just a boot-time
+/// accident, and the same driver serves `read_byte()` below.
+/// Idempotent — same 115200 8N1 configuration either way.
+pub fn init() {
+    use crate::hal::{Board as BoardTrait, Pl011};
+    let mut uart = Pl011::new(crate::board::Board::UART0_BASE);
+    uart.init(crate::board::Board::UART_CLOCK_HZ);
+    let _ = uart;
+}
+
+/// Read one byte from the console UART if available, without
+/// blocking (SEAM 1: the serial command loop's input path).
+pub fn read_byte() -> Option<u8> {
+    use crate::hal::{Board as BoardTrait, Pl011, Serial};
+    let mut uart = Pl011::new(crate::board::Board::UART0_BASE);
+    uart.read_byte()
+}
+
 /// Print formatted output through the early PL011 UART.
 ///
 /// # Safety

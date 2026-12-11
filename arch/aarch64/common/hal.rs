@@ -35,6 +35,17 @@ pub trait Board {
     /// 0xFE000000, BCM2712: 0x107C000000). Offsets of the on-SoC
     /// blocks (timer, GPIO, UART, mailbox, SDHCI) are measured from here.
     const PERIPHERAL_BASE: u64;
+    /// Size of the SoC peripheral window in bytes (16 MiB on Pi 3/4,
+    /// 64 MiB on Pi 5 — the BCM2712 on-SoC window runs to 0x1080000000
+    /// and holds the GIC at 0x107FFF8000).
+    const PERIPHERAL_SIZE: u64;
+    /// Second Device window base, or 0 if the board has none: Pi 3's
+    /// ARM local (QA7) interrupt controller (0x40000000), Pi 4's local
+    /// peripherals incl. GIC (0xFF800000), Pi 5's RP1 southbridge
+    /// (0x1F00000000). Mapped as Device memory by the MMU bring-up.
+    const EXTRA_DEVICE_BASE: u64;
+    /// Size of the second Device window in bytes, or 0 if none.
+    const EXTRA_DEVICE_SIZE: u64;
     /// PL011 UART0 base — the early/debug UART. On Pi 5 this is the
     /// BCM2712's own UART0 (0x107D001000); the GPIO-header UART lives
     /// behind RP1 and needs PCIe up first (see RP1_UART0_BASE).
@@ -56,6 +67,12 @@ pub trait Board {
     /// USB controller base at a fixed MMIO address, or 0 when USB is
     /// reached another way (Pi 4: PCIe VL805 xHCI; Pi 5: RP1 xHCI).
     const USB_BASE: u64;
+    /// BCM2835 system timer base (1 MHz free-running counter; the
+    /// delay source for the USB host driver). Pi 3: 0x3F003000,
+    /// Pi 4: 0xFE003000, Pi 5: 0x107C003000 (BCM2712 window + 0x3000;
+    /// unverified on real hardware — the Pi 5 USB path is xHCI, not
+    /// DWC2, so this is only a fallback delay source there).
+    const SYSTEM_TIMER_BASE: u64;
     /// RAM size in bytes to assume when the DTB cannot be read
     /// (the bootloader falls back to this; 1 GiB on all boards).
     const RAM_SIZE_FALLBACK: u64;

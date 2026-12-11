@@ -52,15 +52,21 @@ pub mod labels {
     pub const DERIVED: &[u8] = b"derived";
 }
 
-/// Create HkdfLabel structure as per TLS 1.3
+/// Create HkdfLabel structure as per TLS 1.3 (RFC 8446 §7.1).
+/// The label is "tls13 " + Label — the earlier version omitted the
+/// "tls13 " prefix, so every derived secret was wrong and no real
+/// server would have accepted our Finished.
 fn make_label(label: &[u8], context: &[u8], length: u16) -> Vec<u8> {
-    let mut result = Vec::with_capacity(2 + 1 + label.len() + 1 + context.len());
-    
+    const TLS13_PREFIX: &[u8] = b"tls13 ";
+    let mut result =
+        Vec::with_capacity(2 + 1 + TLS13_PREFIX.len() + label.len() + 1 + context.len());
+
     // Length
     result.extend_from_slice(&length.to_be_bytes());
-    
-    // Label length and label
-    result.push(label.len() as u8);
+
+    // Label length and label ("tls13 " + label)
+    result.push((TLS13_PREFIX.len() + label.len()) as u8);
+    result.extend_from_slice(TLS13_PREFIX);
     result.extend_from_slice(label);
     
     // Context length and context

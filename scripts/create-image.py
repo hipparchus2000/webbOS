@@ -39,12 +39,17 @@ def create_fat32_image(output_path, size_mb=64, label="WEBBOS"):
     """
     # Calculate sizes
     size_bytes = size_mb * 1024 * 1024
-    if size_mb > 131072:
+    # Stage 64 (LBA48): the old 128 GiB cap is gone — ATA LBA48 now
+    # addresses past 2^28 sectors, so images up to FAT32's own hard
+    # ceiling (2 TiB: total_sectors_32 is a u32) are buildable. Past
+    # 2 TiB, exFAT is the answer (Stage 64). The kernel's whole-FAT
+    # cache (32,768 sectors) still bounds the cluster count: at
+    # 256 GiB the FAT is ~32,765 sectors, just inside it.
+    if size_mb > 2097152:
         raise ValueError(
-            f"Image size {size_mb} MB exceeds the 128 GiB supported maximum "
-            "(131072 MB): LBA28 addressing tops out at 2^28 sectors "
-            "(~137 GB), so larger drives need LBA48 — very end of the "
-            "todo list, after TLS (see issue #85)")
+            f"Image size {size_mb} MB exceeds the 2 TiB FAT32 maximum "
+            "(2097152 MB): total_sectors_32 is a u32, so larger "
+            "volumes need exFAT (see Stage 64)")
     bytes_per_sector = 512
     # Sectors per cluster: the kernel caches the whole FAT up to 32768
     # sectors (kernel/src/fs/fat32/mod.rs), i.e. ~4.2M FAT entries, so

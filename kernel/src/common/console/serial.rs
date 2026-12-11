@@ -1,4 +1,13 @@
 //! Serial port driver (UART 16550)
+//!
+//! aarch64: there is no x86 I/O-port UART. The port helpers are
+//! no-ops / return 0xFF, `is_transmit_empty` reads true (writes
+//! are dropped instantly, never spun on) and `data_available`
+//! reads false / `try_receive` returns None (no input source —
+//! returning the 0xFF status byte as data would feed the console
+//! a constant phantom byte stream). The Pi console lives in
+//! kernel-pi, not here; this keeps the full kernel compiling for
+//! aarch64 without pretending a COM port exists.
 
 use core::fmt;
 
@@ -48,6 +57,9 @@ impl SerialPort {
 
     /// Output byte to port
     unsafe fn outb(port: u16, val: u8) {
+        #[cfg(target_arch = "aarch64")]
+        let _ = (port, val);
+        #[cfg(target_arch = "x86_64")]
         core::arch::asm!(
             "out dx, al",
             in("dx") port,
@@ -58,23 +70,50 @@ impl SerialPort {
 
     /// Input byte from port
     unsafe fn inb(port: u16) -> u8 {
-        let val: u8;
-        core::arch::asm!(
-            "in al, dx",
-            in("dx") port,
-            out("al") val,
-            options(nomem, nostack)
-        );
-        val
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = port;
+            // No UART: reads return 0xFF (the "nothing there"
+            // value). The status helpers below are cfg-gated, so
+            // this value never drives a decision.
+            return 0xFF;
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            let val: u8;
+            core::arch::asm!(
+                "in al, dx",
+                in("dx") port,
+                out("al") val,
+                options(nomem, nostack)
+            );
+            val
+        }
     }
 
     /// Check if transmit buffer is empty
     fn is_transmit_empty(&self) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // No UART: pretend the (absent) transmitter is always
+            // empty, so write_byte drops the byte at once instead
+            // of spinning 100k times on a FIFO that never drains.
+            let _ = self;
+            return true;
+        }
+        #[cfg(target_arch = "x86_64")]
         unsafe { (Self::inb(self.port + 5) & 0x20) != 0 }
     }
 
     /// Check if data is available to read
     fn data_available(&self) -> bool {
+        #[cfg(target_arch = "aarch64")]
+        {
+            // No UART: never any data.
+            let _ = self;
+            return false;
+        }
+        #[cfg(target_arch = "x86_64")]
         unsafe { (Self::inb(self.port + 5) & 0x01) != 0 }
     }
 
@@ -135,7 +174,11 @@ impl fmt::Write for SerialPort {
 
 /// Try to receive a byte from COM1
 pub fn try_receive() -> Option<u8> {
+    // aarch64: no COM port, no input source.
+    #[cfg(target_arch = "aarch64")]
+    return None;
     // Simple implementation - just check COM1
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         let port = COM1;
         

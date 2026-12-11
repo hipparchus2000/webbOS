@@ -22,6 +22,9 @@ impl BoardTrait for Board {
     const CPU: &'static str = "Cortex-A72";
 
     const PERIPHERAL_BASE: u64 = 0xFE00_0000;
+    const PERIPHERAL_SIZE: u64 = 0x0100_0000; // 16 MiB: 0xFE000000-0xFF000000
+    const EXTRA_DEVICE_BASE: u64 = 0xFF80_0000; // local peripherals incl. GIC
+    const EXTRA_DEVICE_SIZE: u64 = 0x0080_0000; // 8 MiB: 0xFF800000-0x100000000
     const UART0_BASE: u64 = 0xFE20_1000;
     const UART_CLOCK_HZ: u32 = 48_000_000;
     const MAILBOX_BASE: u64 = 0xFE00_B880;
@@ -30,6 +33,7 @@ impl BoardTrait for Board {
     const SDHOST_BASE: u64 = 0xFE20_2000;
     const SDHCI_BASE: u64 = 0xFE34_0000; // EMMC2 (SD card on Pi 4)
     const USB_BASE: u64 = 0; // VL805 xHCI behind PCIe, no fixed base
+    const SYSTEM_TIMER_BASE: u64 = 0xFE00_3000;
     const RAM_SIZE_FALLBACK: u64 = 0x4000_0000; // 1 GiB
     const FRAMEBUFFER_VIA: FramebufferRoute = FramebufferRoute::Mailbox;
 }

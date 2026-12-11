@@ -26,6 +26,8 @@ const PRIMARY_CONTROL: u16 = 0x3F6;
 /// ATA commands
 const CMD_READ_SECTORS: u8 = 0x20;
 const CMD_WRITE_SECTORS: u8 = 0x30;
+const CMD_READ_SECTORS_EXT: u8 = 0x24;
+const CMD_WRITE_SECTORS_EXT: u8 = 0x34;
 const CMD_IDENTIFY: u8 = 0xEC;
 const CMD_FLUSH_CACHE: u8 = 0xE7;
 
@@ -37,9 +39,14 @@ const STATUS_ERR: u8 = 0x01;  // Error
 
 /// LBA28 address limit (issue #85): 2^28 sectors = 137,438,953,472
 /// bytes (~137 GB). A 128 GiB drive is 268,435,456 sectors, so every
-/// one of its sectors is addressable — it just fits. Anything past
-/// this needs LBA48 (very end of the todo list, after TLS).
+/// one of its sectors is addressable — it just fits. This limit now
+/// applies ONLY to drives that do not report LBA48 support (IDENTIFY
+/// word 83 bit 10); LBA48 drives use the 48-bit commands below.
+/// LBA48 tops out at 2^48 sectors (~144 PB) — no real drive is near
+/// it, so the practical limit on the LBA48 path is the drive's own
+/// IDENTIFY sector count (words 100-103).
 const LBA28_MAX_SECTORS: u64 = 1 << 28;
+const LBA48_MAX_SECTORS: u64 = 1 << 48;
 
 /// ATA drive structure
 pub struct AtaDrive {
@@ -129,7 +136,8 @@ impl AtaDrive {
         // Parse identification data
         self.parse_identify(&id_buffer);
 
-        println!("[ata] Found drive: {} sectors", self.sector_count);
+        println!("[ata] Found drive: {} sectors{}", self.sector_count,
+                 if self.lba48 { " (LBA48)" } else { " (LBA28 only)" });
         Ok(())
     }
 
@@ -288,6 +296,117 @@ impl AtaDrive {
         // Flush cache
         self.flush()
     }
+
+    /// Read sectors using LBA48 (Stage 64). ATA-6 48-bit protocol:
+    /// each task-file register is written TWICE — the first write
+    /// lands in the "previous" (high) register, the second in the
+    /// "current" (low) one — so high bytes go first, then low bytes.
+    /// Sector count is a u16 (0 means 65536 to the hardware); the
+    /// caller chunks at 65535 and never passes 0, same discipline as
+    /// the LBA28 path's 255-sector chunking (256 as u8 == 0 trap).
+    /// Device select is 0xE0/0xF0 (LBA mode, no head bits — LBA bits
+    /// 24-27 travel in the LBA-high register, not the device byte).
+    fn read_sectors_lba48(&self, lba: u64, count: u16, buf: &mut [u8]) -> Result<(), StorageError> {
+        if count == 0 {
+            return Err(StorageError::InvalidArgument);
+        }
+
+        // Wait for drive to be ready
+        self.wait_status();
+
+        // Select drive (LBA mode)
+        let drive_sel = if self.is_master { 0xE0 } else { 0xF0 };
+        unsafe {
+            write_port(self.base_port + 6, drive_sel);
+        }
+        wait_400ns(self.control_port);
+
+        // Set up LBA and count: high bytes first, then low bytes
+        unsafe {
+            write_port(self.base_port + 2, (count >> 8) as u8);
+            write_port(self.base_port + 3, ((lba >> 24) & 0xFF) as u8);
+            write_port(self.base_port + 4, ((lba >> 32) & 0xFF) as u8);
+            write_port(self.base_port + 5, ((lba >> 40) & 0xFF) as u8);
+            write_port(self.base_port + 2, (count & 0xFF) as u8);
+            write_port(self.base_port + 3, (lba & 0xFF) as u8);
+            write_port(self.base_port + 4, ((lba >> 8) & 0xFF) as u8);
+            write_port(self.base_port + 5, ((lba >> 16) & 0xFF) as u8);
+        }
+
+        // Send read command
+        unsafe {
+            write_port(self.base_port + 7, CMD_READ_SECTORS_EXT);
+        }
+
+        // Wait for command to complete (BSY clear and DRQ set)
+        self.wait_status();
+
+        // Read data
+        let mut offset = 0;
+        for _ in 0..count {
+            self.wait_drq()?;
+
+            unsafe {
+                for _ in 0..256 {
+                    let word = read_port_word(self.base_port);
+                    buf[offset] = (word & 0xFF) as u8;
+                    buf[offset + 1] = (word >> 8) as u8;
+                    offset += 2;
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Write sectors using LBA48 (Stage 64). Same double-write
+    /// register protocol as read_sectors_lba48.
+    fn write_sectors_lba48(&self, lba: u64, count: u16, buf: &[u8]) -> Result<(), StorageError> {
+        if count == 0 {
+            return Err(StorageError::InvalidArgument);
+        }
+
+        // Select drive (LBA mode)
+        let drive_sel = if self.is_master { 0xE0 } else { 0xF0 };
+        unsafe {
+            write_port(self.base_port + 6, drive_sel);
+        }
+        wait_400ns(self.control_port);
+
+        // Set up LBA and count: high bytes first, then low bytes
+        unsafe {
+            write_port(self.base_port + 2, (count >> 8) as u8);
+            write_port(self.base_port + 3, ((lba >> 24) & 0xFF) as u8);
+            write_port(self.base_port + 4, ((lba >> 32) & 0xFF) as u8);
+            write_port(self.base_port + 5, ((lba >> 40) & 0xFF) as u8);
+            write_port(self.base_port + 2, (count & 0xFF) as u8);
+            write_port(self.base_port + 3, (lba & 0xFF) as u8);
+            write_port(self.base_port + 4, ((lba >> 8) & 0xFF) as u8);
+            write_port(self.base_port + 5, ((lba >> 16) & 0xFF) as u8);
+        }
+
+        // Send write command
+        unsafe {
+            write_port(self.base_port + 7, CMD_WRITE_SECTORS_EXT);
+        }
+
+        // Write data
+        let mut offset = 0;
+        for _ in 0..count {
+            self.wait_drq()?;
+
+            unsafe {
+                for _ in 0..256 {
+                    let word = (buf[offset] as u16) | ((buf[offset + 1] as u16) << 8);
+                    write_port_word(self.base_port, word);
+                    offset += 2;
+                }
+            }
+        }
+
+        // Flush cache
+        self.flush()
+    }
 }
 
 impl BlockDevice for AtaDrive {
@@ -312,13 +431,58 @@ impl BlockDevice for AtaDrive {
             return Ok(());
         }
 
+        // HARDENING (Stage 60): refuse a buffer too short for the
+        // request instead of panicking on a slice index in the chunking
+        // below (`buf[offset..offset + to_read * 512]`). SDHCI already
+        // had this check; ATA did not — a corrupt BPB used to reach
+        // this with a too-short buffer.
+        if count.checked_mul(512).map_or(true, |need| buf.len() < need) {
+            return Err(StorageError::InvalidArgument);
+        }
+
+        // LBA48 (Stage 64): drives that report it (IDENTIFY word 83
+        // bit 10, parsed in parse_identify) are addressed with the
+        // 48-bit EXT commands, so sectors past 2^28 are reachable.
+        // The only refusal left is past the drive's own sector count
+        // (or past 2^48 if IDENTIFY gave no count) — never a wrap.
+        if self.lba48 {
+            let limit = if self.sector_count > 0 {
+                self.sector_count.min(LBA48_MAX_SECTORS)
+            } else {
+                LBA48_MAX_SECTORS
+            };
+            if start.checked_add(count as u64).map_or(true, |end| end > limit) {
+                return Err(StorageError::InvalidArgument);
+            }
+
+            // LBA48 sector-count register is a u16: 0 means 65536
+            // sectors to the hardware, but read_sectors_lba48()
+            // rejects count == 0, so chunk at 65535 (the LBA48 twin
+            // of the LBA28 255-sector rule below).
+            if count > 65535 {
+                let mut offset = 0;
+                let mut remaining = count;
+                let mut current_lba = start;
+
+                while remaining > 0 {
+                    let to_read = remaining.min(65535);
+                    self.read_blocks(current_lba, to_read, &mut buf[offset..offset + to_read * 512])?;
+                    offset += to_read * 512;
+                    remaining -= to_read;
+                    current_lba += to_read as u64;
+                }
+                return Ok(());
+            }
+
+            return self.read_sectors_lba48(start, count as u16, buf);
+        }
+
         // LBA28 (issue #85): the drive is addressed with 28-bit LBAs,
         // so sectors at or past 2^28 (~137 GB) are unreachable; the old
         // code truncated the LBA to its low 28 bits in
         // read_sectors_lba28 and silently hit the wrong sectors.
-        // Refuse loudly instead. (LBA48 support is future work —
-        // very end of the todo list, after TLS — so 128 GiB is the
-        // largest usable drive on this path for now.)
+        // Refuse loudly instead. This path is only taken by drives
+        // without LBA48 support; every QEMU IDE drive reports LBA48.
         if start.checked_add(count as u64).map_or(true, |end| end > LBA28_MAX_SECTORS) {
             return Err(StorageError::InvalidArgument);
         }
@@ -353,8 +517,44 @@ impl BlockDevice for AtaDrive {
             return Ok(());
         }
 
+        // HARDENING (Stage 60): see read_blocks — same short-buffer
+        // panic in the chunking below.
+        if count.checked_mul(512).map_or(true, |need| buf.len() < need) {
+            return Err(StorageError::InvalidArgument);
+        }
+
+        // LBA48 (Stage 64): see read_blocks — 48-bit EXT commands,
+        // refusal only past the drive's own sector count / 2^48.
+        if self.lba48 {
+            let limit = if self.sector_count > 0 {
+                self.sector_count.min(LBA48_MAX_SECTORS)
+            } else {
+                LBA48_MAX_SECTORS
+            };
+            if start.checked_add(count as u64).map_or(true, |end| end > limit) {
+                return Err(StorageError::InvalidArgument);
+            }
+
+            if count > 65535 {
+                let mut offset = 0;
+                let mut remaining = count;
+                let mut current_lba = start;
+
+                while remaining > 0 {
+                    let to_write = remaining.min(65535);
+                    self.write_blocks(current_lba, to_write, &buf[offset..offset + to_write * 512])?;
+                    offset += to_write * 512;
+                    remaining -= to_write;
+                    current_lba += to_write as u64;
+                }
+                return Ok(());
+            }
+
+            return self.write_sectors_lba48(start, count as u16, buf);
+        }
+
         // See read_blocks: refuse LBAs past the LBA28 limit instead of
-        // wrapping onto the wrong sectors.
+        // wrapping onto the wrong sectors. LBA28-only drives only.
         if start.checked_add(count as u64).map_or(true, |end| end > LBA28_MAX_SECTORS) {
             return Err(StorageError::InvalidArgument);
         }
@@ -423,31 +623,55 @@ pub fn init() {
 }
 
 /// Read byte from I/O port
+///
+/// aarch64: no x86 I/O ports — reads return 0xFF, which is exactly
+/// the value `AtaDrive::init` treats as "no drive detected", so
+/// the ATA probe fails cleanly with `NotFound` and no drive is
+/// ever registered. Writes are no-ops.
 unsafe fn read_port(port: u16) -> u8 {
-    let val: u8;
-    asm!(
-        "in al, dx",
-        in("dx") port,
-        out("al") val,
-        options(nomem, nostack)
-    );
-    val
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = port;
+        return 0xFF;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let val: u8;
+        asm!(
+            "in al, dx",
+            in("dx") port,
+            out("al") val,
+            options(nomem, nostack)
+        );
+        val
+    }
 }
 
 /// Read word from I/O port
 unsafe fn read_port_word(port: u16) -> u16 {
-    let val: u16;
-    asm!(
-        "in ax, dx",
-        in("dx") port,
-        out("ax") val,
-        options(nomem, nostack)
-    );
-    val
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = port;
+        return 0xFFFF;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        let val: u16;
+        asm!(
+            "in ax, dx",
+            in("dx") port,
+            out("ax") val,
+            options(nomem, nostack)
+        );
+        val
+    }
 }
 
 /// Write byte to I/O port
 unsafe fn write_port(port: u16, val: u8) {
+    #[cfg(target_arch = "aarch64")]
+    let _ = (port, val);
+    #[cfg(target_arch = "x86_64")]
     asm!(
         "out dx, al",
         in("dx") port,
@@ -458,6 +682,9 @@ unsafe fn write_port(port: u16, val: u8) {
 
 /// Write word to I/O port
 unsafe fn write_port_word(port: u16, val: u16) {
+    #[cfg(target_arch = "aarch64")]
+    let _ = (port, val);
+    #[cfg(target_arch = "x86_64")]
     asm!(
         "out dx, ax",
         in("dx") port,

@@ -8,6 +8,19 @@ use alloc::collections::BTreeMap;
 use spin::Mutex;
 use lazy_static::lazy_static;
 
+#[cfg(target_arch = "x86_64")]
+pub mod context;
+/// aarch64 Context (INTEGRATION): the real CORE context — same
+/// source file as `crate::arch::context`
+/// (`arch/aarch64/common/kernel-arch-aarch64/context.rs`), included
+/// here so `common/process` uses the real switchable Context
+/// (callee-saved x19–x30/sp/pc/pstate/x0, `switch_context`,
+/// `new_kernel_thread`). This REPLACES the SEAM 4 TEMP stub (all-zero
+/// regs, `new()` only); the stub is gone. Note the file is compiled
+/// twice (once as `arch::context`, once here) — same source, two
+/// module instances; a later cleanup can re-export instead.
+#[cfg(target_arch = "aarch64")]
+#[path = "../../../../arch/aarch64/common/kernel-arch-aarch64/context.rs"]
 pub mod context;
 pub mod scheduler;
 

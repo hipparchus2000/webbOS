@@ -231,7 +231,9 @@ pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
         // This includes:
         // - VGA buffer at 0xB8000
         // - Kernel at 0x100000-0x300000
-        // - Stack at 0x500000
+        // (The stack no longer lives here: Stage 64 moved it to
+        // 0x2000000, reached only through its higher-half mapping
+        // below — the low identity map never covered it.)
         for i in 0..4u64 {
             manager.map_large_page(
                 i * 0x200000,
@@ -255,20 +257,21 @@ pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
         // load_kernel), not a byte count, so the image spans
         // [0x100000, kernel_size). Derive the window from it instead of a
         // fixed 4MB: a fixed window is exactly what the image outgrew once
-        // already. The stack lives at 0x500000, so cap the window there;
+        // already. The stack lives at 0x2000000 (Stage 64: moved from
+        // 0x600000), so cap the window there;
         // the 2MB large-page mapping below still covers anything past it,
         // but that would mean the image has grown into the stack.
         let kernel_start: u64 = 0x100000;
         let kernel_pages = (kernel_size as u64)
             .saturating_sub(kernel_start)
             .div_ceil(0x1000);
-        let max_kernel_pages: u64 = (0x500000 - kernel_start) / 0x1000;
+        let max_kernel_pages: u64 = (0x2000000 - kernel_start) / 0x1000;
         let kernel_pages = kernel_pages.min(max_kernel_pages);
-        if (kernel_size as u64) > 0x500000 {
+        if (kernel_size as u64) > 0x2000000 {
             // TK-01: best-effort log, never uefi::println! — a transient
             // console failure must not panic the bootloader.
             crate::boot_log(core::format_args!(
-                "WARNING: kernel image (end {:#x}) reaches the stack at 0x500000\n",
+                "WARNING: kernel image (end {:#x}) reaches the stack at 0x2000000\n",
                 kernel_size
             ));
         }
@@ -282,13 +285,13 @@ pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
             )?;
         }
         
-        // Map kernel stack at 0xFFFF_8000_0050_0000 (5MB in higher half)
+        // Map kernel stack at 0xFFFF_8000_0200_0000 (32MB in higher half)
         // The kernel expects the stack at this virtual address
-        // Stack is 128KB, map it with 4KB pages for flexibility
-        // Physical stack is allocated at 0x500000 (5MB physical)
-        for i in 0..32u64 { // 32 * 4KB = 128KB
-            let phys_addr = 0x500000 + i * 0x1000;
-            let virt_addr = 0xFFFF_8000_0050_0000 + i * 0x1000;
+        // Stack is 512KB (Stage 63), map it with 4KB pages for flexibility
+        // Physical stack is allocated at 0x2000000 (32MB physical, Stage 64)
+        for i in 0..128u64 { // 128 * 4KB = 512KB
+            let phys_addr = 0x2000000 + i * 0x1000;
+            let virt_addr = 0xFFFF_8000_0200_0000 + i * 0x1000;
             manager.map_page(
                 virt_addr,
                 PhysAddr::new(phys_addr),

@@ -297,6 +297,7 @@ lazy_static! {
 
 /// File type
 pub mod ext2;
+pub mod exfat;
 pub mod fat32;
 pub mod boot_disk;
 
@@ -307,6 +308,7 @@ pub fn init() {
     // Initialize filesystem drivers
     ext2::init();
     fat32::init();
+    exfat::init();
 
     println!("[vfs] VFS initialized");
 }

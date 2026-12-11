@@ -42,6 +42,28 @@ global_asm!(include_str!("boot.S"));
 const KERNEL_LOAD_ADDR: usize = 0x100000; // 1MB mark
 static BOOTLOADER_NAME: &[u8] = b"WebbOS-Pi-Bootloader\0";
 
+/// Kernel link base (see kernel-arch-aarch64/linker.ld): no segment
+/// may load below this. It also keeps every segment clear of the
+/// bootloader itself ([0x80000, 0x100000)) and of the exception
+/// vectors / boot stub below 0x80000.
+/// Kernel link window end: link base + the 14 MiB staged region
+/// (`get_kernel_size()`), so no segment can run past the staged area
+/// or into wild high memory.
+const KERNEL_LINK_BASE: u64 = 0x200000;
+const KERNEL_LINK_END: u64 = 0x1000000;
+
+/// Refuse a malformed kernel ELF: print why and halt. The bootloader
+/// has no error path back to a shell — a corrupt image must stop here
+/// loudly, never jump into garbage.
+fn elf_halt(msg: &str) -> ! {
+    uart_puts("ERROR: invalid kernel ELF: ");
+    uart_puts(msg);
+    uart_puts("\nHalting.\n");
+    loop {
+        unsafe { asm!("wfe", options(nomem, nostack)); }
+    }
+}
+
 // Memory map storage (at a fixed location after the bootloader)
 const MEM_MAP_ADDR: usize = 0x90000;
 const MAX_MEMORY_REGIONS: usize = 32;
@@ -206,46 +228,159 @@ fn load_kernel() -> usize {
 /// Load ELF kernel
 unsafe fn load_elf_kernel(addr: usize) -> usize {
     let elf = &*(addr as *const Elf64Hdr);
-    
+
     uart_puts("ELF entry point: ");
     uart_hex(elf.e_entry);
     uart_puts("\n");
-    
+
+    // HARDENING (Stage 60): the ELF header and program headers come
+    // from the staged kernel image on the SD card — untrusted input.
+    // The old code built a phdr slice from `e_phoff`/`e_phnum` with
+    // no bounds check (a huge e_phnum read past the staged image into
+    // arbitrary memory), copied each segment from `p_offset`/`p_filesz`
+    // with no check against the staged region, and computed
+    // `p_paddr + p_memsz` with a wrapping add — so a crafted p_memsz
+    // could wrap the self-clobber guard's end check and land a wild
+    // write. The staged image occupies [addr, addr + get_kernel_size()).
+    if elf.e_phentsize as usize != core::mem::size_of::<Elf64Phdr>() {
+        elf_halt("bad program header size");
+    }
+    let phdr_bytes = match (elf.e_phnum as usize)
+        .checked_mul(core::mem::size_of::<Elf64Phdr>())
+    {
+        Some(n) => n,
+        None => elf_halt("program header count overflows"),
+    };
+    let phdr_end = match (elf.e_phoff as usize).checked_add(phdr_bytes) {
+        Some(n) => n,
+        None => elf_halt("program header offset overflows"),
+    };
+    if phdr_end > get_kernel_size() {
+        elf_halt("program headers past staged image");
+    }
     let phdrs = core::slice::from_raw_parts(
         (addr + elf.e_phoff as usize) as *const Elf64Phdr,
         elf.e_phnum as usize,
     );
-    
-    for phdr in phdrs.iter().filter(|p| p.p_type == PT_LOAD && p.p_filesz > 0) {
-        // SELF-CLOBBER GUARD (Stage 51): the bootloader itself lives at
-        // 0x80000 (image + .bss, including BOOT_INFO) with the memory
-        // map at 0x90000 — the whole [0x80000, 0x100000) range is the
-        // bootloader's. A kernel linked at 0x80000 (the donor layout)
-        // would have its segments copied over the running bootloader.
-        // The kernel now links at 0x200000 (see kernel-arch-aarch64/
-        // linker.ld), so this must never fire; if it does, halt loudly
-        // instead of silently corrupting the boot.
-        if phdr.p_paddr < 0x100000 && phdr.p_paddr + phdr.p_memsz > 0x80000 {
-            uart_puts("ERROR: kernel segment overlaps bootloader! dest=");
+
+    // Whether any PT_LOAD segment covers the entry point: jumping to
+    // an address no segment loaded is jumping into garbage.
+    let mut entry_covered = false;
+
+    // Every PT_LOAD segment is loaded — including pure-.bss ones
+    // (filesz 0, memsz > 0). The old filter (`p_filesz > 0`) skipped
+    // those entirely, so .bss held stale kernel-ELF file bytes: the
+    // staged ELF image covers the .bss addresses, and every
+    // zero-initialised static started as garbage. First casualty was
+    // the USB stack's spin::Once states (Stage 57 GFX seam): the
+    // DWC_OTG Once status byte read 0x01 (Running), so the first
+    // lock spun forever. rust-lld emits .bss as its own LOAD segment
+    // whenever it lands on its own page, so this is layout-dependent
+    // — the current kernel happens to share .bss with .data in one
+    // segment, but any rebuild can split it off again.
+    // STAGED-ELF OVERLAP HAZARD (Stage 62): the staged kernel ELF
+    // sits at [0x100000, 0x100000 + file_size) and the kernel load
+    // window is [0x200000, 0x1000000) — they OVERLAP. A segment's
+    // source (staged file bytes) can lie inside another segment's
+    // destination, so copying in program-header order (ascending
+    // dest) lets a low segment's copy destroy a higher segment's
+    // source before it is read. That is exactly what happened when
+    // the kernel grew past the threshold: .text's copy to
+    // [0x200000, 0x2E1FE4] overwrote the staged .rodata tail at
+    // [0x200000, 0x20AF88] (file offsets 0x100000..0x10AF88), so
+    // .rodata [0x2FF000, 0x30AF88] and .data loaded as .text bytes
+    // and the kernel died with a Data Abort in core::fmt on Pi 3
+    // (Stage 61's smaller kernel stayed just under the threshold:
+    // its .rodata source ended at 0x1FA560 < 0x200000).
+    //
+    // Fix: copy PT_LOAD segments in REVERSE program-header order
+    // (highest destination first). rust-lld emits segments in
+    // ascending vaddr order, so reverse is descending dest. A
+    // segment's source sits ~0xFF000 below its own dest
+    // (src = 0x100000 + p_offset, and p_offset tracks
+    // p_paddr - 0x200000 + 0x1000), so a source can only overlap a
+    // LOWER destination — and descending order reads every source
+    // before any lower copy can clobber it. The .bss-only zeroing
+    // and the entry-covered check are order-independent.
+    let mut load_order: [usize; 16] = [0; 16];
+    let mut load_count = 0usize;
+    for (i, phdr) in phdrs.iter().enumerate() {
+        if phdr.p_type == PT_LOAD {
+            if load_count < load_order.len() {
+                load_order[load_count] = i;
+                load_count += 1;
+            } else {
+                elf_halt("too many PT_LOAD segments");
+            }
+        }
+    }
+    let mut oi = load_count;
+    while oi > 0 {
+        oi -= 1;
+        let phdr = &phdrs[load_order[oi]];
+        // (segment validation + copy, unchanged — see below)
+        load_one_segment(addr, elf.e_entry, phdr, &mut entry_covered);
+    }
+
+    if !entry_covered {
+        elf_halt("entry point is not inside any loaded segment");
+    }
+
+    elf.e_entry as usize
+}
+
+/// Validate + copy one PT_LOAD segment (split out of
+/// load_elf_kernel so the reverse-order loop above stays readable).
+unsafe fn load_one_segment(addr: usize, entry: u64, phdr: &Elf64Phdr, entry_covered: &mut bool) {
+    {
+        // HARDENING (Stage 60): validate this segment before touching
+        // memory. The file range must lie inside the staged image and
+        // the destination range must lie inside the kernel link window
+        // [KERNEL_LINK_BASE, KERNEL_LINK_END), both with checked
+        // arithmetic — no wrapping add. The window check subsumes the
+        // old self-clobber guard (Stage 51: dest in [0x80000, 0x100000)
+        // would clobber the running bootloader): the link base is above
+        // the whole bootloader + staged-image region start, so a kernel
+        // linked at 0x80000 is refused here instead of halting mid-copy.
+        let file_end = phdr.p_offset.saturating_add(phdr.p_filesz);
+        if file_end as usize > get_kernel_size() {
+            elf_halt("segment file range past staged image");
+        }
+        let dest_end = phdr.p_paddr.saturating_add(phdr.p_memsz);
+        if phdr.p_paddr < KERNEL_LINK_BASE || dest_end > KERNEL_LINK_END {
+            elf_halt("segment destination outside kernel link window");
+        }
+        if entry >= phdr.p_paddr && entry < dest_end {
+            *entry_covered = true;
+        }
+
+        // Pure-.bss LOAD segment: nothing to copy, but the whole
+        // memsz range must be zeroed (see the filter note above).
+        // The link-window check above already ran for this segment
+        // (it keys on p_memsz), so a .bss over the bootloader still
+        // halts loudly instead of corrupting the boot.
+        if phdr.p_filesz == 0 {
+            uart_puts("Zeroing BSS-only segment: dest=");
             uart_hex(phdr.p_paddr);
             uart_puts(" size=");
             uart_dec(phdr.p_memsz);
-            uart_puts("\nRefusing to load a kernel linked over 0x80000.\n");
-            loop {
-                unsafe { asm!("wfe", options(nomem, nostack)); }
-            }
+            uart_puts("\n");
+            core::ptr::write_bytes(phdr.p_paddr as *mut u8, 0, phdr.p_memsz as usize);
+            return;
         }
 
         uart_puts("Loading segment: dest=");
         uart_hex(phdr.p_paddr);
+        uart_puts(" src=");
+        uart_hex((addr + phdr.p_offset as usize) as u64);
         uart_puts(" size=");
         uart_dec(phdr.p_filesz);
         uart_puts("\n");
-        
+
         let src = (addr + phdr.p_offset as usize) as *const u8;
         let dst = phdr.p_paddr as *mut u8;
         core::ptr::copy_nonoverlapping(src, dst, phdr.p_filesz as usize);
-        
+
         // Zero BSS
         if phdr.p_memsz > phdr.p_filesz {
             let bss_start = (phdr.p_paddr + phdr.p_filesz) as *mut u8;
@@ -253,8 +388,6 @@ unsafe fn load_elf_kernel(addr: usize) -> usize {
             core::ptr::write_bytes(bss_start, 0, bss_size);
         }
     }
-    
-    elf.e_entry as usize
 }
 
 // ELF structures
@@ -326,6 +459,9 @@ struct DeviceTree {
     header: DtbHeader,
     struct_block: usize,
     strings_block: usize,
+    /// End of the DTB in memory (base + totalsize, capped): the
+    /// walker must never read past this. See `DtbWalker`.
+    end: usize,
 }
 
 impl DeviceTree {
@@ -333,16 +469,40 @@ impl DeviceTree {
     fn new(base: usize) -> Self {
         // Read header from memory
         let header = unsafe { *(base as *const DtbHeader) };
-        
-        // Convert offsets to addresses (handle endianness)
-        let struct_block = base + u32::from_be(header.off_dt_struct) as usize;
-        let strings_block = base + u32::from_be(header.off_dt_strings) as usize;
-        
+
+        // HARDENING (Stage 60): do not trust the header's offsets
+        // until the magic checks out. A corrupt DTB used to send the
+        // walker to `base + garbage`, reading volatile memory at an
+        // arbitrary address. With a bad magic the blocks point at the
+        // header itself, so the first token read yields the magic
+        // (an unknown token) and the walk ends at once; every caller
+        // already falls back to defaults when the walk finds nothing.
+        // `end` bounds the walker even for a well-formed magic with a
+        // lying totalsize (capped at 1 MiB — real DTBs are tens of KB).
+        let magic_ok = u32::from_be(header.magic) == DTB_MAGIC;
+        let totalsize = u32::from_be(header.totalsize) as usize;
+        let end = if magic_ok && totalsize > 0 {
+            base.saturating_add(totalsize.min(1 << 20))
+        } else {
+            base
+        };
+        let struct_block = if magic_ok {
+            base.saturating_add(u32::from_be(header.off_dt_struct) as usize)
+        } else {
+            base
+        };
+        let strings_block = if magic_ok {
+            base.saturating_add(u32::from_be(header.off_dt_strings) as usize)
+        } else {
+            base
+        };
+
         Self {
             base,
             header,
             struct_block,
             strings_block,
+            end,
         }
     }
     
@@ -368,7 +528,7 @@ impl DeviceTree {
     
     /// Find the /memory node and extract reg property
     fn find_memory_node(&self) -> Option<(u64, u64)> {
-        let mut walker = DtbWalker::new(self.struct_block, self.strings_block);
+        let mut walker = DtbWalker::new(self.struct_block, self.strings_block, self.end);
         
         // Walk through the device tree
         while let Some(token) = walker.next_token() {
@@ -437,7 +597,7 @@ impl DeviceTree {
     /// Find framebuffer information in device tree
     fn find_framebuffer_node(&self) -> Option<FramebufferInfo> {
         // Look in /chosen node for framebuffer info
-        let mut walker = DtbWalker::new(self.struct_block, self.strings_block);
+        let mut walker = DtbWalker::new(self.struct_block, self.strings_block, self.end);
         
         while let Some(token) = walker.next_token() {
             match token {
@@ -586,7 +746,7 @@ impl DeviceTree {
     /// Get UART base address
     fn get_uart_base(&self) -> Option<u64> {
         // Look for serial device in /soc
-        let mut walker = DtbWalker::new(self.struct_block, self.strings_block);
+        let mut walker = DtbWalker::new(self.struct_block, self.strings_block, self.end);
         
         while let Some(token) = walker.next_token() {
             match token {
@@ -708,27 +868,41 @@ enum DtbToken<'a> {
     End,
 }
 
-/// DTB structure block walker
+/// DTB structure block walker.
+///
+/// HARDENING (Stage 60): the walker used to trust the DTB completely —
+/// `next_token` read a volatile u32 at an unchecked pointer, an
+/// FDT_PROP `len` built a slice of arbitrary length, and the string
+/// scans ran until they found a zero byte anywhere in memory. A
+/// corrupt DTB could hang the boot or hand the parser slices over
+/// memory outside the blob (whose values then become UART/framebuffer
+/// addresses). `end` bounds every read to the DTB itself.
 struct DtbWalker {
     ptr: usize,
     strings_block: usize,
+    end: usize,
 }
 
 impl DtbWalker {
     /// Create a new walker starting at the structure block
-    fn new(struct_block: usize, strings_block: usize) -> Self {
+    fn new(struct_block: usize, strings_block: usize, end: usize) -> Self {
         Self {
             ptr: struct_block,
             strings_block,
+            end,
         }
     }
-    
+
     /// Get the next token from the structure block
     fn next_token<'a>(&mut self) -> Option<DtbToken<'a>> {
         loop {
+            // No room for even a token: the DTB ends here.
+            if self.ptr.checked_add(4).map_or(true, |e| e > self.end) {
+                return None;
+            }
             let token = unsafe { core::ptr::read_volatile(self.ptr as *const u32) };
             let token_be = u32::from_be(token);
-            
+
             match token_be {
                 FDT_BEGIN_NODE => {
                     self.ptr += 4;
@@ -744,26 +918,35 @@ impl DtbWalker {
                 }
                 FDT_PROP => {
                     self.ptr += 4;
+                    // No room for the property header (len + nameoff).
+                    if self.ptr.checked_add(8).map_or(true, |e| e > self.end) {
+                        return None;
+                    }
                     // Read property header
-                    let len = u32::from_be(unsafe { 
-                        core::ptr::read_volatile(self.ptr as *const u32) 
+                    let len = u32::from_be(unsafe {
+                        core::ptr::read_volatile(self.ptr as *const u32)
                     }) as usize;
-                    let nameoff = u32::from_be(unsafe { 
-                        core::ptr::read_volatile((self.ptr + 4) as *const u32) 
+                    let nameoff = u32::from_be(unsafe {
+                        core::ptr::read_volatile((self.ptr + 4) as *const u32)
                     }) as usize;
                     self.ptr += 8;
-                    
+
                     // Get property name from strings block
                     let name = self.get_string(nameoff);
-                    
+
+                    // The value must fit inside the DTB; a lying `len`
+                    // used to build a slice over arbitrary memory.
+                    if len > self.end.saturating_sub(self.ptr) {
+                        return None;
+                    }
                     // Get property value
-                    let value = unsafe { 
-                        core::slice::from_raw_parts(self.ptr as *const u8, len) 
+                    let value = unsafe {
+                        core::slice::from_raw_parts(self.ptr as *const u8, len)
                     };
                     self.ptr += len;
                     // Align to 4-byte boundary
                     self.align_ptr();
-                    
+
                     return Some(DtbToken::Property(name, value));
                 }
                 FDT_NOP => {
@@ -799,35 +982,41 @@ impl DtbWalker {
         }
     }
     
-    /// Read a null-terminated string from current pointer
+    /// Read a null-terminated string from current pointer, bounded
+    /// by the end of the DTB and by 256 bytes (node/property names
+    /// are short). The old loop ran until it found a zero byte
+    /// anywhere in memory — a DTB with no NUL hung the boot.
     fn read_string<'a>(&self) -> &'a str {
         let start = self.ptr;
         let mut len = 0;
-        
-        // Find null terminator
-        unsafe {
-            while core::ptr::read_volatile((start + len) as *const u8) != 0 {
-                len += 1;
+
+        // Find null terminator (bounded scan)
+        while len < 256 && start.saturating_add(len) < self.end {
+            if unsafe { core::ptr::read_volatile((start + len) as *const u8) } == 0 {
+                break;
             }
+            len += 1;
         }
-        
+
         // Convert to str
         let bytes = unsafe { core::slice::from_raw_parts(start as *const u8, len) };
         core::str::from_utf8(bytes).unwrap_or("")
     }
-    
-    /// Get string from strings block at given offset
+
+    /// Get string from strings block at given offset, bounded the
+    /// same way as `read_string`.
     fn get_string<'a>(&self, offset: usize) -> &'a str {
-        let addr = self.strings_block + offset;
+        let addr = self.strings_block.saturating_add(offset);
         let mut len = 0;
-        
-        // Find null terminator
-        unsafe {
-            while core::ptr::read_volatile((addr + len) as *const u8) != 0 {
-                len += 1;
+
+        // Find null terminator (bounded scan)
+        while len < 256 && addr.saturating_add(len) < self.end {
+            if unsafe { core::ptr::read_volatile((addr + len) as *const u8) } == 0 {
+                break;
             }
+            len += 1;
         }
-        
+
         let bytes = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
         core::str::from_utf8(bytes).unwrap_or("")
     }

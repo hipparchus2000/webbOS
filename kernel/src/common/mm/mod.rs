@@ -4,7 +4,10 @@
 //! and the kernel heap allocator.
 
 use webbos_shared::bootinfo::BootInfo;
-use webbos_shared::types::{MemoryRegionType, PhysAddr, VirtAddr, PAGE_SIZE, KERNEL_BASE};
+use webbos_shared::types::{MemoryRegionType, PhysAddr, VirtAddr};
+#[cfg(target_arch = "x86_64")]
+use webbos_shared::types::{PAGE_SIZE, KERNEL_BASE};
+#[cfg(target_arch = "x86_64")]
 use crate::arch::paging::{BootInfoFrameAllocator, Page, PhysFrame, PageTableFlags, OffsetPageTable};
 use crate::println;
 
@@ -12,12 +15,23 @@ pub mod allocator;
 pub mod bump;
 
 /// Physical memory offset for kernel
-/// 
-/// The kernel is mapped at this virtual offset from physical addresses
+///
+/// x86: the kernel is mapped at this virtual offset from physical
+/// addresses. aarch64: the Pi MMU runs an identity map (Stage 55),
+/// so the offset is 0 — physical == virtual.
+#[cfg(target_arch = "x86_64")]
 pub const PHYSICAL_MEMORY_OFFSET: u64 = KERNEL_BASE;
+#[cfg(target_arch = "aarch64")]
+pub const PHYSICAL_MEMORY_OFFSET: u64 = 0;
 
 /// Kernel heap start address
+#[cfg(target_arch = "x86_64")]
 pub const HEAP_START: u64 = KERNEL_BASE + 0x40000000; // 1GB after kernel base
+/// aarch64 heap window: fixed 16 MiB window inside the Pi identity
+/// map, above the kernel, stack and bootloader staging area — the
+/// same design as `arch/aarch64/common/kernel-mm/mod.rs`.
+#[cfg(target_arch = "aarch64")]
+pub const HEAP_START: u64 = 0x1000000; // 16 MiB
 /// Maximum kernel heap size (issue #83). The heap is a page-mapped
 /// region, so this is not structural: the bootloader leaves the whole
 /// window at phys 0x40000000 unmapped in its 2MB-page map
@@ -83,12 +97,6 @@ pub unsafe fn init(boot_info: &'static BootInfo) {
     
     println!("  Total available memory: {} MB", total_memory / (1024 * 1024));
     
-    // Initialize paging
-    let mut mapper = crate::arch::paging::init(PHYSICAL_MEMORY_OFFSET);
-    
-    // Initialize frame allocator
-    let mut frame_allocator = BootInfoFrameAllocator::init(memory_map);
-    
     // Initialize heap, sized from the RAM actually installed
     // (issue #83): half of available RAM, clamped to
     // [HEAP_MIN_SIZE, HEAP_MAX_SIZE], 2MB-aligned.
@@ -97,22 +105,52 @@ pub unsafe fn init(boot_info: &'static BootInfo) {
         let clamped = half.clamp(HEAP_MIN_SIZE, HEAP_MAX_SIZE);
         clamped & !((2 * 1024 * 1024) - 1)
     };
-    allocator::init_heap(&mut mapper, &mut frame_allocator, heap_size)
-        .expect("heap initialization failed");
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Initialize paging
+        let mut mapper = crate::arch::paging::init(PHYSICAL_MEMORY_OFFSET);
+
+        // Initialize frame allocator
+        let mut frame_allocator = BootInfoFrameAllocator::init(memory_map);
+
+        allocator::init_heap(&mut mapper, &mut frame_allocator, heap_size)
+            .expect("heap initialization failed");
+
+        // Map framebuffer region if present
+        map_framebuffer(&mut mapper, &mut frame_allocator, &boot_info.framebuffer);
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // No paging / frame allocator on aarch64: the Pi MMU runs
+        // an identity map (Stage 55), so the heap is a fixed
+        // physical window inside it — same design as
+        // arch/aarch64/common/kernel-mm/ (HEAP_START 16 MiB, above
+        // the kernel, stack and bootloader staging area). The
+        // framebuffer is already identity-mapped too, so there is
+        // nothing to map here.
+        let heap_end = HEAP_START + heap_size;
+        assert!(
+            heap_end <= total_memory.max(HEAP_START + HEAP_MIN_SIZE),
+            "heap window 0x{:x}-0x{:x} exceeds RAM 0x{:x}",
+            HEAP_START,
+            heap_end,
+            total_memory
+        );
+        allocator::init_heap(HEAP_START, heap_size);
+    }
 
     println!("  Heap initialized: {} KB at {:016X} ({} MB available)",
         heap_size / 1024,
         HEAP_START,
         total_memory / (1024 * 1024)
     );
-    
-    // Map framebuffer region if present
-    map_framebuffer(&mut mapper, &mut frame_allocator, &boot_info.framebuffer);
 }
 
 /// Map the framebuffer region in page tables
-/// 
-/// This ensures the framebuffer is accessible at its expected virtual address
+///
+/// This ensures the framebuffer is accessible at its expected virtual address.
+/// x86 only: on aarch64 the framebuffer is already identity-mapped.
+#[cfg(target_arch = "x86_64")]
 unsafe fn map_framebuffer(
     mapper: &mut OffsetPageTable,
     frame_allocator: &mut BootInfoFrameAllocator,
@@ -177,8 +215,16 @@ pub fn phys_to_virt(addr: PhysAddr) -> VirtAddr {
 
 /// Convert virtual address to physical address (if mapped)
 pub fn virt_to_phys(addr: VirtAddr) -> Option<PhysAddr> {
-    crate::arch::paging::translate_addr(addr.as_u64(), PHYSICAL_MEMORY_OFFSET)
-        .map(|p| PhysAddr::new(p.as_u64()))
+    #[cfg(target_arch = "x86_64")]
+    {
+        return crate::arch::paging::translate_addr(addr.as_u64(), PHYSICAL_MEMORY_OFFSET)
+            .map(|p| PhysAddr::new(p.as_u64()));
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        // Identity map: virtual == physical.
+        return Some(PhysAddr::new(addr.as_u64()));
+    }
 }
 
 /// Convert virtual address (u64) to physical address (u64) for DMA

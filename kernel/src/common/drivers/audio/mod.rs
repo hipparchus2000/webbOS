@@ -32,16 +32,17 @@ pub const SAMPLE_RATE: u32 = 48_000;
 /// Max tone length: the DMA pool holds one 500 ms tone (96000 B)
 /// plus both drivers' rings/BDLs.
 ///
-/// NOTE (M5 boot landmine): the kernel image must end below phys
-/// 0x500000 — the bootloader allocates the kernel stack at fixed
-/// 0x500000 (bootloader/src/main.rs `allocate_stack`). The first M5
-/// build had a 256 KB DMA pool in .bss, the image ended at 0x50C691,
-/// the image reservation failed and the stack alloc failed with
-/// NOT_FOUND, so OVMF reported "Out of Resources" and the boot died
-/// before the kernel ran. Do not grow this pool (or .bss generally)
-/// past the point where the image ends below 0x500000; check the
-/// bootloader log's last "Loading segment" dest+memsz after any
-/// change that grows the image.
+/// NOTE (M5 boot landmine, Stage 61: stack moved 0x500000 -> 0x600000;
+/// Stage 64: moved again 0x600000 -> 0x2000000):
+/// the kernel image must end below phys 0x2000000 — the bootloader
+/// allocates the kernel stack at fixed 0x2000000 (bootloader/src/main.rs
+/// `allocate_stack`). The first M5 build had a 256 KB DMA pool in .bss,
+/// the image ended at 0x50C691, the image reservation failed and the
+/// stack alloc failed with NOT_FOUND, so OVMF reported "Out of
+/// Resources" and the boot died before the kernel ran. Do not grow this
+/// pool (or .bss generally) past the point where the image ends below
+/// 0x2000000; check the bootloader log's last "Loading segment"
+/// dest+memsz after any change that grows the image.
 pub const MAX_TONE_MS: u32 = 500;
 /// Bytes per stereo frame (2 channels x 16 bit).
 const BYTES_PER_FRAME: usize = 4;
@@ -87,24 +88,40 @@ pub fn dma_alloc(size: usize, align: usize) -> Option<(usize, u64)> {
 /// these match `drivers::input`'s). Safe wrappers: the port number
 /// is the only input, and the audio driver only ever touches its own
 /// devices' ports.
+///
+/// aarch64: no x86 I/O ports — reads return 0xFF/0xFFFF (the "no
+/// device" values, so HDA/AC97 probes fail cleanly) and writes are
+/// no-ops. The audio probe only runs via PCI enumeration, which is
+/// empty on aarch64, so these stubs are never reached in practice.
 pub struct PortIo;
 
 impl PortIo {
     #[inline]
     pub fn inb(port: u16) -> u8 {
-        let result: u8;
-        unsafe {
-            core::arch::asm!(
-                "in al, dx",
-                in("dx") port,
-                out("al") result,
-                options(nomem, nostack)
-            );
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = port;
+            return 0xFF;
         }
-        result
+        #[cfg(target_arch = "x86_64")]
+        {
+            let result: u8;
+            unsafe {
+                core::arch::asm!(
+                    "in al, dx",
+                    in("dx") port,
+                    out("al") result,
+                    options(nomem, nostack)
+                );
+            }
+            result
+        }
     }
     #[inline]
     pub fn outb(port: u16, value: u8) {
+        #[cfg(target_arch = "aarch64")]
+        let _ = (port, value);
+        #[cfg(target_arch = "x86_64")]
         unsafe {
             core::arch::asm!(
                 "out dx, al",
@@ -116,19 +133,30 @@ impl PortIo {
     }
     #[inline]
     pub fn inw(port: u16) -> u16 {
-        let result: u16;
-        unsafe {
-            core::arch::asm!(
-                "in ax, dx",
-                in("dx") port,
-                out("ax") result,
-                options(nomem, nostack)
-            );
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = port;
+            return 0xFFFF;
         }
-        result
+        #[cfg(target_arch = "x86_64")]
+        {
+            let result: u16;
+            unsafe {
+                core::arch::asm!(
+                    "in ax, dx",
+                    in("dx") port,
+                    out("ax") result,
+                    options(nomem, nostack)
+                );
+            }
+            result
+        }
     }
     #[inline]
     pub fn outw(port: u16, value: u16) {
+        #[cfg(target_arch = "aarch64")]
+        let _ = (port, value);
+        #[cfg(target_arch = "x86_64")]
         unsafe {
             core::arch::asm!(
                 "out dx, ax",
@@ -140,6 +168,9 @@ impl PortIo {
     }
     #[inline]
     pub fn outl(port: u16, value: u32) {
+        #[cfg(target_arch = "aarch64")]
+        let _ = (port, value);
+        #[cfg(target_arch = "x86_64")]
         unsafe {
             core::arch::asm!(
                 "out dx, eax",

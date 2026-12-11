@@ -142,20 +142,31 @@ pub type SyscallResult = i64;
 
 /// Initialize system call interface
 pub fn init() {
-    println!("[syscall] Initializing system call interface...");
+    #[cfg(target_arch = "x86_64")]
+    {
+        println!("[syscall] Initializing system call interface...");
 
-    // Setup syscall MSRs (IA32_STAR, IA32_LSTAR, IA32_FMASK)
-    unsafe {
-        setup_syscall_msrs();
+        // Setup syscall MSRs (IA32_STAR, IA32_LSTAR, IA32_FMASK)
+        unsafe {
+            setup_syscall_msrs();
+        }
+
+        println!("[syscall] System call interface initialized");
     }
-
-    println!("[syscall] System call interface initialized");
+    #[cfg(target_arch = "aarch64")]
+    {
+        // No SYSCALL/SYSRET on aarch64 (that is x86's fast-syscall
+        // mechanism); the SVC-based interface is future work, and
+        // there are no user processes to serve yet in any case.
+        println!("[syscall] aarch64: syscall interface not available (no SYSCALL instruction)");
+    }
 }
 
 /// Setup syscall MSRs
 ///
 /// # Safety
 /// This function is unsafe because it writes to MSRs.
+#[cfg(target_arch = "x86_64")]
 unsafe fn setup_syscall_msrs() {
     use crate::arch::gdt::KERNEL_CODE_SELECTOR;
 
@@ -217,6 +228,7 @@ unsafe fn setup_syscall_msrs() {
 /// System call entry point
 ///
 /// This is called by the SYSCALL instruction.
+#[cfg(target_arch = "x86_64")]
 #[naked]
 unsafe extern "C" fn syscall_entry() {
     core::arch::naked_asm!(

@@ -171,28 +171,82 @@ impl Fat32Fs {
             return Err(FsError::InvalidFilesystem);
         }
 
+        // HARDENING (Stage 60): validate the BPB geometry before any
+        // of it is trusted. Every field below comes off the disk, and
+        // the old code used it unchecked:
+        // - bytes_per_sector == 0 (or sectors_per_cluster == 0) made
+        //   bytes_per_cluster 0, and `read_clusters` then divides by
+        //   it (`offset / bytes_per_cluster`) — a kernel panic on a
+        //   corrupt disk. `update_fsinfo` also slices sector[484..488]
+        //   out of a bytes_per_sector-sized vec.
+        // - bytes_per_sector == 256 made the FAT chunk buffer
+        //   n*256 bytes while ATA reads n*512 into it — a slice-index
+        //   panic in `read_blocks`.
+        // - bytes_per_sector != 512 silently misread the disk: every
+        //   in-tree BlockDevice speaks 512-byte blocks, so a 4096 BPB
+        //   would parse FAT entries out of the wrong bytes.
+        // - sectors_per_cluster == 0 has the same divide-by-zero;
+        //   a non-power-of-two value breaks the cluster math.
+        // The block size must equal the device's own block size, and
+        // the geometry must be within the FAT32 spec. A refusal here
+        // fails the mount loudly; it never mounts a half-parsed disk.
+        // (BootSector is #[repr(C, packed)]: copy fields to locals
+        // first, as the code below already does for the label.)
         let bytes_per_sector = boot_sector.bytes_per_sector;
         let sectors_per_cluster = boot_sector.sectors_per_cluster;
+        let fat_count = boot_sector.fat_count;
+        let reserved_sectors = boot_sector.reserved_sectors;
+        let sectors_per_fat_32 = boot_sector.sectors_per_fat_32;
+        let root_cluster = boot_sector.root_cluster;
+        let total_sectors = if boot_sector.total_sectors_32 != 0 {
+            boot_sector.total_sectors_32
+        } else {
+            boot_sector.total_sectors_16 as u32
+        };
+        let device_block_size = device.block_size();
+        if bytes_per_sector as usize != device_block_size {
+            println!("[fat32] BPB bytes_per_sector {} != device block size {}; refusing mount",
+                     bytes_per_sector, device_block_size);
+            return Err(FsError::InvalidFilesystem);
+        }
+        if !sectors_per_cluster.is_power_of_two() || sectors_per_cluster == 0 || sectors_per_cluster > 128 {
+            println!("[fat32] BPB sectors_per_cluster {} invalid (want a power of two, 1..=128); refusing mount",
+                     sectors_per_cluster);
+            return Err(FsError::InvalidFilesystem);
+        }
+        if fat_count == 0 || reserved_sectors == 0 || sectors_per_fat_32 == 0
+            || total_sectors == 0 || root_cluster < 2
+        {
+            println!("[fat32] BPB geometry invalid (fat_count={} reserved={} sectors_per_fat={} total_sectors={} root_cluster={}); refusing mount",
+                     fat_count, reserved_sectors, sectors_per_fat_32, total_sectors, root_cluster);
+            return Err(FsError::InvalidFilesystem);
+        }
+        // Geometry is validated above, so this cannot be 0 and the
+        // divisions in `read_clusters` / `PagedFile::read` are safe.
         let bytes_per_cluster = (bytes_per_sector as u32) * (sectors_per_cluster as u32);
-        
-        // Calculate FAT size
-        let sectors_per_fat = boot_sector.sectors_per_fat_32;
-        
-        // Calculate data start sector
-        let data_start_sector = boot_sector.reserved_sectors as u32 + 
-                               (boot_sector.fat_count as u32 * sectors_per_fat);
+
+        // Calculate FAT size (locals copied from the packed BootSector
+        // above, so the packed-field reads happen exactly once).
+        let sectors_per_fat = sectors_per_fat_32;
+
+        // Calculate data start sector in u64: the old u32 add could
+        // wrap on a corrupt BPB (fat_count * sectors_per_fat up to
+        // ~2^40) and point the data area at the wrong sectors.
+        let data_start_sector = (reserved_sectors as u64
+            + fat_count as u64 * sectors_per_fat as u64)
+            .try_into()
+            .map_err(|_| FsError::InvalidFilesystem)?;
+        if data_start_sector == 0 || data_start_sector as u64 >= total_sectors as u64 {
+            println!("[fat32] BPB data area starts at sector {} but the disk has {} sectors; refusing mount",
+                     data_start_sector, total_sectors);
+            return Err(FsError::InvalidFilesystem);
+        }
 
         println!("[fat32] Mounting FAT32 filesystem");
         // Copy the label out first: BootSector is packed, so taking a
         // reference to a field is not allowed (same for the values printed
         // below -- format_args borrows them).
         let volume_label = boot_sector.volume_label;
-        let total_sectors = if boot_sector.total_sectors_32 != 0 {
-            boot_sector.total_sectors_32
-        } else {
-            boot_sector.total_sectors_16 as u32
-        };
-        let root_cluster = boot_sector.root_cluster;
         println!("  Volume: {}", 
             core::str::from_utf8(&volume_label).unwrap_or("Unknown").trim());
         println!("  Bytes per sector: {}", bytes_per_sector);
@@ -386,8 +440,21 @@ impl Fat32Fs {
         let mut cluster_data = vec![0u8; self.bytes_per_cluster as usize];
         let mut current_cluster = cluster;
         let mut lfn_buffer: Vec<u16> = Vec::new();
+        // HARDENING (Stage 60): bound the directory-chain walk. The
+        // old code looped until the chain ended, so a corrupt FAT
+        // with a cyclic directory chain looped forever while the
+        // `entries` Vec grew without bound — hang + heap exhaustion
+        // from a bad disk. Same bound as `free_chain`/`free_chain_cached`:
+        // no valid chain is longer than the FAT has entries.
+        let chain_bound = self.fat.lock().len() as u32 + 2;
+        let mut chain_steps = 0u32;
 
         loop {
+            if chain_steps >= chain_bound {
+                println!("[fat32] directory chain longer than the FAT (cyclic?); stopping scan");
+                break;
+            }
+            chain_steps += 1;
             self.read_cluster(current_cluster, &mut cluster_data)?;
 
             let entry_count = cluster_data.len() / 32;
@@ -413,28 +480,39 @@ impl Fat32Fs {
                     let lfn: &LfnEntry = unsafe {
                         &*(cluster_data.as_ptr().add(entry_offset) as *const LfnEntry)
                     };
-                    
-                    // Extract name parts
+
+                    // Extract name parts. The 0x40 flag marks the
+                    // last LFN entry in the sequence, which comes
+                    // first on disk, so clear any stale partial name
+                    // before accumulating this entry's characters.
                     if lfn.order & 0x40 != 0 {
                         lfn_buffer.clear();
                     }
-                    
-                    for j in (0..5).rev() {
-                        if lfn.name1[j] != 0 && lfn.name1[j] != 0xFFFF {
-                            lfn_buffer.insert(0, lfn.name1[j]);
+
+                    // HARDENING (Stage 60): cap the buffer at the
+                    // 255-char LFN maximum — a corrupt directory of
+                    // endless LFN entries with no following regular
+                    // entry used to grow it without bound (each entry
+                    // adds up to 13 chars).
+                    if lfn_buffer.len() < 255 {
+                        for j in (0..5).rev() {
+                            if lfn.name1[j] != 0 && lfn.name1[j] != 0xFFFF {
+                                lfn_buffer.insert(0, lfn.name1[j]);
+                            }
                         }
-                    }
-                    for j in (0..6).rev() {
-                        if lfn.name2[j] != 0 && lfn.name2[j] != 0xFFFF {
-                            lfn_buffer.insert(0, lfn.name2[j]);
+                        for j in (0..6).rev() {
+                            if lfn.name2[j] != 0 && lfn.name2[j] != 0xFFFF {
+                                lfn_buffer.insert(0, lfn.name2[j]);
+                            }
                         }
-                    }
-                    for j in (0..2).rev() {
-                        if lfn.name3[j] != 0 && lfn.name3[j] != 0xFFFF {
-                            lfn_buffer.insert(0, lfn.name3[j]);
+                        for j in (0..2).rev() {
+                            if lfn.name3[j] != 0 && lfn.name3[j] != 0xFFFF {
+                                lfn_buffer.insert(0, lfn.name3[j]);
+                            }
                         }
+                        lfn_buffer.truncate(255);
                     }
-                    
+
                     continue;
                 }
 

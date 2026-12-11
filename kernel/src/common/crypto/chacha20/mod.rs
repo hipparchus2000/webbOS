@@ -7,11 +7,20 @@ pub struct ChaCha20 {
     state: [u32; 16],
 }
 
-/// Poly1305 state
+/// Poly1305 state — 26-bit limbs (poly1305-donna-32 style).
+///
+/// The previous implementation multiplied byte-wise and folded only
+/// the lowest excess byte back mod 2^130-5, silently dropping the
+/// high limbs of the product: encryption matched RFC 8439 but the
+/// tag was wrong for every input, so no real peer would ever accept
+/// our records. This rewrite uses five 26-bit limbs with u64
+/// intermediates (no overflow: each product term is < 2^52 and each
+/// sum < 2^56) and is verified against the RFC 8439 §2.8.2 vector
+/// by the in-guest `test` command.
 pub struct Poly1305 {
-    r: [u8; 16],
+    r: [u64; 5],
     s: [u8; 16],
-    accumulator: [u8; 17],
+    h: [u64; 5],
     buffer: [u8; 16],
     buffer_len: usize,
 }
@@ -143,16 +152,22 @@ impl ChaCha20 {
 impl Poly1305 {
     /// Create new Poly1305 instance
     pub fn new(key: &[u8; 32]) -> Self {
-        // Clamp r
-        let mut r = [0u8; 16];
-        r.copy_from_slice(&key[..16]);
-        r[3] &= 15;
-        r[7] &= 15;
-        r[11] &= 15;
-        r[15] &= 15;
-        r[4] &= 252;
-        r[8] &= 252;
-        r[12] &= 252;
+        // Clamp r and split into 26-bit limbs. The masks ARE the
+        // clamp (RFC 8439 §2.5.1: r[3,7,11,15] &= 15 and
+        // r[4,8,12] &= 252) — using 0x3ffffff everywhere, as the
+        // first version did, leaves the clamped bits set and every
+        // tag comes out wrong.
+        let t0 = u32::from_le_bytes([key[0], key[1], key[2], key[3]]);
+        let t1 = u32::from_le_bytes([key[4], key[5], key[6], key[7]]);
+        let t2 = u32::from_le_bytes([key[8], key[9], key[10], key[11]]);
+        let t3 = u32::from_le_bytes([key[12], key[13], key[14], key[15]]);
+        let r = [
+            (t0 & 0x3ff_ffff) as u64,
+            (((t0 >> 26) | (t1 << 6)) & 0x3ff_ff03) as u64,
+            (((t1 >> 20) | (t2 << 12)) & 0x3ff_c0ff) as u64,
+            (((t2 >> 14) | (t3 << 18)) & 0x3f0_3fff) as u64,
+            ((t3 >> 8) & 0x00f_ffff) as u64,
+        ];
 
         let mut s = [0u8; 16];
         s.copy_from_slice(&key[16..]);
@@ -160,7 +175,7 @@ impl Poly1305 {
         Self {
             r,
             s,
-            accumulator: [0; 17],
+            h: [0; 5],
             buffer: [0; 16],
             buffer_len: 0,
         }
@@ -180,7 +195,7 @@ impl Poly1305 {
 
             if self.buffer_len == 16 {
                 let block = self.buffer;
-                self.process_block(&block, false);
+                self.process_block(&block, true);
                 self.buffer_len = 0;
             }
         }
@@ -189,7 +204,7 @@ impl Poly1305 {
         while offset + 16 <= data.len() {
             let mut block = [0u8; 16];
             block.copy_from_slice(&data[offset..offset + 16]);
-            self.process_block(&block, false);
+            self.process_block(&block, true);
             offset += 16;
         }
 
@@ -203,20 +218,75 @@ impl Poly1305 {
 
     /// Finalize and return tag
     pub fn finalize(mut self) -> [u8; TAG_SIZE] {
-        // Process remaining data with padding
+        // Process remaining data with padding (0x01 then zeros, and
+        // NO implicit high bit — unlike full blocks).
         if self.buffer_len > 0 {
             self.buffer[self.buffer_len] = 1;
             self.buffer[self.buffer_len + 1..].fill(0);
             let block = self.buffer;
-            self.process_block(&block, true);
+            self.process_block(&block, false);
         }
 
-        // Add s
-        let mut tag = [0u8; TAG_SIZE];
-        let mut carry = 0u16;
+        // Full carry propagation, then conditional subtract p.
+        let mut h = self.h;
+        let mut c: u64;
+        c = h[0] >> 26;
+        h[0] &= 0x3ff_ffff;
+        h[1] += c;
+        c = h[1] >> 26;
+        h[1] &= 0x3ff_ffff;
+        h[2] += c;
+        c = h[2] >> 26;
+        h[2] &= 0x3ff_ffff;
+        h[3] += c;
+        c = h[3] >> 26;
+        h[3] &= 0x3ff_ffff;
+        h[4] += c;
+        c = h[4] >> 26;
+        h[4] &= 0x3ff_ffff;
+        h[0] += c * 5;
+        c = h[0] >> 26;
+        h[0] &= 0x3ff_ffff;
+        h[1] += c;
 
+        // h - p (p = 2^130 - 5): g = h - p limb-wise with borrows;
+        // p's limbs are [0x3fffffb, 0x3ffffff x4].
+        let mut g = [0u64; 5];
+        let p: [u64; 5] = [0x3ff_fffb, 0x3ff_ffff, 0x3ff_ffff, 0x3ff_ffff, 0x3ff_ffff];
+        let mut borrow: i64 = 0;
+        for i in 0..5 {
+            let d = h[i] as i64 - p[i] as i64 - borrow;
+            if d < 0 {
+                g[i] = (d + (1i64 << 26)) as u64;
+                borrow = 1;
+            } else {
+                g[i] = d as u64;
+                borrow = 0;
+            }
+        }
+        // If borrow == 0, h >= p: use g; else keep h.
+        if borrow == 0 {
+            h = g;
+        }
+
+        // Serialize h (128 bits) and add s mod 2^128.
+        let mut tag = [0u8; TAG_SIZE];
+        let mut carry: u64 = 0;
+        // h as bytes, little-endian, 16 bytes.
+        let h_bytes: [u8; 16] = {
+            let mut b = [0u8; 16];
+            let t0 = (h[0] | (h[1] << 26)) as u32;
+            let t1 = ((h[1] >> 6) | (h[2] << 20)) as u32;
+            let t2 = ((h[2] >> 12) | (h[3] << 14)) as u32;
+            let t3 = ((h[3] >> 18) | (h[4] << 8)) as u32;
+            b[0..4].copy_from_slice(&t0.to_le_bytes());
+            b[4..8].copy_from_slice(&t1.to_le_bytes());
+            b[8..12].copy_from_slice(&t2.to_le_bytes());
+            b[12..16].copy_from_slice(&t3.to_le_bytes());
+            b
+        };
         for i in 0..16 {
-            let sum = self.accumulator[i] as u16 + self.s[i] as u16 + carry;
+            let sum = h_bytes[i] as u64 + self.s[i] as u64 + carry;
             tag[i] = sum as u8;
             carry = sum >> 8;
         }
@@ -224,57 +294,52 @@ impl Poly1305 {
         tag
     }
 
-    /// Process a single block
-    fn process_block(&mut self, block: &[u8], padded: bool) {
-        // Add block to accumulator (with implicit 2^128 if padded=false)
-        let mut carry = if padded { 0 } else { 1 };
-
-        for i in 0..16 {
-            let sum = self.accumulator[i] as u16 + block[i] as u16 + carry;
-            self.accumulator[i] = sum as u8;
-            carry = sum >> 8;
-        }
-        self.accumulator[16] = carry as u8;
-
-        // Multiply by r (mod 2^130 - 5)
-        let mut result = [0u8; 17];
-
-        for i in 0..17 {
-            let mut carry = 0u32;
-            for j in 0..16 {
-                if i + j >= 17 {
-                    break;
-                }
-                let prod = (self.accumulator[i] as u32) * (self.r[j] as u32) + result[i + j] as u32 + carry;
-                result[i + j] = prod as u8;
-                carry = prod >> 8;
-            }
-            if i + 16 < 17 {
-                result[i + 16] = carry as u8;
-            }
+    /// Process one 16-byte block. `hibit` adds the implicit 2^128
+    /// bit (full blocks); the final partial block is padded with
+    /// 0x01 and has no high bit.
+    fn process_block(&mut self, block: &[u8], hibit: bool) {
+        let t0 = u32::from_le_bytes([block[0], block[1], block[2], block[3]]);
+        let t1 = u32::from_le_bytes([block[4], block[5], block[6], block[7]]);
+        let t2 = u32::from_le_bytes([block[8], block[9], block[10], block[11]]);
+        let t3 = u32::from_le_bytes([block[12], block[13], block[14], block[15]]);
+        self.h[0] += (t0 & 0x3ff_ffff) as u64;
+        self.h[1] += (((t0 >> 26) | (t1 << 6)) & 0x3ff_ffff) as u64;
+        self.h[2] += (((t1 >> 20) | (t2 << 12)) & 0x3ff_ffff) as u64;
+        self.h[3] += (((t2 >> 14) | (t3 << 18)) & 0x3ff_ffff) as u64;
+        self.h[4] += ((t3 >> 8) & 0x3ff_ffff) as u64;
+        if hibit {
+            self.h[4] += 1 << 24;
         }
 
-        // Reduce mod 2^130 - 5
-        let mut carry = (result[16] as u32) * 5;
-        for i in 0..16 {
-            let sum = result[i] as u32 + carry;
-            result[i] = sum as u8;
-            carry = sum >> 8;
-        }
-        result[16] = carry as u8;
+        // Multiply h by r mod 2^130 - 5.
+        let (r0, r1, r2, r3, r4) = (self.r[0], self.r[1], self.r[2], self.r[3], self.r[4]);
+        let (s1, s2, s3, s4) = (r1 * 5, r2 * 5, r3 * 5, r4 * 5);
+        let (h0, h1, h2, h3, h4) = (self.h[0], self.h[1], self.h[2], self.h[3], self.h[4]);
+        let mut d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
+        let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
+        let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
+        let mut d4 = h0 * r4 + h1 * r3 + h2 * r2 + h3 * r1 + h4 * r0;
 
-        // Second reduction if needed
-        if result[16] != 0 {
-            carry = (result[16] as u32) * 5;
-            for i in 0..16 {
-                let sum = result[i] as u32 + carry;
-                result[i] = sum as u8;
-                carry = sum >> 8;
-            }
-            result[16] = carry as u8;
-        }
-
-        self.accumulator = result;
+        let mut c: u64;
+        c = d0 >> 26;
+        self.h[0] = d0 & 0x3ff_ffff;
+        d1 += c;
+        c = d1 >> 26;
+        self.h[1] = d1 & 0x3ff_ffff;
+        d2 += c;
+        c = d2 >> 26;
+        self.h[2] = d2 & 0x3ff_ffff;
+        d3 += c;
+        c = d3 >> 26;
+        self.h[3] = d3 & 0x3ff_ffff;
+        d4 += c;
+        c = d4 >> 26;
+        self.h[4] = d4 & 0x3ff_ffff;
+        self.h[0] += c * 5;
+        c = self.h[0] >> 26;
+        self.h[0] &= 0x3ff_ffff;
+        self.h[1] += c;
     }
 }
 

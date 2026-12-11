@@ -1,6 +1,13 @@
 //! PCI/PCIe bus driver
 //!
 //! Enumerates PCI devices and provides access to configuration space.
+//!
+//! aarch64: there is no PCI bus in this kernel (the Pi has no PCI
+//! in the paths this driver knows, and the ECAM route is future
+//! work). Config reads return 0xFFFF_FFFF — the "no device" value,
+//! so enumeration finds nothing and every PCI-driven probe
+//! (virtio-net, NVMe, AHCI, HDA/AC97, VESA) cleanly reports no
+//! device — and writes are no-ops.
 
 use alloc::vec::Vec;
 use lazy_static::lazy_static;
@@ -39,7 +46,15 @@ pub struct PciDevice {
 impl PciDevice {
     /// Read configuration space
     pub fn read_config(&self, offset: u8) -> u32 {
+        // aarch64: no PCI bus — reads return "no device".
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = (self, offset);
+            return 0xFFFF_FFFF;
+        }
+        #[cfg(target_arch = "x86_64")]
         let address = pci_address(self.bus, self.device, self.function, offset);
+        #[cfg(target_arch = "x86_64")]
         unsafe {
             // Write address
             core::arch::asm!(
@@ -48,7 +63,7 @@ impl PciDevice {
                 in("eax") address,
                 options(nomem, nostack)
             );
-            
+
             // Read data
             let val: u32;
             core::arch::asm!(
@@ -57,14 +72,19 @@ impl PciDevice {
                 out("eax") val,
                 options(nomem, nostack)
             );
-            
+
             val
         }
     }
 
     /// Write configuration space
     pub fn write_config(&self, offset: u8, value: u32) {
+        // aarch64: no PCI bus — writes are no-ops.
+        #[cfg(target_arch = "aarch64")]
+        let _ = (self, offset, value);
+        #[cfg(target_arch = "x86_64")]
         let address = pci_address(self.bus, self.device, self.function, offset);
+        #[cfg(target_arch = "x86_64")]
         unsafe {
             // Write address
             core::arch::asm!(
@@ -225,7 +245,12 @@ pub fn write_config16(bus: u8, device: u8, function: u8, offset: u8, value: u16)
 
 /// Write 32-bit value to PCI config space.
 pub fn write_config32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    // aarch64: no PCI bus — writes are no-ops.
+    #[cfg(target_arch = "aarch64")]
+    let _ = (bus, device, function, offset, value);
+    #[cfg(target_arch = "x86_64")]
     let address = pci_address(bus, device, function, offset);
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!(
             "out dx, eax",
@@ -244,7 +269,15 @@ pub fn write_config32(bus: u8, device: u8, function: u8, offset: u8, value: u32)
 
 /// Read 32-bit value from PCI config space
 pub fn read_config32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+    // aarch64: no PCI bus — reads return "no device".
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = (bus, device, function, offset);
+        return 0xFFFF_FFFF;
+    }
+    #[cfg(target_arch = "x86_64")]
     let address = pci_address(bus, device, function, offset);
+    #[cfg(target_arch = "x86_64")]
     unsafe {
         core::arch::asm!(
             "out dx, eax",

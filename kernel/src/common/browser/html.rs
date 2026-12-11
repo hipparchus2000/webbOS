@@ -90,6 +90,9 @@ pub struct Script {
     pub async_: bool,
     /// Deferred loading
     pub defer: bool,
+    /// Stage 63 (modules): `<script type="module">` — runs as a
+    /// module (its own scope, import / export allowed).
+    pub is_module: bool,
 }
 
 /// Stylesheet reference
@@ -389,12 +392,15 @@ impl DomBuilder {
                             let src = elem.get_attr("src").map(String::from);
                             let async_ = elem.get_attr("async").is_some();
                             let defer = elem.get_attr("defer").is_some();
-                            
+                            // Stage 63 (modules): type="module".
+                            let is_module = elem.get_attr("type") == Some("module");
+
                             self.scripts.push(Script {
                                 src,
                                 content: Vec::new(),
                                 async_,
                                 defer,
+                                is_module,
                             });
                         }
                         "link" => {

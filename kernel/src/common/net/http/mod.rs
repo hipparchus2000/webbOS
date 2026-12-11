@@ -11,7 +11,7 @@ use lazy_static::lazy_static;
 
 use crate::net::{Ipv4Address, Port, tcp, socket};
 use crate::net::socket::{Socket, SocketDomain, SocketType, SocketProtocol};
-use crate::tls::{TlsConnection, TlsError};
+use crate::tls::TlsStream;
 use crate::println;
 
 /// HTTP methods
@@ -546,54 +546,73 @@ impl Client {
         Ok(response)
     }
 
-    /// Send HTTPS request
+    /// Send HTTPS request (TLS 1.3, no fallback).
+    ///
+    /// Stage 62: this used to send a bare ClientHello, give up, and
+    /// silently retry the same request over PLAIN HTTP — exactly the
+    /// downgrade Jeff forbade. Now the TLS handshake runs for real
+    /// (see `crate::tls::TlsStream`); any handshake, certificate or
+    /// transport failure returns `HttpError::TlsError` and the
+    /// request is never sent in the clear.
     fn request_https(&self, req: &Request, depth: u32) -> Result<Response, HttpError> {
+        let _ = depth;
         // Resolve host
         let ip = resolve_host(&req.url.host)?;
-        
-        // Create TLS connection
-        let mut tls = TlsConnection::new();
-        
-        // Create socket
-        let fd = socket::socket(SocketDomain::Inet, SocketType::Stream, SocketProtocol::Tcp)
-            .map_err(|_| HttpError::ConnectionFailed)?;
-        
-        // Connect TCP
-        socket::connect(fd, ip, Port::new(req.url.port))
-            .map_err(|_| HttpError::ConnectionFailed)?;
-        
-        // Send Client Hello
-        let client_hello = tls.generate_client_hello();
-        socket::send(fd, &client_hello, 0)
-            .map_err(|_| HttpError::ConnectionFailed)?;
-        
-        // Receive Server Hello (simplified - would need proper TLS handshake)
+
+        // TLS handshake (SNI + hostname = the URL host). Fails loudly.
+        let mut stream = TlsStream::connect(&req.url.host, ip, req.url.port)
+            .map_err(|e| {
+                println!("[http] TLS handshake failed: {:?}", e);
+                HttpError::TlsError
+            })?;
+
+        // Send request inside the encrypted records.
+        let request_data = req.to_bytes();
+        stream
+            .write_all(&request_data)
+            .map_err(|_| HttpError::TlsError)?;
+
+        // Receive response until the server closes (close_notify or
+        // TCP close), exactly like the plaintext path.
+        let mut response_data = Vec::new();
         let mut buffer = [0u8; 4096];
-        let mut handshake_data = Vec::new();
-        
-        for _ in 0..10 {
-            match socket::recv(fd, &mut buffer, 0) {
-                Ok(n) if n > 0 => {
-                    handshake_data.extend_from_slice(&buffer[..n]);
-                    if tls.state() == crate::tls::TlsState::Connected {
-                        break;
-                    }
-                }
-                _ => break,
+        loop {
+            match stream.read(&mut buffer) {
+                Ok(n) if n > 0 => response_data.extend_from_slice(&buffer[..n]),
+                Ok(_) => break,
+                Err(_) => break,
             }
         }
-        
-        // For now, fall back to HTTP (TLS not fully implemented)
-        // In production, this would complete the TLS handshake
-        println!("[http] HTTPS connection not yet fully implemented, falling back to HTTP");
-        let _ = socket::close(fd);
+        stream.close();
 
-        // Try HTTP instead. Counted as a hop: without this, an
-        // http->https redirect plus this fallback looped forever.
-        let mut http_req = req.clone();
-        http_req.url.scheme = "http".to_string();
-        http_req.url.port = 80;
-        self.request_http(&http_req, depth + 1)
+        // Parse response (redirects are handled by the caller loop in
+        // request_depth — a redirect to an https: URL re-enters here,
+        // a redirect to http: is server-directed, not a fallback).
+        let (response, _) = Response::parse(&response_data)?;
+
+        if self.follow_redirects && is_redirect(response.status) {
+            if let Some(location) = response.headers.get("location") {
+                let url = req.url.resolve(location)?;
+                let (method, body) = if response.status == 303
+                    && req.method != Method::Get
+                    && req.method != Method::Head
+                {
+                    (Method::Get, Vec::new())
+                } else {
+                    (req.method, req.body.clone())
+                };
+                let new_req = Request {
+                    method,
+                    url,
+                    headers: req.headers.clone(),
+                    body,
+                    version: req.version,
+                };
+                return self.request_depth(&new_req, depth + 1);
+            }
+        }
+
+        Ok(response)
     }
     
     /// Send GET request
@@ -679,10 +698,16 @@ pub fn post(url: &str, body: Vec<u8>) -> Result<Response, HttpError> {
     HTTP_CLIENT.post(url, body)
 }
 
+/// Send an arbitrary request (method / headers / body) — used by
+/// JS fetch() / XMLHttpRequest (Stage 61, V8 compatability).
+pub fn request(req: &Request) -> Result<Response, HttpError> {
+    HTTP_CLIENT.request(req)
+}
+
 /// Initialize HTTP client
 pub fn init() {
     println!("[http] HTTP/HTTPS client initialized");
-    println!("[http] Supported: HTTP/1.1, HTTPS (TLS 1.3 partial)");
+    println!("[http] Supported: HTTP/1.1, HTTPS via TLS 1.3 (ChaCha20-Poly1305, X25519)");
 }
 
 /// Print HTTP response

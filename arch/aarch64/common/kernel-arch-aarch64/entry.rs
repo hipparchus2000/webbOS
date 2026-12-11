@@ -34,7 +34,32 @@ pub unsafe extern "C" fn _start() -> ! {
         // Set up stack at physical address - load into temp register first
         "movz x1, {stack_imm}, lsl {stack_shift}",
         "mov sp, x1",
-        
+
+        // Zero .bss before any Rust code runs. The bootloader used
+        // to only zero LOAD segments with p_filesz > 0, and rust-lld
+        // emits .bss as its own LOAD segment with filesz 0 — so without
+        // this, .bss holds stale kernel-ELF file bytes (the staged
+        // ELF image covers the .bss addresses). Every
+        // zero-initialised static then starts as garbage; the first
+        // casualty was the USB stack's spin::Once states (SEAM 3):
+        // the DWC_OTG Once status byte happened to be 0x01
+        // (Running), so the first DWC_OTG.lock() spun forever
+        // waiting for an initializer that never runs. The linker
+        // script aligns __bss_start/__bss_end to 4096, so 8-byte
+        // stores cannot overshoot. (The bootloader filter is the
+        // root cause and is fixed there too — Stage 59 follow-up 1,
+        // load_elf_kernel now zeroes filesz == 0 LOAD segments.
+        // This stays as belt-and-braces: it makes the kernel
+        // correct regardless of which bootloader loads it.)
+        "ldr x0, =__bss_start",
+        "ldr x1, =__bss_end",
+        "1:",
+        "cmp x0, x1",
+        "b.hs 2f",
+        "str xzr, [x0], #8",
+        "b 1b",
+        "2:",
+
         // Output 'S' for stack setup
         "mov w3, {ascii_s}", "str w3, [x20]",
 

@@ -3,29 +3,40 @@
 use crate::println;
 
 pub mod constants;
+pub mod context;
 pub mod cpu;
 pub mod entry;
+pub mod gic;
+pub mod intc;
 pub mod interrupts;
+pub mod local_intc;
 pub mod paging;
+pub mod systimer;
+pub mod timer;
 
 // Re-export entry point for main.rs
 pub use entry::_start;
 
 /// Initialize ARM64 architecture
-pub fn init() {
+///
+/// `params` describes the machine for the MMU (RAM size, Device
+/// windows) — see `paging::MapParams`. Callers that have no board
+/// context (nobody, currently: kernel-pi calls the pieces directly)
+/// must supply one.
+pub fn init(params: &paging::MapParams) {
     println!("[arch] Initializing ARM64 architecture...");
-    
+
     // Initialize CPU features
     cpu::init();
-    
+
     // Initialize interrupt handling
     interrupts::init();
-    
+
     // Initialize memory management
     unsafe {
-        paging::init();
+        paging::init(params);
     }
-    
+
     println!("[arch] ARM64 architecture initialized");
 }
 

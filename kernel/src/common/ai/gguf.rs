@@ -449,6 +449,17 @@ pub fn parse(data: &[u8]) -> Result<GgufFile, GgufError> {
     parse_from(&mut SliceSource::new(data))
 }
 
+/// HARDENING (Stage 60): cap on the bytes a header may make the
+/// parser *store* (metadata keys + string values + tensor names).
+/// The per-string cap (1 MB in `Reader::string`) bounds one string,
+/// but the counts (up to 100,000 metadata pairs / tensors) did not
+/// bound the total: a corrupt file of 100,000 × 1 MB strings would
+/// try to allocate ~100 GB and exhaust the 8 MB heap. A real Qwen
+/// header stores kilobytes; 16 MiB is generous and can never starve
+/// the heap. Array elements are skipped, never stored, so they do
+/// not count here.
+const MAX_STORED_HEADER_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Parse the header (metadata + tensor table) of a GGUF v3 file from
 /// any sequential byte source — a slice, or a `PagedFile` streaming
 /// off disk. Only the header is consumed from the source; tensor data
@@ -471,16 +482,28 @@ pub fn parse_from<S: ByteSource>(src: &mut S) -> Result<GgufFile, GgufError> {
     }
 
     let mut metadata = Vec::new();
+    let mut stored_bytes: u64 = 0;
     for _ in 0..metadata_kv_count {
         let key = r.string()?;
         let value_type = r.u32()?;
         let value = r.value(value_type)?;
+        stored_bytes = stored_bytes.saturating_add(key.len() as u64);
+        if let MetaValue::Str(s) = &value {
+            stored_bytes = stored_bytes.saturating_add(s.len() as u64);
+        }
+        if stored_bytes > MAX_STORED_HEADER_BYTES {
+            return Err(GgufError::CountTooLarge);
+        }
         metadata.push((key, value));
     }
 
     let mut tensors = Vec::new();
     for _ in 0..tensor_count {
         let name = r.string()?;
+        stored_bytes = stored_bytes.saturating_add(name.len() as u64);
+        if stored_bytes > MAX_STORED_HEADER_BYTES {
+            return Err(GgufError::CountTooLarge);
+        }
         let n_dims = r.u32()?;
         if n_dims > 8 {
             return Err(GgufError::CountTooLarge);
@@ -508,7 +531,15 @@ pub fn parse_from<S: ByteSource>(src: &mut S) -> Result<GgufFile, GgufError> {
         })
         .unwrap_or(32);
     let alignment = if alignment == 0 { 32 } else { alignment };
-    let data_offset = r.pos.div_ceil(alignment) * alignment;
+    // HARDENING (Stage 60): checked multiply — `alignment` comes
+    // from the file, and the old `div_ceil * alignment` wrapped
+    // silently in release builds for a huge alignment, landing
+    // tensor reads at a bogus offset.
+    let data_offset = r
+        .pos
+        .div_ceil(alignment)
+        .checked_mul(alignment)
+        .ok_or(GgufError::CountTooLarge)?;
 
     Ok(GgufFile {
         version,
