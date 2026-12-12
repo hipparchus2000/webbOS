@@ -15,17 +15,26 @@ impl PageTableEntry {
 
     /// Get the physical address this entry points to
     pub fn addr(&self) -> PhysAddr {
-        PhysAddr::new(self.0 & 0x000F_FFFF_FFFF_F000)
+        PhysAddr::new(unsafe { core::ptr::read_volatile(&self.0) } & 0x000F_FFFF_FFFF_F000)
     }
 
     /// Set the physical address
     pub fn set_addr(&mut self, addr: PhysAddr, flags: PageTableFlags) {
-        self.0 = (addr.as_u64() & 0x000F_FFFF_FFFF_F000) | flags.bits();
+        // Volatile: page tables are hardware-shared memory. Plain
+        // writes through &/&mut aliases let opt-level>=2 cache or
+        // reorder entry updates (Stage 67: opt2 kernel triple-
+        // faulted in Heap::init, heap PTEs never landed).
+        unsafe {
+            core::ptr::write_volatile(
+                &mut self.0,
+                (addr.as_u64() & 0x000F_FFFF_FFFF_F000) | flags.bits(),
+            );
+        }
     }
 
     /// Check if entry is present
     pub fn is_present(&self) -> bool {
-        (self.0 & 1) != 0
+        (unsafe { core::ptr::read_volatile(&self.0) } & 1) != 0
     }
 
     /// Check if entry is writable
@@ -35,7 +44,7 @@ impl PageTableEntry {
 
     /// Check if huge page
     pub fn is_huge_page(&self) -> bool {
-        (self.0 & 0x80) != 0
+        (unsafe { core::ptr::read_volatile(&self.0) } & 0x80) != 0
     }
 }
 
@@ -181,6 +190,17 @@ impl BootInfoFrameAllocator {
             }
             let addr = region.base.as_u64() + self.region_offset;
             self.region_offset += PAGE_SIZE as u64;
+            // Stage 67: never hand out frames inside the heap
+            // window phys range [0x40000000, +768MB): the offset
+            // map leaves it unmapped (bootloader heap hole), so a
+            // page-table frame there would fault on the mapper
+            // walk, and a heap frame there is only reachable via
+            // the heap's own 4KB mappings. With heap <=256MB this
+            // never triggered (frames stayed below the hole); a
+            // 768MB heap crosses it, so skip explicitly.
+            if (0x4000_0000..0x4000_0000 + 768 * 1024 * 1024).contains(&addr) {
+                continue;
+            }
             return Some(PhysFrame::containing_address(PhysAddr::new(addr)));
         }
     }
@@ -243,7 +263,17 @@ impl OffsetPageTable {
             return Err(MapToError::PageAlreadyMapped);
         }
         entry.set_addr(frame.start_address(), flags | PageTableFlags::PRESENT);
-        
+
+        // Stage 67: invalidate any stale (incl. negative) TLB entry
+        // for this page. Without it, an opt-level=2 build triple-
+        // faulted in Heap::init writing HEAP_START: the CPU had a
+        // cached not-present translation for the heap window and
+        // the freshly written PTE was never seen. opt-level=1
+        // happened not to trigger it.
+        unsafe {
+            core::arch::asm!("invlpg [{}]", in(reg) page.addr(), options(nostack, preserves_flags));
+        }
+
         Ok(())
     }
 

@@ -61,7 +61,10 @@ enum DhcpState {
 }
 
 static mut DHCP_STATE: DhcpState = DhcpState::Idle;
-static mut DHCP_XID: u32 = 0x12345678;
+static mut DHCP_XID: u32 = 0;
+static mut DHCP_LEASE_END_MS: u64 = 0;
+static mut DHCP_RENEW_AT_MS: u64 = 0;
+static mut DHCP_SERVER: Ipv4Address = Ipv4Address::unspecified();
 
 /// Our MAC, for DHCP chaddr / client-id. The old code used a hardcoded
 /// 52:54:00:12:34:56 that matched nothing, so the server's OFFER was
@@ -134,7 +137,7 @@ pub fn start_dhcp() -> bool {
 
     unsafe {
         DHCP_STATE = DhcpState::Selecting;
-        DHCP_XID = 0x12345678;
+        DHCP_XID = crate::crypto::rng::random_u64() as u32;
     }
 
     // Bind DHCP client port
@@ -147,7 +150,28 @@ pub fn start_dhcp() -> bool {
     }
 
     let start = crate::drivers::timer::elapsed_ms();
+    let mut last_send = start;
+    let mut backoff = 1000u64;
     loop {
+        // Retransmit DISCOVER/REQUEST with backoff (Stage 71):
+        // one lost packet must not mean static fallback.
+        if crate::drivers::timer::elapsed_ms() - last_send > backoff {
+            last_send = crate::drivers::timer::elapsed_ms();
+            backoff = (backoff * 2).min(8000);
+            let st = unsafe { DHCP_STATE };
+            match st {
+                DhcpState::Selecting => { let _ = send_discover(); }
+                DhcpState::Requesting => {
+                    if let Some(offer) = unsafe { LAST_OFFER.as_ref() } {
+                        let o = DhcpOffer { ip: offer.ip, server: offer.server,
+                            subnet_mask: offer.subnet_mask, gateway: offer.gateway,
+                            dns: offer.dns, dns2: offer.dns2 };
+                        send_request(&o);
+                    }
+                }
+                _ => {}
+            }
+        }
         let bound = unsafe { matches!(DHCP_STATE, DhcpState::Bound) };
         if bound {
             return true;
@@ -299,12 +323,14 @@ fn send_request(offer: &DhcpOffer) {
 }
 
 /// DHCP offer
+static mut LAST_OFFER: Option<DhcpOffer> = None;
 struct DhcpOffer {
     ip: Ipv4Address,
     server: Ipv4Address,
     subnet_mask: Ipv4Address,
     gateway: Ipv4Address,
     dns: Ipv4Address,
+    dns2: Ipv4Address,
 }
 
 /// Process DHCP packet
@@ -320,6 +346,11 @@ pub fn process_dhcp_packet(data: &[u8]) {
             // Looking for DHCPOFFER
             if let Some(offer) = parse_offer(data) {
                 println!("[dhcp] Received OFFER from {:?}", offer.server);
+                unsafe {
+                    LAST_OFFER = Some(DhcpOffer { ip: offer.ip, server: offer.server,
+                        subnet_mask: offer.subnet_mask, gateway: offer.gateway,
+                        dns: offer.dns, dns2: offer.dns2 });
+                }
                 send_request(&offer);
             }
         }
@@ -336,8 +367,18 @@ pub fn process_dhcp_packet(data: &[u8]) {
     }
 }
 
+fn valid_reply(data: &[u8]) -> bool {
+    if data.len() < 240 || data[0] != 2 { return false; }
+    if data[236..240] != [0x63, 0x82, 0x53, 0x63] { return false; }
+    if data[28..34] != *our_mac().as_bytes() { return false; }
+    if data[16..20] == [0, 0, 0, 0] { return false; }
+    let xid = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+    unsafe { xid == DHCP_XID }
+}
+
 /// Parse DHCP offer
 fn parse_offer(data: &[u8]) -> Option<DhcpOffer> {
+    if !valid_reply(data) { return None; }
     // Check XID
     let xid = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
     unsafe {
@@ -356,6 +397,7 @@ fn parse_offer(data: &[u8]) -> Option<DhcpOffer> {
     let mut subnet_mask = Ipv4Address::from_octets(255, 255, 255, 0);
     let mut gateway = Ipv4Address::unspecified();
     let mut dns = Ipv4Address::unspecified();
+    let mut dns2 = Ipv4Address::unspecified();
 
     while pos < data.len() && data[pos] != OPT_END {
         let opt = data[pos];
@@ -397,6 +439,11 @@ fn parse_offer(data: &[u8]) -> Option<DhcpOffer> {
                         data[pos + 2], data[pos + 3], data[pos + 4], data[pos + 5]
                     ]);
                 }
+                if len >= 8 {
+                    dns2 = Ipv4Address::new([
+                        data[pos + 6], data[pos + 7], data[pos + 8], data[pos + 9]
+                    ]);
+                }
             }
             OPT_SERVER_ID => {
                 if len == 4 {
@@ -421,11 +468,13 @@ fn parse_offer(data: &[u8]) -> Option<DhcpOffer> {
         subnet_mask,
         gateway,
         dns,
+        dns2,
     })
 }
 
 /// Parse DHCP ACK
 fn parse_ack(data: &[u8]) -> bool {
+    if !valid_reply(data) { return false; }
     // Check XID
     let xid = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
     unsafe {
@@ -443,6 +492,9 @@ fn parse_ack(data: &[u8]) -> bool {
     let mut subnet_mask = Ipv4Address::from_octets(255, 255, 255, 0);
     let mut gateway = Ipv4Address::unspecified();
     let mut dns = Ipv4Address::unspecified();
+    let mut dns2 = Ipv4Address::unspecified();
+    let mut lease_secs: u32 = 0;
+    let mut server_ip = Ipv4Address::unspecified();
 
     while pos < data.len() && data[pos] != OPT_END {
         let opt = data[pos];
@@ -455,6 +507,9 @@ fn parse_ack(data: &[u8]) -> bool {
             break;
         }
         let len = data[pos + 1] as usize;
+        if pos + 2 + len > data.len() {
+            break;
+        }
 
         match opt {
             OPT_MESSAGE_TYPE => {
@@ -480,6 +535,23 @@ fn parse_ack(data: &[u8]) -> bool {
                         data[pos + 2], data[pos + 3], data[pos + 4], data[pos + 5]
                     ]);
                 }
+                if len >= 8 {
+                    dns2 = Ipv4Address::new([
+                        data[pos + 6], data[pos + 7], data[pos + 8], data[pos + 9]
+                    ]);
+                }
+            }
+            51 => { // lease time
+                if len == 4 {
+                    lease_secs = u32::from_be_bytes([
+                        data[pos + 2], data[pos + 3], data[pos + 4], data[pos + 5]]);
+                }
+            }
+            OPT_SERVER_ID => {
+                if len == 4 {
+                    server_ip = Ipv4Address::new([
+                        data[pos + 2], data[pos + 3], data[pos + 4], data[pos + 5]]);
+                }
             }
             _ => {}
         }
@@ -487,8 +559,25 @@ fn parse_ack(data: &[u8]) -> bool {
         pos += 2 + len;
     }
 
+    if message_type == DHCP_NAK {
+        println!("[dhcp] Received NAK; restarting discovery");
+        unsafe {
+            DHCP_STATE = DhcpState::Selecting;
+            DHCP_XID = crate::crypto::rng::random_u64() as u32;
+        }
+        let _ = send_discover();
+        return false;
+    }
     if message_type != DHCP_ACK {
         return false;
+    }
+    let now = crate::drivers::timer::elapsed_ms();
+    unsafe {
+        DHCP_SERVER = server_ip;
+        if lease_secs > 0 {
+            DHCP_LEASE_END_MS = now + lease_secs as u64 * 1000;
+            DHCP_RENEW_AT_MS = now + lease_secs as u64 * 500; // T1 = lease/2
+        }
     }
 
     // Apply configuration
@@ -497,6 +586,7 @@ fn parse_ack(data: &[u8]) -> bool {
         netmask: subnet_mask,
         gateway,
         dns,
+        dns2,
     };
     super::set_config(config);
 
@@ -507,5 +597,33 @@ fn parse_ack(data: &[u8]) -> bool {
 pub fn is_bound() -> bool {
     unsafe {
         matches!(DHCP_STATE, DhcpState::Bound)
+    }
+}
+
+/// Periodic tick: renew at T1 (lease/2) by re-REQUESTing the
+/// current address; if the lease expires, restart discovery.
+pub fn tick() {
+    let now = crate::drivers::timer::elapsed_ms();
+    unsafe {
+        if !matches!(DHCP_STATE, DhcpState::Bound) {
+            return;
+        }
+        if DHCP_LEASE_END_MS != 0 && now >= DHCP_LEASE_END_MS {
+            println!("[dhcp] lease expired; restarting discovery");
+            DHCP_LEASE_END_MS = 0;
+            DHCP_STATE = DhcpState::Selecting;
+            DHCP_XID = crate::crypto::rng::random_u64() as u32;
+            let _ = send_discover();
+        } else if DHCP_RENEW_AT_MS != 0 && now >= DHCP_RENEW_AT_MS {
+            println!("[dhcp] renewing lease (T1)");
+            DHCP_RENEW_AT_MS = 0;
+            DHCP_STATE = DhcpState::Requesting;
+            if let Some(offer) = LAST_OFFER.as_ref() {
+                let o = DhcpOffer { ip: offer.ip, server: DHCP_SERVER,
+                    subnet_mask: offer.subnet_mask, gateway: offer.gateway,
+                    dns: offer.dns, dns2: offer.dns2 };
+                send_request(&o);
+            }
+        }
     }
 }

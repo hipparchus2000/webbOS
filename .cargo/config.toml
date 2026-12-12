@@ -15,6 +15,11 @@ rustflags = [
     "-C", "code-model=large",
     "-C", "link-arg=-z",
     "-C", "link-arg=max-page-size=0x1000",
+    # Stage 67: x86_64-unknown-none defaults to soft-float; the
+    # LLM loop ran __mulsf3/__addsf3 per MAC (~150 s/token for
+    # Qwen2.5-0.5B under QEMU TCG). cpu::init already enables
+    # SSE (CR4 OSFXSR/OSXMMEXCPT); let the compiler use it.
+    "-C", "target-feature=+sse,+sse2,-soft-float",
 ]
 
 # Bootloader target

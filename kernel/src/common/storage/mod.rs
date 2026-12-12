@@ -13,6 +13,8 @@ pub mod ata;
 pub mod ahci;
 pub mod nvme;
 pub mod boot_disk;
+#[cfg(target_arch = "aarch64")]
+pub mod sd_pi;
 pub mod simple_disk;
 
 use crate::drivers::pci::PciDevice;
@@ -83,14 +85,22 @@ lazy_static! {
 pub fn init() {
     println!("[storage] Initializing storage subsystem...");
 
-    // Try to initialize NVMe first (modern)
-    nvme::init();
+    // x86 block devices. On aarch64 these are no-device stubs
+    // (PCI/ATA port reads return all-ones), so skip them and probe
+    // the Pi SD card instead (Stage 66).
+    #[cfg(target_arch = "x86_64")]
+    {
+        // Try to initialize NVMe first (modern)
+        nvme::init();
 
-    // Try AHCI/SATA next
-    ahci::init();
+        // Try AHCI/SATA next
+        ahci::init();
 
-    // Fall back to ATA/IDE
-    ata::init();
+        // Fall back to ATA/IDE
+        ata::init();
+    }
+    #[cfg(target_arch = "aarch64")]
+    sd_pi::init();
 
     // Initialize boot disk wrapper after ATA is ready
     boot_disk::init();
@@ -149,6 +159,16 @@ pub fn write(idx: usize, start: u64, count: usize, buf: &[u8]) -> Result<(), Sto
     let devices = BLOCK_DEVICES.lock();
     if let Some(device) = devices.get(idx) {
         device.write_blocks(start, count, buf)
+    } else {
+        Err(StorageError::NotFound)
+    }
+}
+
+/// Flush a device's write cache (Stage 71 F0: real barrier).
+pub fn flush(idx: usize) -> Result<(), StorageError> {
+    let devices = BLOCK_DEVICES.lock();
+    if let Some(device) = devices.get(idx) {
+        device.flush()
     } else {
         Err(StorageError::NotFound)
     }

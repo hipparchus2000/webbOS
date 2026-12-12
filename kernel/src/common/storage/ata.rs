@@ -178,7 +178,7 @@ impl AtaDrive {
     /// Wait for status, return final status (with timeout)
     fn wait_status(&self) -> u8 {
         let mut status = 0;
-        for _ in 0..100000 { // Timeout after ~100k iterations
+        for _ in 0..10000000 { // Stage 67: opt2 polls faster; 100k timed out under TCG load
             status = unsafe { read_port(self.base_port + 7) };
             if status & STATUS_BSY == 0 {
                 break;
@@ -189,7 +189,7 @@ impl AtaDrive {
 
     /// Wait for DRQ (data ready)
     fn wait_drq(&self) -> Result<(), StorageError> {
-        let timeout = 100000;
+        let timeout = 10000000;
         for _ in 0..timeout {
             let status = unsafe { read_port(self.base_port + 7) };
             if status & STATUS_ERR != 0 {
@@ -585,7 +585,7 @@ impl BlockDevice for AtaDrive {
             write_port(self.base_port + 7, CMD_FLUSH_CACHE);
         }
         
-        let timeout = 100000;
+        let timeout = 10000000;
         for _ in 0..timeout {
             let status = unsafe { read_port(self.base_port + 7) };
             if status & STATUS_BSY == 0 {

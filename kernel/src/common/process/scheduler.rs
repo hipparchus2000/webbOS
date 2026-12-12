@@ -173,6 +173,13 @@ pub unsafe fn timer_tick() {
     };
 
     scheduler.ticks += 1;
+    // Stage 71 software watchdog: no progress stamp for
+    // WD_TIMEOUT_MS => reboot (appliance must not hang forever).
+    if crate::drivers::timer::watchdog_stale() {
+        crate::println!("[watchdog] no progress for {} ms; rebooting",
+            crate::drivers::timer::WD_TIMEOUT_MS);
+        crate::arch::cpu::reboot();
+    }
 
     if !scheduler.enabled {
         return;

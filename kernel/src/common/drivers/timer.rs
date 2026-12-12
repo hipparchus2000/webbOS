@@ -104,24 +104,48 @@ pub unsafe fn timer_interrupt() {
     crate::process::scheduler::timer_tick();
 }
 
-/// Read current time from CMOS RTC
+/// Read current time from CMOS RTC (Stage 71: UIP wait,
+/// status-B BCD/12-24h handling, read-twice-until-equal).
 pub fn read_rtc() -> RtcTime {
+    #[cfg(target_arch = "aarch64")]
+    {
+        return RtcTime { second: 0, minute: 0, hour: 0, day: 1, month: 1, year: 2000 };
+    }
+    #[cfg(target_arch = "x86_64")]
     unsafe {
-        // Read CMOS registers
-        let second = read_cmos(0x00);
-        let minute = read_cmos(0x02);
-        let hour = read_cmos(0x04);
-        let day = read_cmos(0x07);
-        let month = read_cmos(0x08);
-        let year = read_cmos(0x09);
-
+        let read_once = || -> (u8, u8, u8, u8, u8, u8, u8) {
+            // Wait for update-in-progress to clear (bounded).
+            for _ in 0..100_000 {
+                if read_cmos(0x0A) & 0x80 == 0 { break; }
+            }
+            (read_cmos(0x00), read_cmos(0x02), read_cmos(0x04),
+             read_cmos(0x07), read_cmos(0x08), read_cmos(0x09),
+             read_cmos(0x0B))
+        };
+        let mut a = read_once();
+        loop {
+            let b = read_once();
+            if a == b { break; }
+            a = b;
+        }
+        let (sec, min, hour_raw, day, month, year, reg_b) = a;
+        let bcd = reg_b & 0x04 == 0;
+        let conv = |v: u8| if bcd { bcd_to_binary(v) } else { v };
+        let hour = if reg_b & 0x02 == 0 {
+            // 12-hour mode: bit 7 = PM.
+            let pm = hour_raw & 0x80 != 0;
+            let h = conv(hour_raw & 0x7F) % 12;
+            if pm { h + 12 } else { h }
+        } else {
+            conv(hour_raw)
+        };
         RtcTime {
-            second: bcd_to_binary(second),
-            minute: bcd_to_binary(minute),
-            hour: bcd_to_binary(hour),
-            day: bcd_to_binary(day),
-            month: bcd_to_binary(month),
-            year: 2000 + bcd_to_binary(year) as u16,
+            second: conv(sec).min(59),
+            minute: conv(min).min(59),
+            hour: hour.min(23),
+            day: conv(day).clamp(1, 31),
+            month: conv(month).clamp(1, 12),
+            year: 2000 + conv(year) as u16,
         }
     }
 }
@@ -229,4 +253,86 @@ pub fn print_stats() {
     if let Ok(time_str) = core::str::from_utf8(&formatted) {
         println!("  RTC: {}", time_str);
     }
+}
+
+// ---- Wall clock (Stage 71) ----
+// base_unix + monotonic elapsed. Source: RTC at first read,
+// NTP after sync, None on Pi without sync (TLS then skips
+// expiry loudly rather than trusting year 2000).
+use core::sync::atomic::{AtomicU64, AtomicBool, Ordering};
+static WALL_BASE_UNIX: AtomicU64 = AtomicU64::new(0);
+static WALL_BASE_MS: AtomicU64 = AtomicU64::new(0);
+static WALL_TRUSTED: AtomicBool = AtomicBool::new(false);
+static WALL_INIT: AtomicBool = AtomicBool::new(false);
+
+fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp as i64 + 2) / 5 + d as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+pub fn rtc_unix() -> Option<u64> {
+    let rtc = read_rtc();
+    if rtc.year < 2025 || rtc.year > 2100 {
+        return None;
+    }
+    let days = days_from_civil(rtc.year as i64, rtc.month as u32, rtc.day as u32);
+    Some((days * 86400 + rtc.hour as i64 * 3600 + rtc.minute as i64 * 60
+        + rtc.second as i64) as u64)
+}
+
+/// Set wall clock from NTP (trusted) or RTC.
+pub fn set_wall_clock(unix: u64, trusted: bool) {
+    WALL_BASE_UNIX.store(unix, Ordering::Relaxed);
+    WALL_BASE_MS.store(elapsed_ms(), Ordering::Relaxed);
+    WALL_TRUSTED.store(trusted, Ordering::Relaxed);
+    WALL_INIT.store(true, Ordering::Relaxed);
+}
+
+pub fn wall_clock_unix() -> Option<u64> {
+    if !WALL_INIT.load(Ordering::Relaxed) {
+        match rtc_unix() {
+            Some(u) => set_wall_clock(u, true),
+            None => {
+                WALL_INIT.store(true, Ordering::Relaxed);
+                return None;
+            }
+        }
+    }
+    let base = WALL_BASE_UNIX.load(Ordering::Relaxed);
+    if base == 0 {
+        return None;
+    }
+    Some(base + (elapsed_ms() - WALL_BASE_MS.load(Ordering::Relaxed)) / 1000)
+}
+
+pub fn wall_clock_trusted() -> bool {
+    WALL_TRUSTED.load(Ordering::Relaxed)
+}
+
+// ---- Software watchdog (Stage 71) ----
+// Progress stamps from main loops; timer IRQ checks staleness.
+// Timeout generous (120 s): LLM inference / big writes must
+// stamp progress or finish inside it.
+static WD_LAST_PROGRESS_MS: AtomicU64 = AtomicU64::new(0);
+static WD_ARMED: AtomicBool = AtomicBool::new(false);
+pub const WD_TIMEOUT_MS: u64 = 120_000;
+
+pub fn watchdog_arm() {
+    WD_LAST_PROGRESS_MS.store(elapsed_ms(), Ordering::Relaxed);
+    WD_ARMED.store(true, Ordering::Relaxed);
+}
+
+pub fn watchdog_kick() {
+    WD_LAST_PROGRESS_MS.store(elapsed_ms(), Ordering::Relaxed);
+}
+
+/// Called from timer IRQ context. Returns true if stale.
+pub fn watchdog_stale() -> bool {
+    WD_ARMED.load(Ordering::Relaxed)
+        && elapsed_ms().saturating_sub(WD_LAST_PROGRESS_MS.load(Ordering::Relaxed)) > WD_TIMEOUT_MS
 }

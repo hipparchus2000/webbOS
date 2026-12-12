@@ -1200,6 +1200,9 @@ impl JsContext {
         let doc = ctx.document_wrapper();
         ctx.define_global("window", Value::Object(win));
         ctx.define_global("document", Value::Object(doc));
+        // Stage 70: read-only location snapshot of the page URL.
+        let loc = url_object(&ctx.base_url.clone());
+        ctx.define_global("location", loc);
         // `window.window === window`, `window.document === document`.
         ctx.window_obj.as_ref().unwrap().lock().set("window", Value::Object(ctx.window_obj.as_ref().unwrap().clone()));
         ctx.window_obj.as_ref().unwrap().lock().set("document", Value::Object(ctx.document_obj.as_ref().unwrap().clone()));
@@ -1349,6 +1352,22 @@ impl JsContext {
         self.define_global("String", native_fn("String", 4, native_global_fn));
         self.define_global("Number", native_fn("Number", 5, native_global_fn));
         self.define_global("Boolean", native_fn("Boolean", 6, native_global_fn));
+        // Stage 70 web platform quick wins.
+        self.define_global("localStorage", storage_object(false));
+        self.define_global("sessionStorage", storage_object(true));
+        self.define_global("history", history_object());
+        self.define_global("atob", native_fn("atob", 0, native_webapi));
+        self.define_global("btoa", native_fn("btoa", 1, native_webapi));
+        self.define_global("encodeURIComponent", native_fn("encodeURIComponent", 2, native_webapi));
+        self.define_global("decodeURIComponent", native_fn("decodeURIComponent", 3, native_webapi));
+        self.define_global("encodeURI", native_fn("encodeURI", 4, native_webapi));
+        self.define_global("decodeURI", native_fn("decodeURI", 5, native_webapi));
+        self.define_global("matchMedia", native_fn("matchMedia", 6, native_webapi));
+        for name in ["URL", "URLSearchParams", "TextEncoder", "TextDecoder"] {
+            self.define_global(name, make_object(vec![
+                (String::from("name"), Value::String(String::from(name))),
+            ]));
+        }
     }
 
     /// Current scope.
@@ -5665,6 +5684,47 @@ impl JsContext {
                     let pat = args.first().cloned().unwrap_or(Value::String(String::new()));
                     let flags = args.get(1).map(|v| v.to_string());
                     return self.make_regexp_value(pat, flags);
+                }
+                "URL" => {
+                    // Stage 70: new URL(url[, base]) — relative
+                    // resolution is simple joining for path-only.
+                    let url = arg_str(&args, 0);
+                    let full = if url.contains("://") {
+                        url
+                    } else if let Some(base) = args.get(1) {
+                        let b = base.to_string();
+                        match parse_url_parts(&b) {
+                            Some(p) => alloc::format!("{}://{}{}{}",
+                                p.scheme, p.host,
+                                if url.starts_with('/') { String::new() }
+                                else { p.pathname.rsplit('/').skip(1).collect::<Vec<_>>().join("/") },
+                                url),
+                            None => url,
+                        }
+                    } else if !self.base_url.is_empty() && url.starts_with('/') {
+                        match parse_url_parts(&self.base_url.clone()) {
+                            Some(p) => alloc::format!("{}://{}{}", p.scheme, p.host, url),
+                            None => url,
+                        }
+                    } else {
+                        url
+                    };
+                    return Ok(url_object(&full));
+                }
+                "URLSearchParams" => {
+                    return Ok(search_params_object(&arg_str(&args, 0)));
+                }
+                "TextEncoder" => {
+                    return Ok(make_object(vec![
+                        (String::from("encoding"), Value::String(String::from("utf-8"))),
+                        (String::from("encode"), native_fn("encode", 0, native_text_codec)),
+                    ]));
+                }
+                "TextDecoder" => {
+                    return Ok(make_object(vec![
+                        (String::from("encoding"), Value::String(String::from("utf-8"))),
+                        (String::from("decode"), native_fn("decode", 1, native_text_codec)),
+                    ]));
                 }
                 "XMLHttpRequest" => {
                     // Stage 61: `new XMLHttpRequest()`.
@@ -10678,4 +10738,446 @@ pub fn execute(code: &[u8]) -> Result<(), BrowserError> {
 /// Initialize JavaScript engine
 pub fn init() {
     println!("[js] JavaScript engine initialized");
+}
+
+// ================= Stage 70: web platform quick wins =================
+// URL/URLSearchParams, localStorage/sessionStorage (per-origin
+// in-memory; localStorage persisted to /WEBSTOR.TXT on boot disk),
+// TextEncoder/TextDecoder, atob/btoa, encode/decodeURIComponent,
+// matchMedia, history (in-page), location (read-only snapshot).
+
+static WEB_STORAGE: Mutex<BTreeMap<String, BTreeMap<String, String>>> =
+    Mutex::new(BTreeMap::new());
+static WEB_STORAGE_LOADED: Mutex<bool> = Mutex::new(false);
+
+fn storage_load() {
+    let mut loaded = WEB_STORAGE_LOADED.lock();
+    if *loaded { return; }
+    *loaded = true;
+    if let Some(data) = crate::fs::boot_disk::read_file("/WEBSTOR.TXT") {
+        if let Ok(text) = core::str::from_utf8(&data) {
+            let mut store = WEB_STORAGE.lock();
+            for line in text.lines() {
+                let mut it = line.splitn(3, '\t');
+                if let (Some(origin), Some(k), Some(v)) = (it.next(), it.next(), it.next()) {
+                    store.entry(String::from(origin)).or_default()
+                        .insert(String::from(k), String::from(v));
+                }
+            }
+        }
+    }
+}
+
+fn storage_persist() {
+    let store = WEB_STORAGE.lock();
+    let mut text = String::new();
+    for (origin, map) in store.iter() {
+        if origin.starts_with("session:") { continue; }
+        for (k, v) in map {
+            // Tab/newline in keys/values would corrupt the file;
+            // percent-escape the three structural chars.
+            let esc = |s: &str| s.replace('%', "%25").replace('\t', "%09").replace('\n', "%0A");
+            text.push_str(&alloc::format!("{}\t{}\t{}\n", esc(origin), esc(k), esc(v)));
+        }
+    }
+    drop(store);
+    crate::fs::boot_disk::write_file("/WEBSTOR.TXT", text.as_bytes());
+}
+
+fn origin_of(url: &str) -> String {
+    match parse_url_parts(url) {
+        Some(p) if !p.host.is_empty() => alloc::format!("{}://{}", p.scheme, p.host),
+        _ => String::from("file://"),
+    }
+}
+
+pub struct UrlParts {
+    pub scheme: String,
+    pub host: String,
+    pub port: String,
+    pub pathname: String,
+    pub search: String,
+    pub hash: String,
+}
+
+pub fn parse_url_parts(url: &str) -> Option<UrlParts> {
+    let (scheme, rest) = url.split_once("://")?;
+    let (authority, path) = match rest.find(|c| c == '/' || c == '?' || c == '#') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
+    let authority = authority.rsplit('@').next().unwrap_or(authority);
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) => (h, p),
+        _ => (authority, ""),
+    };
+    let (before_hash, hash) = match path.split_once('#') {
+        Some((a, b)) => (a, alloc::format!("#{}", b)),
+        None => (path, String::new()),
+    };
+    let (pathname, search) = match before_hash.split_once('?') {
+        Some((a, b)) => (a, alloc::format!("?{}", b)),
+        None => (before_hash, String::new()),
+    };
+    Some(UrlParts {
+        scheme: String::from(scheme),
+        host: String::from(host),
+        port: String::from(port),
+        pathname: if pathname.is_empty() { String::from("/") } else { String::from(pathname) },
+        search,
+        hash,
+    })
+}
+
+fn url_object(url: &str) -> Value {
+    let p = parse_url_parts(url).unwrap_or(UrlParts {
+        scheme: String::new(), host: String::new(), port: String::new(),
+        pathname: String::from("/"), search: String::new(), hash: String::new(),
+    });
+    let origin = if p.host.is_empty() { String::from("null") }
+        else { alloc::format!("{}://{}{}", p.scheme, p.host,
+            if p.port.is_empty() { String::new() } else { alloc::format!(":{}", p.port) }) };
+    let href = String::from(url);
+    make_object(vec![
+        (String::from("href"), Value::String(href.clone())),
+        (String::from("protocol"), Value::String(alloc::format!("{}:", p.scheme))),
+        (String::from("host"), Value::String(if p.port.is_empty() { p.host.clone() }
+            else { alloc::format!("{}:{}", p.host, p.port) })),
+        (String::from("hostname"), Value::String(p.host)),
+        (String::from("port"), Value::String(p.port)),
+        (String::from("pathname"), Value::String(p.pathname)),
+        (String::from("search"), Value::String(p.search.clone())),
+        (String::from("hash"), Value::String(p.hash)),
+        (String::from("origin"), Value::String(origin)),
+        (String::from("searchParams"), search_params_object(&p.search)),
+        (String::from("toString"), native_fn("toString", 0, native_url_tostring)),
+    ])
+}
+
+fn native_url_tostring(_ctx: &mut JsContext, _kind: u32, this: Value, _args: Vec<Value>)
+    -> Result<Value, JsErr>
+{
+    if let Value::Object(o) = &this {
+        return Ok(o.lock().get("href"));
+    }
+    Ok(Value::String(String::new()))
+}
+
+fn parse_query(search: &str) -> Vec<(String, String)> {
+    let s = search.strip_prefix('?').unwrap_or(search);
+    if s.is_empty() { return Vec::new(); }
+    s.split('&').filter(|p| !p.is_empty()).map(|pair| {
+        match pair.split_once('=') {
+            Some((k, v)) => (pct_decode(&k.replace('+', " ")), pct_decode(&v.replace('+', " "))),
+            None => (pct_decode(pair), String::new()),
+        }
+    }).collect()
+}
+
+fn search_params_object(search: &str) -> Value {
+    let pairs = parse_query(search);
+    let mut props: Vec<(String, Value)> = Vec::new();
+    // Store pairs as hidden-ish property for native methods.
+    let arr: Vec<Value> = pairs.iter().map(|(k, v)| {
+        make_array(vec![Value::String(k.clone()), Value::String(v.clone())])
+    }).collect();
+    props.push((String::from("__pairs"), make_array(arr)));
+    for (name, kind) in [("get", 0u32), ("getAll", 1), ("has", 2), ("set", 3),
+                         ("append", 4), ("delete", 5), ("toString", 6)] {
+        props.push((String::from(name), native_fn(name, kind, native_search_params)));
+    }
+    make_object(props)
+}
+
+fn sp_pairs(this: &Value) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    if let Value::Object(o) = this {
+        if let Value::Array(arr) = o.lock().get("__pairs") {
+            for item in arr.lock().iter() {
+                if let Value::Array(kv) = item {
+                    let kv = kv.lock();
+                    if kv.len() >= 2 {
+                        out.push((kv[0].to_string(), kv[1].to_string()));
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn sp_store(this: &Value, pairs: &[(String, String)]) {
+    if let Value::Object(o) = this {
+        let arr: Vec<Value> = pairs.iter().map(|(k, v)| {
+            make_array(vec![Value::String(k.clone()), Value::String(v.clone())])
+        }).collect();
+        o.lock().set("__pairs", make_array(arr));
+    }
+}
+
+fn native_search_params(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>)
+    -> Result<Value, JsErr>
+{
+    let mut pairs = sp_pairs(&this);
+    let key = arg_str(&args, 0);
+    match kind {
+        0 => Ok(pairs.iter().find(|(k, _)| *k == key)
+            .map(|(_, v)| Value::String(v.clone())).unwrap_or(Value::Null)),
+        1 => Ok(make_array(pairs.iter().filter(|(k, _)| *k == key)
+            .map(|(_, v)| Value::String(v.clone())).collect())),
+        2 => Ok(Value::Boolean(pairs.iter().any(|(k, _)| *k == key))),
+        3 => {
+            let val = arg_str(&args, 1);
+            pairs.retain(|(k, _)| *k != key);
+            pairs.push((key, val));
+            sp_store(&this, &pairs);
+            Ok(Value::Undefined)
+        }
+        4 => {
+            pairs.push((key, arg_str(&args, 1)));
+            sp_store(&this, &pairs);
+            Ok(Value::Undefined)
+        }
+        5 => {
+            pairs.retain(|(k, _)| *k != key);
+            sp_store(&this, &pairs);
+            Ok(Value::Undefined)
+        }
+        _ => Ok(Value::String(pairs.iter()
+            .map(|(k, v)| alloc::format!("{}={}", pct_encode(k), pct_encode(v)))
+            .collect::<Vec<_>>().join("&"))),
+    }
+}
+
+pub fn pct_encode(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&alloc::format!("%{:02X}", b));
+        }
+    }
+    out
+}
+
+pub fn pct_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            let hex = core::str::from_utf8(&b[i+1..i+3]).unwrap_or("");
+            if let Ok(v) = u8::from_str_radix(hex, 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+const B64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+fn b64_encode(data: &[u8]) -> String {
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let n = chunk.len();
+        let v = ((chunk[0] as u32) << 16)
+            | ((*chunk.get(1).unwrap_or(&0) as u32) << 8)
+            | (*chunk.get(2).unwrap_or(&0) as u32);
+        out.push(B64[(v >> 18) as usize & 63] as char);
+        out.push(B64[(v >> 12) as usize & 63] as char);
+        out.push(if n > 1 { B64[(v >> 6) as usize & 63] as char } else { '=' });
+        out.push(if n > 2 { B64[v as usize & 63] as char } else { '=' });
+    }
+    out
+}
+fn b64_decode(s: &str) -> Vec<u8> {
+    let mut vals: Vec<u32> = Vec::new();
+    for c in s.bytes() {
+        if c == b'=' { break; }
+        if let Some(i) = B64.iter().position(|&x| x == c) {
+            vals.push(i as u32);
+        }
+    }
+    let mut out = Vec::new();
+    for chunk in vals.chunks(4) {
+        if chunk.len() < 2 { break; }
+        let v = (chunk[0] << 18) | (chunk[1] << 12)
+            | (chunk.get(2).copied().unwrap_or(0) << 6)
+            | chunk.get(3).copied().unwrap_or(0);
+        out.push((v >> 16) as u8);
+        if chunk.len() > 2 { out.push((v >> 8) as u8); }
+        if chunk.len() > 3 { out.push(v as u8); }
+    }
+    out
+}
+
+/// kind: 0 atob, 1 btoa, 2 encodeURIComponent, 3 decodeURIComponent,
+/// 4 encodeURI, 5 decodeURI, 6 matchMedia
+fn native_webapi(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
+    -> Result<Value, JsErr>
+{
+    let s = arg_str(&args, 0);
+    Ok(match kind {
+        0 => Value::String(String::from_utf8_lossy(&b64_decode(&s)).into_owned()),
+        1 => Value::String(b64_encode(s.as_bytes())),
+        2 | 4 => Value::String(pct_encode(&s)),
+        3 | 5 => Value::String(pct_decode(&s)),
+        6 => {
+            // matchMedia(query) against fixed 1024x768 viewport.
+            let matches = crate::browser::css::media_matches_str(&s);
+            make_object(vec![
+                (String::from("matches"), Value::Boolean(matches)),
+                (String::from("media"), Value::String(s)),
+                (String::from("addEventListener"), native_fn("addEventListener", 0, native_noop)),
+                (String::from("removeEventListener"), native_fn("removeEventListener", 0, native_noop)),
+                (String::from("addListener"), native_fn("addListener", 0, native_noop)),
+                (String::from("removeListener"), native_fn("removeListener", 0, native_noop)),
+            ])
+        }
+        _ => Value::Undefined,
+    })
+}
+
+fn native_noop(_ctx: &mut JsContext, _kind: u32, _this: Value, _args: Vec<Value>)
+    -> Result<Value, JsErr>
+{
+    Ok(Value::Undefined)
+}
+
+/// Storage methods. kind: base + op; base 0 = local, 10 = session.
+/// op: 0 getItem, 1 setItem, 2 removeItem, 3 clear, 4 key, 5 length
+fn native_storage(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
+    -> Result<Value, JsErr>
+{
+    storage_load();
+    let session = kind >= 10;
+    let op = kind % 10;
+    let origin = origin_of(&ctx.base_url);
+    let key_name = if session { alloc::format!("session:{}", origin) } else { origin };
+    let result = {
+        let mut store = WEB_STORAGE.lock();
+        let map = store.entry(key_name).or_default();
+        match op {
+            0 => map.get(&arg_str(&args, 0)).cloned()
+                .map(Value::String).unwrap_or(Value::Null),
+            1 => {
+                map.insert(arg_str(&args, 0), arg_str(&args, 1));
+                Value::Undefined
+            }
+            2 => { map.remove(&arg_str(&args, 0)); Value::Undefined }
+            3 => { map.clear(); Value::Undefined }
+            4 => {
+                let idx = args.first().map(|v| v.to_number() as usize).unwrap_or(0);
+                map.keys().nth(idx).cloned().map(Value::String).unwrap_or(Value::Null)
+            }
+            _ => Value::Number(map.len() as f64),
+        }
+    };
+    if !session && matches!(op, 1 | 2 | 3) {
+        storage_persist();
+    }
+    Ok(result)
+}
+
+fn storage_object(session: bool) -> Value {
+    let base = if session { 10 } else { 0 };
+    make_object(vec![
+        (String::from("getItem"), native_fn("getItem", base, native_storage)),
+        (String::from("setItem"), native_fn("setItem", base + 1, native_storage)),
+        (String::from("removeItem"), native_fn("removeItem", base + 2, native_storage)),
+        (String::from("clear"), native_fn("clear", base + 3, native_storage)),
+        (String::from("key"), native_fn("key", base + 4, native_storage)),
+        (String::from("length"), native_fn("length", base + 5, native_storage)),
+    ])
+}
+
+/// TextEncoder.encode / TextDecoder.decode. kind 0 encode, 1 decode.
+/// Bytes travel as a JS array of numbers (no typed arrays yet).
+fn native_text_codec(_ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
+    -> Result<Value, JsErr>
+{
+    if kind == 0 {
+        let s = arg_str(&args, 0);
+        Ok(make_array(s.bytes().map(|b| Value::Number(b as f64)).collect()))
+    } else {
+        let mut bytes: Vec<u8> = Vec::new();
+        if let Some(Value::Array(arr)) = args.first() {
+            for v in arr.lock().iter() {
+                bytes.push(v.to_number() as u8);
+            }
+        }
+        Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    }
+}
+
+/// history.pushState/replaceState/back/forward/go — in-page stack
+/// stored on the history object (__stack/__index). popstate is
+/// not dispatched yet (documented limit).
+fn native_history(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>)
+    -> Result<Value, JsErr>
+{
+    if let Value::Object(o) = &this {
+        let mut obj = o.lock();
+        let mut stack: Vec<Value> = match obj.get("__stack") {
+            Value::Array(a) => a.lock().clone(),
+            _ => Vec::new(),
+        };
+        let mut index = obj.get("__index").to_number() as i64;
+        match kind {
+            0 | 1 => {
+                let url = args.get(2).map(|v| v.to_string()).unwrap_or_default();
+                let state = args.first().cloned().unwrap_or(Value::Null);
+                let entry = make_object(vec![
+                    (String::from("state"), state),
+                    (String::from("url"), Value::String(url)),
+                ]);
+                if kind == 0 {
+                    stack.truncate((index + 1).max(0) as usize);
+                    stack.push(entry);
+                    index = stack.len() as i64 - 1;
+                } else if index >= 0 && (index as usize) < stack.len() {
+                    stack[index as usize] = entry;
+                } else {
+                    stack.push(entry);
+                    index = 0;
+                }
+            }
+            2 => index = (index - 1).max(0),
+            3 => index = (index + 1).min(stack.len() as i64 - 1).max(0),
+            4 => {
+                let d = args.first().map(|v| v.to_number() as i64).unwrap_or(0);
+                index = (index + d).clamp(0, (stack.len() as i64 - 1).max(0));
+            }
+            _ => {}
+        }
+        let state = if index >= 0 && (index as usize) < stack.len() {
+            if let Value::Object(e) = &stack[index as usize] {
+                e.lock().get("state")
+            } else { Value::Null }
+        } else { Value::Null };
+        obj.set("__stack", make_array(stack.clone()));
+        obj.set("__index", Value::Number(index as f64));
+        obj.set("length", Value::Number(stack.len() as f64));
+        obj.set("state", state);
+    }
+    Ok(Value::Undefined)
+}
+
+fn history_object() -> Value {
+    make_object(vec![
+        (String::from("length"), Value::Number(1.0)),
+        (String::from("state"), Value::Null),
+        (String::from("__stack"), make_array(vec![])),
+        (String::from("__index"), Value::Number(-1.0)),
+        (String::from("pushState"), native_fn("pushState", 0, native_history)),
+        (String::from("replaceState"), native_fn("replaceState", 1, native_history)),
+        (String::from("back"), native_fn("back", 2, native_history)),
+        (String::from("forward"), native_fn("forward", 3, native_history)),
+        (String::from("go"), native_fn("go", 4, native_history)),
+    ])
 }

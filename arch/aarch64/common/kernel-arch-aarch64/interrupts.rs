@@ -679,12 +679,31 @@ pub fn timer_handler() {
 /// kept for API compatibility — callers should read `get_timer_ticks()`.
 pub unsafe fn increment_timer_ticks() {}
 
-/// Get the current timer tick count (1 tick = 1 s once the periodic
-/// timer is armed; see `intc::enable_timer_tick`).
+/// Get the current timer tick count in milliseconds since boot.
 ///
-/// This provides a compatible API with x86_64
+/// Stage 66: this used to return `intc::timer_ticks()` (1 tick =
+/// 1 s, the periodic IRQ count). That broke the API contract the
+/// common code relies on — x86 ticks are 1000 Hz milliseconds and
+/// `drivers::timer::elapsed_ms` / `sleep_ms`, the desktop loop and
+/// the input debounce all assume those units (the Stage 65 shim
+/// already returned milliseconds from the generic timer). The
+/// count now comes straight from CNTVCT/CNTFRQ, like the shim did;
+/// the 1 s IRQ count remains available as `intc::timer_ticks()`
+/// for the heartbeat/scheduler. The multiply cannot overflow a
+/// u64 for ~9000 years at raspi3b's 62.5 MHz; a zero frequency
+/// (timer absent) reads as 0.
 pub fn get_timer_ticks() -> u64 {
-    crate::arch::intc::timer_ticks()
+    let cntvct: u64;
+    let cntfrq: u64;
+    unsafe {
+        asm!("mrs {}, cntvct_el0", out(reg) cntvct, options(nomem, nostack));
+        asm!("mrs {}, cntfrq_el0", out(reg) cntfrq, options(nomem, nostack));
+    }
+    if cntfrq == 0 {
+        0
+    } else {
+        cntvct.saturating_mul(1000) / cntfrq
+    }
 }
 
 

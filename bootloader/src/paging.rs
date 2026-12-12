@@ -331,7 +331,7 @@ pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
         // most half of RAM, so heap and page-table frames always sit
         // below phys 0x40000000 and are never inside this hole.
         const HEAP_PHYS_START: u64 = 0x40000000;
-        const HEAP_PHYS_SIZE: u64 = 256 * 1024 * 1024;
+        const HEAP_PHYS_SIZE: u64 = 768 * 1024 * 1024; // must match HEAP_MAX_SIZE in kernel mm
         for i in 0..2048u64 { // 2048 * 2MB = 4GB
             let phys = i * 0x200000;
             if phys >= HEAP_PHYS_START && phys < HEAP_PHYS_START + HEAP_PHYS_SIZE {

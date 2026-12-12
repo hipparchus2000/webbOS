@@ -181,8 +181,13 @@ pub extern "C" fn bootloader_main(dtb_addr: usize) -> ! {
         BOOT_INFO.kernel_size = get_kernel_size() as u64;
         BOOT_INFO.kernel_virt_addr = VirtAddr::new(KERNEL_LOAD_ADDR as u64);
         BOOT_INFO.framebuffer = fb_info;
-        BOOT_INFO.stack_top = VirtAddr::new(0xFFFF_8000_0000_0000u64 + 0x500000);
-        BOOT_INFO.stack_size = 128 * 1024;
+        // Physical stack top (identity-mapped; the old value was
+        // an x86 higher-half address, meaningless on Pi) and size.
+        // Stage 66: 0x800000 / 512 KiB — 0x500000 is inside the
+        // full kernel's .text. Must match constants::memory::
+        // PHYS_STACK_TOP in kernel-arch-aarch64.
+        BOOT_INFO.stack_top = VirtAddr::new(0x800000);
+        BOOT_INFO.stack_size = 512 * 1024;
         BOOT_INFO.bootloader_name = PhysAddr::new(BOOTLOADER_NAME.as_ptr() as u64);
         &BOOT_INFO
     };
@@ -379,7 +384,18 @@ unsafe fn load_one_segment(addr: usize, entry: u64, phdr: &Elf64Phdr, entry_cove
 
         let src = (addr + phdr.p_offset as usize) as *const u8;
         let dst = phdr.p_paddr as *mut u8;
-        core::ptr::copy_nonoverlapping(src, dst, phdr.p_filesz as usize);
+        // Stage 66: memmove, not copy_nonoverlapping. A segment's
+        // own source and destination can overlap each other (not
+        // just another segment's): the full kernel's .text source
+        // is staged at 0x17F3F4 and loads to 0x28F3F4 with size
+        // 0x2F2F7C, so dst sits 0x110000 bytes inside the source
+        // range and a forward non-overlapping copy corrupts the
+        // source tail before reading it (copy_nonoverlapping with
+        // overlapping ranges is UB regardless). core::ptr::copy is
+        // memmove: correct for overlap in either direction. The
+        // reverse-order loop above still handles the cross-segment
+        // case (a source inside a lower segment's destination).
+        core::ptr::copy(src, dst, phdr.p_filesz as usize);
 
         // Zero BSS
         if phdr.p_memsz > phdr.p_filesz {

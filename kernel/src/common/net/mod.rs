@@ -14,6 +14,7 @@ pub mod udp;
 pub mod ip;
 pub mod arp;
 pub mod dhcp;
+pub mod ntp;
 pub mod dns;
 pub mod socket;
 pub mod http;
@@ -392,6 +393,7 @@ pub fn default_mac() -> Option<MacAddress> {
 /// connect, HTTP receive) and the main event loop must call `poll()`
 /// while waiting. Returns the number of packets processed.
 pub fn poll() -> usize {
+    dhcp::tick();
     let count = interface_count();
     let mut processed = 0;
     let mut buf = [0u8; 2048];
@@ -469,6 +471,7 @@ pub struct NetworkConfig {
     pub gateway: Ipv4Address,
     /// DNS server
     pub dns: Ipv4Address,
+    pub dns2: Ipv4Address,
 }
 
 impl NetworkConfig {
@@ -479,6 +482,7 @@ impl NetworkConfig {
             netmask: Ipv4Address::unspecified(),
             gateway: Ipv4Address::unspecified(),
             dns: Ipv4Address::unspecified(),
+            dns2: Ipv4Address::unspecified(),
         }
     }
 

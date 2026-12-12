@@ -376,6 +376,20 @@ pub fn forward(
     token: usize,
     pos: usize,
 ) -> Result<(), StreamError> {
+    forward_logits(stream, model, st, token, pos, true)
+}
+
+/// Forward pass; `want_logits=false` skips the output projection
+/// (vocab x embd, ~27% of a 0.5B model's MACs) during prompt
+/// prefill, where only the KV cache matters (Stage 67).
+pub fn forward_logits(
+    stream: &mut GgufStream,
+    model: &Model,
+    st: &mut RunState,
+    token: usize,
+    pos: usize,
+    want_logits: bool,
+) -> Result<(), StreamError> {
     if token >= model.vocab || pos >= model.max_pos {
         return Err(StreamError::BadTensorIndex);
     }
@@ -518,6 +532,9 @@ pub fn forward(
     }
 
     // --- output ---
+    if !want_logits {
+        return Ok(());
+    }
     read_f32_tensor(stream, model.output_norm, &mut st.w)?;
     rmsnorm(&st.x, &st.w, &mut st.h);
     let out_idx = model.output.unwrap_or(model.tok_embd);

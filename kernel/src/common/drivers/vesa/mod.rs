@@ -565,10 +565,14 @@ impl VesaDriver {
     /// Draw filled rectangle. While a frame is in progress this fills
     /// whole rows of the backbuffer with slice fills (TK-02).
     pub fn fill_rect(&mut self, x: i32, y: i32, w: u32, h: u32, color: u32) {
-        let x0 = x.max(0) as u32;
-        let y0 = y.max(0) as u32;
-        let x1 = ((x as u32) + w).min(self.info.width);
-        let y1 = ((y as u32) + h).min(self.info.height);
+        // Signed clipping (Stage 66): the old u32 casts made a rect
+        // starting off the right/bottom edge produce start > end
+        // and panic on the backbuffer slice (desktop draw on Pi);
+        // a negative origin wrapped x+w to a huge value.
+        let x0 = x.clamp(0, self.info.width as i32) as u32;
+        let y0 = y.clamp(0, self.info.height as i32) as u32;
+        let x1 = (x.saturating_add(w as i32)).clamp(0, self.info.width as i32) as u32;
+        let y1 = (y.saturating_add(h as i32)).clamp(0, self.info.height as i32) as u32;
 
         if self.in_frame && self.info.bytes_per_pixel == 4 {
             let pixel = self.color_to_pixel(color);
@@ -596,9 +600,9 @@ impl VesaDriver {
         if y < 0 || y >= self.info.height as i32 {
             return;
         }
-        let x0 = x.max(0) as u32;
-        let x1 = ((x as u32) + w).min(self.info.width);
-        
+        let x0 = x.clamp(0, self.info.width as i32) as u32;
+        let x1 = (x.saturating_add(w as i32)).clamp(0, self.info.width as i32) as u32;
+
         for px in x0..x1 {
             self.set_pixel(px, y as u32, color);
         }
@@ -609,9 +613,9 @@ impl VesaDriver {
         if x < 0 || x >= self.info.width as i32 {
             return;
         }
-        let y0 = y.max(0) as u32;
-        let y1 = ((y as u32) + h).min(self.info.height);
-        
+        let y0 = y.clamp(0, self.info.height as i32) as u32;
+        let y1 = (y.saturating_add(h as i32)).clamp(0, self.info.height as i32) as u32;
+
         for py in y0..y1 {
             self.set_pixel(x as u32, py, color);
         }

@@ -1,13 +1,11 @@
-//! Serial port driver (UART 16550)
+//! Serial port driver.
 //!
-//! aarch64: there is no x86 I/O-port UART. The port helpers are
-//! no-ops / return 0xFF, `is_transmit_empty` reads true (writes
-//! are dropped instantly, never spun on) and `data_available`
-//! reads false / `try_receive` returns None (no input source —
-//! returning the 0xFF status byte as data would feed the console
-//! a constant phantom byte stream). The Pi console lives in
-//! kernel-pi, not here; this keeps the full kernel compiling for
-//! aarch64 without pretending a COM port exists.
+//! x86_64: 16550 UART on COM1 (I/O ports). aarch64 (Pi, Stage 66):
+//! the board PL011 at `crate::board::Board::UART0_BASE`, polled,
+//! 115200 8N1 — the same UART bootloader-pi and kernel-pi use, so
+//! one serial log runs bootloader -> entry -> shell. Writes are
+//! bounded-spin (drop the byte if nobody drains, TK2-11); reads
+//! poll the flag register.
 
 use core::fmt;
 
@@ -26,8 +24,27 @@ pub struct SerialPort {
 }
 
 impl SerialPort {
+    /// Handle without touching hardware (const context: the
+    /// aarch64 console writer exists before console::init(); the
+    /// bootloader already brought the PL011 up).
+    pub const fn handle(port: u16) -> Self {
+        Self { port }
+    }
+
     /// Create and initialize a serial port
     pub fn new(port: u16) -> Self {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let _ = port;
+            // PL011 bring-up via the shared HAL driver (115200 8N1
+            // at the board clock). Re-running it is harmless: the
+            // bootloader already configured the same settings.
+            use crate::hal::{Board as _, Serial as _};
+            let mut uart = crate::hal::Pl011::new(crate::board::Board::UART0_BASE);
+            uart.init(crate::board::Board::UART_CLOCK_HZ);
+            return Self { port };
+        }
+        #[cfg(target_arch = "x86_64")]
         unsafe {
             // Disable interrupts
             Self::outb(port + 1, 0x00);
@@ -95,11 +112,11 @@ impl SerialPort {
     fn is_transmit_empty(&self) -> bool {
         #[cfg(target_arch = "aarch64")]
         {
-            // No UART: pretend the (absent) transmitter is always
-            // empty, so write_byte drops the byte at once instead
-            // of spinning 100k times on a FIFO that never drains.
-            let _ = self;
-            return true;
+            // PL011 FR.TXFF clear = FIFO has room.
+            use crate::hal::Board as _;
+            let fr = (crate::board::Board::UART0_BASE as usize
+                + crate::hal::Pl011::FR) as *const u32;
+            return unsafe { core::ptr::read_volatile(fr) & crate::hal::Pl011::FR_TXFF == 0 };
         }
         #[cfg(target_arch = "x86_64")]
         unsafe { (Self::inb(self.port + 5) & 0x20) != 0 }
@@ -109,9 +126,11 @@ impl SerialPort {
     fn data_available(&self) -> bool {
         #[cfg(target_arch = "aarch64")]
         {
-            // No UART: never any data.
-            let _ = self;
-            return false;
+            // PL011 FR.RXFE clear = receive FIFO non-empty.
+            use crate::hal::Board as _;
+            let fr = (crate::board::Board::UART0_BASE as usize
+                + crate::hal::Pl011::FR) as *const u32;
+            return unsafe { core::ptr::read_volatile(fr) & crate::hal::Pl011::FR_RXFE == 0 };
         }
         #[cfg(target_arch = "x86_64")]
         unsafe { (Self::inb(self.port + 5) & 0x01) != 0 }
@@ -142,18 +161,33 @@ impl SerialPort {
                     return;
                 }
             }
+            #[cfg(target_arch = "aarch64")]
+            {
+                use crate::hal::Board as _;
+                let dr = (crate::board::Board::UART0_BASE as usize
+                    + crate::hal::Pl011::DR) as *mut u32;
+                core::ptr::write_volatile(dr, byte as u32);
+            }
+            #[cfg(target_arch = "x86_64")]
             Self::outb(self.port, byte);
         }
     }
 
     /// Read a byte from the serial port
     pub fn read_byte(&mut self) -> Option<u8> {
+        if !self.data_available() {
+            return None;
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            use crate::hal::Board as _;
+            let dr = (crate::board::Board::UART0_BASE as usize
+                + crate::hal::Pl011::DR) as *const u32;
+            Some(unsafe { core::ptr::read_volatile(dr) as u8 })
+        }
+        #[cfg(target_arch = "x86_64")]
         unsafe {
-            if self.data_available() {
-                Some(Self::inb(self.port))
-            } else {
-                None
-            }
+            Some(Self::inb(self.port))
         }
     }
 
@@ -174,9 +208,20 @@ impl fmt::Write for SerialPort {
 
 /// Try to receive a byte from COM1
 pub fn try_receive() -> Option<u8> {
-    // aarch64: no COM port, no input source.
+    // aarch64: poll the board PL011 receive FIFO.
     #[cfg(target_arch = "aarch64")]
-    return None;
+    {
+        use crate::hal::Board as _;
+        let base = crate::board::Board::UART0_BASE as usize;
+        let fr = (base + crate::hal::Pl011::FR) as *const u32;
+        let dr = (base + crate::hal::Pl011::DR) as *const u32;
+        unsafe {
+            if core::ptr::read_volatile(fr) & crate::hal::Pl011::FR_RXFE == 0 {
+                return Some(core::ptr::read_volatile(dr) as u8);
+            }
+            return None;
+        }
+    }
     // Simple implementation - just check COM1
     #[cfg(target_arch = "x86_64")]
     unsafe {

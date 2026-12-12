@@ -1106,18 +1106,22 @@ impl Fat32Fs {
         match self.find_entry_loc(parent_cluster, &name) {
             Ok((dir_cluster, index, old)) => {
                 let old_start = Self::entry_to_cluster(&old);
-                if old_start != 0 {
-                    self.free_chain_cached(old_start)?;
-                    self.flush_fat()?;
-                    self.update_fsinfo();
-                }
                 let mut entry = old;
                 entry.name = disk_name;
                 entry.cluster_high = ((start_cluster >> 16) & 0xFFFF) as u16;
                 entry.cluster_low = (start_cluster & 0xFFFF) as u16;
                 entry.size = data.len() as u32;
                 entry.attrs = (entry.attrs & !ATTR_DIRECTORY) | ATTR_ARCHIVE;
+                // Stage 71 F1: point entry at new chain + flush
+                // BEFORE freeing old chain (crash = leak, never
+                // dangling entry).
                 self.write_dir_entry(dir_cluster, index, &entry)?;
+                let _ = self.device.flush();
+                if old_start != 0 {
+                    self.free_chain_cached(old_start)?;
+                    self.flush_fat()?;
+                    self.update_fsinfo();
+                }
             }
             Err(FsError::NotFound) => {
                 let (dir_cluster, index) = self.find_free_dir_slot(parent_cluster)?;
@@ -1156,10 +1160,12 @@ impl Fat32Fs {
             return Err(FsError::IsDirectory);
         }
         let start = Self::entry_to_cluster(&entry);
+        // Stage 71 F1: mark deleted + flush, then free chain.
+        self.mark_deleted(dir_cluster, index)?;
+        let _ = self.device.flush();
         if start != 0 {
             self.free_chain(start)?;
         }
-        self.mark_deleted(dir_cluster, index)?;
         let _ = self.device.flush();
         Ok(())
     }
@@ -1698,10 +1704,12 @@ impl FileSystem for Fat32Fs {
             return Err(FsError::IsDirectory);
         }
         let start = Self::entry_to_cluster(&entry);
+        // Stage 71 F1: mark deleted + flush, then free chain.
+        self.mark_deleted(dir_cluster, index)?;
+        let _ = self.device.flush();
         if start != 0 {
             self.free_chain(start)?;
         }
-        self.mark_deleted(dir_cluster, index)?;
         let _ = self.device.flush();
         Ok(())
     }

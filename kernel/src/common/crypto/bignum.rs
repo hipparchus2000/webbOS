@@ -101,6 +101,30 @@ impl BigUint {
         core::cmp::Ordering::Equal
     }
 
+    pub fn add(&self, other: &Self) -> Self {
+        let n = self.limbs.len().max(other.limbs.len());
+        let mut out = Vec::with_capacity(n + 1);
+        let mut carry: u64 = 0;
+        for i in 0..n {
+            let a = self.limbs.get(i).copied().unwrap_or(0) as u64;
+            let b = other.limbs.get(i).copied().unwrap_or(0) as u64;
+            let cur = a + b + carry;
+            out.push(cur as u32);
+            carry = cur >> 32;
+        }
+        if carry != 0 { out.push(carry as u32); }
+        let mut v = Self { limbs: out };
+        v.normalize();
+        v
+    }
+
+    /// self - other; caller guarantees self >= other.
+    pub fn sub(&self, other: &Self) -> Self {
+        let mut v = self.clone();
+        v.sub_assign(other);
+        v
+    }
+
     /// self * other (schoolbook, u64 intermediates — cannot overflow).
     pub fn mul(&self, other: &Self) -> Self {
         if self.is_zero() || other.is_zero() {

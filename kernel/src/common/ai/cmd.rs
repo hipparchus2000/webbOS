@@ -25,7 +25,7 @@ use super::gguf::ggml_type_name;
 use super::matmul::{dot, read_dequant_row, read_f32_tensor};
 use super::stream::GgufStream;
 use super::tokenizer::Tokenizer;
-use super::transformer::{argmax, forward, sample, Model, RunState};
+use super::transformer::{argmax, forward, forward_logits, sample, Model, RunState};
 
 /// `ai <rest>` entry point. Prints usage on unknown subcommands;
 /// never panics on bad input.
@@ -36,6 +36,8 @@ pub fn handle_command(rest: &str) {
         Some("gen") => cmd_gen(parts),
         Some("tokenize") => cmd_tokenize(rest),
         Some("chat") => cmd_chat(rest),
+        Some("run") => cmd_run(rest),
+        Some("tooltest") => cmd_tooltest(rest),
         Some("dequant") => cmd_dequant(parts),
         Some("fwd1") => cmd_fwd1(parts),
         Some("bench") => cmd_bench(parts),
@@ -56,6 +58,8 @@ fn print_usage() {
     crate::println!("[ai]   ai dequant <path> <tensor> [row]     - dequantise one tensor row");
     crate::println!("[ai]   ai fwd1 <path> [token]               - one forward pass, timed");
     crate::println!("[ai]   ai bench <path>                      - split disk vs compute cost");
+    crate::println!("[ai]   ai run <model> <table> <max_new> <prompt...> - ChatML generate (greedy)");
+    crate::println!("[ai]   ai tooltest <tool_call text...>     - parse+dispatch a tool call (no LLM)");
 }
 
 fn parse_usize(s: &str) -> Option<usize> {
@@ -554,4 +558,171 @@ fn cmd_chat(rest: &str) {
         }
     }
     crate::println!("[ai] chat done");
+}
+
+/// `ai run <model.gguf> <tokens.bin> <max_new> <prompt...>` (Stage 67):
+/// the real text loop. ChatML prompt (same rendering as `ai chat`),
+/// prefill with logits skipped except the last prompt token, then
+/// greedy generation until <|im_end|> or max_new, decoding and
+/// printing each token as it is produced, with prefill/decode
+/// tokens/sec from the PIT tick. The model file is cached in RAM
+/// when the heap can hold it (reported either way).
+fn cmd_run(rest: &str) {
+    let Some(after) = rest.strip_prefix("run") else {
+        crate::println!("[ai] Usage: ai run <model> <table> <max_new> <prompt...>");
+        return;
+    };
+    let mut it = after.trim_start().splitn(4, |c: char| c.is_whitespace());
+    let (Some(model_path), Some(table_path), Some(max_new_s)) =
+        (it.next(), it.next(), it.next())
+    else {
+        crate::println!("[ai] Usage: ai run <model> <table> <max_new> <prompt...>");
+        return;
+    };
+    let prompt = it.next().unwrap_or("").trim();
+    let max_new = parse_usize(max_new_s).unwrap_or(32).clamp(1, 512);
+    if prompt.is_empty() {
+        crate::println!("[ai] run: empty prompt");
+        return;
+    }
+    let data = match crate::fs::boot_disk::read_file(table_path) {
+        Some(d) => d,
+        None => {
+            crate::println!("[ai] cannot read token table {}", table_path);
+            return;
+        }
+    };
+    let tok = match Tokenizer::load(&data) {
+        Ok(t) => t,
+        Err(e) => {
+            crate::println!("[ai] bad token table: {}", e);
+            return;
+        }
+    };
+    drop(data);
+    let (Some(im_start), Some(im_end)) =
+        (tok.id_of(b"<|im_start|>"), tok.id_of(b"<|im_end|>"))
+    else {
+        crate::println!("[ai] run: table has no <|im_start|>/<|im_end|>");
+        return;
+    };
+    const SYSTEM: &str =
+        "You are Qwen, created by Alibaba Cloud. You are a helpful assistant.";
+    let mut ids: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    // "raw:<text>" = plain completion, no ChatML (short prefill).
+    let prompt = if let Some(raw) = prompt.strip_prefix("raw:") {
+        match tok.encode(raw.trim().as_bytes()) {
+            Ok(v) => { ids = v; raw }
+            Err(e) => { crate::println!("[ai] run encode failed: {}", e); return; }
+        }
+    } else { prompt };
+    let built = (|| -> Result<(), &'static str> {
+        if !ids.is_empty() { return Ok(()); }
+        ids.push(im_start);
+        ids.extend(tok.encode(b"system\n")?);
+        ids.extend(tok.encode(SYSTEM.as_bytes())?);
+        ids.push(im_end);
+        ids.extend(tok.encode(b"\n")?);
+        ids.push(im_start);
+        ids.extend(tok.encode(b"user\n")?);
+        ids.extend(tok.encode(prompt.as_bytes())?);
+        ids.push(im_end);
+        ids.extend(tok.encode(b"\n")?);
+        ids.push(im_start);
+        ids.extend(tok.encode(b"assistant\n")?);
+        Ok(())
+    })();
+    if let Err(e) = built {
+        crate::println!("[ai] run encode failed: {}", e);
+        return;
+    }
+    let mut stream = match GgufStream::open(model_path) {
+        Ok(s) => s,
+        Err(e) => {
+            crate::println!("[ai] open failed: {}", e);
+            return;
+        }
+    };
+    // Cache the whole model in RAM if free heap allows (leave 64MB).
+    let free = super::stream::heap_free();
+    let budget = free.saturating_sub(32 * 1024 * 1024);
+    crate::println!("[ai] heap free {} bytes, cache budget {}", free, budget);
+    let t0 = crate::drivers::timer::ticks();
+    let cached = stream.load_cache(budget);
+    let cache_ms = crate::drivers::timer::ticks().saturating_sub(t0);
+    crate::println!(
+        "[ai] run: model {} bytes, ram_cache={} ({} ms), prompt {} tokens, max_new {}",
+        stream.file_size, cached, cache_ms, ids.len(), max_new
+    );
+    let max_pos = ids.len() + max_new + 8;
+    let model = match Model::from_parsed(&stream.parsed, max_pos) {
+        Ok(m) => m,
+        Err(e) => {
+            crate::println!("[ai] model setup failed: {}", e);
+            return;
+        }
+    };
+    crate::println!(
+        "[ai] model: embd={} layers={} heads={} kv={} ff={} vocab={} kv_cache={} bytes",
+        model.n_embd, model.n_layer, model.n_head, model.n_kv,
+        model.n_ff, model.vocab, model.kv_bytes()
+    );
+    let mut st = RunState::new(&model);
+    // Prefill.
+    let t0 = crate::drivers::timer::ticks();
+    for (pos, &id) in ids.iter().enumerate() {
+        let last = pos + 1 == ids.len();
+        if let Err(e) = forward_logits(&mut stream, &model, &mut st, id as usize, pos, last) {
+            crate::println!("[ai] prefill failed at {}: {}", pos, e);
+            return;
+        }
+    }
+    let prefill_ms = crate::drivers::timer::ticks().saturating_sub(t0).max(1);
+    crate::println!(
+        "[ai] prefill: {} tokens in {} ms ({:.2} tok/s)",
+        ids.len(), prefill_ms, ids.len() as f32 * 1000.0 / prefill_ms as f32
+    );
+    // Generate (greedy).
+    let mut pos = ids.len();
+    let mut generated: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    let t0 = crate::drivers::timer::ticks();
+    loop {
+        let next = argmax(&st.logits) as u32;
+        if next == im_end || generated.len() >= max_new {
+            break;
+        }
+        generated.push(next);
+        crate::print!("{}", tok.decode(&[next]));
+        if pos >= max_pos {
+            break;
+        }
+        if let Err(e) = forward(&mut stream, &model, &mut st, next as usize, pos) {
+            crate::println!("\n[ai] generate failed at {}: {}", pos, e);
+            return;
+        }
+        pos += 1;
+    }
+    let gen_ms = crate::drivers::timer::ticks().saturating_sub(t0).max(1);
+    crate::println!();
+    crate::println!(
+        "[ai] generated {} tokens in {} ms ({:.2} tok/s)",
+        generated.len(), gen_ms,
+        generated.len() as f32 * 1000.0 / gen_ms as f32
+    );
+    crate::println!("[ai] run done: {:?}", generated);
+}
+
+/// `ai tooltest <text...>`: parse a `<tool_call>` block from the
+/// given text and dispatch it (Stage 68). Proves the tools layer
+/// without an LLM in the loop.
+fn cmd_tooltest(rest: &str) {
+    let text = rest.trim().strip_prefix("tooltest").unwrap_or("").trim();
+    match super::tools::parse_tool_call(text) {
+        Some(call) => {
+            crate::println!("[ai] tool call: {} {}", call.name, call.arguments);
+            let result = super::tools::dispatch(&call);
+            crate::println!("[ai] tool result: {}", result);
+        }
+        None => crate::println!("[ai] tooltest: no <tool_call> found"),
+    }
 }

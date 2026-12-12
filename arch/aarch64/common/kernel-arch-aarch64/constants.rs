@@ -56,8 +56,13 @@ pub mod uart {
 
 /// Memory layout constants
 pub mod memory {
-    /// Physical stack top address (5MB)
-    pub const PHYS_STACK_TOP: u64 = 0x500000;
+    /// Physical stack top address (8 MiB). Stage 66: was 0x500000,
+    /// which is inside the full kernel's .text (the full kernel
+    /// image runs 0x200000..~0x600000) — the stack would have grown
+    /// down through live code. 0x800000 is above the image and its
+    /// 512 KiB stack reservation, below the heap window at
+    /// 0x1000000, for both kernels (kernel-pi's image is smaller).
+    pub const PHYS_STACK_TOP: u64 = 0x800000;
     
     /// Page size (4KB)
     pub const PAGE_SIZE: u64 = 4096;
@@ -87,7 +92,8 @@ pub mod bootinfo {
 
 /// Move immediate constants for inline assembly
 pub mod asm {
-    /// movz xN, 0x50, lsl 16 produces 0x500000
-    pub const STACK_TOP_IMM: u16 = 0x50;
+    /// movz xN, 0x80, lsl 16 produces 0x800000 (see
+    /// memory::PHYS_STACK_TOP for why it moved in Stage 66)
+    pub const STACK_TOP_IMM: u16 = 0x80;
     pub const STACK_TOP_SHIFT: u8 = 16;
 }

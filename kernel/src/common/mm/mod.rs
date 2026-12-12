@@ -45,7 +45,7 @@ pub const HEAP_START: u64 = 0x1000000; // 16 MiB
 /// whatever the kernel maps later; frames are handed out lowest-first
 /// by BootInfoFrameAllocator, so heap and page-table frames always
 /// sit below phys 0x40000000 and never inside the bootloader's hole.
-pub const HEAP_MAX_SIZE: u64 = 256 * 1024 * 1024; // 256MB max heap
+pub const HEAP_MAX_SIZE: u64 = 768 * 1024 * 1024; // 768MB max heap (Stage 67: RAM-cache a 0.5B GGUF)
 /// Minimum kernel heap size (the old fixed size)
 pub const HEAP_MIN_SIZE: u64 = 8 * 1024 * 1024; // 8MB heap minimum
 /// Heap size chosen at boot (set by `init`, read by `print_stats`)

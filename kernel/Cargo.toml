@@ -24,8 +24,18 @@ lazy_static = { version = "1.4", features = ["spin_no_std"] }
 [dev-dependencies]
 
 [profile.dev]
-opt-level = 1
+opt-level = 2
 
 [profile.release]
 opt-level = 3
 lto = true
+
+[features]
+# Board selection for the aarch64 (Pi) full-kernel build (Stage 66).
+# Exactly one board feature must be enabled for aarch64; build.sh
+# passes it. x86_64 builds enable none. The board module
+# (arch/aarch64/board/*.rs) supplies every peripheral address the
+# common code needs; see arch/aarch64/common/hal.rs.
+board-pi3 = []
+board-pi4 = []
+board-pi5 = []

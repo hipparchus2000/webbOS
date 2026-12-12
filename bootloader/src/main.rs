@@ -136,6 +136,26 @@ fn main() -> Status {
     boot_println!("+=======================================+");
     boot_println!();
 
+    // Allocate the kernel stack FIRST, before loading the kernel
+    // file (Stage 66): allocate_stack() demands the fixed address
+    // 0x2000000 (the kernel entry hardcodes that stack top), and
+    // the kernel ELF file buffer (~29 MB dev build) is allocated
+    // wherever UEFI puts it — with the stack allocated after the
+    // load, the file buffer landed on 0x2000000 and the fixed
+    // allocation failed NOT_FOUND, so a fresh master build did
+    // not boot at all (the shipped image's older, smaller kernel
+    // still did). Reserving the stack first makes the file buffer
+    // go elsewhere. The memory-map snapshot is still taken after
+    // every allocation, so the stack stays out of Available.
+    let stack_top = match allocate_stack() {
+        Ok(addr) => addr,
+        Err(e) => {
+            boot_println!("ERROR: Failed to allocate stack: {:?}", e);
+            return Status::OUT_OF_RESOURCES;
+        }
+    };
+    boot_println!("Kernel stack: top={:?}", stack_top);
+
     // Load kernel from disk
     let kernel_size = match load_kernel() {
         Ok(size) => size,
@@ -164,16 +184,6 @@ fn main() -> Status {
             framebuffer_info.addr
         );
     }
-
-    // Allocate kernel stack
-    let stack_top = match allocate_stack() {
-        Ok(addr) => addr,
-        Err(e) => {
-            boot_println!("ERROR: Failed to allocate stack: {:?}", e);
-            return Status::OUT_OF_RESOURCES;
-        }
-    };
-    boot_println!("Kernel stack: top={:?}", stack_top);
 
     // Setup page tables for kernel
     let _page_tables = match paging::setup_kernel_paging(kernel_size) {

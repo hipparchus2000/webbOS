@@ -1,12 +1,14 @@
 #!/bin/bash
 # build.sh — one build script for all LenaOS targets (Stage 51).
 #
-#   ./build.sh --target x86_64 | pi3 | pi4 | pi5
+#   ./build.sh --target x86_64 | pi3 | pi4 | pi5 [--bringup]
 #
 # x86_64: the UEFI bootloader + the full webbOS kernel (the M5 baseline).
-# pi3/pi4/pi5: the Pi bootloader (bootloader-pi) + the Pi bring-up kernel
-#   (kernel-pi) for the selected board, assembled into kernel8.img —
-#   the file the Pi firmware loads (kernel8.img for all Pis).
+# pi3/pi4/pi5: the Pi bootloader (bootloader-pi) + the FULL kernel
+#   (kernel crate, Stage 66) for the selected board, assembled into
+#   kernel8.img — the file the Pi firmware loads. With --bringup,
+#   the Pi bring-up kernel (kernel-pi) is built instead, for
+#   regression against the Stage 57 boot vehicle.
 #
 # Outputs:
 #   x86_64: target/x86_64-unknown-uefi/debug/bootloader.efi
@@ -35,15 +37,17 @@ LLVM_BIN="$HOME/.rustup/toolchains/nightly-2025-01-15-x86_64-unknown-linux-gnu/l
 export PATH="$LLVM_BIN:$PATH"
 
 usage() {
-    echo "Usage: $0 --target x86_64 | pi3 | pi4 | pi5" >&2
+    echo "Usage: $0 --target x86_64 | pi3 | pi4 | pi5 [--bringup]" >&2
     exit 1
 }
 
 TARGET=""
+BRINGUP=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --target) TARGET="${2:-}"; shift 2 ;;
         --target=*) TARGET="${1#--target=}"; shift ;;
+        --bringup) BRINGUP=1; shift ;;
         -h|--help) usage ;;
         *) echo "Unknown argument: $1" >&2; usage ;;
     esac
@@ -78,15 +82,28 @@ echo "=== Building Pi bootloader for $BOARD ==="
     $CARGO build --features "board-$BOARD" --target aarch64-unknown-none \
         -Z build-std=core,compiler_builtins)
 
-echo "=== Building Pi kernel for $BOARD ==="
-# The kernel has its own .cargo/config.toml (linker script); build from
-# its own directory so that config is read (see the note in that file).
-(cd "$ROOT/kernel-pi" && \
-    $CARGO build --features "board-$BOARD" --target aarch64-unknown-none \
-        -Z build-std=core,compiler_builtins,alloc)
+if [ "$BRINGUP" = "1" ]; then
+    echo "=== Building Pi bring-up kernel (kernel-pi) for $BOARD ==="
+    # The kernel has its own .cargo/config.toml (linker script); build
+    # from its own directory so that config is read (see the note in
+    # that file).
+    (cd "$ROOT/kernel-pi" && \
+        $CARGO build --features "board-$BOARD" --target aarch64-unknown-none \
+            -Z build-std=core,compiler_builtins,alloc)
+    KERN_ELF="$ROOT/target/aarch64-unknown-none/debug/kernel-pi"
+    KERN_NAME="kernel-pi.elf"
+else
+    echo "=== Building full kernel for $BOARD (Stage 66) ==="
+    # Same per-crate .cargo/config.toml arrangement as kernel-pi:
+    # kernel/.cargo/config.toml carries the aarch64 linker script.
+    (cd "$ROOT/kernel" && \
+        $CARGO build --features "board-$BOARD" --target aarch64-unknown-none \
+            -Z build-std=core,compiler_builtins,alloc)
+    KERN_ELF="$ROOT/target/aarch64-unknown-none/debug/kernel"
+    KERN_NAME="kernel.elf"
+fi
 
 BOOT_ELF="$ROOT/target/aarch64-unknown-none/debug/bootloader-pi"
-KERN_ELF="$ROOT/target/aarch64-unknown-none/debug/kernel-pi"
 
 echo "=== Assembling $OUTDIR/kernel8.img ==="
 llvm-objcopy -O binary "$BOOT_ELF" "$OUTDIR/bootloader.bin"
@@ -96,17 +113,22 @@ if [ "$BOOT_SIZE" -ge 524288 ]; then
     exit 1
 fi
 # Bootloader binary at file offset 0 (loaded at 0x80000), kernel ELF at
-# file offset 0x80000 (staged at 0x100000).
+# file offset 0x80000 (staged at 0x100000). The staged ELF is stripped
+# of debug info (Stage 66): the full kernel's dev ELF is ~24 MB of
+# which ~20 MB is DWARF the bootloader never loads; stripping keeps
+# kernel8.img near the loaded size. The unstripped ELF is kept
+# alongside for debugging.
+llvm-objcopy --strip-debug "$KERN_ELF" "$OUTDIR/kernel-staged.elf"
 cp "$OUTDIR/bootloader.bin" "$OUTDIR/kernel8.img"
 truncate -s 524288 "$OUTDIR/kernel8.img"
-cat "$KERN_ELF" >> "$OUTDIR/kernel8.img"
+cat "$OUTDIR/kernel-staged.elf" >> "$OUTDIR/kernel8.img"
 cp "$BOOT_ELF" "$OUTDIR/bootloader-pi.elf"
-cp "$KERN_ELF" "$OUTDIR/kernel-pi.elf"
+cp "$KERN_ELF" "$OUTDIR/$KERN_NAME"
 
 echo "=== $BOARD build done ==="
 echo "  image:      $OUTDIR/kernel8.img ($(stat -c%s "$OUTDIR/kernel8.img") bytes)"
 echo "  bootloader: $OUTDIR/bootloader-pi.elf ($BOOT_SIZE bytes binary)"
-echo "  kernel:     $OUTDIR/kernel-pi.elf"
+echo "  kernel:     $OUTDIR/$KERN_NAME (unstripped; staged copy stripped)"
 echo "Run (QEMU raspi3b; pi4/pi5 UARTs do not exist on raspi3b, so only"
 echo "the pi3 target prints serial output there):"
 echo "  qemu-system-aarch64 -machine raspi3b -kernel $OUTDIR/kernel8.img -serial stdio -display none"

@@ -44,6 +44,11 @@ mod oid {
     pub const SHA512: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x03];
     pub const ECDSA_SHA256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
     pub const ECDSA_SHA384: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x03];
+    pub const ECDSA_SHA512: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x04];
+    pub const EC_PUBLIC_KEY: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01];
+    pub const CURVE_P256: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+    pub const CURVE_P384: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x22];
+    pub const CURVE_P521: &[u8] = &[0x2b, 0x81, 0x04, 0x00, 0x23];
     pub const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
     pub const SAN: &[u8] = &[0x55, 0x1d, 0x11];
     pub const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
@@ -54,12 +59,15 @@ mod oid {
 pub enum SigScheme {
     RsaPkcs1(RsaHash),
     RsaPss(RsaHash, usize), // hash, salt length
+    Ecdsa(RsaHash),
 }
 
 /// Parsed public key (RSA only; anything else is Unsupported).
 #[derive(Debug, Clone)]
 pub enum PublicKey {
     Rsa(RsaPublicKey),
+    /// EC point, uncompressed 0x04||X||Y.
+    Ec(crate::crypto::ecdsa::Curve, Vec<u8>),
     Unsupported,
 }
 
@@ -247,8 +255,12 @@ fn parse_sig_scheme(alg_value: &[u8]) -> Result<SigScheme, X509Error> {
     } else if alg_oid == oid::RSASSA_PSS {
         let (hash, salt_len) = parse_pss_params(params)?;
         Ok(SigScheme::RsaPss(hash, salt_len))
-    } else if alg_oid == oid::ECDSA_SHA256 || alg_oid == oid::ECDSA_SHA384 {
-        Err(X509Error::UnsupportedSignatureScheme)
+    } else if alg_oid == oid::ECDSA_SHA256 {
+        Ok(SigScheme::Ecdsa(RsaHash::Sha256))
+    } else if alg_oid == oid::ECDSA_SHA384 {
+        Ok(SigScheme::Ecdsa(RsaHash::Sha384))
+    } else if alg_oid == oid::ECDSA_SHA512 {
+        Ok(SigScheme::Ecdsa(RsaHash::Sha512))
     } else {
         Err(X509Error::UnsupportedAlgorithm)
     }
@@ -422,7 +434,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
     let spki_value = tbs_r.expect(0x30)?;
     let mut spki = Der::new(spki_value);
     let spki_alg_value = spki.expect(0x30)?;
-    let (spki_oid, _) = parse_alg_id(spki_alg_value)?;
+    let (spki_oid, spki_params) = parse_alg_id(spki_alg_value)?;
     let spki_bitstring = spki.expect(0x03)?;
     let spki_bits = bit_string_contents(spki_bitstring)?;
     let public_key = if spki_oid == oid::RSA_ENCRYPTION {
@@ -432,6 +444,21 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
         let n_bytes = rsa.expect(0x02)?.to_vec();
         let e_bytes = rsa.expect(0x02)?.to_vec();
         PublicKey::Rsa(RsaPublicKey::from_be_bytes(&n_bytes, &e_bytes))
+    } else if spki_oid == oid::EC_PUBLIC_KEY {
+        let curve = match spki_params {
+            Some(c) if c == oid::CURVE_P256 => Some(crate::crypto::ecdsa::Curve::P256),
+            Some(c) if c == oid::CURVE_P384 => Some(crate::crypto::ecdsa::Curve::P384),
+            Some(c) if c == oid::CURVE_P521 => Some(crate::crypto::ecdsa::Curve::P521),
+            _ => None,
+        };
+        match curve {
+            Some(curve) if spki_bits.len() == 1 + 2 * curve.coord_len()
+                && spki_bits[0] == 0x04 =>
+            {
+                PublicKey::Ec(curve, spki_bits.to_vec())
+            }
+            _ => PublicKey::Unsupported,
+        }
     } else {
         PublicKey::Unsupported
     };
@@ -502,6 +529,7 @@ fn verify_rsa_signature(
     signature: &[u8],
 ) -> Result<(), X509Error> {
     let ok = match scheme {
+        SigScheme::Ecdsa(_) => return Err(X509Error::UnsupportedSignatureScheme),
         SigScheme::RsaPkcs1(hash) => {
             let digest = hash.hash(tbs);
             rsa::pkcs1_v15_verify(key, hash, &digest, signature)
@@ -600,71 +628,144 @@ fn check_validity(cert: &Certificate, now: Option<u64>) -> Result<(), X509Error>
     Ok(())
 }
 
-/// Verify a presented chain (leaf first) against the compiled-in
-/// TEST-ONLY anchor. `now_unix` is None when no trustworthy clock
-/// is available. On success returns the parsed leaf.
+/// Verify a presented chain (leaf first) against the full Mozilla
+/// root store (roots.rs, Stage 69), falling back to the compiled-in
+/// TEST-ONLY anchor for local test servers (logged loudly).
+/// Path building: DFS over presented certs (extras/cross-signs
+/// tolerated, unparseable certs skipped) terminating at a store
+/// root whose key verifies the last signature, respecting root
+/// validity, distrust-after (path certs must predate it) and
+/// pathLen. Revocation/CT/name-constraints are out of scope —
+/// same anchors as Firefox, not full Firefox PKI validation.
 pub fn verify_chain(
     chain_der: &[Vec<u8>],
     host: &str,
     now_unix: Option<u64>,
 ) -> Result<Certificate, X509Error> {
-    if chain_der.is_empty() {
+    if chain_der.is_empty() || chain_der.len() > 8 {
         return Err(X509Error::Malformed);
     }
-    let mut chain: Vec<Certificate> = Vec::with_capacity(chain_der.len());
-    for der in chain_der {
-        chain.push(parse_certificate(der)?);
+    if chain_der.iter().any(|d| d.len() > 16 * 1024) {
+        return Err(X509Error::Malformed);
     }
+    // Leaf must parse; extras that fail parse are unusable, not fatal.
+    let leaf = parse_certificate(&chain_der[0])?;
+    check_hostname(&leaf, host)?;
+    check_validity(&leaf, now_unix)?;
+    let mut certs: Vec<Certificate> = alloc::vec![leaf];
+    for der in &chain_der[1..] {
+        if let Ok(c) = parse_certificate(der) {
+            certs.push(c);
+        }
+    }
+    let mut visited: Vec<usize> = alloc::vec![0];
+    if build_path(&certs, 0, &mut visited, now_unix, 0) {
+        return Ok(certs[0].clone());
+    }
+    // Local-test fallback.
+    crate::println!("[x509] WARNING: chain does not terminate at a Mozilla root; trying TEST-ONLY anchor");
     let anchor = parse_certificate(crate::tls::test_ca::TEST_CA_DER)?;
-
-    // Leaf checks: hostname + validity.
-    check_hostname(&chain[0], host)?;
-    check_validity(&chain[0], now_unix)?;
-
-    // Walk the chain: each certificate's signature is verified with
-    // the next certificate's key, or the anchor's key for the last
-    // presented certificate. Issuer/subject names must match at each
-    // step, and every intermediate must be a CA.
-    for i in 0..chain.len() {
-        let cert = &chain[i];
-        if i > 0 {
-            check_validity(cert, now_unix)?;
-            if cert.is_ca != Some(true) {
-                return Err(X509Error::NotCa);
-            }
-        }
-        // If this certificate IS the anchor (server sent the root),
-        // accept it by byte comparison and verify its self-signature.
-        if cert.der == anchor.der {
-            let PublicKey::Rsa(ref key) = cert.public_key else {
-                return Err(X509Error::UnsupportedAlgorithm);
-            };
-            verify_rsa_signature(cert.signature_scheme, key, &cert.tbs, &cert.signature)?;
-            return Ok(chain[0].clone());
-        }
-        let (issuer_key, issuer_subject) = if i + 1 < chain.len() {
-            let next = &chain[i + 1];
-            let PublicKey::Rsa(ref key) = next.public_key else {
-                return Err(X509Error::UnsupportedAlgorithm);
-            };
-            (key.clone(), next.subject.clone())
-        } else {
-            // Last presented cert: issuer must be the anchor.
-            let PublicKey::Rsa(ref key) = anchor.public_key else {
-                return Err(X509Error::UnsupportedAlgorithm);
-            };
-            (key.clone(), anchor.subject.clone())
-        };
-        if cert.issuer != issuer_subject {
-            return Err(X509Error::IssuerMismatch);
-        }
-        verify_rsa_signature(cert.signature_scheme, &issuer_key, &cert.tbs, &cert.signature)?;
-        if i + 1 == chain.len() {
-            // Chain terminates at the anchor.
-            return Ok(chain[0].clone());
-        }
+    let mut visited: Vec<usize> = alloc::vec![0];
+    if build_path_test(&certs, 0, &mut visited, now_unix, &anchor) {
+        crate::println!("[x509] WARNING: accepted via TEST-ONLY anchor");
+        return Ok(certs[0].clone());
     }
     Err(X509Error::ChainDoesNotTerminateAtAnchor)
+}
+
+fn build_path(
+    certs: &[Certificate],
+    idx: usize,
+    visited: &mut Vec<usize>,
+    now: Option<u64>,
+    ca_below: usize,
+) -> bool {
+    if visited.len() > 6 {
+        return false;
+    }
+    let cert = &certs[idx];
+    // Terminate at a Mozilla root?
+    for root in find_roots(&cert.issuer) {
+        if let Some(now) = now {
+            if now < root.not_before || now > root.not_after {
+                continue;
+            }
+            if root.distrust_after != 0
+                && visited.iter().any(|&i| certs[i].not_before > root.distrust_after)
+            {
+                continue;
+            }
+        }
+        if let Some(pl) = root.path_len {
+            if ca_below > pl as usize {
+                continue;
+            }
+        }
+        if verify_signature(cert.signature_scheme, &root.key, &cert.tbs, &cert.signature).is_ok() {
+            crate::println!("[x509] chain terminates at Mozilla root ({} roots in store)",
+                crate::tls::roots::ROOT_COUNT);
+            return true;
+        }
+    }
+    // Or via a presented intermediate.
+    for (j, cand) in certs.iter().enumerate() {
+        if visited.contains(&j) || cand.subject != cert.issuer {
+            continue;
+        }
+        if cand.is_ca != Some(true) {
+            continue;
+        }
+        if check_validity(cand, now).is_err() {
+            continue;
+        }
+        if verify_signature(cert.signature_scheme, &cand.public_key, &cert.tbs, &cert.signature).is_err() {
+            continue;
+        }
+        visited.push(j);
+        if build_path(certs, j, visited, now, ca_below + 1) {
+            return true;
+        }
+        visited.pop();
+    }
+    false
+}
+
+fn build_path_test(
+    certs: &[Certificate],
+    idx: usize,
+    visited: &mut Vec<usize>,
+    now: Option<u64>,
+    anchor: &Certificate,
+) -> bool {
+    if visited.len() > 6 {
+        return false;
+    }
+    let cert = &certs[idx];
+    if cert.der == anchor.der {
+        return verify_signature(cert.signature_scheme, &cert.public_key, &cert.tbs, &cert.signature).is_ok();
+    }
+    if cert.issuer == anchor.subject
+        && verify_signature(cert.signature_scheme, &anchor.public_key, &cert.tbs, &cert.signature).is_ok()
+    {
+        return true;
+    }
+    for (j, cand) in certs.iter().enumerate() {
+        if visited.contains(&j) || cand.subject != cert.issuer || cand.is_ca != Some(true) {
+            continue;
+        }
+        if check_validity(cand, now).is_err() {
+            continue;
+        }
+        if verify_signature(cert.signature_scheme, &cand.public_key, &cert.tbs, &cert.signature).is_err() {
+            continue;
+        }
+        visited.push(j);
+        if build_path_test(certs, j, visited, now, anchor) {
+            return true;
+        }
+        visited.pop();
+    }
+    false
 }
 
 /// Verify a TLS 1.3 CertificateVerify signature over the transcript
@@ -677,4 +778,98 @@ pub fn verify_certificate_verify(
     signature: &[u8],
 ) -> Result<(), X509Error> {
     verify_rsa_signature(scheme, key, signed_data, signature)
+}
+
+/// Verify a signature with any supported key type. ECDSA signature
+/// is DER SEQUENCE { INTEGER r, INTEGER s } in certificates, and
+/// the same encoding in TLS CertificateVerify.
+pub fn verify_signature(
+    scheme: SigScheme,
+    key: &PublicKey,
+    data: &[u8],
+    signature: &[u8],
+) -> Result<(), X509Error> {
+    match (scheme, key) {
+        (SigScheme::Ecdsa(hash), PublicKey::Ec(curve, point)) => {
+            let mut r = Der::new(signature);
+            let seq = r.seq()?;
+            let mut seq = seq;
+            let r_bytes = seq.expect(0x02)?;
+            let s_bytes = seq.expect(0x02)?;
+            let cl = curve.coord_len();
+            if point.len() != 1 + 2 * cl {
+                return Err(X509Error::Malformed);
+            }
+            let digest = hash.hash(data);
+            if crate::crypto::ecdsa::verify(
+                *curve,
+                &point[1..1 + cl],
+                &point[1 + cl..],
+                &digest,
+                r_bytes,
+                s_bytes,
+            ) {
+                Ok(())
+            } else {
+                Err(X509Error::BadSignature)
+            }
+        }
+        (_, PublicKey::Rsa(k)) => verify_rsa_signature(scheme, k, data, signature),
+        _ => Err(X509Error::UnsupportedAlgorithm),
+    }
+}
+
+/// One Mozilla root-store anchor (LRS1 record, roots.rs).
+pub struct RootAnchor {
+    pub not_before: u64,
+    pub not_after: u64,
+    pub distrust_after: u64,
+    pub path_len: Option<u8>,
+    pub key: PublicKey,
+}
+
+/// Find store roots whose subject hash matches `issuer` (Name
+/// contents, as stored by the parser). Hash is a lookup index
+/// only; signature verification decides trust.
+pub fn find_roots(issuer: &[u8]) -> Vec<RootAnchor> {
+    let blob = crate::tls::roots::ROOTS_LRS1;
+    let mut out = Vec::new();
+    if blob.len() < 16 || &blob[0..4] != b"LRS1" {
+        return out;
+    }
+    let want = crate::crypto::sha256::hash(issuer);
+    let mut pos = 16usize;
+    while pos + 32 <= blob.len() {
+        let hash = &blob[pos..pos + 16];
+        let nb = u32::from_le_bytes(blob[pos+16..pos+20].try_into().unwrap()) as u64;
+        let na = u32::from_le_bytes(blob[pos+20..pos+24].try_into().unwrap()) as u64;
+        let da = u32::from_le_bytes(blob[pos+24..pos+28].try_into().unwrap()) as u64;
+        let kind = blob[pos + 28];
+        let path_len_raw = blob[pos + 29];
+        let klen = u16::from_le_bytes(blob[pos+30..pos+32].try_into().unwrap()) as usize;
+        let key_bytes = &blob[pos + 32..pos + 32 + klen];
+        if hash == &want[..16] {
+            let key = match kind {
+                1 => PublicKey::Rsa(RsaPublicKey::from_be_bytes(key_bytes, &[0x01, 0x00, 0x01])),
+                5 => {
+                    let (m, e) = key_bytes.split_at(klen - 4);
+                    let exp = u32::from_le_bytes(e.try_into().unwrap());
+                    PublicKey::Rsa(RsaPublicKey::from_be_bytes(m, &exp.to_be_bytes()))
+                }
+                2 => PublicKey::Ec(crate::crypto::ecdsa::Curve::P256, key_bytes.to_vec()),
+                3 => PublicKey::Ec(crate::crypto::ecdsa::Curve::P384, key_bytes.to_vec()),
+                4 => PublicKey::Ec(crate::crypto::ecdsa::Curve::P521, key_bytes.to_vec()),
+                _ => PublicKey::Unsupported,
+            };
+            out.push(RootAnchor {
+                not_before: nb,
+                not_after: na,
+                distrust_after: da,
+                path_len: if path_len_raw == 0xFF { None } else { Some(path_len_raw) },
+                key,
+            });
+        }
+        pos += 32 + klen;
+    }
+    out
 }

@@ -13,6 +13,8 @@ use crate::println;
 pub struct Stylesheet {
     /// Style rules
     pub rules: Vec<Rule>,
+    /// Custom properties from :root (Stage 70 CSS variables).
+    pub vars: Vec<(String, String)>,
 }
 
 /// CSS Rule
@@ -356,48 +358,189 @@ impl<'a> Tokenizer<'a> {
     }
 }
 
-/// Parse CSS stylesheet
+/// Parse CSS stylesheet. Stage 70 error recovery: unknown
+/// at-rules and malformed rules/declarations are skipped, never
+/// discarding the whole sheet. @media is evaluated against the
+/// fixed 1024x768 viewport; matching inner rules are kept.
 pub fn parse(input: &str) -> Result<Stylesheet, BrowserError> {
     let mut tokenizer = Tokenizer::new(input.as_bytes());
     let tokens = tokenizer.tokenize();
-    
-    let mut rules = Vec::new();
+    let mut sheet = Stylesheet { rules: Vec::new(), vars: Vec::new() };
     let mut pos = 0;
+    parse_rules(&tokens, &mut pos, &mut sheet, false);
+    Ok(sheet)
+}
 
-    while pos < tokens.len() {
-        // Skip whitespace
-        while pos < tokens.len() && matches!(tokens[pos], Token::Whitespace) {
-            pos += 1;
-        }
-
-        if matches!(tokens[pos], Token::EOF) {
-            break;
-        }
-
-        // Parse selector
-        let selectors = parse_selectors(&tokens, &mut pos)?;
-
-        // Skip whitespace
-        while pos < tokens.len() && matches!(tokens[pos], Token::Whitespace) {
-            pos += 1;
-        }
-
-        // Expect {
-        if !matches!(tokens[pos], Token::LBrace) {
-            return Err(BrowserError::ParseError);
-        }
-        pos += 1;
-
-        // Parse declarations
-        let declarations = parse_declarations(&tokens, &mut pos)?;
-
-        rules.push(Rule {
-            selectors,
-            declarations,
-        });
+fn skip_ws(tokens: &[Token], pos: &mut usize) {
+    while *pos < tokens.len() && matches!(tokens[*pos], Token::Whitespace) {
+        *pos += 1;
     }
+}
 
-    Ok(Stylesheet { rules })
+/// Skip a balanced { ... } block; pos must be at '{'.
+fn skip_block(tokens: &[Token], pos: &mut usize) {
+    let mut depth = 0i32;
+    while *pos < tokens.len() {
+        match tokens[*pos] {
+            Token::LBrace => depth += 1,
+            Token::RBrace => {
+                depth -= 1;
+                *pos += 1;
+                if depth <= 0 { return; }
+                continue;
+            }
+            Token::EOF => return,
+            _ => {}
+        }
+        *pos += 1;
+    }
+}
+
+fn parse_rules(tokens: &[Token], pos: &mut usize, sheet: &mut Stylesheet, nested: bool) {
+    loop {
+        skip_ws(tokens, pos);
+        if *pos >= tokens.len() || matches!(tokens[*pos], Token::EOF) {
+            return;
+        }
+        if matches!(tokens[*pos], Token::RBrace) {
+            *pos += 1;
+            if nested { return; }
+            continue;
+        }
+        // At-rules.
+        if let Token::AtKeyword(name) = &tokens[*pos] {
+            let name = name.clone();
+            *pos += 1;
+            // Collect prelude until { or ;
+            let start = *pos;
+            while *pos < tokens.len()
+                && !matches!(tokens[*pos], Token::LBrace | Token::Semicolon | Token::EOF)
+            {
+                *pos += 1;
+            }
+            if matches!(tokens[*pos], Token::Semicolon) {
+                *pos += 1;
+                continue;
+            }
+            if name == "media" && media_matches(&tokens[start..*pos]) {
+                *pos += 1; // consume {
+                parse_rules(tokens, pos, sheet, true);
+            } else {
+                // Unknown/non-matching at-rule: skip its block.
+                if matches!(tokens[*pos], Token::LBrace) {
+                    skip_block(tokens, pos);
+                }
+            }
+            continue;
+        }
+        // Style rule with recovery.
+        let rule_start = *pos;
+        match parse_selectors(tokens, pos) {
+            Ok(selectors) if !selectors.is_empty() => {
+                skip_ws(tokens, pos);
+                if matches!(tokens[*pos], Token::LBrace) {
+                    *pos += 1;
+                    let declarations = parse_declarations(tokens, pos)
+                        .unwrap_or_default();
+                    // :root custom properties.
+                    let is_root = selectors.iter().any(|s| matches!(s, Selector::Type(t) if t == ":root"));
+                    if is_root {
+                        for d in &declarations {
+                            if d.property.starts_with("--") {
+                                sheet.vars.push((d.property.clone(), value_to_string(&d.value)));
+                            }
+                        }
+                    }
+                    sheet.rules.push(Rule { selectors, declarations });
+                } else {
+                    // No block: skip to next { ; or }
+                    *pos = rule_start;
+                    skip_to_rule_end(tokens, pos);
+                }
+            }
+            _ => {
+                *pos = rule_start;
+                skip_to_rule_end(tokens, pos);
+            }
+        }
+    }
+}
+
+fn skip_to_rule_end(tokens: &[Token], pos: &mut usize) {
+    while *pos < tokens.len() {
+        match tokens[*pos] {
+            Token::LBrace => { skip_block(tokens, pos); return; }
+            Token::Semicolon => { *pos += 1; return; }
+            Token::RBrace | Token::EOF => return,
+            _ => *pos += 1,
+        }
+    }
+}
+
+/// Evaluate a media query prelude against 1024x768.
+/// Supports screen/all/print, (min-width: Npx), (max-width: Npx),
+/// (min-height/max-height), `and`, comma = or. Unknown features
+/// make that query false.
+fn media_matches(prelude: &[Token]) -> bool {
+    // Split on commas at top level.
+    let mut queries: Vec<&[Token]> = Vec::new();
+    let mut start = 0;
+    for (i, t) in prelude.iter().enumerate() {
+        if matches!(t, Token::Comma) {
+            queries.push(&prelude[start..i]);
+            start = i + 1;
+        }
+    }
+    queries.push(&prelude[start..]);
+    queries.iter().any(|q| media_query_matches(q))
+}
+
+fn media_query_matches(q: &[Token]) -> bool {
+    let mut i = 0;
+    let mut result = true;
+    let mut saw_any = false;
+    while i < q.len() {
+        match &q[i] {
+            Token::Whitespace => i += 1,
+            Token::Ident(w) => {
+                match w.as_str() {
+                    "screen" | "all" | "and" | "only" => {}
+                    "print" | "speech" => result = false,
+                    _ => result = false,
+                }
+                saw_any = true;
+                i += 1;
+            }
+            Token::LParen => {
+                // (feature: value)
+                let mut j = i + 1;
+                let mut feature = String::new();
+                let mut value = 0f32;
+                while j < q.len() && !matches!(q[j], Token::RParen) {
+                    match &q[j] {
+                        Token::Ident(w) => { if feature.is_empty() { feature = w.clone(); } }
+                        Token::Number(n) => value = *n,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                let ok = match feature.as_str() {
+                    "min-width" => 1024.0 >= value,
+                    "max-width" => 1024.0 <= value,
+                    "min-height" => 768.0 >= value,
+                    "max-height" => 768.0 <= value,
+                    "width" => value == 1024.0,
+                    "height" => value == 768.0,
+                    _ => false,
+                };
+                result = result && ok;
+                saw_any = true;
+                i = j + 1;
+            }
+            _ => i += 1,
+        }
+    }
+    saw_any && result
 }
 
 /// Parse selectors
@@ -435,6 +578,34 @@ fn parse_selectors(tokens: &[Token], pos: &mut usize) -> Result<Vec<Selector>, B
                 *pos += 1;
                 Selector::Universal
             }
+            Token::Colon => {
+                // :root / pseudo-class: keep as Type(":name") —
+                // :root vars are collected, others never match.
+                *pos += 1;
+                if matches!(tokens[*pos], Token::Colon) { *pos += 1; }
+                if let Token::Ident(name) = &tokens[*pos] {
+                    let name = name.clone();
+                    *pos += 1;
+                    // Skip functional pseudo args e.g. :not(...)
+                    if matches!(tokens[*pos], Token::LParen) {
+                        let mut depth = 0i32;
+                        while *pos < tokens.len() {
+                            match tokens[*pos] {
+                                Token::LParen => depth += 1,
+                                Token::RParen => { depth -= 1; *pos += 1; if depth <= 0 { break; } continue; }
+                                Token::EOF => break,
+                                _ => {}
+                            }
+                            *pos += 1;
+                        }
+                    }
+                    let mut t = String::from(":");
+                    t.push_str(&name);
+                    Selector::Type(t)
+                } else {
+                    break;
+                }
+            }
             _ => break,
         };
 
@@ -460,91 +631,126 @@ fn parse_selectors(tokens: &[Token], pos: &mut usize) -> Result<Vec<Selector>, B
     Ok(selectors)
 }
 
-/// Parse declarations
+/// Parse declarations with recovery: a bad declaration is
+/// skipped to the next ';' or '}', the rest of the block lives.
 fn parse_declarations(tokens: &[Token], pos: &mut usize) -> Result<Vec<Declaration>, BrowserError> {
     let mut declarations = Vec::new();
-
-    while *pos < tokens.len() {
-        // Skip whitespace
-        while *pos < tokens.len() && matches!(tokens[*pos], Token::Whitespace) {
-            *pos += 1;
-        }
-
-        if matches!(tokens[*pos], Token::RBrace | Token::EOF) {
+    loop {
+        skip_ws(tokens, pos);
+        if *pos >= tokens.len() || matches!(tokens[*pos], Token::RBrace | Token::EOF) {
             break;
         }
-
-        // Parse property
-        let property = if let Token::Ident(prop) = &tokens[*pos] {
-            prop.clone()
-        } else {
-            break;
-        };
-        *pos += 1;
-
-        // Skip whitespace
-        while *pos < tokens.len() && matches!(tokens[*pos], Token::Whitespace) {
-            *pos += 1;
-        }
-
-        // Expect :
-        if !matches!(tokens[*pos], Token::Colon) {
-            return Err(BrowserError::ParseError);
-        }
-        *pos += 1;
-
-        // Skip whitespace
-        while *pos < tokens.len() && matches!(tokens[*pos], Token::Whitespace) {
-            *pos += 1;
-        }
-
-        // Parse value
-        let value = parse_value(tokens, pos)?;
-
-        declarations.push(Declaration { property, value });
-
-        // Skip whitespace
-        while *pos < tokens.len() && matches!(tokens[*pos], Token::Whitespace) {
-            *pos += 1;
-        }
-
-        // Optional semicolon
         if matches!(tokens[*pos], Token::Semicolon) {
             *pos += 1;
+            continue;
+        }
+        // Property: Ident, possibly --custom (tokenizer: '-' ident).
+        let property = match &tokens[*pos] {
+            Token::Ident(prop) => prop.clone(),
+            Token::Delim('-') => {
+                // --name may tokenize as Delim('-') + Ident("-name")
+                if let Token::Ident(rest) = &tokens[*pos + 1] {
+                    let mut p = String::from("-");
+                    p.push_str(rest);
+                    *pos += 1;
+                    p
+                } else {
+                    skip_decl(tokens, pos);
+                    continue;
+                }
+            }
+            _ => {
+                skip_decl(tokens, pos);
+                continue;
+            }
+        };
+        *pos += 1;
+        skip_ws(tokens, pos);
+        if !matches!(tokens[*pos], Token::Colon) {
+            skip_decl(tokens, pos);
+            continue;
+        }
+        *pos += 1;
+        skip_ws(tokens, pos);
+        match parse_value(tokens, pos) {
+            Ok(value) => {
+                declarations.push(Declaration { property, value });
+                // Skip any trailing value tokens (shorthands,
+                // !important) up to ; or }.
+                skip_decl_tail(tokens, pos);
+            }
+            Err(_) => skip_decl(tokens, pos),
         }
     }
-
-    // Consume }
     if matches!(tokens[*pos], Token::RBrace) {
         *pos += 1;
     }
-
     Ok(declarations)
 }
 
-/// Parse value
+fn skip_decl(tokens: &[Token], pos: &mut usize) {
+    let mut depth = 0i32;
+    while *pos < tokens.len() {
+        match tokens[*pos] {
+            Token::LParen | Token::LBracket => depth += 1,
+            Token::RParen | Token::RBracket => depth -= 1,
+            Token::Semicolon if depth <= 0 => { *pos += 1; return; }
+            Token::RBrace if depth <= 0 => return,
+            Token::EOF => return,
+            _ => {}
+        }
+        *pos += 1;
+    }
+}
+
+fn skip_decl_tail(tokens: &[Token], pos: &mut usize) {
+    skip_ws(tokens, pos);
+    if matches!(tokens[*pos], Token::Semicolon) {
+        *pos += 1;
+        return;
+    }
+    if matches!(tokens[*pos], Token::RBrace | Token::EOF) {
+        return;
+    }
+    skip_decl(tokens, pos);
+}
+
+/// Parse value. Stage 70: rgb()/rgba() -> Color, calc() ->
+/// evaluated px Length, var(--x[, fallback]) kept as Keyword for
+/// resolution at apply time, N% -> Percentage, unknown functions
+/// kept as raw Keyword text (never an error).
 fn parse_value(tokens: &[Token], pos: &mut usize) -> Result<Value, BrowserError> {
     match &tokens[*pos] {
         Token::Ident(ident) => {
-            let val = ident.clone();
+            let name = ident.clone();
             *pos += 1;
-            Ok(Value::Keyword(val))
+            if matches!(tokens[*pos], Token::LParen) {
+                // Function: collect balanced inner tokens as text.
+                let inner = collect_function(tokens, pos);
+                return Ok(eval_function(&name, &inner));
+            }
+            Ok(Value::Keyword(name))
         }
         Token::Number(n) => {
             let num = *n;
             *pos += 1;
-            
-            // Check for unit
+            if matches!(tokens[*pos], Token::Delim('%')) {
+                *pos += 1;
+                return Ok(Value::Percentage(num));
+            }
             if let Token::Ident(unit) = &tokens[*pos] {
                 let unit = match unit.as_str() {
                     "px" => Unit::Px,
                     "em" => Unit::Em,
                     "rem" => Unit::Rem,
-                    "%" => Unit::Percent,
                     "pt" => Unit::Pt,
                     "cm" => Unit::Cm,
                     "mm" => Unit::Mm,
                     "in" => Unit::In,
+                    "vh" | "vw" | "vmin" | "vmax" => {
+                        *pos += 1;
+                        return Ok(Value::Percentage(num));
+                    }
                     _ => return Ok(Value::Number(num)),
                 };
                 *pos += 1;
@@ -556,11 +762,25 @@ fn parse_value(tokens: &[Token], pos: &mut usize) -> Result<Value, BrowserError>
         Token::Hash(hex) => {
             let mut color_str = String::from("#");
             color_str.push_str(hex);
-            if let Some(color) = Color::parse(&color_str) {
-                *pos += 1;
-                Ok(Value::Color(color))
-            } else {
-                Err(BrowserError::ParseError)
+            *pos += 1;
+            match Color::parse(&color_str) {
+                Some(color) => Ok(Value::Color(color)),
+                None => Ok(Value::Keyword(color_str)),
+            }
+        }
+        Token::String(st) => {
+            let v = st.clone();
+            *pos += 1;
+            Ok(Value::String(v))
+        }
+        Token::Delim('-') => {
+            // Negative number / length.
+            *pos += 1;
+            match parse_value(tokens, pos)? {
+                Value::Number(n) => Ok(Value::Number(-n)),
+                Value::Length(n, u) => Ok(Value::Length(-n, u)),
+                Value::Percentage(n) => Ok(Value::Percentage(-n)),
+                other => Ok(other),
             }
         }
         _ => {
@@ -570,15 +790,194 @@ fn parse_value(tokens: &[Token], pos: &mut usize) -> Result<Value, BrowserError>
     }
 }
 
+/// pos at '('; consume through matching ')', return inner text.
+fn collect_function(tokens: &[Token], pos: &mut usize) -> String {
+    let mut out = String::new();
+    let mut depth = 0i32;
+    while *pos < tokens.len() {
+        match &tokens[*pos] {
+            Token::LParen => { depth += 1; if depth > 1 { out.push('('); } }
+            Token::RParen => {
+                depth -= 1;
+                if depth <= 0 { *pos += 1; break; }
+                out.push(')');
+            }
+            Token::EOF => break,
+            t => out.push_str(&token_text(t)),
+        }
+        *pos += 1;
+    }
+    out
+}
+
+fn token_text(t: &Token) -> String {
+    match t {
+        Token::Ident(s) => s.clone(),
+        Token::Number(n) => alloc::format!("{}", n),
+        Token::Hash(s) => alloc::format!("#{}", s),
+        Token::String(s) => alloc::format!("\"{}\"", s),
+        Token::Whitespace => String::from(" "),
+        Token::Comma => String::from(","),
+        Token::Colon => String::from(":"),
+        Token::Semicolon => String::from(";"),
+        Token::Delim(c) => alloc::format!("{}", c),
+        Token::AtKeyword(s) => alloc::format!("@{}", s),
+        _ => String::new(),
+    }
+}
+
+fn eval_function(name: &str, inner: &str) -> Value {
+    match name {
+        "rgb" | "rgba" => {
+            let nums: Vec<f32> = inner
+                .split(|c| c == ',' || c == '/' || c == ' ')
+                .filter(|p| !p.is_empty())
+                .filter_map(|p| p.trim_end_matches('%').parse::<f32>().ok())
+                .collect();
+            if nums.len() >= 3 {
+                let a = if nums.len() >= 4 {
+                    if nums[3] <= 1.0 { (nums[3] * 255.0) as u8 } else { nums[3] as u8 }
+                } else { 255 };
+                return Value::Color(Color::rgba(
+                    nums[0].clamp(0.0, 255.0) as u8,
+                    nums[1].clamp(0.0, 255.0) as u8,
+                    nums[2].clamp(0.0, 255.0) as u8,
+                    a,
+                ));
+            }
+            Value::Keyword(alloc::format!("{}({})", name, inner))
+        }
+        "calc" => match eval_calc(inner) {
+            Some(px) => Value::Length(px, Unit::Px),
+            None => Value::Keyword(alloc::format!("calc({})", inner)),
+        },
+        "var" => Value::Keyword(alloc::format!("var({})", inner.trim())),
+        _ => Value::Keyword(alloc::format!("{}({})", name, inner)),
+    }
+}
+
+/// calc() evaluator: + - * / parentheses, px/em/rem/% terms
+/// (% of 1024, em/rem = 16px). Returns px.
+fn eval_calc(expr: &str) -> Option<f32> {
+    let bytes = expr.as_bytes();
+    let mut i = 0usize;
+    fn parse_expr(b: &[u8], i: &mut usize) -> Option<f32> {
+        let mut v = parse_term(b, i)?;
+        loop {
+            skip(b, i);
+            match b.get(*i) {
+                Some(b'+') => { *i += 1; v += parse_term(b, i)?; }
+                Some(b'-') => { *i += 1; v -= parse_term(b, i)?; }
+                _ => return Some(v),
+            }
+        }
+    }
+    fn parse_term(b: &[u8], i: &mut usize) -> Option<f32> {
+        let mut v = parse_factor(b, i)?;
+        loop {
+            skip(b, i);
+            match b.get(*i) {
+                Some(b'*') => { *i += 1; v *= parse_factor(b, i)?; }
+                Some(b'/') => {
+                    *i += 1;
+                    let d = parse_factor(b, i)?;
+                    if d == 0.0 { return None; }
+                    v /= d;
+                }
+                _ => return Some(v),
+            }
+        }
+    }
+    fn parse_factor(b: &[u8], i: &mut usize) -> Option<f32> {
+        skip(b, i);
+        match b.get(*i) {
+            Some(b'(') => {
+                *i += 1;
+                let v = parse_expr(b, i)?;
+                skip(b, i);
+                if b.get(*i) == Some(&b')') { *i += 1; }
+                Some(v)
+            }
+            Some(b'-') => { *i += 1; Some(-parse_factor(b, i)?) }
+            Some(b'+') => { *i += 1; parse_factor(b, i) }
+            _ => {
+                let start = *i;
+                while *i < b.len() && (b[*i].is_ascii_digit() || b[*i] == b'.') {
+                    *i += 1;
+                }
+                if start == *i { return None; }
+                let num: f32 = core::str::from_utf8(&b[start..*i]).ok()?.parse().ok()?;
+                // Unit.
+                let ustart = *i;
+                while *i < b.len() && (b[*i].is_ascii_alphabetic() || b[*i] == b'%') {
+                    *i += 1;
+                }
+                let unit = core::str::from_utf8(&b[ustart..*i]).unwrap_or("");
+                Some(match unit {
+                    "" | "px" => num,
+                    "em" | "rem" => num * 16.0,
+                    "%" => num * 1024.0 / 100.0,
+                    "pt" => num * 96.0 / 72.0,
+                    _ => return None,
+                })
+            }
+        }
+    }
+    fn skip(b: &[u8], i: &mut usize) {
+        while *i < b.len() && b[*i].is_ascii_whitespace() { *i += 1; }
+    }
+    let v = parse_expr(bytes, &mut i)?;
+    skip(bytes, &mut i);
+    if i == bytes.len() { Some(v) } else { None }
+}
+
+/// Resolve var(--x[, fallback]) against :root vars (one level,
+/// then re-resolve if the value itself is a var()).
+pub fn value_to_string(value: &Value) -> String {
+    match value {
+        Value::Keyword(s) => s.clone(),
+        Value::Length(n, u) => alloc::format!("{}{}", *n as i64, match u {
+            Unit::Px => "px", Unit::Em => "em", Unit::Rem => "rem",
+            Unit::Percent => "%", Unit::Pt => "pt", Unit::Cm => "cm",
+            Unit::Mm => "mm", Unit::In => "in",
+        }),
+        Value::Color(c) => alloc::format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b),
+        Value::Percentage(n) => alloc::format!("{}%", *n as i64),
+        Value::String(s) => s.clone(),
+        Value::Number(n) => alloc::format!("{}", *n as i64),
+    }
+}
+
+fn resolve_var(value: &str, vars: &[(String, String)]) -> String {
+    let mut cur = String::from(value);
+    for _ in 0..4 {
+        let Some(rest) = cur.strip_prefix("var(") else { break };
+        let Some(inner) = rest.strip_suffix(')') else { break };
+        let (name, fallback) = match inner.split_once(',') {
+            Some((n, f)) => (n.trim(), Some(f.trim())),
+            None => (inner.trim(), None),
+        };
+        match vars.iter().rev().find(|(k, _)| k == name) {
+            Some((_, v)) => cur = v.clone(),
+            None => {
+                cur = fallback.map(String::from).unwrap_or_default();
+                break;
+            }
+        }
+    }
+    cur
+}
+
 /// Apply styles to document
 pub fn apply_styles(document: &mut Document) -> Result<(), BrowserError> {
     // Collect all stylesheets
-    let mut stylesheet = Stylesheet { rules: Vec::new() };
+    let mut stylesheet = Stylesheet { rules: Vec::new(), vars: Vec::new() };
 
     // Parse inline stylesheets
     for sheet_ref in &document.stylesheets {
         if let Ok(sheet) = parse(&sheet_ref.content) {
             stylesheet.rules.extend(sheet.rules);
+            stylesheet.vars.extend(sheet.vars);
         }
     }
 
@@ -595,8 +994,9 @@ fn apply_rules_to_element(sheet: &Stylesheet, element: &mut Element) {
         for selector in &rule.selectors {
             if matches_selector(selector, element) {
                 for decl in &rule.declarations {
+                    if decl.property.starts_with("--") { continue; }
                     let value_str = match &decl.value {
-                        Value::Keyword(s) => s.clone(),
+                        Value::Keyword(s) => resolve_var(s, &sheet.vars),
                         Value::Length(n, u) => {
                             let mut s = int_to_string(*n as i64);
                             match u {
@@ -688,4 +1088,13 @@ fn int_to_string(n: i64) -> String {
 /// Initialize CSS engine
 pub fn init() {
     println!("[css] CSS engine initialized");
+}
+
+/// matchMedia() helper: evaluate a media query string against
+/// the fixed 1024x768 viewport (Stage 70).
+pub fn media_matches_str(query: &str) -> bool {
+    let mut tokenizer = Tokenizer::new(query.as_bytes());
+    let tokens = tokenizer.tokenize();
+    let end = tokens.len().saturating_sub(1); // drop EOF
+    media_matches(&tokens[..end])
 }

@@ -165,12 +165,16 @@ pub fn send_to(
         return Err(());
     }
 
-    let header = UdpHeader {
+    let mut header = UdpHeader {
         src_port: local_port.as_u16(),
         dst_port: remote_port.as_u16(),
         length: (8 + data.len()) as u16,
         checksum: 0,
     };
+    // Stage 71: real UDP checksum (was 0; slirp/host dropped
+    // DNS queries). calculate_checksum includes header with
+    // zero checksum field as required.
+    header.checksum = header.calculate_checksum(config.ip, remote_addr, data);
 
     let mut packet = vec![0u8; 8 + data.len()];
     packet[0..8].copy_from_slice(&header.to_bytes());

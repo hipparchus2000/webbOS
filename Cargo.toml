@@ -10,6 +10,13 @@ license = "MIT OR Apache-2.0"
 
 [profile.dev]
 panic = "abort"
+# Stage 67: opt-level 2 (kernel/Cargo.toml profile was ignored in
+# a workspace; effective dev opt was 0/1 and the LLM loop was
+# ~100x too slow under QEMU TCG). opt2 exposed non-volatile
+# page-table entry access, fixed in arch/x86_64/paging.rs.
+opt-level = 2
+debug-assertions = false
+overflow-checks = false
 
 [profile.release]
 panic = "abort"

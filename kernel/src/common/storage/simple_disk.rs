@@ -43,7 +43,7 @@ impl BlockDevice for SimpleDisk {
     }
 
     fn flush(&self) -> Result<(), StorageError> {
-        Ok(())
+        crate::storage::flush(self.device_index)
     }
 }
 

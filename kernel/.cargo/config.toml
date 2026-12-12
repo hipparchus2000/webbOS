@@ -1,0 +1,31 @@
+[build]
+target = "aarch64-unknown-none"
+
+# AArch64 Pi full-kernel target (Stage 66). The linker script links
+# the kernel at 0x200000 (the Stage 51 self-clobber fix; see
+# kernel/src/arch/aarch64/linker.ld).
+#
+# NOTE: this file must stay per-crate, NOT in the repo-root
+# .cargo/config.toml, for the same reason as kernel-pi's: the Pi
+# bootloader builds for the same target triple but needs a
+# different linker script, and a single root
+# [target.aarch64-unknown-none] section cannot give two crates two
+# different -T flags. build.sh builds this crate from its own
+# directory for Pi targets so this config is read; x86_64 builds
+# run from the repo root and never see it.
+# Paths below are relative to the workspace root (cargo runs rustc
+# from there), not to this directory.
+[target.aarch64-unknown-none]
+linker = "rust-lld"
+rustflags = [
+    "-C", "link-arg=-Tkernel/src/arch/aarch64/linker.ld",
+    "-C", "relocation-model=static",
+    "-C", "code-model=small",
+    "-C", "link-arg=-z",
+    "-C", "link-arg=max-page-size=0x1000",
+    "-C", "target-feature=+strict-align",
+]
+
+[unstable]
+build-std = ["core", "compiler_builtins", "alloc"]
+build-std-features = ["compiler-builtins-mem"]

@@ -13,7 +13,7 @@
 
 use alloc::vec::Vec;
 
-use super::dequant::{dequant_row, row_bytes};
+use super::dequant::{dequant_dot, dequant_row, row_bytes};
 use super::math::f16_to_f32;
 use super::stream::{GgufStream, StreamError};
 
@@ -130,12 +130,19 @@ pub fn gemv(
     if x.len() != cols || y.len() != rows {
         return Err(StreamError::BadTensorIndex);
     }
-    if deq.len() < cols {
-        deq.resize(cols, 0.0);
+    let _ = deq; // fused dequant-dot needs no f32 row scratch
+    let ty = stream.parsed.tensors[idx].ty;
+    let rb = row_bytes(ty, cols).ok_or(StreamError::UnknownTensorType)?;
+    if row_buf.len() < rb {
+        row_buf.resize(rb, 0);
     }
     for r in 0..rows {
-        read_dequant_row(stream, idx, r, &mut deq[..cols], row_buf)?;
-        y[r] = dot(&deq[..cols], x);
+        let n = stream.read_tensor(idx, (r * rb) as u64, &mut row_buf[..rb])?;
+        if n != rb {
+            return Err(StreamError::TensorTruncated);
+        }
+        y[r] = dequant_dot(ty, &row_buf[..rb], x)
+            .map_err(|_| StreamError::UnknownTensorType)?;
     }
     Ok(())
 }

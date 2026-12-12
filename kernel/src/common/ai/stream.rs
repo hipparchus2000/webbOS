@@ -135,6 +135,11 @@ fn fold(data: &[u8], sum: &mut u64, xor: &mut u64) {
 /// tensor data is read through. The file itself is never in memory.
 pub struct GgufStream {
     file: PagedFile,
+    /// Whole-file RAM cache (Stage 67), loaded by `load_cache` when
+    /// the heap can hold it: tensor reads become slice copies
+    /// instead of FAT cluster walks + IDE reads per row. None =
+    /// stream from disk (the bounded-heap path, unchanged).
+    cache: Option<alloc::vec::Vec<u8>>,
     /// Parsed header: metadata + tensor table, no tensor data.
     pub parsed: GgufFile,
     /// Whole-file size in bytes (directory entry).
@@ -152,6 +157,7 @@ impl GgufStream {
         let parsed = gguf::parse_from(&mut file)?;
         Ok(GgufStream {
             file,
+            cache: None,
             parsed,
             file_size,
         })
@@ -195,11 +201,47 @@ impl GgufStream {
             .and_then(|o| o.checked_add(offset))
             .ok_or(StreamError::TensorTruncated)?;
         let want = (buf.len() as u64).min(size - offset) as usize;
+        if let Some(cache) = &self.cache {
+            let start = file_off as usize;
+            if start + want > cache.len() {
+                return Err(StreamError::TensorTruncated);
+            }
+            buf[..want].copy_from_slice(&cache[start..start + want]);
+            return Ok(want);
+        }
         let n = self.file.read_at(file_off, &mut buf[..want])?;
         if n == 0 {
             return Err(StreamError::TensorTruncated);
         }
         Ok(n)
+    }
+
+    /// Load the whole file into RAM if `budget` bytes of heap may be
+    /// spent. Returns true when cached. Sequential read through the
+    /// paged file (forward cluster walk, the fast path).
+    pub fn load_cache(&mut self, budget: u64) -> bool {
+        if self.cache.is_some() {
+            return true;
+        }
+        if self.file_size > budget {
+            return false;
+        }
+        let mut data = alloc::vec![0u8; self.file_size as usize];
+        self.file.seek(0);
+        let mut off = 0usize;
+        while off < data.len() {
+            match self.file.read(&mut data[off..]) {
+                Ok(0) => { crate::println!("[ai] cache load EOF at {}/{}", off, data.len()); return false; }
+                Err(e) => { crate::println!("[ai] cache load error at {}/{}: {:?}", off, data.len(), e); return false; }
+                Ok(n) => off += n,
+            }
+        }
+        self.cache = Some(data);
+        true
+    }
+
+    pub fn is_cached(&self) -> bool {
+        self.cache.is_some()
     }
 
     /// Stream a whole tensor in `STREAM_PAGE` pages, folding the

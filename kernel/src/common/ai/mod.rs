@@ -29,6 +29,7 @@ pub mod math;
 pub mod matmul;
 pub mod stream;
 pub mod tokenizer;
+pub mod tools;
 pub mod transformer;
 
 pub use cmd::handle_command;

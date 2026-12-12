@@ -22,6 +22,7 @@
 //! the "tls13 " prefix — fixed in `crypto::hkdf`), and an HTTP
 //! fallback in `request_https` (removed in Stage 62).
 
+pub mod roots;
 pub mod test_ca;
 pub mod x509;
 
@@ -215,22 +216,7 @@ fn read_u24(data: &[u8], pos: &mut usize) -> Result<usize, TlsError> {
 /// there is no trustworthy clock (then expiry checks are skipped
 /// loudly — see `x509::check_validity` via `verify_chain`).
 pub fn now_unix() -> Option<u64> {
-    #[cfg(target_arch = "x86_64")]
-    {
-        let rtc = crate::drivers::timer::read_rtc();
-        if !(2025..=2100).contains(&rtc.year) {
-            return None;
-        }
-        let days = days_from_civil(rtc.year as i64, rtc.month as u32, rtc.day as u32);
-        Some(
-            (days * 86400 + rtc.hour as i64 * 3600 + rtc.minute as i64 * 60 + rtc.second as i64)
-                as u64,
-        )
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        None
-    }
+    crate::drivers::timer::wall_clock_unix()
 }
 
 fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
@@ -335,7 +321,7 @@ impl TlsConnection {
         exts.extend_from_slice(&0x0002u16.to_be_bytes());
         exts.extend_from_slice(&0x001du16.to_be_bytes());
         // signature_algorithms.
-        let sig_algs: [u16; 5] = [0x0804, 0x0401, 0x0403, 0x0805, 0x0501];
+        let sig_algs: [u16; 7] = [0x0804, 0x0403, 0x0401, 0x0805, 0x0503, 0x0501, 0x0603]; // RSA-PSS/PKCS1 + ECDSA P-256/384/521 (Stage 69)
         exts.extend_from_slice(&0x000du16.to_be_bytes());
         exts.extend_from_slice(&((sig_algs.len() * 2 + 2) as u16).to_be_bytes());
         exts.extend_from_slice(&((sig_algs.len() * 2) as u16).to_be_bytes());
@@ -1085,10 +1071,9 @@ fn parse_certificate_verify_message(body: &[u8]) -> Result<(x509::SigScheme, Vec
         0x0401 => x509::SigScheme::RsaPkcs1(RsaHash::Sha256),
         0x0501 => x509::SigScheme::RsaPkcs1(RsaHash::Sha384),
         0x0601 => x509::SigScheme::RsaPkcs1(RsaHash::Sha512),
-        0x0403 | 0x0503 | 0x0603 | 0x0807 => {
-            println!("[tls] server used an ECDSA/EdDSA CertificateVerify scheme (0x{:04x}) — not supported", alg);
-            return Err(TlsError::UnsupportedSignatureScheme);
-        }
+        0x0403 => x509::SigScheme::Ecdsa(RsaHash::Sha256),
+        0x0503 => x509::SigScheme::Ecdsa(RsaHash::Sha384),
+        0x0603 => x509::SigScheme::Ecdsa(RsaHash::Sha512),
         _ => {
             println!("[tls] unknown CertificateVerify scheme 0x{:04x}", alg);
             return Err(TlsError::UnsupportedSignatureScheme);
@@ -1121,11 +1106,7 @@ fn verify_certificate_message(
     signed.extend_from_slice(b"TLS 1.3, server CertificateVerify");
     signed.push(0);
     signed.extend_from_slice(&sha256::hash(transcript));
-    let x509::PublicKey::Rsa(ref key) = leaf.public_key else {
-        println!("[tls] leaf key is not RSA — cannot verify CertificateVerify");
-        return Err(TlsError::UnsupportedSignatureScheme);
-    };
-    if let Err(e) = x509::verify_certificate_verify(scheme, key, &signed, signature) {
+    if let Err(e) = x509::verify_signature(scheme, &leaf.public_key, &signed, signature) {
         println!("[tls] CertificateVerify signature FAILED: {:?}", e);
         return Err(TlsError::CertificateError);
     }
@@ -1138,7 +1119,7 @@ pub fn init() {
     println!("[tls] TLS 1.3 subsystem initialized");
     println!("[tls] Supported: TLS 1.3 only, TLS_CHACHA20_POLY1305_SHA256, X25519");
     println!("[tls] Trust anchor: TEST-ONLY local CA (see tls::test_ca) — public hosts NOT trusted");
-    println!("[tls] No session resumption; no TLS 1.2; ECDSA chains unsupported");
+    println!("[tls] No session resumption; no TLS 1.2; Mozilla root store (113 roots), ECDSA P-256/384/521");
 }
 
 /// Legacy entry point (serial `tls` command): real handshake to

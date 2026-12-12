@@ -17,6 +17,42 @@ use core::arch::naked_asm;
 use webbos_shared::bootinfo::BootInfo;
 
 mod arch;
+
+// Pi board + HAL (Stage 66): the shared aarch64 code reaches every
+// peripheral address through crate::board / crate::hal, selected by
+// the board-pi3/board-pi4/board-pi5 cargo feature exactly as in
+// kernel-pi. x86_64 has neither module.
+#[cfg(all(target_arch = "aarch64", feature = "board-pi3"))]
+#[path = "../../arch/aarch64/board/pi3.rs"]
+mod board;
+#[cfg(all(target_arch = "aarch64", feature = "board-pi4"))]
+#[path = "../../arch/aarch64/board/pi4.rs"]
+mod board;
+#[cfg(all(target_arch = "aarch64", feature = "board-pi5"))]
+#[path = "../../arch/aarch64/board/pi5.rs"]
+mod board;
+#[cfg(target_arch = "aarch64")]
+#[path = "../../arch/aarch64/common/hal.rs"]
+mod hal;
+// Pi platform modules (Stage 66 slice C), same shared files
+// kernel-pi includes: mailbox framebuffer, BCM system timer
+// (crate::timer, distinct from drivers::timer), arch input event
+// types (crate::input, distinct from drivers::input), DWC2 USB.
+#[cfg(target_arch = "aarch64")]
+#[path = "../../arch/aarch64/common/mailbox.rs"]
+mod mailbox;
+#[cfg(target_arch = "aarch64")]
+#[path = "../../arch/aarch64/common/framebuffer.rs"]
+mod framebuffer;
+#[cfg(target_arch = "aarch64")]
+#[path = "../../arch/aarch64/common/timer.rs"]
+mod timer;
+#[cfg(target_arch = "aarch64")]
+#[path = "../../arch/aarch64/common/input.rs"]
+mod input;
+#[cfg(target_arch = "aarch64")]
+#[path = "../../arch/aarch64/common/usb/mod.rs"]
+mod usb;
 #[path = "common/ai/mod.rs"]
 mod ai;
 #[path = "common/mm/mod.rs"]
@@ -125,7 +161,10 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     println!("║  ╚███╔███╔╝███████╗██████╔╝██║  ██║╚██████╔╝███████║");
     println!("║   ╚══╝╚══╝ ╚══════╝╚═════╝ ╚═╝  ╚═╝ ╚═════╝ ╚══════╝");
     println!("║                                                  ║");
+    #[cfg(target_arch = "x86_64")]
     println!("║           Version 0.1.0 - x86_64                 ║");
+    #[cfg(target_arch = "aarch64")]
+    println!("║           Version 0.1.0 - aarch64 (Pi)           ║");
     println!("╚══════════════════════════════════════════════════╝");
     println!();
 
@@ -153,6 +192,59 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     cpu::init();
     println!("[cpu] CPU features detected");
 
+    // Pi early platform init (Stage 66), in kernel-pi's proven
+    // order: exception vectors + board interrupt controller first
+    // (so a fault from here on reports instead of hanging), then
+    // the Stage 55 identity-map MMU — cpu::init() clears SCTLR
+    // M/C, so it must run BEFORE paging::init() enables them, and
+    // the heap/atomics in common code need the map up before
+    // mm::init(). IRQs stay masked until the enable at the end of
+    // kernel_entry, after process::init() (the timer IRQ calls
+    // scheduler::timer_tick()).
+    #[cfg(target_arch = "aarch64")]
+    {
+        use crate::hal::Board as _;
+        println!("\n[pi] Board: {} ({}, {})", board::Board::NAME, board::Board::SOC, board::Board::CPU);
+        println!("[pi] UART0: 0x{:x}  Mailbox: 0x{:x}", board::Board::UART0_BASE, board::Board::MAILBOX_BASE);
+        println!("\n[interrupts] Installing exception vectors + board intc...");
+        interrupts::init();
+        let ram_size = {
+            let mut end: u64 = 0;
+            for region in unsafe { boot_info.memory_map() } {
+                if region.region_type == webbos_shared::types::MemoryRegionType::Available {
+                    let region_end = region.base.as_u64() + region.size.as_u64();
+                    if region_end > end { end = region_end; }
+                }
+            }
+            if end < 16 * 1024 * 1024 {
+                println!("[MMU] memory map gave RAM end 0x{:x}; falling back to board RAM_SIZE_FALLBACK", end);
+                end = board::Board::RAM_SIZE_FALLBACK;
+            }
+            (end + arch::paging::BLOCK_SIZE - 1) & !(arch::paging::BLOCK_SIZE - 1)
+        };
+        println!("[MMU] RAM size from BootInfo: 0x{:x} bytes", ram_size);
+        unsafe {
+            arch::paging::init(&arch::paging::MapParams {
+                ram_size,
+                peripheral_base: board::Board::PERIPHERAL_BASE,
+                peripheral_size: board::Board::PERIPHERAL_SIZE,
+                extra_device_base: board::Board::EXTRA_DEVICE_BASE,
+                extra_device_size: board::Board::EXTRA_DEVICE_SIZE,
+            });
+        }
+        // MMU self-test: Normal RAM writable above the stack and
+        // below the heap window, Device MMIO readable.
+        unsafe {
+            let ptr = 0xF0_0000usize as *mut u64;
+            core::ptr::write_volatile(ptr, 0xDEAD_BEEF_CAFE_BABE);
+            let back = core::ptr::read_volatile(ptr);
+            assert_eq!(back, 0xDEAD_BEEF_CAFE_BABE, "MMU RAM self-test failed");
+            let fr = (board::Board::UART0_BASE as usize + hal::Pl011::FR) as *const u32;
+            let _ = core::ptr::read_volatile(fr);
+        }
+        println!("[MMU] self-test OK (RAM pattern + PL011 FR read)");
+    }
+
     // Initialize GDT and TSS
     println!("\n[gdt] Initializing GDT and TSS...");
     arch::gdt::init();
@@ -167,10 +259,15 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     }
     println!("[mm] Memory management initialized");
 
-    // Initialize interrupt handling
-    println!("\n[interrupts] Initializing IDT...");
-    interrupts::init();
-    println!("[interrupts] IDT initialized");
+    // Initialize interrupt handling (x86 IDT; aarch64 vectors +
+    // intc were installed in the early Pi block above, before the
+    // MMU — re-running intc::init() here would reset the tick).
+    #[cfg(target_arch = "x86_64")]
+    {
+        println!("\n[interrupts] Initializing IDT...");
+        interrupts::init();
+        println!("[interrupts] IDT initialized");
+    }
 
     // Print memory statistics
     mm::print_stats();
@@ -263,9 +360,57 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
 
     // Initialize VESA framebuffer using boot info
     println!("\n[vesa] Initializing VESA framebuffer...");
+    // Pi (Stage 66): if the bootloader gave no framebuffer, ask the
+    // VideoCore mailbox for 1024x768x32 (kernel-pi's proven mode)
+    // and fill BootInfo-shaped values locally. Under QEMU raspi3b
+    // the bootloader already reports one at 0x3E000000.
+    #[cfg(target_arch = "aarch64")]
+    let pi_fb;
+    // Always allocate via mailbox on Pi: bootloader-pi's fallback
+    // framebuffer (0x3E000000 when the DTB is absent/invalid, as
+    // under QEMU -kernel) is a made-up address, not a real scanout
+    // buffer — drawing there "works" but nothing is displayed
+    // (Stage 66 screendump was 640x480 black). Mailbox allocation
+    // is the kernel-pi-proven path; bootloader info is the
+    // fallback if the mailbox call fails.
+    #[cfg(target_arch = "aarch64")]
+    let fb_info = {
+        if false {
+            &boot_info.framebuffer
+        } else {
+        use crate::hal::Board as _;
+        let mut fb = framebuffer::PiFramebuffer::new();
+        match fb.init(board::Board::MAILBOX_BASE, 1024, 768, 32) {
+            Ok(()) => {
+                let i = fb.info();
+                println!("[vesa] mailbox framebuffer {}x{} pitch={} @ 0x{:x}", i.width, i.height, i.pitch, i.addr);
+                pi_fb = webbos_shared::bootinfo::FramebufferInfo {
+                    addr: webbos_shared::types::PhysAddr::new(i.addr),
+                    virt_addr: None,
+                    width: i.width,
+                    height: i.height,
+                    pitch: i.pitch,
+                    bpp: i.bpp as u32,
+                    format: webbos_shared::bootinfo::PixelFormat::Bgr,
+                };
+                &pi_fb
+            }
+            Err(e) => {
+                println!("[vesa] mailbox framebuffer failed: {:?} (serial shell only)", e);
+                &boot_info.framebuffer
+            }
+        }
+        }
+    };
+    #[cfg(target_arch = "x86_64")]
     let fb_info = &boot_info.framebuffer;
     if fb_info.is_valid() {
-        // Use the pre-mapped virtual address from bootloader if available
+        // Use the pre-mapped virtual address from bootloader if available.
+        // aarch64 is identity-mapped: virt == phys (the x86 higher-half
+        // fallback address data-aborts on Pi — found in Stage 66 boot 1).
+        #[cfg(target_arch = "aarch64")]
+        let fb_virt_addr = fb_info.addr.as_u64();
+        #[cfg(target_arch = "x86_64")]
         let fb_virt_addr = if let Some(vaddr) = fb_info.virt_addr {
             vaddr.as_u64()
         } else {
@@ -318,6 +463,16 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     drivers::input::init();
     println!("[input] Input subsystem initialized");
 
+    // Pi USB HID (Stage 66): DWC2 on Pi 3; pi4/pi5 USB_BASE=0
+    // (xHCI behind PCIe/RP1, build-only) and usb::init no-ops.
+    #[cfg(target_arch = "aarch64")]
+    {
+        use crate::hal::Board as _;
+        timer::init(board::Board::SYSTEM_TIMER_BASE);
+        usb::init(board::Board::USB_BASE);
+        println!("[usb] keyboard_connected={}", usb::is_keyboard_connected());
+    }
+
     // Initialize desktop environment
     println!("\n[desktop] Initializing desktop environment...");
     desktop::init();
@@ -329,6 +484,10 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
 
     // Enable interrupts now that all drivers are initialized
     println!("\n[interrupts] Enabling interrupts...");
+    // Pi: arm the 1 s periodic timer IRQ (scheduler tick +
+    // heartbeat) before unmasking, or wfi would sleep forever.
+    #[cfg(target_arch = "aarch64")]
+    arch::intc::enable_timer_tick();
     interrupts::enable();
     println!("[interrupts] Interrupts enabled (timer, keyboard, mouse)");
 
@@ -403,6 +562,22 @@ fn draw_boot_triangle() {
     }
     
     println!("[boot] Triangle drawn to VGA buffer");
+}
+
+/// Pi USB HID key poll for the desktop loop (Stage 66): one ASCII
+/// byte per call, ESC included; mouse events update the UI mouse
+/// directly. Returns None when the USB queue is empty.
+#[cfg(target_arch = "aarch64")]
+fn pi_poll_key() -> Option<u8> {
+    usb::poll();
+    while let Some(ev) = usb::get_event() {
+        match ev.event_type {
+            input::EventType::KeyPress if ev.ascii != 0 => return Some(ev.ascii),
+            input::EventType::MouseMove => desktop::ui::update_mouse(ev.x, ev.y),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Desktop event loop - handles mouse and keyboard input for desktop
@@ -503,6 +678,22 @@ fn desktop_event_loop() {
                 let mut nkeys = 0usize;
                 let mut nevents = 0u64;
                 while nkeys < keys.len() {
+                    // Pi: USB HID keys join the same batch (ESC exits).
+                    #[cfg(target_arch = "aarch64")]
+                    if let Some(ascii) = pi_poll_key() {
+                        nevents += 1;
+                        if ascii == 27 {
+                            println!("[desktop] ESC pressed (USB), exiting desktop mode");
+                            let dropped = crate::console::flush_serial_input();
+                            if dropped > 0 {
+                                println!("[desktop] Discarded {} serial byte(s) typed while the desktop was up", dropped);
+                            }
+                            return;
+                        }
+                        keys[nkeys] = ascii;
+                        nkeys += 1;
+                        continue;
+                    }
                     match drivers::input::poll_keyboard_from_timer() {
                         Some(event) => {
                             nevents += 1;
@@ -545,6 +736,15 @@ fn desktop_event_loop() {
             // The latch also carries the position at the moment the
             // button went down, not wherever the mouse happens to be
             // when the loop next polls.
+            #[cfg(target_arch = "aarch64")]
+            let current_buttons = if usb::is_mouse_connected() {
+                let (mx, my) = usb::get_mouse_position();
+                desktop::ui::update_mouse(mx, my);
+                usb::get_mouse_buttons()
+            } else {
+                drivers::input::mouse_buttons()
+            };
+            #[cfg(target_arch = "x86_64")]
             let current_buttons = drivers::input::mouse_buttons();
             let button_just_pressed = (current_buttons & 0x01) != 0 && (last_button_state & 0x01) == 0;
             let click_pos: Option<(i32, i32)> = drivers::input::take_button_press().or_else(|| {
@@ -593,18 +793,24 @@ fn desktop_event_loop() {
             let events = EVENT_COUNT.load(Ordering::Relaxed);
             let (kb_irq, mouse_irq) = drivers::input::get_irq_counts();
             let (mx, my) = drivers::input::mouse_position();
+            drivers::timer::watchdog_kick();
             println!("[hb] loops={} evt={} irq(k)={} irq(m)={} mouse=({},{})", 
                 loop_num, events, kb_irq, mouse_irq, mx, my);
             LAST_PRINT.store(current_tick, Ordering::Relaxed);
         }
 
-        // Halt CPU to save power
+        // Halt CPU to save power (aarch64: spin — polled USB/serial
+        // input and a 1 s tick only; wfi would stall the desktop).
+        #[cfg(target_arch = "aarch64")]
+        core::hint::spin_loop();
+        #[cfg(target_arch = "x86_64")]
         cpu::halt();
     }
 }
 
 /// Main kernel loop
 fn kernel_main() -> ! {
+    drivers::timer::watchdog_arm();
     let mut buffer = [0u8; 256];
     let mut pos = 0;
     // TK2-36: command history (last 32, consecutive duplicates
@@ -638,6 +844,7 @@ fn kernel_main() -> ! {
         
         // Simple command loop
         loop {
+            drivers::timer::watchdog_kick();
             // Check for input
             let key_opt = console::getchar();
 
@@ -779,7 +986,12 @@ fn kernel_main() -> ! {
                 }
             }
             
-            // Halt CPU until next interrupt (saves power)
+            // Halt CPU until next interrupt (saves power).
+            // aarch64: spin instead — polled serial + 1 s tick
+            // only, wfi would throttle input to 1 char/s.
+            #[cfg(target_arch = "aarch64")]
+            core::hint::spin_loop();
+            #[cfg(target_arch = "x86_64")]
             cpu::halt();
         }
     }
@@ -873,6 +1085,7 @@ fn fetch_url(url: &str) {
                 netmask: net::Ipv4Address::from_octets(255, 255, 255, 0),
                 gateway: net::Ipv4Address::from_octets(10, 0, 2, 2),
                 dns: net::Ipv4Address::from_octets(8, 8, 8, 8),
+            dns2: net::Ipv4Address::unspecified(),
             };
             net::set_config(config);
         }
@@ -897,6 +1110,7 @@ fn run_tls_test(host: &str) {
                 netmask: net::Ipv4Address::from_octets(255, 255, 255, 0),
                 gateway: net::Ipv4Address::from_octets(10, 0, 2, 2),
                 dns: net::Ipv4Address::from_octets(8, 8, 8, 8),
+            dns2: net::Ipv4Address::unspecified(),
             };
             net::set_config(config);
         }
@@ -929,6 +1143,7 @@ fn run_ping(host: &str) {
                 netmask: net::Ipv4Address::from_octets(255, 255, 255, 0),
                 gateway: net::Ipv4Address::from_octets(10, 0, 2, 2),
                 dns: net::Ipv4Address::from_octets(8, 8, 8, 8),
+            dns2: net::Ipv4Address::unspecified(),
             };
             net::set_config(config);
         }
@@ -1044,6 +1259,115 @@ fn process_command(cmd: &[u8]) {
         // whole-file. Bare `ai` prints the usage.
         let rest = cmd_str.strip_prefix("ai ").unwrap_or("");
         ai::handle_command(rest.trim());
+        return;
+    }
+    if cmd_str.starts_with("dns ") {
+        if !net::dhcp::is_bound() { net::dhcp::start_dhcp(); }
+        let rest = cmd_str.strip_prefix("dns ").unwrap_or("").trim();
+        let mut it = rest.split_whitespace();
+        let host = it.next().unwrap_or("");
+        let server_arg = it.next();
+        let server_port = server_arg.and_then(|s| s.rsplit_once(':'))
+            .and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(53);
+        let server = server_arg.and_then(|s| {
+            let s = s.split(':').next().unwrap_or(s);
+            let parts: alloc::vec::Vec<&str> = s.split('.').collect();
+            if parts.len() == 4 {
+                let mut b = [0u8; 4];
+                for (i, p) in parts.iter().enumerate() { b[i] = p.parse().unwrap_or(0); }
+                Some(net::Ipv4Address::new(b))
+            } else { None }
+        });
+        match server {
+            Some(srv) => match net::dns::query_once_port(srv, net::Port::new(server_port), host, 5000) {
+                Some(ans) => println!("[dns] {} -> {:?} cname={:?}", host, ans.ip, ans.cname),
+                None => println!("[dns] {} -> no answer", host),
+            },
+            None => println!("[dns] {} -> {:?}", host, net::dns::resolve(host)),
+        }
+        return;
+    }
+    if cmd_str == "ntp" || cmd_str.starts_with("ntp ") {
+        if !net::dhcp::is_bound() { net::dhcp::start_dhcp(); }
+        let rest = cmd_str.strip_prefix("ntp").unwrap_or("").trim();
+        let server = if rest.is_empty() { None } else {
+            let parts: alloc::vec::Vec<&str> = rest.split('.').collect();
+            if parts.len() == 4 {
+                let mut b = [0u8; 4];
+                let mut ok = true;
+                for (i, p) in parts.iter().enumerate() {
+                    match p.parse::<u8>() { Ok(v) => b[i] = v, Err(_) => ok = false }
+                }
+                if ok { Some(net::Ipv4Address::new(b)) } else { None }
+            } else { None }
+        };
+        match net::ntp::sync(server) {
+            Some(u) => println!("[ntp] wall clock unix={}", u),
+            None => println!("[ntp] sync failed; wall clock={:?}",
+                drivers::timer::wall_clock_unix()),
+        }
+        return;
+    }
+    if cmd_str.starts_with("csstest ") {
+        let path = cmd_str.strip_prefix("csstest ").unwrap_or("").trim();
+        match crate::fs::boot_disk::read_file(path) {
+            Some(data) => {
+                let text = alloc::string::String::from_utf8_lossy(&data);
+                match browser::css::parse(&text) {
+                    Ok(sheet) => {
+                        println!("[css] rules={} vars={:?}", sheet.rules.len(), sheet.vars);
+                        for rule in &sheet.rules {
+                            println!("[css] {:?} -> {:?}", rule.selectors, rule.declarations);
+                        }
+                    }
+                    Err(e) => println!("[css] parse error: {:?}", e),
+                }
+            }
+            None => println!("csstest: cannot read {}", path),
+        }
+        return;
+    }
+    if cmd_str.starts_with("jstest ") {
+        // Stage 70: run a JS file in a bare context (console.log
+        // goes to serial) — web-platform quick-win verification.
+        let path = cmd_str.strip_prefix("jstest ").unwrap_or("").trim();
+        match crate::fs::boot_disk::read_file(path) {
+            Some(data) => {
+                let mut ctx = browser::js::JsContext::new();
+                ctx.base_url = alloc::string::String::from("http://example.com/app/page?x=1");
+                match ctx.run(&data) {
+                    Ok(()) => println!("[jstest] ok"),
+                    Err(e) => println!("[jstest] error: {:?}", e),
+                }
+            }
+            None => println!("jstest: cannot read {}", path),
+        }
+        return;
+    }
+    if cmd_str == "tlsroots" || cmd_str.starts_with("tlsroots ") {
+        // Stage 69: Mozilla root store info + self-sig KAT for a
+        // root DER file: parse, look up issuer in store, verify.
+        println!("[tls] Mozilla roots: {} bundle_date={}",
+            crate::tls::roots::ROOT_COUNT, crate::tls::roots::BUNDLE_DATE_UNIX);
+        let rest = cmd_str.strip_prefix("tlsroots ").unwrap_or("").trim();
+        if !rest.is_empty() {
+            match crate::fs::boot_disk::read_file(rest) {
+                Some(data) => match crate::tls::x509::parse_certificate(&data) {
+                    Ok(cert) => {
+                        let roots = crate::tls::x509::find_roots(&cert.issuer);
+                        println!("[tls] {} store match(es) for issuer", roots.len());
+                        for root in &roots {
+                            let ok = crate::tls::x509::verify_signature(
+                                cert.signature_scheme, &root.key, &cert.tbs, &cert.signature);
+                            println!("[tls] root self-sig verify: {:?} distrust_after={}",
+                                ok, root.distrust_after);
+                        }
+                    }
+                    Err(e) => println!("[tls] parse failed: {:?}", e),
+                },
+                None => println!("tlsroots: cannot read {}", rest),
+            }
+        }
         return;
     }
     if cmd_str == "audio" || cmd_str.starts_with("audio ") {
@@ -1439,7 +1763,10 @@ fn process_command(cmd: &[u8]) {
         "info" => {
             println!("System Information:");
             println!("  OS: WebbOS v0.1.0");
+            #[cfg(target_arch = "x86_64")]
             println!("  Architecture: x86_64");
+            #[cfg(target_arch = "aarch64")]
+            println!("  Architecture: aarch64");
             cpu::print_info();
         }
         "memory" => {
@@ -1655,34 +1982,9 @@ pub unsafe extern "C" fn _start() -> ! {
     );
 }
 
-/// Kernel entry trampoline for aarch64 (Stage 65: full-kernel build).
-///
-/// The BootInfo pointer arrives in x0 (AAPCS); preserve it, set up
-/// a stack, call kernel_entry. Stack top 0x500000 matches the
-/// kernel-pi boot stack (see `arch/aarch64/common/kernel-mm/`).
-/// NOTE: this is a build-stage entry point only — the full kernel
-/// has no aarch64 linker script / Pi boot protocol yet (it links
-/// with the default layout and kernel-pi remains the Pi boot
-/// vehicle), so this has not been booted and the address is a
-/// placeholder until that wiring exists.
-#[cfg(target_arch = "aarch64")]
-#[naked]
-#[no_mangle]
-pub unsafe extern "C" fn _start() -> ! {
-    naked_asm!(
-        // Save boot info pointer (in x0 from the bootloader)
-        "mov x19, x0",
-        // Set up kernel stack: 0x500000 = 0x50 << 16 (movz; the
-        // value is not a valid logical-immediate for `mov sp, #imm`)
-        "movz x0, #0x50, lsl #16",
-        "mov sp, x0",
-        // Restore boot info pointer and call kernel entry
-        "mov x0, x19",
-        "bl {kernel_entry}",
-        // Should never return, but halt just in case
-        "1:",
-        "wfi",
-        "b 1b",
-        kernel_entry = sym kernel_entry,
-    );
-}
+// aarch64 _start lives in the shared entry code
+// (arch/aarch64/common/kernel-arch-aarch64/entry.rs, included via
+// arch::entry): AKERNELSX markers, stack top 0x800000, .bss zero,
+// FP/NEON enable, then kernel_entry(boot_info). The Stage 65
+// placeholder _start that lived here (stack 0x500000, inside this
+// kernel's .text) was removed in Stage 66.

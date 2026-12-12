@@ -1,10 +1,13 @@
 //! Console output
 //!
-//! Provides VGA text mode and serial port output.
+//! x86_64: VGA text mode + COM1 serial. aarch64 (Pi, Stage 66):
+//! the board PL011 UART only — there is no VGA text buffer, and
+//! writing one at 0xB8000 would scribble on low RAM.
 
 use core::fmt;
 use spin::Mutex;
 
+#[cfg(target_arch = "x86_64")]
 mod vga;
 mod serial;
 
@@ -13,6 +16,7 @@ static WRITER: Mutex<ConsoleWriter> = Mutex::new(ConsoleWriter::new());
 
 /// Console writer that outputs to both VGA and serial
 struct ConsoleWriter {
+    #[cfg(target_arch = "x86_64")]
     vga: Option<vga::Writer>,
     serial: Option<serial::SerialPort>,
 }
@@ -20,20 +24,32 @@ struct ConsoleWriter {
 impl ConsoleWriter {
     const fn new() -> Self {
         Self {
+            #[cfg(target_arch = "x86_64")]
             vga: None,
+            // aarch64: the PL011 handle exists from the start, so
+            // println! works before console::init() (early boot and
+            // panics before init). The bootloader already brought
+            // the UART up; SerialPort::new re-inits it in init().
+            #[cfg(target_arch = "aarch64")]
+            serial: Some(serial::SerialPort::handle(serial::COM1)),
+            #[cfg(target_arch = "x86_64")]
             serial: None,
         }
     }
 
     fn init(&mut self) {
-        self.vga = Some(vga::Writer::new());
+        #[cfg(target_arch = "x86_64")]
+        {
+            self.vga = Some(vga::Writer::new());
+        }
         self.serial = Some(serial::SerialPort::new(serial::COM1));
     }
 }
 
 impl fmt::Write for ConsoleWriter {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        // Write to VGA
+        // Write to VGA (x86 only)
+        #[cfg(target_arch = "x86_64")]
         if let Some(ref mut vga) = self.vga {
             vga.write_str(s)?;
         }
@@ -71,6 +87,17 @@ pub fn getchar() -> Option<u8> {
     // Try serial first, then keyboard
     if let Some(c) = serial::try_receive() {
         return Some(c);
+    }
+
+    // Pi USB HID keyboard (Stage 66): poll DWC2, return key bytes.
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::usb::poll();
+        while let Some(ev) = crate::usb::get_event() {
+            if ev.event_type == crate::input::EventType::KeyPress && ev.ascii != 0 {
+                return Some(ev.ascii);
+            }
+        }
     }
 
     // Check keyboard input via interrupt-driven input system

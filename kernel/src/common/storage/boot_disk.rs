@@ -51,7 +51,7 @@ impl BlockDevice for BootDisk {
     }
 
     fn flush(&self) -> Result<(), StorageError> {
-        Ok(())
+        crate::storage::flush(self.device_index)
     }
 }
 

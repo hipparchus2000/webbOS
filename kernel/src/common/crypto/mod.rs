@@ -18,6 +18,7 @@ pub mod x25519;
 pub mod rng;
 pub mod bignum;
 pub mod rsa;
+pub mod ecdsa;
 
 use crate::println;
 
