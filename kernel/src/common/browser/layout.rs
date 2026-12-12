@@ -51,6 +51,9 @@ pub struct LayoutBox {
     /// layout needs to know which boxes are <table>/<tr>/<td>.
     /// Text boxes carry their parent element's tag.
     pub tag: String,
+    /// Stage 72: decoded image for an <img> box; the renderer
+    /// blits it scaled to the box. None = alt-text fallback.
+    pub image: Option<alloc::sync::Arc<crate::browser::image::Image>>,
 }
 
 /// Marker drawn before a list item (TK2-24)
@@ -231,7 +234,38 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str
         list_marker: None,
         is_link: element.tag == "a",
         tag: element.tag.clone(),
+        image: element.image.clone(),
     };
+    // Stage 72: an <img> with a decoded image gets its display
+    // size now (CSS width/height, else width/height attributes,
+    // else intrinsic; one dimension given scales the other).
+    if layout_box.tag == "img" {
+        if let Some(img) = &layout_box.image {
+            let css_len = |name: &str| {
+                element
+                    .computed_styles
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .and_then(|(_, v)| parse_length(v))
+            };
+            let attr_len = |name: &str| {
+                element.get_attr(name).and_then(|v| {
+                    v.trim().trim_end_matches("px").parse::<f32>().ok()
+                })
+            };
+            let w = css_len("width").or_else(|| attr_len("width"));
+            let h = css_len("height").or_else(|| attr_len("height"));
+            let (iw, ih) = (img.width as f32, img.height as f32);
+            let (dw, dh) = match (w, h) {
+                (Some(w), Some(h)) => (w, h),
+                (Some(w), None) => (w, ih * w / iw),
+                (None, Some(h)) => (iw * h / ih, h),
+                (None, None) => (iw, ih),
+            };
+            layout_box.width = dw.max(1.0);
+            layout_box.height = dh.max(1.0);
+        }
+    }
 
     // Build children
     for (i, child) in element.children.iter().enumerate() {
@@ -252,7 +286,7 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str
                 // of the box's own size, and InlineBlock layout never
                 // sizes children, so no layout change is needed: the
                 // text lands at the img box's origin.
-                if elem.tag == "img" {
+                if elem.tag == "img" && elem.image.is_none() {
                     let alt = elem.get_attr("alt").unwrap_or("[image]");
                     if !alt.is_empty() {
                         child_box.children.push(LayoutBox {
@@ -273,6 +307,7 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str
                             list_marker: None,
                             is_link: false,
                             tag: String::from("img"),
+                            image: None,
                         });
                     }
                 }
@@ -324,6 +359,7 @@ fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str
                         // for click hit-testing.
                         dom_path: Some(String::from(dom_path)),
                         list_marker: None,
+                        image: None,
                         // TK2-25: text directly inside an <a> is a
                         // link. (Text inside an inline element nested
                         // in an <a>, e.g. <a><b>x</b></a>, is not
@@ -646,6 +682,9 @@ pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
 /// estimate, blocks by their widest child. Used by the table layout
 /// to size columns from content, without laying anything out.
 fn natural_width(layout_box: &LayoutBox) -> f32 {
+    if layout_box.image.is_some() {
+        return layout_box.width;
+    }
     if let Some(ref text) = layout_box.text {
         return measure_text_width(text, layout_box.styles.font_size);
     }
@@ -662,6 +701,9 @@ fn natural_width(layout_box: &LayoutBox) -> f32 {
 /// Natural height of a box: text runs one line tall, blocks the sum
 /// of their children (they stack vertically).
 fn natural_height(layout_box: &LayoutBox) -> f32 {
+    if layout_box.image.is_some() {
+        return layout_box.height;
+    }
     if layout_box.text.is_some() {
         return layout_box.styles.font_size * 1.2;
     }
@@ -742,11 +784,23 @@ fn calculate_inline_layout(layout_box: &mut LayoutBox, containing_block: &Dimens
 
 /// Calculate inline-block layout
 fn calculate_inline_block_layout(layout_box: &mut LayoutBox, containing_block: &Dimensions) {
+    // Stage 72: an <img> box already carries its display size;
+    // scale it down (keeping aspect) if wider than the container.
+    if layout_box.image.is_some() {
+        if layout_box.width > containing_block.width && containing_block.width > 0.0 {
+            let scale = containing_block.width / layout_box.width;
+            layout_box.width *= scale;
+            layout_box.height *= scale;
+        }
+        layout_box.content_width = layout_box.width;
+        layout_box.content_height = layout_box.height;
+        return;
+    }
     // Similar to block but with natural width
     if layout_box.width == 0.0 {
         layout_box.width = 100.0; // Default width
     }
-    
+
     layout_box.content_width = layout_box.width - layout_box.padding.horizontal() - layout_box.border.horizontal();
     layout_box.content_height = layout_box.styles.font_size * 1.2;
     layout_box.height = layout_box.content_height + layout_box.padding.vertical() + layout_box.border.vertical();

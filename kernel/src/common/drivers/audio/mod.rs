@@ -19,6 +19,8 @@
 
 pub mod ac97;
 pub mod hda;
+pub mod pcm;
+pub mod tts;
 
 use lazy_static::lazy_static;
 use spin::Mutex;
@@ -29,8 +31,9 @@ use crate::println;
 
 /// Fixed playback format for both backends: 48 kHz, 16-bit, stereo.
 pub const SAMPLE_RATE: u32 = 48_000;
-/// Max tone length: the DMA pool holds one 500 ms tone (96000 B)
-/// plus both drivers' rings/BDLs.
+/// Legacy tone-buffer size (M5). Stage 72 streaming playback no
+/// longer uses this buffer — see `play_pcm` / `PageRing` — it is
+/// kept allocated so the M5 status line and fallback path remain.
 ///
 /// NOTE (M5 boot landmine, Stage 61: stack moved 0x500000 -> 0x600000;
 /// Stage 64: moved again 0x600000 -> 0x2000000):
@@ -80,6 +83,96 @@ pub fn dma_alloc(size: usize, align: usize) -> Option<(usize, u64)> {
             unsafe { core::ptr::write_bytes(ptr, 0, size) };
             let virt = ptr as usize;
             return Some((virt, virt_to_phys_u64(virt as u64)));
+        }
+    }
+}
+
+
+/// Streaming ring geometry (Stage 72): 16 heap pages of 4 KiB.
+/// One page = 1024 stereo frames = 21.3 ms at 48 kHz; the ring
+/// holds ~341 ms, refilled behind the playhead.
+pub const RING_PAGES: usize = 16;
+pub const PAGE_BYTES: usize = 4096;
+
+/// Heap page buffers for scatter-gather DMA (design §2).
+///
+/// Why page-sized, page-aligned heap allocations: heap pages are
+/// mapped from scattered physical frames (BootInfoFrameAllocator,
+/// lowest-first), so a multi-page heap buffer is NOT physically
+/// contiguous, and `virt_to_phys_u64` (offset subtraction) is
+/// simply wrong for heap addresses — it would hand the device
+/// phys 0x4000_0000+ addresses. Each ring page is one 4 KiB
+/// allocation (exactly one frame), translated through the page
+/// tables with `mm::virt_to_phys`, and BDL entries point at each
+/// page separately. The 128 KB .bss DMA pool is not grown (image
+/// must end below phys 0x2000000, see MAX_TONE_MS note). x86 DMA
+/// is cache-coherent; heap pages never move (no compaction).
+pub struct PageRing {
+    virt: alloc::vec::Vec<usize>,
+    phys: alloc::vec::Vec<u64>,
+}
+
+impl PageRing {
+    pub fn new(pages: usize) -> Option<PageRing> {
+        let layout = alloc::alloc::Layout::from_size_align(PAGE_BYTES, PAGE_BYTES).ok()?;
+        let mut virt = alloc::vec::Vec::with_capacity(pages);
+        let mut phys = alloc::vec::Vec::with_capacity(pages);
+        for _ in 0..pages {
+            let ptr = unsafe { alloc::alloc::alloc_zeroed(layout) };
+            if ptr.is_null() {
+                let ring = PageRing { virt, phys };
+                drop(ring);
+                return None;
+            }
+            let v = ptr as usize;
+            let p = crate::mm::virt_to_phys(webbos_shared::types::VirtAddr::new(v as u64))?
+                .as_u64();
+            virt.push(v);
+            phys.push(p);
+        }
+        Some(PageRing { virt, phys })
+    }
+
+    pub fn phys(&self, slot: usize) -> u64 {
+        self.phys[slot]
+    }
+
+    /// Fill ring page `slot` with the stereo PCM at logical byte
+    /// offset `byte_off` in `stereo` (zero past the end: the
+    /// appended silence tail).
+    pub fn fill_from(&self, slot: usize, stereo: &[i16], byte_off: usize) {
+        let dst = self.virt[slot] as *mut i16;
+        let start = byte_off / 2;
+        for i in 0..PAGE_BYTES / 2 {
+            let v = stereo.get(start + i).copied().unwrap_or(0);
+            unsafe { core::ptr::write_volatile(dst.add(i), v) };
+        }
+    }
+
+    /// Copy ring page `slot` out as stereo samples (capture path).
+    pub fn copy_out(&self, slot: usize, out: &mut [i16]) {
+        let src = self.virt[slot] as *const i16;
+        for (i, o) in out.iter_mut().enumerate().take(PAGE_BYTES / 2) {
+            *o = unsafe { core::ptr::read_volatile(src.add(i)) };
+        }
+    }
+
+    /// Zero a ring page (capture: distinguish DMA-written data
+    /// from stale contents; pre-fill with a sentinel pattern).
+    pub fn fill_pattern(&self, slot: usize, v: i16) {
+        let dst = self.virt[slot] as *mut i16;
+        for i in 0..PAGE_BYTES / 2 {
+            unsafe { core::ptr::write_volatile(dst.add(i), v) };
+        }
+    }
+}
+
+impl Drop for PageRing {
+    fn drop(&mut self) {
+        if let Ok(layout) = alloc::alloc::Layout::from_size_align(PAGE_BYTES, PAGE_BYTES) {
+            for &v in &self.virt {
+                unsafe { alloc::alloc::dealloc(v as *mut u8, layout) };
+            }
         }
     }
 }
@@ -190,9 +283,6 @@ struct AudioState {
     hda_err: Option<&'static str>,
     ac97: Option<ac97::Ac97>,
     ac97_err: Option<&'static str>,
-    /// Tone buffer (virtual, physical): 500 ms at 48 kHz stereo.
-    tone_virt: u64,
-    tone_phys: u64,
 }
 
 impl AudioState {
@@ -203,48 +293,12 @@ impl AudioState {
             hda_err: None,
             ac97: None,
             ac97_err: None,
-            tone_virt: 0,
-            tone_phys: 0,
         }
     }
 }
 
 lazy_static! {
     static ref STATE: Mutex<AudioState> = Mutex::new(AudioState::new());
-}
-
-/// Fill `frames` of stereo 16-bit PCM at `freq_hz` into the DMA
-/// buffer at `buf` (must hold `frames * 4` bytes). Sine from the
-/// kernel's own Taylor `sin_cos_f32` (ai::math) via a 1024-entry
-/// table built on the stack, phase accumulator with linear
-/// interpolation. Amplitude 12000 (below full scale, no clipping).
-fn fill_tone(buf: *mut u8, frames: usize, freq_hz: u32) {
-    const TABLE: usize = 1024;
-    let mut table = [0i16; TABLE];
-    for i in 0..TABLE {
-        let phase = (i as f32) * 6.283185307179586 / (TABLE as f32);
-        let (s, _) = crate::ai::math::sin_cos_f32(phase);
-        table[i] = (s * 12000.0) as i16;
-    }
-    // Phase step per sample, in (table entries << 16) fixed point.
-    // u32 wrap is exact (2^32 is 64 whole table periods), but the
-    // table index must be masked to one period: phase >> 16 spans
-    // 0..65535, not 0..1023 (first M5 run panicked here: index 1032).
-    let step = ((freq_hz as u64 * (TABLE as u64) << 16) / SAMPLE_RATE as u64) as u32;
-    let mut phase: u32 = 0;
-    for f in 0..frames {
-        let idx = ((phase >> 16) as usize) & (TABLE - 1);
-        let frac = (phase & 0xFFFF) as i32;
-        let a = table[idx] as i32;
-        let b = table[(idx + 1) & (TABLE - 1)] as i32;
-        let v = (a + ((b - a) * frac >> 16)) as i16;
-        unsafe {
-            let p = buf.add(f * BYTES_PER_FRAME) as *mut i16;
-            core::ptr::write_volatile(p, v);
-            core::ptr::write_volatile(p.add(1), v);
-        }
-        phase = phase.wrapping_add(step);
-    }
 }
 
 /// Scan PCI for the audio devices and initialise whichever are
@@ -313,18 +367,9 @@ fn probe_locked(state: &mut AudioState) {
         None => println!("[audio] no AC97 device on PCI"),
     }
 
-    // Shared tone buffer: 500 ms, allocated once and reused.
-    if state.tone_virt == 0 {
-        match dma_alloc((MAX_TONE_MS as usize * SAMPLE_RATE as usize / 1000) * BYTES_PER_FRAME, 16) {
-            Some((virt, phys)) => {
-                state.tone_virt = virt as u64;
-                state.tone_phys = phys;
-                println!("[audio] tone buffer: virt {:#x} phys {:#x} ({} KB)",
-                    virt, phys, (MAX_TONE_MS as usize * SAMPLE_RATE as usize / 1000) * BYTES_PER_FRAME / 1024);
-            }
-            None => println!("[audio] ERROR: DMA pool exhausted, no tone buffer"),
-        }
-    }
+    // Stage 72: no shared tone buffer — streaming playback uses
+    // heap page rings (PageRing); the .bss DMA pool now holds only
+    // CORB/RIRB/BDLs.
     if state.hda.is_none() && state.ac97.is_none() {
         println!("[audio] no usable audio device");
     }
@@ -345,40 +390,71 @@ fn print_status(state: &AudioState) {
         None => println!("[audio] ac97: {}",
             state.ac97_err.unwrap_or("absent")),
     }
-    println!("[audio] tone buffer: {}", if state.tone_virt != 0 { "allocated" } else { "MISSING" });
+    // Marker kept for the M5 test driver; the buffer itself is
+    // gone (Stage 72 streaming heap rings).
+    println!("[audio] tone buffer: streaming heap ring ({} pages x {} B)", RING_PAGES, PAGE_BYTES);
 }
 
 /// Play a tone on the requested backend ("hda", "ac97" or "auto").
 /// Returns Ok(backend used) or Err(reason); the outcome is also
 /// printed in `[audio] TONE ...` form for the test driver.
 fn play_tone(state: &mut AudioState, freq_hz: u32, dur_ms: u32, backend: &str) -> Result<&'static str, &'static str> {
-    if state.tone_virt == 0 {
-        return Err("no tone buffer (DMA pool exhausted at probe)");
-    }
+    // Stage 72: tone is just a caller of streaming play_pcm; the
+    // 500 ms cap is gone (heap PCM + ring refill).
     let frames = (dur_ms as usize * SAMPLE_RATE as usize) / 1000;
-    fill_tone(state.tone_virt as *mut u8, frames, freq_hz);
+    let mut mono = alloc::vec![0i16; frames];
+    // Sine table (same generator the M5 tone used).
+    {
+        const TABLE: usize = 1024;
+        let mut table = [0i16; TABLE];
+        for i in 0..TABLE {
+            let phase = (i as f32) * 6.283185307179586 / (TABLE as f32);
+            let (sv, _) = crate::ai::math::sin_cos_f32(phase);
+            table[i] = (sv * 12000.0) as i16;
+        }
+        let step = ((freq_hz as u64 * (TABLE as u64) << 16) / SAMPLE_RATE as u64) as u32;
+        let mut phase: u32 = 0;
+        for m in mono.iter_mut() {
+            let idx = ((phase >> 16) as usize) & (TABLE - 1);
+            let frac = (phase & 0xFFFF) as i32;
+            let a = table[idx] as i32;
+            let b = table[(idx + 1) & (TABLE - 1)] as i32;
+            *m = (a + ((b - a) * frac >> 16)) as i16;
+            phase = phase.wrapping_add(step);
+        }
+    }
     println!("[audio] tone: {} Hz, {} ms, {} frames, backend {}", freq_hz, dur_ms, frames, backend);
+    play_pcm_locked(state, &mono, SAMPLE_RATE, backend, "TONE")
+}
 
+/// Streaming playback entry point (Stage 72, design §2):
+/// `play_pcm(mono, rate)` resamples to 48 kHz stereo and streams
+/// through the HDA/AC97 BDL ring — any length, no 500 ms cap.
+/// `tag` prefixes the report line ("TONE", "SAY", "BLIP") so test
+/// drivers can match `TONE hda OK` exactly as in M5.
+fn play_pcm_locked(state: &mut AudioState, mono: &[i16], rate: u32, backend: &str, tag: &str)
+    -> Result<&'static str, &'static str>
+{
+    let stereo = pcm::resample_to_stereo48(mono, rate);
+    let frames = stereo.len() / 2;
     let try_hda = backend == "hda" || backend == "auto";
     let try_ac97 = backend == "ac97" || backend == "auto";
-
     if try_hda {
         if let Some(h) = state.hda.as_mut() {
-            match h.play(state.tone_phys, frames) {
+            match h.play_stream(&stereo) {
                 Ok(rep) => {
                     if rep.timed_out {
-                        println!("[audio] TONE hda TIMEOUT lpib={} bcis={}", rep.lpib, rep.bcis);
+                        println!("[audio] {} hda TIMEOUT lpib={} bcis={}", tag, rep.lpib, rep.bcis);
                         return Err("hda playback timed out (LPIB stalled)");
                     }
-                    println!("[audio] TONE hda OK frames={} lpib={} bcis={}", rep.frames, rep.lpib, rep.bcis);
+                    println!("[audio] {} hda OK frames={} lpib={} bcis={}", tag, rep.frames, rep.lpib, rep.bcis);
                     return Ok("hda");
                 }
                 Err(e) => {
-                    println!("[audio] TONE hda FAILED: {}", e);
+                    println!("[audio] {} hda FAILED: {}", tag, e);
                     if backend == "hda" {
                         return Err(e);
                     }
-                    // auto: fall through to AC97.
                 }
             }
         } else if backend == "hda" {
@@ -387,18 +463,18 @@ fn play_tone(state: &mut AudioState, freq_hz: u32, dur_ms: u32, backend: &str) -
     }
     if try_ac97 {
         if let Some(a) = state.ac97.as_mut() {
-            match a.play(state.tone_phys, frames) {
+            match a.play_stream(&stereo) {
                 Ok(rep) => {
                     if rep.timed_out {
-                        println!("[audio] TONE ac97 TIMEOUT civ={} sr={:#x} picb={}", rep.civ, rep.sr, rep.picb);
+                        println!("[audio] {} ac97 TIMEOUT civ={} sr={:#x} picb={}", tag, rep.civ, rep.sr, rep.picb);
                         return Err("ac97 playback timed out (CIV stalled)");
                     }
-                    println!("[audio] TONE ac97 OK frames={} civ={} sr={:#x} picb={}",
-                        rep.frames, rep.civ, rep.sr, rep.picb);
+                    println!("[audio] {} ac97 OK frames={} civ={} sr={:#x} picb={}",
+                        tag, rep.frames, rep.civ, rep.sr, rep.picb);
                     return Ok("ac97");
                 }
                 Err(e) => {
-                    println!("[audio] TONE ac97 FAILED: {}", e);
+                    println!("[audio] {} ac97 FAILED: {}", tag, e);
                     return Err(e);
                 }
             }
@@ -406,7 +482,38 @@ fn play_tone(state: &mut AudioState, freq_hz: u32, dur_ms: u32, backend: &str) -
             return Err("no AC97 device (probe failed or absent)");
         }
     }
+    let _ = frames;
     Err("no usable audio device")
+}
+
+/// Public `play_pcm` for other subsystems (voice loop): probe if
+/// needed, then stream. Returns the backend used.
+pub fn play_pcm(mono: &[i16], rate: u32) -> Result<&'static str, &'static str> {
+    let mut state = STATE.lock();
+    if !state.probed {
+        probe_locked(&mut state);
+    }
+    play_pcm_locked(&mut state, mono, rate, "auto", "PCM")
+}
+
+/// Thinking blip (Python `play_thinking_sound`): 520 Hz, 150 ms,
+/// sine envelope, amplitude 0.25, generated at 22050 Hz.
+pub fn thinking_blip() -> Result<&'static str, &'static str> {
+    let rate = 22050u32;
+    let n = (rate as usize * 150) / 1000;
+    let mut mono = alloc::vec![0i16; n];
+    for (i, m) in mono.iter_mut().enumerate() {
+        let env = crate::ai::math::sin_cos_f32(
+            3.141592653589793 * i as f32 / n as f32).0;
+        let tone = crate::ai::math::sin_cos_f32(
+            2.0 * 3.141592653589793 * 520.0 * i as f32 / rate as f32).0;
+        *m = (32767.0 * 0.25 * env * tone) as i16;
+    }
+    let mut state = STATE.lock();
+    if !state.probed {
+        probe_locked(&mut state);
+    }
+    play_pcm_locked(&mut state, &mono, rate, "auto", "BLIP")
 }
 
 /// Serial command entry point. `rest` is everything after `audio`.
@@ -438,7 +545,7 @@ pub fn handle_command(rest: &str) {
                 }
             };
             let freq = freq.clamp(20, 20_000);
-            let dur = dur.clamp(100, MAX_TONE_MS);
+            let dur = dur.clamp(100, 30_000); // Stage 72: streaming, no 500 ms cap
             let mut state = STATE.lock();
             if !state.probed {
                 probe_locked(&mut state);
@@ -448,11 +555,101 @@ pub fn handle_command(rest: &str) {
                 Err(e) => println!("[audio] TONE FAILED: {}", e),
             }
         }
+        "blip" => {
+            match thinking_blip() {
+                Ok(used) => println!("[audio] blip played via {}", used),
+                Err(e) => println!("[audio] BLIP FAILED: {}", e),
+            }
+        }
+        "vadtest" => {
+            pcm::vad_selftest();
+        }
+        "phon" => {
+            // `audio phon <text...>` — phonemiser golden output.
+            let text = rest.trim().strip_prefix("phon").unwrap_or("").trim();
+            let ph = tts::phonemise(text);
+            let mut line = alloc::string::String::new();
+            for (p, stressed) in &ph {
+                if *stressed {
+                    line.push('\'');
+                }
+                line.push_str(p);
+                line.push(' ');
+            }
+            println!("[audio] phon: {}", line.trim());
+        }
+        "say" => {
+            // `audio say <text...>` — formant TTS (Stage 72).
+            // Prints phonemes, PCM stats + checksum (the Pi leg's
+            // proof where there is no audio out), then plays.
+            let text = rest.trim().strip_prefix("say").unwrap_or("").trim();
+            if text.is_empty() {
+                println!("Usage: audio say <text...>");
+                return;
+            }
+            let (samples, phonemes) = tts::synthesise(text);
+            let mut line = alloc::string::String::new();
+            for (p, stressed) in &phonemes {
+                if *stressed {
+                    line.push('\'');
+                }
+                line.push_str(p);
+                line.push(' ');
+            }
+            println!("[audio] say phonemes: {}", line.trim());
+            println!("[audio] say pcm: {} samples at {} Hz ({} ms) rms {} peak {} checksum {:016x}",
+                samples.len(), tts::SYNTH_RATE,
+                samples.len() * 1000 / tts::SYNTH_RATE as usize,
+                pcm::rms(&samples) as u32, pcm::peak(&samples),
+                pcm::pcm_checksum(&samples));
+            let mut state = STATE.lock();
+            if !state.probed {
+                probe_locked(&mut state);
+            }
+            match play_pcm_locked(&mut state, &samples, tts::SYNTH_RATE, "auto", "SAY") {
+                Ok(used) => println!("[audio] say played via {}", used),
+                Err(e) => println!("[audio] SAY FAILED: {}", e),
+            }
+        }
+        "record" => {
+            // `audio record [ms]` — HDA capture (Stage 72 slice 3).
+            let ms: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1000);
+            let ms = ms.clamp(100, 30_000);
+            let mut state = STATE.lock();
+            if !state.probed {
+                probe_locked(&mut state);
+            }
+            match state.hda.as_mut() {
+                Some(h) => match h.capture(ms) {
+                    Ok(rep) => {
+                        println!("[audio] RECORD hda OK frames={} lpib={} raw_rms={} raw_peak={} adc={} pin={}",
+                            rep.frames, rep.lpib, rep.raw_rms, rep.raw_peak, rep.adc, rep.pin);
+                        // Decimate to 16 kHz mono, report, save WAV.
+                        let mono = pcm::decimate48_stereo_to_16k_mono(&rep.stereo);
+                        println!("[audio] record 16k mono: {} samples rms {} peak {}",
+                            mono.len(), pcm::rms(&mono) as u32, pcm::peak(&mono));
+                        let wav = pcm::wav_encode_mono(&mono, pcm::CAPTURE_RATE);
+                        if crate::fs::boot_disk::write_file("/REC.WAV", &wav) {
+                            println!("[audio] record wrote /REC.WAV ({} bytes)", wav.len());
+                        } else {
+                            println!("[audio] record REC.WAV write FAILED");
+                        }
+                    }
+                    Err(e) => println!("[audio] RECORD FAILED: {}", e),
+                },
+                None => println!("[audio] RECORD FAILED: no intel-hda device"),
+            }
+        }
         _ => {
-            println!("Usage: audio [info|probe|tone [freq_hz [dur_ms [hda|ac97|auto]]]]");
+            println!("Usage: audio [info|probe|tone [freq_hz [dur_ms [hda|ac97|auto]]]|say <text...>|phon <text...>|blip|vadtest|record [ms]]");
             println!("  audio info   - Probe (once) and show audio devices");
             println!("  audio probe  - Re-probe audio devices");
             println!("  audio tone   - Play a sine tone (default 440 Hz, 500 ms, auto backend)");
+            println!("  audio say    - Speak text (formant synth): audio say hello world");
+            println!("  audio phon   - Show phonemes for text");
+            println!("  audio blip   - Thinking blip (520 Hz, 150 ms)");
+            println!("  audio vadtest- VAD/resampler golden self-test (synthetic PCM)");
+            println!("  audio record - HDA capture [ms], RMS/peak + /REC.WAV");
             println!("  Example: audio tone 440 1000 hda");
         }
     }

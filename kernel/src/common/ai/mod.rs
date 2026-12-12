@@ -19,9 +19,12 @@
 //! Q4_0, Q8_0, F32, F16 block dequantisation), `matmul` (streaming
 //! GEMV, one row at a time), `transformer` (Qwen2 forward pass:
 //! RMSNorm, GQA + RoPE, SwiGLU, KV cache, greedy sampling) and `cmd`
-//! (`ai toy` / `ai dequant` serial commands). Scalar f32 throughout;
-//! no CUDA, no SIMD yet — the M3 speed measurement decides whether
-//! SSE2 is worth it.
+//! (`ai toy` / `ai dequant` serial commands). Stage 67: `ai run`
+//! generates real Qwen2.5 text; Stage 68: `tools` (tool_call
+//! parse + todo dispatch); Stage 72: `ask` (tool loop end-to-end
+//! with KV-prefix session reuse), SSE2/NEON dot in `matmul`,
+//! batched prefill in `transformer`.
+pub mod ask;
 pub mod cmd;
 pub mod dequant;
 pub mod gguf;

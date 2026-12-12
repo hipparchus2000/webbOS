@@ -38,6 +38,9 @@ pub struct Element {
     pub children: Vec<Node>,
     /// Computed styles (filled by CSS engine)
     pub computed_styles: Vec<(String, String)>,
+    /// Stage 72: decoded <img> image, filled by the browser
+    /// after scripts run (None = not loaded / failed / not img).
+    pub image: Option<alloc::sync::Arc<crate::browser::image::Image>>,
 }
 
 impl Element {
@@ -48,6 +51,7 @@ impl Element {
             attributes: Vec::new(),
             children: Vec::new(),
             computed_styles: Vec::new(),
+            image: None,
         }
     }
 

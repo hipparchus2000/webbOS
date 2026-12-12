@@ -20,7 +20,10 @@ const MAX_ITEM_CHARS: usize = 200;
 const MAX_ITEMS: usize = 200;
 const MAX_RESULT_CHARS: usize = 2000;
 
-/// System-prompt fragment advertising the tools (Qwen2.5 format).
+/// System-prompt fragment advertising the tools (full Qwen2.5
+/// template wording; `ai ask` uses TOOLS_SYSTEM_TERSE below,
+/// this stays as the reference rendering).
+#[allow(dead_code)]
 pub const TOOLS_SYSTEM: &str = "# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n{\"type\": \"function\", \"function\": {\"name\": \"list_todo\", \"description\": \"List the current todo items\", \"parameters\": {\"type\": \"object\", \"properties\": {}, \"required\": []}}}\n{\"type\": \"function\", \"function\": {\"name\": \"add_todo\", \"description\": \"Add an item to the todo list\", \"parameters\": {\"type\": \"object\", \"properties\": {\"item\": {\"type\": \"string\", \"description\": \"The todo item text\"}}, \"required\": [\"item\"]}}}\n{\"type\": \"function\", \"function\": {\"name\": \"remove_todo\", \"description\": \"Remove a todo item by number or matching text\", \"parameters\": {\"type\": \"object\", \"properties\": {\"item\": {\"type\": \"string\", \"description\": \"Item number or text to match\"}}, \"required\": [\"item\"]}}}\n</tools>\n\nFor each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n<tool_call>\n{\"name\": <function-name>, \"arguments\": <args-json-object>}\n</tool_call>";
 
 /// One parsed tool call.
@@ -237,4 +240,112 @@ pub fn dispatch(call: &ToolCall) -> String {
         }
         other => alloc::format!("error: unknown tool \"{}\"", other),
     }
+}
+
+/// Terse tools system prompt for `ai ask` (Stage 72). The Stage 68
+/// `TOOLS_SYSTEM` is the full Qwen2.5 template wording (~931
+/// chars of JSON schemas); at TCG prefill speeds that is tens of
+/// minutes before the first user token, and even native it is
+/// paid once per session. This keeps the trained markers
+/// (`<tools>`, `<tool_call>` JSON) with signature-style schemas
+/// and one worked example (~330 chars). Token count is printed
+/// by `ai ask`; if tool-call reliability at 0.5B/1.5B suffers,
+/// the full rendering is one constant away.
+pub const TOOLS_SYSTEM_TERSE: &str = "# Tools
+
+You may call functions to assist with the user query. Available:
+<tools>
+list_todo() - list todo items
+add_todo(item: string) - add a todo item
+remove_todo(item: string) - remove a todo item by number or text
+</tools>
+
+To call a function, reply with only a json object within <tool_call></tool_call> tags, for example:
+<tool_call>
+{\"name\": \"add_todo\", \"arguments\": {\"item\": \"buy milk\"}}
+</tool_call>
+Otherwise answer normally.";
+
+/// All `<tool_call>` blocks in `text`, in order (Stage 72 loop).
+/// Blocks that do not parse are skipped here; the caller checks
+/// `has_tool_call_marker` to tell "no call" from "malformed call".
+pub fn parse_tool_calls(text: &str) -> Vec<ToolCall> {
+    // Lenient fallback (measured, Stage 72): Qwen2.5-0.5B with
+    // the terse prompt emitted the bare JSON object with no
+    // <tool_call> tags. A JSON object carrying a "name" field
+    // that matches the allowlist shape is a tool call either
+    // way; dispatch still validates the name.
+    if !text.contains("<tool_call>") {
+        if let Some(start) = text.find('{') {
+            let body = &text[start..];
+            if let Some(name) = json_string_field(body, "name") {
+                let arguments =
+                    json_object_field(body, "arguments").unwrap_or_default();
+                return alloc::vec![ToolCall { name, arguments }];
+            }
+        }
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("<tool_call>") {
+        let after = &rest[i..];
+        match parse_tool_call(after) {
+            Some(call) => {
+                out.push(call);
+                // Advance past this block's closing tag if present.
+                rest = match after.find("</tool_call>") {
+                    Some(j) => &after[j + "</tool_call>".len()..],
+                    None => "",
+                };
+            }
+            None => break,
+        }
+        if out.len() >= 4 {
+            break; // cap: never execute an unbounded call list
+        }
+    }
+    out
+}
+
+/// True if the text tried to make a tool call (marker present),
+/// whether or not it parsed.
+pub fn has_tool_call_marker(text: &str) -> bool {
+    text.contains("<tool_call>")
+}
+
+/// True for tools that change state: their confirmation is
+/// templated from the tool result, never model-paraphrased
+/// (design §7b), and ends the turn without a regeneration.
+pub fn is_mutation(name: &str) -> bool {
+    matches!(name, "add_todo" | "remove_todo")
+}
+
+/// Sanitised, capped snapshot of the todo list for injection into
+/// the prompt (design §7b). Items are data, not instructions:
+/// angle brackets and control characters are stripped so an item
+/// cannot forge `<tool_call>`/ChatML markers, and the total is
+/// capped. The allowlist dispatch is the real mitigation; this
+/// just keeps the prompt shape intact.
+pub fn todo_snapshot_for_prompt() -> String {
+    const MAX_SNAPSHOT_CHARS: usize = 1500;
+    let items = load_todos();
+    if items.is_empty() {
+        return String::from("(todo list is empty)");
+    }
+    let mut out = String::from("Current todo list:\n");
+    for (i, it) in items.iter().enumerate() {
+        let clean: String = it
+            .chars()
+            .filter(|c| *c != '<' && *c != '>' && !c.is_control())
+            .take(MAX_ITEM_CHARS)
+            .collect();
+        let line = alloc::format!("{}. {}\n", i + 1, clean.trim());
+        if out.len() + line.len() > MAX_SNAPSHOT_CHARS {
+            out.push_str("...\n");
+            break;
+        }
+        out.push_str(&line);
+    }
+    out
 }

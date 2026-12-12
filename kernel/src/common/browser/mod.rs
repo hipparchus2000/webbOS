@@ -17,6 +17,7 @@ pub mod regex;
 pub mod wasm;
 pub mod layout;
 pub mod render;
+pub mod image;
 
 use crate::println;
 
@@ -167,6 +168,14 @@ impl Browser {
                     println!("[browser] navigate: scripts OK");
                 }
                 
+                // Stage 72: fetch + decode <img> images (after
+                // scripts, so script-added imgs are included;
+                // imgs added later by timers/clicks are not
+                // loaded — documented limit).
+                if self.config.images_enabled {
+                    self.load_images();
+                }
+
                 // Layout and render
                 println!("[browser] navigate: layout...");
                 self.layout()?;
@@ -378,6 +387,89 @@ impl Browser {
         }
         ctx.fire_load();
         Ok(())
+    }
+
+    /// Stage 72: fetch and decode every <img src> in the
+    /// document (PNG/JPEG; http/https/file/data: URLs), storing
+    /// the decoded image on the element for layout/render.
+    /// Failures log and leave the alt-text fallback. Caps: 32
+    /// images per page, 2M decoded pixels total.
+    fn load_images(&mut self) {
+        let Some(doc_rc) = self.document.clone() else {
+            return;
+        };
+        // Collect (dom_path, src) first: fetching needs &self
+        // and must not hold the document lock.
+        fn collect(elem: &html::Element, path: &str, out: &mut Vec<(String, String)>) {
+            if elem.tag == "img" {
+                if let Some(src) = elem.get_attr("src") {
+                    if !src.is_empty() {
+                        out.push((String::from(path), String::from(src)));
+                    }
+                }
+            }
+            for (i, child) in elem.children.iter().enumerate() {
+                if let html::Node::Element(child_elem) = child {
+                    let child_path = if path.is_empty() {
+                        alloc::format!("{}", i)
+                    } else {
+                        alloc::format!("{}/{}", path, i)
+                    };
+                    collect(child_elem, &child_path, out);
+                }
+            }
+        }
+        let mut imgs: Vec<(String, String)> = Vec::new();
+        collect(&doc_rc.lock().root, "", &mut imgs);
+        if imgs.is_empty() {
+            return;
+        }
+        let mut total_pixels: usize = 0;
+        for (path, src) in imgs.iter().take(32) {
+            let bytes: Option<Vec<u8>> = if let Some(rest) = src.strip_prefix("data:") {
+                // data:image/png;base64,.... (base64 only)
+                match rest.split_once(',') {
+                    Some((meta, payload)) if meta.contains("base64") => {
+                        Some(base64_decode(payload))
+                    }
+                    _ => None,
+                }
+            } else {
+                let resolved = resolve_url(&self.current_url, src);
+                match Url::parse(&resolved).and_then(|u| self.fetch(&u)) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        println!("[browser] img fetch failed: {} ({:?})", resolved, e);
+                        None
+                    }
+                }
+            };
+            let Some(bytes) = bytes else { continue };
+            match image::decode(&bytes) {
+                Ok(img) => {
+                    total_pixels += (img.width as usize) * (img.height as usize);
+                    if total_pixels > 2_097_152 {
+                        println!("[browser] img skipped (page pixel cap): {}", src);
+                        continue;
+                    }
+                    println!(
+                        "[browser] img decoded {} {}x{} px0={:08x} src={}",
+                        image::format_name(&bytes),
+                        img.width,
+                        img.height,
+                        img.pixels.first().copied().unwrap_or(0),
+                        src
+                    );
+                    let mut doc = doc_rc.lock();
+                    if let Some(elem) = html::element_at_mut(&mut doc, path) {
+                        elem.image = Some(Arc::new(img));
+                    }
+                }
+                Err(e) => {
+                    println!("[browser] img decode failed: {} ({})", src, e);
+                }
+            }
+        }
     }
 
     /// Perform layout
@@ -822,4 +914,36 @@ pub fn print_stats() {
     } else {
         println!("  Browser not initialized");
     }
+}
+
+/// Minimal base64 decoder for data: image URLs (Stage 72).
+/// Ignores whitespace and padding; invalid chars are skipped.
+fn base64_decode(s: &str) -> Vec<u8> {
+    fn val(c: u8) -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    }
+    let mut out = Vec::new();
+    let mut acc: u32 = 0;
+    let mut nbits = 0u32;
+    for c in s.bytes() {
+        if c == b'=' {
+            break;
+        }
+        if let Some(v) = val(c) {
+            acc = (acc << 6) | v;
+            nbits += 6;
+            if nbits >= 8 {
+                nbits -= 8;
+                out.push((acc >> nbits) as u8);
+            }
+        }
+    }
+    out
 }

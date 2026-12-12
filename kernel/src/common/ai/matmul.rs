@@ -13,19 +13,215 @@
 
 use alloc::vec::Vec;
 
-use super::dequant::{dequant_dot, dequant_row, row_bytes};
+use super::dequant::{dequant_dot_xsums, dequant_row, row_bytes};
 use super::math::f16_to_f32;
 use super::stream::{GgufStream, StreamError};
 
-/// Plain dot product (scalar; the SSE2 pass, if any, comes after the
-/// M3 speed measurement).
-pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+/// Scalar reference dot product (single accumulator, in order).
+/// Kept as the correctness reference for `dot` (`ai dotbench`
+/// compares the two) and as the fallback on arches with no SIMD
+/// path below.
+pub fn dot_scalar(a: &[f32], b: &[f32]) -> f32 {
     debug_assert_eq!(a.len(), b.len());
     let mut s = 0.0f32;
     for i in 0..a.len() {
         s += a[i] * b[i];
     }
     s
+}
+
+/// Dot product, SIMD where the target has it (Stage 72): SSE2 on
+/// x86_64 (the qemu64 CPU has SSE2 and the build enables
+/// +sse,+sse2; cpu::init turns SSE on), NEON on aarch64 (Pi 3/4/5
+/// all have it), 4-accumulator scalar elsewhere. Two vector
+/// accumulators break the add dependency chain as well as going
+/// 4-wide. Summation order differs from `dot_scalar`, so results
+/// agree to float rounding, not bit-exactly.
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    debug_assert_eq!(a.len(), b.len());
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        dot_sse2(a, b)
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        dot_neon(a, b)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        dot_multiacc(a, b)
+    }
+}
+
+/// Sum of a slice, same SIMD treatment as `dot` (the dequant-dot
+/// paths need sum(x) per block for the min/base terms).
+pub fn sum_f32(a: &[f32]) -> f32 {
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        sum_sse2(a)
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        sum_neon(a)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        let mut s = [0.0f32; 4];
+        let mut chunks = a.chunks_exact(4);
+        for c in &mut chunks {
+            for i in 0..4 {
+                s[i] += c[i];
+            }
+        }
+        let mut total = (s[0] + s[1]) + (s[2] + s[3]);
+        for v in chunks.remainder() {
+            total += *v;
+        }
+        total
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+fn dot_multiacc(a: &[f32], b: &[f32]) -> f32 {
+    let mut s = [0.0f32; 4];
+    let mut i = 0;
+    while i + 4 <= a.len() {
+        for j in 0..4 {
+            s[j] += a[i + j] * b[i + j];
+        }
+        i += 4;
+    }
+    let mut total = (s[0] + s[1]) + (s[2] + s[3]);
+    while i < a.len() {
+        total += a[i] * b[i];
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn dot_sse2(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    let n = a.len();
+    let mut acc0 = _mm_setzero_ps();
+    let mut acc1 = _mm_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let va0 = _mm_loadu_ps(a.as_ptr().add(i));
+        let vb0 = _mm_loadu_ps(b.as_ptr().add(i));
+        let va1 = _mm_loadu_ps(a.as_ptr().add(i + 4));
+        let vb1 = _mm_loadu_ps(b.as_ptr().add(i + 4));
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(va0, vb0));
+        acc1 = _mm_add_ps(acc1, _mm_mul_ps(va1, vb1));
+        i += 8;
+    }
+    if i + 4 <= n {
+        let va = _mm_loadu_ps(a.as_ptr().add(i));
+        let vb = _mm_loadu_ps(b.as_ptr().add(i));
+        acc0 = _mm_add_ps(acc0, _mm_mul_ps(va, vb));
+        i += 4;
+    }
+    let acc = _mm_add_ps(acc0, acc1);
+    // Horizontal sum: [x0 x1 x2 x3] -> x0+x2, x1+x3 -> total.
+    let hi = _mm_movehl_ps(acc, acc);
+    let s2 = _mm_add_ps(acc, hi);
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    let mut total = _mm_cvtss_f32(s1);
+    while i < n {
+        total += a[i] * b[i];
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn sum_sse2(a: &[f32]) -> f32 {
+    use core::arch::x86_64::*;
+    let n = a.len();
+    let mut acc0 = _mm_setzero_ps();
+    let mut acc1 = _mm_setzero_ps();
+    let mut i = 0usize;
+    while i + 8 <= n {
+        acc0 = _mm_add_ps(acc0, _mm_loadu_ps(a.as_ptr().add(i)));
+        acc1 = _mm_add_ps(acc1, _mm_loadu_ps(a.as_ptr().add(i + 4)));
+        i += 8;
+    }
+    if i + 4 <= n {
+        acc0 = _mm_add_ps(acc0, _mm_loadu_ps(a.as_ptr().add(i)));
+        i += 4;
+    }
+    let acc = _mm_add_ps(acc0, acc1);
+    let hi = _mm_movehl_ps(acc, acc);
+    let s2 = _mm_add_ps(acc, hi);
+    let s1 = _mm_add_ss(s2, _mm_shuffle_ps(s2, s2, 1));
+    let mut total = _mm_cvtss_f32(s1);
+    while i < n {
+        total += a[i];
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn dot_neon(a: &[f32], b: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    let n = a.len();
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let va0 = vld1q_f32(a.as_ptr().add(i));
+        let vb0 = vld1q_f32(b.as_ptr().add(i));
+        let va1 = vld1q_f32(a.as_ptr().add(i + 4));
+        let vb1 = vld1q_f32(b.as_ptr().add(i + 4));
+        acc0 = vaddq_f32(acc0, vmulq_f32(va0, vb0));
+        acc1 = vaddq_f32(acc1, vmulq_f32(va1, vb1));
+        i += 8;
+    }
+    if i + 4 <= n {
+        let va = vld1q_f32(a.as_ptr().add(i));
+        let vb = vld1q_f32(b.as_ptr().add(i));
+        acc0 = vaddq_f32(acc0, vmulq_f32(va, vb));
+        i += 4;
+    }
+    let acc = vaddq_f32(acc0, acc1);
+    let pair = vpadd_f32(vget_low_f32(acc), vget_high_f32(acc));
+    let mut total = vget_lane_f32::<0>(vpadd_f32(pair, pair));
+    while i < n {
+        total += a[i] * b[i];
+        i += 1;
+    }
+    total
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn sum_neon(a: &[f32]) -> f32 {
+    use core::arch::aarch64::*;
+    let n = a.len();
+    let mut acc0 = vdupq_n_f32(0.0);
+    let mut acc1 = vdupq_n_f32(0.0);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        acc0 = vaddq_f32(acc0, vld1q_f32(a.as_ptr().add(i)));
+        acc1 = vaddq_f32(acc1, vld1q_f32(a.as_ptr().add(i + 4)));
+        i += 8;
+    }
+    if i + 4 <= n {
+        acc0 = vaddq_f32(acc0, vld1q_f32(a.as_ptr().add(i)));
+        i += 4;
+    }
+    let acc = vaddq_f32(acc0, acc1);
+    let pair = vpadd_f32(vget_low_f32(acc), vget_high_f32(acc));
+    let mut total = vget_lane_f32::<0>(vpadd_f32(pair, pair));
+    while i < n {
+        total += a[i];
+        i += 1;
+    }
+    total
 }
 
 /// Read row `row` of tensor `idx` and dequantise it into `out`
@@ -130,7 +326,17 @@ pub fn gemv(
     if x.len() != cols || y.len() != rows {
         return Err(StreamError::BadTensorIndex);
     }
-    let _ = deq; // fused dequant-dot needs no f32 row scratch
+    // Per-32-block sums of x, computed once for the whole matrix
+    // (the min/base terms need them; per-row recomputation was
+    // measurably slower than the scalar path, Stage 72 bench).
+    // Stored in the caller's `deq` scratch.
+    let nblocks = cols / 32;
+    if deq.len() < nblocks {
+        deq.resize(nblocks, 0.0);
+    }
+    for b in 0..nblocks {
+        deq[b] = sum_f32(&x[b * 32..(b + 1) * 32]);
+    }
     let ty = stream.parsed.tensors[idx].ty;
     let rb = row_bytes(ty, cols).ok_or(StreamError::UnknownTensorType)?;
     if row_buf.len() < rb {
@@ -141,8 +347,78 @@ pub fn gemv(
         if n != rb {
             return Err(StreamError::TensorTruncated);
         }
-        y[r] = dequant_dot(ty, &row_buf[..rb], x)
+        y[r] = dequant_dot_xsums(ty, &row_buf[..rb], x, &deq[..nblocks])
             .map_err(|_| StreamError::UnknownTensorType)?;
+    }
+    Ok(())
+}
+
+/// Batched GEMV for prefill (Stage 72): `ys[b] = W xs[b]` for
+/// `batch` activation vectors sharing one weight matrix. Each
+/// weight row is READ once, then the fused dequant-dot runs per
+/// activation vector. Measured reasoning: on a disk-streamed
+/// model the row-read sharing is a ~5x prefill win (mid toy,
+/// `ai dotbench`); on a RAM-cached model, dequantising the row
+/// to an f32 buffer and SIMD-dotting it per token was SLOWER
+/// than the fused per-token dot (buffer+SIMD Q5_0 measured
+/// 0.58x fused), so the unpack is deliberately not shared —
+/// batched then costs about the same compute as single-token
+/// prefill and never much worse. `xs` is flat `[batch][cols]`,
+/// `ys` flat `[batch][rows]`; `deq` is scratch for the
+/// per-batch x block sums.
+pub fn gemv_batch(
+    stream: &mut GgufStream,
+    idx: usize,
+    xs: &[f32],
+    ys: &mut [f32],
+    batch: usize,
+    row_buf: &mut Vec<u8>,
+    deq: &mut Vec<f32>,
+) -> Result<(), StreamError> {
+    let (cols, rows) = {
+        let t = stream
+            .parsed
+            .tensors
+            .get(idx)
+            .ok_or(StreamError::BadTensorIndex)?;
+        if t.dims.len() < 2 {
+            return Err(StreamError::BadTensorIndex);
+        }
+        (t.dims[0] as usize, t.dims[1] as usize)
+    };
+    if batch == 0 || xs.len() != batch * cols || ys.len() != batch * rows {
+        return Err(StreamError::BadTensorIndex);
+    }
+    let ty = stream.parsed.tensors[idx].ty;
+    let rb = row_bytes(ty, cols).ok_or(StreamError::UnknownTensorType)?;
+    if row_buf.len() < rb {
+        row_buf.resize(rb, 0);
+    }
+    // Per-batch, per-32-block sums of x (min/base terms).
+    let nblocks = cols / 32;
+    if deq.len() < batch * nblocks {
+        deq.resize(batch * nblocks, 0.0);
+    }
+    for b in 0..batch {
+        for blk in 0..nblocks {
+            deq[b * nblocks + blk] =
+                sum_f32(&xs[b * cols + blk * 32..b * cols + (blk + 1) * 32]);
+        }
+    }
+    for r in 0..rows {
+        let n = stream.read_tensor(idx, (r * rb) as u64, &mut row_buf[..rb])?;
+        if n != rb {
+            return Err(StreamError::TensorTruncated);
+        }
+        for b in 0..batch {
+            ys[b * rows + r] = dequant_dot_xsums(
+                ty,
+                &row_buf[..rb],
+                &xs[b * cols..(b + 1) * cols],
+                &deq[b * nblocks..(b + 1) * nblocks],
+            )
+            .map_err(|_| StreamError::UnknownTensorType)?;
+        }
     }
     Ok(())
 }

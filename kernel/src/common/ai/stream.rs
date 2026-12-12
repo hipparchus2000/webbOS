@@ -230,6 +230,9 @@ impl GgufStream {
         self.file.seek(0);
         let mut off = 0usize;
         while off < data.len() {
+            // Whole-model cache load is ~1 min under TCG; keep
+            // the Stage 71 watchdog fed (see transformer).
+            crate::drivers::timer::watchdog_kick();
             match self.file.read(&mut data[off..]) {
                 Ok(0) => { crate::println!("[ai] cache load EOF at {}/{}", off, data.len()); return false; }
                 Err(e) => { crate::println!("[ai] cache load error at {}/{}: {:?}", off, data.len(), e); return false; }

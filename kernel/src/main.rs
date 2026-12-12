@@ -1743,7 +1743,7 @@ fn process_command(cmd: &[u8]) {
             println!("  gguf       - Inspect a GGUF model file (e.g., gguf /tiny.gguf)");
             println!("  ggufstream - Stream a GGUF file in pages, no whole-file load (e.g., ggufstream /tiny.gguf 0)");
             println!("  ai         - Local AI: ai toy <path> [steps] [token], ai gen <path> [steps] [temp] [top_p] [seed] [start], ai dequant <path> <tensor> [row]");
-            println!("  audio      - Audio: audio info, audio probe, audio tone [freq_hz [dur_ms [hda|ac97|auto]]]");
+            println!("  audio      - Audio: audio info/probe/tone/say <text>/phon/blip/vadtest/record [ms]");
             println!("  cat        - Print a file (e.g., cat /hello.html)");
             println!("  write      - Write a file (e.g., write /test.txt hello world)");
             println!("  rm         - Delete a file (e.g., rm /test.txt)");

@@ -14,6 +14,8 @@ use crate::net::socket::{Socket, SocketDomain, SocketType, SocketProtocol};
 use crate::tls::TlsStream;
 use crate::println;
 
+pub mod cookies;
+
 /// HTTP methods
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {
@@ -167,6 +169,10 @@ pub struct Response {
     pub status: u16,
     pub status_text: String,
     pub headers: BTreeMap<String, String>,
+    /// Stage 72: every Set-Cookie header, in order. The headers
+    /// map above collapses duplicates (last wins), which would
+    /// lose all but one cookie per response.
+    pub set_cookies: Vec<String>,
     pub body: Vec<u8>,
 }
 
@@ -205,6 +211,7 @@ impl Response {
         
         // Parse headers
         let mut headers = BTreeMap::new();
+        let mut set_cookies: Vec<String> = Vec::new();
         let header_lines = core::str::from_utf8(&header_data[status_line_end + 1..])
             .map_err(|_| HttpError::InvalidResponse)?;
         
@@ -212,6 +219,9 @@ impl Response {
             if let Some(pos) = line.find(':') {
                 let name = line[..pos].trim().to_lowercase();
                 let value = line[pos + 1..].trim().to_string();
+                if name == "set-cookie" {
+                    set_cookies.push(value.clone());
+                }
                 headers.insert(name, value);
             }
         }
@@ -240,6 +250,7 @@ impl Response {
             status,
             status_text,
             headers,
+            set_cookies,
             body,
         }, body_start + body_len))
     }
@@ -474,10 +485,23 @@ impl Client {
         if depth > self.max_redirects {
             return Err(HttpError::TooManyRedirects);
         }
-        if req.url.is_https() {
-            self.request_https(req, depth)
+        // Stage 72 (cookies): the jar owns the Cookie header.
+        // Strip any Cookie header carried over from the previous
+        // redirect hop (or set by JS fetch, where it is a
+        // forbidden header) and recompute it for this hop's URL,
+        // so cookies set on a 302 are sent on the follow-up and
+        // never leak to a different host/path/scheme.
+        let mut effective = req.clone();
+        effective
+            .headers
+            .retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+        if let Some(cookie) = cookies::header_for(&effective.url) {
+            effective.headers.insert(String::from("Cookie"), cookie);
+        }
+        if effective.url.is_https() {
+            self.request_https(&effective, depth)
         } else {
-            self.request_http(req, depth)
+            self.request_http(&effective, depth)
         }
     }
 
@@ -516,7 +540,10 @@ impl Client {
 
         // Parse response
         let (response, _) = Response::parse(&response_data)?;
-        
+        // Stage 72: store cookies even on redirect responses,
+        // before following the redirect.
+        cookies::store_from_response(&req.url, &response.set_cookies);
+
         // Handle redirects: resolve the Location against the
         // request URL (TK-08) — a relative Location is not a URL.
         if self.follow_redirects && is_redirect(response.status) {
@@ -589,6 +616,7 @@ impl Client {
         // request_depth — a redirect to an https: URL re-enters here,
         // a redirect to http: is server-directed, not a fallback).
         let (response, _) = Response::parse(&response_data)?;
+        cookies::store_from_response(&req.url, &response.set_cookies);
 
         if self.follow_redirects && is_redirect(response.status) {
             if let Some(location) = response.headers.get("location") {
@@ -614,7 +642,7 @@ impl Client {
 
         Ok(response)
     }
-    
+
     /// Send GET request
     pub fn get(&self, url: &str) -> Result<Response, HttpError> {
         let req = Request::get(url)?;

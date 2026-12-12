@@ -14,7 +14,7 @@
 //! start-at-entry-1 quirk, stream-tag shift 20), OSDev "Intel High
 //! Definition Audio".
 
-use crate::drivers::audio::dma_alloc;
+use crate::drivers::audio::{dma_alloc, PageRing, RING_PAGES, PAGE_BYTES};
 use crate::drivers::pci::PciDevice;
 use crate::drivers::timer;
 use crate::mm::PHYSICAL_MEMORY_OFFSET;
@@ -27,6 +27,8 @@ pub const HDA_FORMAT: u16 = 0x0011;
 /// Stream tag used for the output stream (and the DAC's stream/channel
 /// verb payload: tag << 4 | channel 0).
 const STREAM_TAG: u32 = 1;
+/// Stream tag for the input (capture) stream.
+const CAPTURE_TAG: u32 = 2;
 
 /// Register offsets in BAR0 MMIO.
 const R_GCAP: usize = 0x00;
@@ -44,6 +46,7 @@ const R_RIRBWP: usize = 0x58;
 const R_RINTCNT: usize = 0x5A; // u16: responses before RIRB interrupt
 const R_RIRBCTL: usize = 0x5C;
 const R_RIRBSIZE: usize = 0x5E;
+const R_RIRBSTS: usize = 0x5D; // u8: RIRB interrupt status, W1C ack
 
 /// Per-stream register offsets (stream block at 0x80 + index * 0x20).
 const S_CTL: usize = 0x00; // u32: bit 0 SRST, bit 1 RUN, bits 23:20 tag
@@ -61,10 +64,10 @@ const RING_ENTRIES: usize = 256;
 /// Verbs (12-bit verb field of the 32-bit CORB command word).
 const VERB_GET_PARAMETER: u32 = 0xF00;
 const VERB_GET_CONNECTION_LIST: u32 = 0xF02;
-const VERB_SET_STREAM_FORMAT: u32 = 0x200;
-const VERB_SET_AMP_GAIN_MUTE: u32 = 0x300;
-const VERB_GET_AMP_GAIN_MUTE: u32 = 0xB00;
+// Converter format (0x2) and amp gain/mute (0x3 set / 0xB get)
+// are 4-bit verbs with 16-bit payloads — see verb16.
 const VERB_SET_STREAM_CHAN: u32 = 0x706;
+const VERB_SET_CONNECTION_SELECT: u32 = 0x701;
 const VERB_SET_PIN_WIDGET_CTL: u32 = 0x707;
 const VERB_SET_EAPD: u32 = 0x70C;
 
@@ -79,10 +82,13 @@ const PAR_CONNLIST_LEN: u32 = 0x0E;
 
 /// Widget types (PAR_AUDIO_WIDGET_CAP bits 23:20).
 const WIDGET_OUTPUT: u32 = 0;
+const WIDGET_INPUT: u32 = 1;
 const WIDGET_PIN: u32 = 4;
 
 /// Amp verb payload bits (set and get share the layout).
 const AMP_OUTPUT: u32 = 1 << 15;
+const AMP_INPUT: u32 = 1 << 14;
+const AMP_RIGHT: u32 = 1 << 12;
 const AMP_LEFT: u32 = 1 << 13;
 const AMP_MUTE: u32 = 1 << 7;
 
@@ -93,6 +99,18 @@ pub struct HdaPlayReport {
     pub lpib: u32,
     pub bcis: bool,
     pub timed_out: bool,
+}
+
+
+/// Result of a capture run (Stage 72 slice 3).
+pub struct HdaCaptureReport {
+    pub frames: usize,
+    pub lpib: u32,
+    pub raw_rms: u32,
+    pub raw_peak: u32,
+    pub adc: u8,
+    pub pin: u8,
+    pub stereo: alloc::vec::Vec<i16>,
 }
 
 /// An initialised HDA controller. All addresses are stored as plain
@@ -109,6 +127,19 @@ pub struct Hda {
     dac: u8,
     /// Output pin widget node id.
     pin: u8,
+    /// Input stream 0 register block offset (0x80; input streams
+    /// precede output streams). 0 = no input streams.
+    in0: usize,
+    /// Input converter (ADC) node id, 0 = none found.
+    adc: u8,
+    /// Input pin widget node id, 0 = none found.
+    in_pin: u8,
+    /// Index of in_pin in the ADC's connection list.
+    in_conn: u8,
+    /// Capture BDL (separate from playback BDL so a capture cannot
+    /// clobber a configured playback ring and vice versa).
+    cap_bdl_phys: u64,
+    cap_bdl_virt: u64,
     /// Codec vendor/device id (vendor << 16 | device).
     codec_id: u32,
     /// CORB/RIRB/BDL physical addresses (DMA) and virtual bases.
@@ -165,6 +196,12 @@ impl Hda {
             codec: 0,
             dac: 0,
             pin: 0,
+            in0: 0,
+            adc: 0,
+            in_pin: 0,
+            in_conn: 0,
+            cap_bdl_phys: 0,
+            cap_bdl_virt: 0,
             codec_id: 0,
             corb_phys: 0,
             rirb_phys: 0,
@@ -182,6 +219,7 @@ impl Hda {
         }
         // Input streams come first, then output streams.
         hda.out0 = 0x80 + iss * 0x20;
+        hda.in0 = if iss > 0 { 0x80 } else { 0 };
 
         // Controller reset: CRST 0, wait for it to clear, CRST 1,
         // wait for it to set. GCTL is 32-bit; bit 0 is CRST.
@@ -205,9 +243,14 @@ impl Hda {
             .ok_or("HDA DMA pool exhausted (CORB)")?;
         let (_rirb_virt, rirb_phys) = dma_alloc(RING_ENTRIES * 8, 128)
             .ok_or("HDA DMA pool exhausted (RIRB)")?;
-        // BDL: 4 entries x 16 bytes, 128-byte aligned.
-        let (bdl_virt, bdl_phys) = dma_alloc(4 * 16, 128)
+        // BDL: 32 entries x 16 bytes, 128-byte aligned (Stage 72:
+        // streaming ring uses RING_PAGES entries; 4 was the tone).
+        let (bdl_virt, bdl_phys) = dma_alloc(32 * 16, 128)
             .ok_or("HDA DMA pool exhausted (BDL)")?;
+        let (cap_bdl_virt, cap_bdl_phys) = dma_alloc(32 * 16, 128)
+            .ok_or("HDA DMA pool exhausted (capture BDL)")?;
+        hda.cap_bdl_phys = cap_bdl_phys;
+        hda.cap_bdl_virt = cap_bdl_virt as u64;
         hda.corb_phys = corb_phys;
         hda.rirb_phys = rirb_phys;
         hda.bdl_phys = bdl_phys;
@@ -270,6 +313,18 @@ impl Hda {
         // tone format is fixed 16-bit/48kHz either way — the WAV
         // capture is the real verdict on the format.
         println!("[hda] DAC PCM caps {:#010x}", pcm);
+        // Capture path (Stage 72 slice 3): best-effort — a codec
+        // with no ADC/input pin still plays back fine.
+        match hda.find_input_path() {
+            Ok((adc, in_pin, conn)) => {
+                hda.adc = adc;
+                hda.in_pin = in_pin;
+                hda.in_conn = conn;
+                println!("[hda] input path: pin node {} -> ADC node {} (connection {})",
+                    in_pin, adc, conn);
+            }
+            Err(e) => println!("[hda] no input path: {}", e),
+        }
         Ok(hda)
     }
 
@@ -362,6 +417,72 @@ impl Hda {
         Ok((dacs[0], pins[0]))
     }
 
+
+    /// Walk widgets for the capture path: first ADC (type 1) whose
+    /// connection list names an input-capable pin (type 4, pin-cap
+    /// bit 5). Returns (adc, pin, connection index). Logs every
+    /// widget so a real codec's graph is diagnosable from serial.
+    fn find_input_path(&mut self) -> Result<(u8, u8, u8), &'static str> {
+        let root_count = self.verb(0, VERB_GET_PARAMETER, PAR_NODE_COUNT)?;
+        let fg_start = (root_count >> 16) as u8;
+        let fg_count = (root_count & 0xFFFF) as u8;
+        let mut afg: Option<u8> = None;
+        for i in 0..fg_count {
+            let nid = fg_start.wrapping_add(i);
+            let ftype = self.verb(nid, VERB_GET_PARAMETER, PAR_FUNCTION_TYPE)?;
+            if ftype & 0xFF == 0x01 {
+                afg = Some(nid);
+                break;
+            }
+        }
+        let afg = afg.ok_or("HDA: no audio function group found")?;
+        let wcount = self.verb(afg, VERB_GET_PARAMETER, PAR_NODE_COUNT)?;
+        let wstart = (wcount >> 16) as u8;
+        let wnum = (wcount & 0xFFFF) as u8;
+        let mut adcs = [0u8; 8];
+        let mut nadcs = 0usize;
+        let mut in_pins = [0u8; 8];
+        let mut npins = 0usize;
+        for i in 0..wnum {
+            let nid = wstart.wrapping_add(i);
+            let cap = self.verb(nid, VERB_GET_PARAMETER, PAR_AUDIO_WIDGET_CAP)?;
+            let wtype = (cap >> 20) & 0xF;
+            println!("[hda] widget {} type {} cap {:#010x}", nid, wtype, cap);
+            if wtype == WIDGET_INPUT && nadcs < adcs.len() {
+                adcs[nadcs] = nid;
+                nadcs += 1;
+            } else if wtype == WIDGET_PIN {
+                let pincap = self.verb(nid, VERB_GET_PARAMETER, PAR_PIN_CAP)?;
+                if pincap & (1 << 5) != 0 && npins < in_pins.len() {
+                    in_pins[npins] = nid;
+                    npins += 1;
+                }
+            }
+        }
+        println!("[hda] ADC nodes {:?} input-pin nodes {:?}",
+            &adcs[..nadcs], &in_pins[..npins]);
+        if nadcs == 0 {
+            return Err("HDA: no input (ADC) widget found");
+        }
+        if npins == 0 {
+            return Err("HDA: no input-capable pin widget found");
+        }
+        for ai in 0..nadcs {
+            let adc = adcs[ai];
+            if let Ok(list) = self.connection_list(adc) {
+                for (idx, entry) in list.iter().enumerate() {
+                    for pi in 0..npins {
+                        if *entry == in_pins[pi] {
+                            return Ok((adc, in_pins[pi], idx as u8));
+                        }
+                    }
+                }
+            }
+        }
+        println!("[hda] WARNING: no ADC connection list names an input pin; using first pair");
+        Ok((adcs[0], in_pins[0], 0))
+    }
+
     /// Read a widget's connection list (short form: 4 entries per
     /// verb response; long form not expected on QEMU's codec).
     fn connection_list(&mut self, nid: u8) -> Result<[u8; 8], &'static str> {
@@ -430,6 +551,43 @@ impl Hda {
         let resp = unsafe {
             core::ptr::read_volatile((rirb_virt + idx * 8) as *const u32)
         };
+        // Ack the RIRB interrupt status (W1C). QEMU stops CORB DMA
+        // once the response count reaches RINTCNT (255) unless the
+        // count is reset by this ack — without it a long session
+        // of audio commands would wedge the codec after ~255 verbs.
+        self.w8(R_RIRBSTS, 0x05);
+        Ok(resp)
+    }
+
+    /// Send a 4-bit-verb / 16-bit-payload command (amp gain/mute
+    /// 0x3/0xB, converter format 0x2). The 12-bit `verb` path masks
+    /// the payload to 8 bits, which silently dropped the amp
+    /// output/left/mute bits in the M5 code — it worked only
+    /// because QEMU's DAC was never muted.
+    pub fn verb16(&mut self, nid: u8, verb4: u32, payload16: u32) -> Result<u32, &'static str> {
+        let idx = self.corb_idx as usize;
+        let cmd = ((self.codec as u32) << 28)
+            | ((nid as u32) << 20)
+            | ((verb4 & 0xF) << 16)
+            | (payload16 & 0xFFFF);
+        let corb_virt = (self.corb_phys + PHYSICAL_MEMORY_OFFSET) as usize;
+        unsafe {
+            core::ptr::write_volatile((corb_virt + idx * 4) as *mut u32, cmd);
+        }
+        self.w16(R_CORBWP, idx as u16);
+        let mut next = self.corb_idx as usize + 1;
+        if next >= RING_ENTRIES {
+            next = 1;
+        }
+        self.corb_idx = next as u8;
+        if !poll_ms(1000, || self.r16(R_RIRBWP) as usize == idx) {
+            return Err("HDA verb16 timed out waiting for RIRB");
+        }
+        let rirb_virt = (self.rirb_phys + PHYSICAL_MEMORY_OFFSET) as usize;
+        let resp = unsafe {
+            core::ptr::read_volatile((rirb_virt + idx * 8) as *const u32)
+        };
+        self.w8(R_RIRBSTS, 0x05);
         Ok(resp)
     }
 
@@ -457,12 +615,12 @@ impl Hda {
         }
 
         // DAC: format, then stream/channel, then unmute if muted.
-        self.verb(self.dac, VERB_SET_STREAM_FORMAT, HDA_FORMAT as u32)?;
+        self.verb16(self.dac, 0x2, HDA_FORMAT as u32)?;
         self.verb(self.dac, VERB_SET_STREAM_CHAN, (STREAM_TAG << 4) | 0)?;
-        let amp = self.verb(self.dac, VERB_GET_AMP_GAIN_MUTE, AMP_OUTPUT | AMP_LEFT)?;
+        let amp = self.verb16(self.dac, 0xB, AMP_OUTPUT | AMP_LEFT)?;
         if amp & AMP_MUTE != 0 {
             println!("[hda] DAC amp muted ({:#x}); unmuting, keeping gain {:#x}", amp, amp & 0x7F);
-            self.verb(self.dac, VERB_SET_AMP_GAIN_MUTE, AMP_OUTPUT | AMP_LEFT | (amp & 0x7F))?;
+            self.verb16(self.dac, 0x3, AMP_OUTPUT | AMP_LEFT | AMP_RIGHT | (amp & 0x7F))?;
         }
         // Pin: output enable (bit 6), EAPD enable (bit 1).
         self.verb(self.pin, VERB_SET_PIN_WIDGET_CTL, 0x40)?;
@@ -527,6 +685,220 @@ impl Hda {
         println!("[hda] playback done: lpib {} / {} bytes, bcis {}, timeout {}",
             lpib, bytes, bcis, timed_out);
         Ok(HdaPlayReport { frames, lpib, bcis, timed_out })
+    }
+
+
+    /// Streaming playback (Stage 72): play interleaved stereo
+    /// 48 kHz `stereo` of any length through a cyclic BDL ring of
+    /// heap page buffers, refilling pages behind the LPIB playhead.
+    /// This replaces the 500 ms single-buffer tone cap; the DMA
+    /// pool is untouched (BDL only). Two silence pages are appended
+    /// so stopping the stream cannot clip the data tail.
+    pub fn play_stream(&mut self, stereo: &[i16]) -> Result<HdaPlayReport, &'static str> {
+        let frames = stereo.len() / 2;
+        let data_bytes = frames * 4;
+        let ring = PageRing::new(RING_PAGES).ok_or("HDA ring alloc failed")?;
+        let ring_bytes = RING_PAGES * PAGE_BYTES;
+        let total_bytes = data_bytes.div_ceil(PAGE_BYTES) * PAGE_BYTES + 2 * PAGE_BYTES;
+        // Fill the whole ring before starting (data + silence tail).
+        for i in 0..RING_PAGES {
+            ring.fill_from(i, stereo, i * PAGE_BYTES);
+        }
+        let mut written = ring_bytes; // logical bytes filled so far
+        // BDL: one entry per ring page, scatter-gather over heap pages.
+        for i in 0..RING_PAGES {
+            let addr = ring.phys(i);
+            unsafe {
+                let p = (self.bdl_virt as usize + i * 16) as *mut u32;
+                core::ptr::write_volatile(p, addr as u32);
+                core::ptr::write_volatile(p.add(1), (addr >> 32) as u32);
+                core::ptr::write_volatile(p.add(2), PAGE_BYTES as u32);
+                core::ptr::write_volatile(p.add(3), 0);
+            }
+        }
+        self.verb16(self.dac, 0x2, HDA_FORMAT as u32)?;
+        self.verb(self.dac, VERB_SET_STREAM_CHAN, (STREAM_TAG << 4) | 0)?;
+        let amp = self.verb16(self.dac, 0xB, AMP_OUTPUT | AMP_LEFT)?;
+        if amp & AMP_MUTE != 0 {
+            self.verb16(self.dac, 0x3, AMP_OUTPUT | AMP_LEFT | AMP_RIGHT | (amp & 0x7F))?;
+        }
+        self.verb(self.pin, VERB_SET_PIN_WIDGET_CTL, 0x40)?;
+        self.verb(self.pin, VERB_SET_EAPD, 0x02)?;
+        let sd = self.out0;
+        self.w32(sd + S_CTL, 1);
+        let _ = poll_ms(100, || self.r32(sd + S_CTL) & 1 != 0);
+        self.w32(sd + S_CTL, 0);
+        if !poll_ms(500, || self.r32(sd + S_CTL) & 1 == 0) {
+            println!("[hda] WARNING: stream reset bit did not clear; continuing anyway");
+        }
+        self.w8(sd + S_STS, 0x1C);
+        self.w16(sd + S_FMT, HDA_FORMAT);
+        self.w32(sd + S_CBL, ring_bytes as u32);
+        self.w16(sd + S_LVI, (RING_PAGES - 1) as u16);
+        self.w32(sd + S_BDLPL, self.bdl_phys as u32);
+        self.w32(sd + S_BDLPU, (self.bdl_phys >> 32) as u32);
+        self.w32(sd + S_CTL, (STREAM_TAG << 20) | (1 << 1));
+        // Poll LPIB, accumulate played bytes across ring wraps, and
+        // refill any page the playhead has fully passed. A page is
+        // safe to overwrite once played >= written - ring + page.
+        let dur_ms = (frames as u64 * 1000 / 48000) + 15_000;
+        let deadline = timer::elapsed_ms() + dur_ms;
+        let mut played: usize = 0;
+        let mut prev_lpib: usize = 0;
+        let mut timed_out = false;
+        loop {
+            let lpib = (self.r32(sd + S_LPIB) as usize) % ring_bytes;
+            played += (lpib + ring_bytes - prev_lpib) % ring_bytes;
+            prev_lpib = lpib;
+            // Refill without a total cap: fill_from writes zeros
+            // past the data, so the ring keeps feeding silence
+            // while QEMU's voice buffer drains (see below).
+            while written.saturating_sub(played) <= ring_bytes - PAGE_BYTES {
+                let slot = (written / PAGE_BYTES) % RING_PAGES;
+                ring.fill_from(slot, stereo, written);
+                written += PAGE_BYTES;
+            }
+            // Done once data + 250 ms of silence have been
+            // consumed. LPIB tracks DMA fetch, and QEMU fetches
+            // up to a ring ahead into its voice buffer: stopping
+            // as soon as data is fetched discards up to ~341 ms
+            // of unplayed tail (measured: 2 s tone captured as
+            // 1.6 s). Feeding silence while the voice drains
+            // preserves the tail; on real hardware it is just a
+            // quarter-second of silence after the utterance.
+            if played >= total_bytes + 48_000 {
+                break;
+            }
+            if timer::elapsed_ms() >= deadline {
+                timed_out = true;
+                break;
+            }
+            timer::sleep_ms(2);
+        }
+        self.w32(sd + S_CTL, STREAM_TAG << 20);
+        if !timed_out {
+            timer::sleep_ms(200);
+        }
+        let lpib = self.r32(sd + S_LPIB);
+        let bcis = self.r8(sd + S_STS) & 0x04 != 0;
+        println!("[hda] stream done: played {} / {} data bytes, lpib {}, timeout {}",
+            played, data_bytes, lpib, timed_out);
+        Ok(HdaPlayReport { frames, lpib, bcis, timed_out })
+    }
+
+    /// HDA capture (Stage 72 slice 3): record `ms` of 48 kHz
+    /// stereo from the input pin -> ADC path into a heap page ring,
+    /// polling LPIB and copying pages out as DMA fills them.
+    /// Ring pages are pre-filled with a 0x5A5A sentinel so the
+    /// report can prove DMA actually wrote the buffer (silence
+    /// from QEMU is indistinguishable from untouched zeros
+    /// otherwise). QEMU has no deterministic non-silent input
+    /// source: this proves DMA/LPIB/format, not mic fidelity.
+    pub fn capture(&mut self, ms: u32) -> Result<HdaCaptureReport, &'static str> {
+        if self.in0 == 0 {
+            return Err("HDA reports zero input streams");
+        }
+        if self.adc == 0 || self.in_pin == 0 {
+            return Err("HDA: no ADC/input-pin path found at probe");
+        }
+        let frames = (ms as usize * 48_000) / 1000;
+        let total_bytes = frames * 4;
+        let total_pages = total_bytes.div_ceil(PAGE_BYTES);
+        let ring = PageRing::new(RING_PAGES).ok_or("HDA capture ring alloc failed")?;
+        for i in 0..RING_PAGES {
+            ring.fill_pattern(i, 0x5A5A);
+            let addr = ring.phys(i);
+            unsafe {
+                let p = (self.cap_bdl_virt as usize + i * 16) as *mut u32;
+                core::ptr::write_volatile(p, addr as u32);
+                core::ptr::write_volatile(p.add(1), (addr >> 32) as u32);
+                core::ptr::write_volatile(p.add(2), PAGE_BYTES as u32);
+                core::ptr::write_volatile(p.add(3), 0);
+            }
+        }
+        // Codec path: select pin on ADC, unmute input amp (index =
+        // connection), pin to input-enable + VREF 80% mic bias,
+        // ADC format + stream tag.
+        self.verb(self.adc, VERB_SET_CONNECTION_SELECT, self.in_conn as u32)?;
+        let amp = self.verb16(self.adc, 0xB,
+            AMP_INPUT | AMP_LEFT | ((self.in_conn as u32) << 8))?;
+        println!("[hda] ADC input amp {:#06x} (muted={})", amp, amp & AMP_MUTE != 0);
+        self.verb16(self.adc, 0x3,
+            AMP_INPUT | AMP_LEFT | AMP_RIGHT | ((self.in_conn as u32) << 8) | 0x40)?;
+        self.verb(self.in_pin, VERB_SET_PIN_WIDGET_CTL, 0x24)?;
+        self.verb16(self.adc, 0x2, HDA_FORMAT as u32)?;
+        self.verb(self.adc, VERB_SET_STREAM_CHAN, (CAPTURE_TAG << 4) | 0)?;
+
+        let sd = self.in0;
+        self.w32(sd + S_CTL, 1);
+        let _ = poll_ms(100, || self.r32(sd + S_CTL) & 1 != 0);
+        self.w32(sd + S_CTL, 0);
+        if !poll_ms(500, || self.r32(sd + S_CTL) & 1 == 0) {
+            println!("[hda] WARNING: capture stream reset bit did not clear; continuing");
+        }
+        self.w8(sd + S_STS, 0x1C);
+        self.w16(sd + S_FMT, HDA_FORMAT);
+        self.w32(sd + S_CBL, (RING_PAGES * PAGE_BYTES) as u32);
+        self.w16(sd + S_LVI, (RING_PAGES - 1) as u16);
+        self.w32(sd + S_BDLPL, self.cap_bdl_phys as u32);
+        self.w32(sd + S_BDLPU, (self.cap_bdl_phys >> 32) as u32);
+        self.w32(sd + S_CTL, (CAPTURE_TAG << 20) | (1 << 1));
+
+        let ring_bytes = RING_PAGES * PAGE_BYTES;
+        let deadline = timer::elapsed_ms() + ms as u64 + 10_000;
+        let mut captured: usize = 0;
+        let mut prev_lpib: usize = 0;
+        let mut copied_pages: usize = 0;
+        let mut stereo: alloc::vec::Vec<i16> =
+            alloc::vec::Vec::with_capacity(total_pages * PAGE_BYTES / 2);
+        let mut page_buf = [0i16; PAGE_BYTES / 2];
+        let mut timed_out = false;
+        loop {
+            let lpib = (self.r32(sd + S_LPIB) as usize) % ring_bytes;
+            captured += (lpib + ring_bytes - prev_lpib) % ring_bytes;
+            prev_lpib = lpib;
+            while copied_pages < total_pages
+                && captured >= (copied_pages + 1) * PAGE_BYTES
+            {
+                ring.copy_out(copied_pages % RING_PAGES, &mut page_buf);
+                stereo.extend_from_slice(&page_buf);
+                copied_pages += 1;
+            }
+            if captured >= total_bytes {
+                break;
+            }
+            if timer::elapsed_ms() >= deadline {
+                timed_out = true;
+                break;
+            }
+            timer::sleep_ms(2);
+        }
+        self.w32(sd + S_CTL, CAPTURE_TAG << 20);
+        let lpib = self.r32(sd + S_LPIB);
+        // Copy any final partial page DMA reached.
+        while copied_pages < total_pages && captured > copied_pages * PAGE_BYTES {
+            ring.copy_out(copied_pages % RING_PAGES, &mut page_buf);
+            stereo.extend_from_slice(&page_buf);
+            copied_pages += 1;
+        }
+        stereo.truncate(frames * 2);
+        let sentinel = stereo.iter().filter(|&&v| v == 0x5A5A).count();
+        let raw_rms = crate::drivers::audio::pcm::rms(&stereo) as u32;
+        let raw_peak = crate::drivers::audio::pcm::peak(&stereo);
+        println!("[hda] capture done: captured {} / {} bytes, lpib {}, timeout {}, sentinel left {}",
+            captured, total_bytes, lpib, timed_out, sentinel);
+        if timed_out {
+            return Err("HDA capture timed out (LPIB stalled)");
+        }
+        Ok(HdaCaptureReport {
+            frames,
+            lpib,
+            raw_rms,
+            raw_peak,
+            adc: self.adc,
+            pin: self.in_pin,
+            stereo,
+        })
     }
 
     pub fn codec_id(&self) -> u32 {

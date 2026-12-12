@@ -7041,6 +7041,17 @@ impl JsContext {
                         self.dom_set_title(&value.to_string());
                         return Ok(());
                     }
+                    // Stage 72: document.cookie = "n=v; Path=/"
+                    // sets one cookie in the shared jar; it must
+                    // not fall through to a stored property, which
+                    // would shadow the getter.
+                    if prop == "cookie" {
+                        crate::net::http::cookies::set_document_cookie(
+                            &self.base_url.clone(),
+                            &value.to_string(),
+                        );
+                        return Ok(());
+                    }
                 }
                 o.lock().set(prop, value);
                 Ok(())
@@ -7264,6 +7275,24 @@ impl JsContext {
     /// back to stored properties / Undefined).
     fn dom_element_get(&mut self, path: &str, prop: &str) -> Result<Option<Value>, JsErr> {
         match prop {
+            // Stage 72: <img> decoded size (0 until load_images
+            // has run, which is after the page's scripts).
+            "naturalWidth" => Ok(Some(Value::Number(
+                self.with_element(path, |e| {
+                    e.image.as_ref().map(|i| i.width as f64).unwrap_or(0.0)
+                })
+                .unwrap_or(0.0),
+            ))),
+            "naturalHeight" => Ok(Some(Value::Number(
+                self.with_element(path, |e| {
+                    e.image.as_ref().map(|i| i.height as f64).unwrap_or(0.0)
+                })
+                .unwrap_or(0.0),
+            ))),
+            "complete" => Ok(Some(Value::Boolean(
+                self.with_element(path, |e| e.tag != "img" || e.image.is_some())
+                    .unwrap_or(true),
+            ))),
             "tagName" => Ok(self.with_element(path, |e| Value::String(e.tag.to_ascii_uppercase()))),
             "id" => Ok(Some(Value::String(
                 self.with_element(path, |e| e.get_attr("id").unwrap_or("").to_string())
@@ -7377,6 +7406,11 @@ impl JsContext {
                     .unwrap_or_default();
                 Ok(Some(Value::String(title)))
             }
+            // Stage 72: document.cookie reads the shared jar
+            // (HttpOnly cookies hidden) for the page URL.
+            "cookie" => Ok(Some(Value::String(
+                crate::net::http::cookies::document_cookie(&self.base_url),
+            ))),
             "getElementById" => Ok(Some(native_fn("getElementById", 0, native_dom_method))),
             "querySelector" => Ok(Some(native_fn("querySelector", 1, native_dom_method))),
             "querySelectorAll" => Ok(Some(native_fn("querySelectorAll", 2, native_dom_method))),

@@ -41,29 +41,50 @@ impl PageTableEntry {
         Self(0)
     }
 
+    // Volatile accessors throughout: page tables are
+    // hardware-shared memory, and the table walk below reaches
+    // the same entries through several aliases. Plain reads and
+    // writes let opt-level>=2 cache or elide entry updates —
+    // exactly what broke when Stage 67 set the workspace dev
+    // profile to opt-level 2 (for the kernel LLM loop), which
+    // silently applied to this bootloader too: the fresh 51 KB
+    // build boot-looped (triple fault on the jump to the kernel,
+    // page-table entries never landed) while the shipped 223 KB
+    // pre-opt2 build booted fine. The kernel side got the same
+    // volatile treatment in Stage 67 (arch/x86_64/paging.rs);
+    // this is the bootloader half of that fix.
+    fn read(&self) -> u64 {
+        unsafe { core::ptr::read_volatile(&self.0) }
+    }
+
     /// Get the physical address this entry points to
     pub fn addr(&self) -> PhysAddr {
-        PhysAddr::new(self.0 & 0x000F_FFFF_FFFF_F000)
+        PhysAddr::new(self.read() & 0x000F_FFFF_FFFF_F000)
     }
 
     /// Set the physical address
     pub fn set_addr(&mut self, addr: PhysAddr, flags: u64) {
-        self.0 = (addr.as_u64() & 0x000F_FFFF_FFFF_F000) | flags;
+        unsafe {
+            core::ptr::write_volatile(
+                &mut self.0,
+                (addr.as_u64() & 0x000F_FFFF_FFFF_F000) | flags,
+            );
+        }
     }
 
     /// Check if entry is present
     pub fn is_present(&self) -> bool {
-        (self.0 & flags::PRESENT) != 0
+        (self.read() & flags::PRESENT) != 0
     }
 
     /// Check if entry is writable
     pub fn is_writable(&self) -> bool {
-        (self.0 & flags::WRITABLE) != 0
+        (self.read() & flags::WRITABLE) != 0
     }
 
     /// Check if huge page
     pub fn is_huge_page(&self) -> bool {
-        (self.0 & flags::HUGE_PAGE) != 0
+        (self.read() & flags::HUGE_PAGE) != 0
     }
 }
 
@@ -99,14 +120,19 @@ impl PageTable {
 
 /// Page table manager
 pub struct PageTableManager {
-    pml4: &'static mut PageTable,
+    // Raw pointer, not &'static mut: the walk below creates and
+    // revisits tables through several aliases, and holding a
+    // unique reference across that is aliasing UB the optimiser
+    // is entitled to exploit at opt-level>=2 (see PageTableEntry).
+    pml4: *mut PageTable,
 }
 
 impl PageTableManager {
     /// Create new page table manager from PML4 address
     pub unsafe fn new(pml4_addr: PhysAddr) -> Self {
-        let pml4 = &mut *(pml4_addr.as_mut_ptr::<PageTable>());
-        Self { pml4 }
+        Self {
+            pml4: pml4_addr.as_mut_ptr::<PageTable>(),
+        }
     }
 
     /// Map a virtual page to a physical frame
@@ -131,7 +157,7 @@ impl PageTableManager {
         let pt = self.get_or_create_next_level(pd, pd_index)?;
         
         // Set page table entry
-        let entry = pt.get_entry_mut(pt_index);
+        let entry = unsafe { (*pt).get_entry_mut(pt_index) };
         entry.set_addr(phys, flags | flags::PRESENT);
         
         Ok(())
@@ -155,7 +181,7 @@ impl PageTableManager {
         let pd = self.get_or_create_next_level(pdpt, pdpt_index)?;
         
         // Set page directory entry as huge page
-        let entry = pd.get_entry_mut(pd_index);
+        let entry = unsafe { (*pd).get_entry_mut(pd_index) };
         entry.set_addr(phys, flags | flags::PRESENT | flags::HUGE_PAGE);
         
         Ok(())
@@ -164,46 +190,50 @@ impl PageTableManager {
     /// Get or create the next level page table
     fn get_or_create_next_level(
         &self,
-        table: &PageTable,
+        table: *mut PageTable,
         index: usize,
-    ) -> uefi::Result<&'static mut PageTable, ()> {
-        let entry = table.get_entry(index);
-        
+    ) -> uefi::Result<*mut PageTable, ()> {
+        // Raw-pointer walk throughout: the old version took
+        // &PageTable and cast it to *mut to write the new entry,
+        // which is aliasing UB — at opt-level>=2 the compiler may
+        // cache the entry's old (not-present) value across calls
+        // and keep allocating fresh tables, so the final tables
+        // never contain the mappings (Stage 67 opt2 boot loop).
+        let entry = unsafe { (*table).get_entry(index) };
+
         if entry.is_present() {
             // Table already exists
-            let addr = entry.addr();
-            Ok(unsafe { &mut *(addr.as_mut_ptr::<PageTable>()) })
+            Ok(entry.addr().as_mut_ptr::<PageTable>())
         } else {
             // Allocate new table
             let new_table = allocate_page_table()?;
-            let phys_addr = PhysAddr::new(new_table as *mut _ as u64);
-            
+            let phys_addr = PhysAddr::new(new_table as u64);
+
             // Set entry to point to new table
             unsafe {
-                let table_ptr = table as *const _ as *mut PageTable;
-                (*table_ptr).get_entry_mut(index).set_addr(
+                (*table).get_entry_mut(index).set_addr(
                     phys_addr,
                     flags::PRESENT | flags::WRITABLE,
                 );
             }
-            
+
             Ok(new_table)
         }
     }
 
     /// Get PML4 physical address
     pub fn pml4_addr(&self) -> PhysAddr {
-        PhysAddr::new(self.pml4 as *const _ as u64)
+        PhysAddr::new(self.pml4 as u64)
     }
 }
 
 /// Allocate a new page table
-fn allocate_page_table() -> uefi::Result<&'static mut PageTable, ()> {
+fn allocate_page_table() -> uefi::Result<*mut PageTable, ()> {
     let phys_addr = alloc_pages(1)?;
-    
+
     unsafe {
         core::ptr::write_bytes(phys_addr.as_mut_ptr::<u8>(), 0, 0x1000);
-        Ok(&mut *(phys_addr.as_mut_ptr::<PageTable>()))
+        Ok(phys_addr.as_mut_ptr::<PageTable>())
     }
 }
 
@@ -225,7 +255,7 @@ pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
     let pml4 = allocate_page_table()?;
     
     unsafe {
-        let mut manager = PageTableManager::new(PhysAddr::new(pml4 as *mut _ as u64));
+        let mut manager = PageTableManager::new(PhysAddr::new(pml4 as u64));
         
         // Map first 8MB at identity (0x000000-0x800000)
         // This includes:

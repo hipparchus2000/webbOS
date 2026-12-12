@@ -252,6 +252,12 @@ fn render_box(layout_box: &LayoutBox, framebuffer: &mut Framebuffer, offset_x: f
         }
     }
 
+    // Stage 72: blit a decoded <img>, scaled (nearest neighbour)
+    // to the box, alpha-blended over what is already there.
+    if let Some(ref img) = layout_box.image {
+        blit_image(framebuffer, img, x, y, width, height);
+    }
+
     // Render text
     if let Some(ref text) = layout_box.text {
         let text_x = (layout_box.x + layout_box.padding.left + offset_x) as i32;
@@ -284,6 +290,51 @@ fn render_box(layout_box: &LayoutBox, framebuffer: &mut Framebuffer, offset_x: f
     }
 
     Ok(())
+}
+
+/// Blit `img` into the rectangle (x, y, w, h), nearest
+/// neighbour, blending by the source alpha.
+fn blit_image(
+    framebuffer: &mut Framebuffer,
+    img: &crate::browser::image::Image,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) {
+    if w == 0 || h == 0 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    let fb_w = framebuffer.width as i32;
+    let fb_h = framebuffer.height as i32;
+    let stride = framebuffer.width as usize;
+    for dy in 0..h as i32 {
+        let py = y + dy;
+        if py < 0 || py >= fb_h {
+            continue;
+        }
+        let sy = (dy as u32 * img.height / h).min(img.height - 1) as usize;
+        for dx in 0..w as i32 {
+            let px = x + dx;
+            if px < 0 || px >= fb_w {
+                continue;
+            }
+            let sx = (dx as u32 * img.width / w).min(img.width - 1) as usize;
+            let src = img.pixels[sy * img.width as usize + sx];
+            let a = (src >> 24) & 0xFF;
+            let idx = py as usize * stride + px as usize;
+            if a == 255 {
+                framebuffer.data[idx] = src;
+            } else if a != 0 {
+                let dst = framebuffer.data[idx];
+                let blend = |s: u32, d: u32| (s * a + d * (255 - a)) / 255;
+                let r = blend((src >> 16) & 0xFF, (dst >> 16) & 0xFF);
+                let g = blend((src >> 8) & 0xFF, (dst >> 8) & 0xFF);
+                let b = blend(src & 0xFF, dst & 0xFF);
+                framebuffer.data[idx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            }
+        }
+    }
 }
 
 /// Render text in the proportional font (#86): each glyph advances

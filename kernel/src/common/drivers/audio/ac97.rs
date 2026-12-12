@@ -13,7 +13,7 @@
 //!
 //! Polled like the HDA driver — no IRQ wiring.
 
-use crate::drivers::audio::{dma_alloc, PortIo};
+use crate::drivers::audio::{dma_alloc, PageRing, PortIo, PAGE_BYTES};
 use crate::drivers::pci::PciDevice;
 use crate::drivers::timer;
 use crate::println;
@@ -53,7 +53,7 @@ const BD_IOC: u32 = 1 << 31;
 /// Frames per BDL entry (8192 frames = 16384 samples = 32768 bytes).
 const FRAMES_PER_ENTRY: usize = 8192;
 /// Max BDL entries for a 500 ms tone at 48 kHz (24000 frames).
-const MAX_ENTRIES: usize = 8;
+const MAX_ENTRIES: usize = 32;
 
 /// Result of a playback run, for the serial report and the test driver.
 #[derive(Debug, Clone, Copy)]
@@ -196,6 +196,95 @@ impl Ac97 {
         let picb = PortIo::inw(bm + BM_PICB);
         println!("[ac97] playback done: civ {} / {} lvi, sr {:#06x}, picb {}, timeout {}",
             civ, entries - 1, sr, picb, timed_out);
+        Ok(Ac97PlayReport { frames, civ, sr, picb, timed_out })
+    }
+
+
+    /// Streaming playback (Stage 72): cyclic BDL ring of heap page
+    /// buffers (1024 frames/entry), refilling entries CIV has
+    /// passed. Replaces the 500 ms tone cap on this backend too.
+    /// Two silence pages appended so the drain cannot clip data.
+    pub fn play_stream(&self, stereo: &[i16]) -> Result<Ac97PlayReport, &'static str> {
+        let frames = stereo.len() / 2;
+        let data_bytes = frames * 4;
+        // 32-page ring (AC97 BDL max): CIV can run ahead of
+        // QEMU's actual fetch, and refilling a page it has not
+        // fetched yet corrupts/truncates the stream (measured:
+        // 16-page ring captured a 2 s tone as 1.0 s). A bigger
+        // ring gives the fetch more lag headroom.
+        const AC97_RING: usize = 32;
+        let ring = PageRing::new(AC97_RING).ok_or("AC97 ring alloc failed")?;
+        // +2 silence pages, +12 drain pages: QEMU fetches ahead
+        // into its voice buffer, so keep feeding silence while it
+        // drains or the tail is discarded on stop (HDA measured
+        // 2 s tone -> 1.6 s capture without this).
+        let total_pages = data_bytes.div_ceil(PAGE_BYTES) + 14;
+        for i in 0..AC97_RING {
+            ring.fill_from(i, stereo, i * PAGE_BYTES);
+            let samples = (PAGE_BYTES / 2) as u32; // 16-bit words
+            unsafe {
+                let p = (self.bdl_virt as usize + i * 8) as *mut u32;
+                core::ptr::write_volatile(p, ring.phys(i) as u32);
+                core::ptr::write_volatile(p.add(1), samples);
+            }
+        }
+        let mut written_pages = AC97_RING; // logical pages filled
+        let bm = self.nabmbar + BM_PCM_OUT;
+        PortIo::outb(bm + BM_CR, CR_RESET);
+        timer::sleep_ms(5);
+        PortIo::outb(bm + BM_CR, 0);
+        PortIo::outl(bm + BM_BDBAR, self.bdl_phys as u32);
+        PortIo::outb(bm + BM_LVI, (AC97_RING - 1) as u8);
+        PortIo::outw(bm + BM_SR, 0xFFFF);
+        PortIo::outb(bm + BM_CR, CR_RUN | CR_LVBIE | CR_IOCE);
+        // Track CIV progression: each step means one more entry has
+        // been fetched; refill it with the next logical page.
+        let dur_ms = (frames as u64 * 1000 / 48000) + 15_000;
+        let deadline = timer::elapsed_ms() + dur_ms;
+        let mut prev_civ: usize = 0;
+        let mut consumed: usize = 0;
+        let mut timed_out = false;
+        loop {
+            let civ = (PortIo::inb(bm + BM_CIV) as usize) % AC97_RING;
+            let steps = (civ + AC97_RING - prev_civ) % AC97_RING;
+            for _ in 0..steps {
+                consumed += 1;
+                if written_pages < total_pages {
+                    let slot = written_pages % AC97_RING;
+                    ring.fill_from(slot, stereo, written_pages * PAGE_BYTES);
+                    written_pages += 1;
+                    // AC97 halts when CIV reaches LVI: keep LVI on
+                    // the most recently refilled entry so the ring
+                    // keeps cycling (classic AC97 streaming).
+                    PortIo::outb(bm + BM_LVI, slot as u8);
+                }
+            }
+            prev_civ = civ;
+            let sr_now = PortIo::inw(bm + BM_SR);
+            if consumed >= total_pages
+                || (written_pages >= total_pages
+                    && consumed + 1 >= total_pages
+                    && sr_now & (SR_DCH | SR_LVBCI) != 0)
+            {
+                break;
+            }
+            if timer::elapsed_ms() >= deadline {
+                timed_out = true;
+                break;
+            }
+            timer::sleep_ms(2);
+        }
+        // Fetched != played (M5 lesson): wait for the voice
+        // buffer to drain before stopping the channel.
+        if !timed_out {
+            timer::sleep_ms(300);
+        }
+        PortIo::outb(bm + BM_CR, 0);
+        let civ = PortIo::inb(bm + BM_CIV);
+        let sr = PortIo::inw(bm + BM_SR);
+        let picb = PortIo::inw(bm + BM_PICB);
+        println!("[ac97] stream done: consumed {} / {} pages, civ {}, sr {:#06x}, timeout {}",
+            consumed, total_pages, civ, sr, timed_out);
         Ok(Ac97PlayReport { frames, civ, sr, picb, timed_out })
     }
 

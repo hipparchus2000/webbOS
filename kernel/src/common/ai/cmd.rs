@@ -25,7 +25,7 @@ use super::gguf::ggml_type_name;
 use super::matmul::{dot, read_dequant_row, read_f32_tensor};
 use super::stream::GgufStream;
 use super::tokenizer::Tokenizer;
-use super::transformer::{argmax, forward, forward_logits, sample, Model, RunState};
+use super::transformer::{argmax, forward, sample, Model, RunState};
 
 /// `ai <rest>` entry point. Prints usage on unknown subcommands;
 /// never panics on bad input.
@@ -38,6 +38,10 @@ pub fn handle_command(rest: &str) {
         Some("chat") => cmd_chat(rest),
         Some("run") => cmd_run(rest),
         Some("tooltest") => cmd_tooltest(rest),
+        Some("ask") => super::ask::cmd_ask(rest),
+        Some("asktoy") => super::ask::cmd_asktoy(),
+        Some("askreset") => super::ask::cmd_askreset(),
+        Some("dotbench") => super::ask::cmd_dotbench(rest),
         Some("dequant") => cmd_dequant(parts),
         Some("fwd1") => cmd_fwd1(parts),
         Some("bench") => cmd_bench(parts),
@@ -60,6 +64,10 @@ fn print_usage() {
     crate::println!("[ai]   ai bench <path>                      - split disk vs compute cost");
     crate::println!("[ai]   ai run <model> <table> <max_new> <prompt...> - ChatML generate (greedy)");
     crate::println!("[ai]   ai tooltest <tool_call text...>     - parse+dispatch a tool call (no LLM)");
+    crate::println!("[ai]   ai ask <model> <table> <prompt...>  - tool loop (KV-prefix session)");
+    crate::println!("[ai]   ai asktoy                           - scripted tool-loop legs");
+    crate::println!("[ai]   ai askreset                         - drop ask session / model cache");
+    crate::println!("[ai]   ai dotbench [model]                 - scalar vs SIMD dot + batched prefill bench");
 }
 
 fn parse_usize(s: &str) -> Option<usize> {
@@ -668,14 +676,12 @@ fn cmd_run(rest: &str) {
         model.n_ff, model.vocab, model.kv_bytes()
     );
     let mut st = RunState::new(&model);
-    // Prefill.
+    // Prefill (batched, Stage 72: weight rows dequantised once
+    // per 16-token chunk instead of once per token).
     let t0 = crate::drivers::timer::ticks();
-    for (pos, &id) in ids.iter().enumerate() {
-        let last = pos + 1 == ids.len();
-        if let Err(e) = forward_logits(&mut stream, &model, &mut st, id as usize, pos, last) {
-            crate::println!("[ai] prefill failed at {}: {}", pos, e);
-            return;
-        }
+    if let Err(e) = super::ask::prefill_ids(&mut stream, &model, &mut st, &ids, 0) {
+        crate::println!("[ai] prefill failed: {}", e);
+        return;
     }
     let prefill_ms = crate::drivers::timer::ticks().saturating_sub(t0).max(1);
     crate::println!(

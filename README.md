@@ -1,15 +1,25 @@
 # WebbOS
 
 A lightweight operating system built on bare metal. Written from scratch in
-Rust by LLMs — Kimi and Claude — with a recent release including bugfixes by
-Meta Muse. It boots from UEFI, has its own browser with a JavaScript engine,
-a desktop with apps, and a FAT32 filesystem. Screenshots are from the real
-thing running in QEMU.
+Rust by LLMs — originally Kimi and Claude, more recently Muse. It boots
+from UEFI on x86_64, and the full kernel also boots on ARM64 (Raspberry
+Pi 3 in QEMU; Pi 4/5 build-only so far, real hardware untested). It has
+its own browser with a JavaScript engine and in-tree TLS 1.3, a desktop with apps, FAT32
+and exFAT filesystems, networking, audio playback, and it runs a local LLM
+(Qwen2.5 0.5B) with an allowlisted tools layer — built to facilitate
+airgapped local intelligence: a tiny attack surface by design, so it can
+run usefully with no network at all, though networking is there when
+wanted. Six small utility crates and the UEFI bindings aside, everything
+is written from scratch in-tree — JavaScript engine, browser, TLS 1.3,
+filesystems, networking, audio, desktop and LLM inference; no V8, no
+rustls, no libc — which keeps that attack surface tiny. Screenshots are
+from the real thing running in QEMU.
 
 Code: https://github.com/hipparchus2000/webbOS
 
-> **Status (10 Dec 2026):** booting, desktop and browser working in QEMU.
-> See [Current status](#current-status-10-dec-2026) below and
+> **Status (12 Dec 2026):** booting, desktop, browser and local LLM working
+> in QEMU (x86_64; full kernel also on Pi 3). See
+> [Current status](#current-status-12-dec-2026) below and
 > [STATUS.md](STATUS.md) for detail.
 
 ## What it is
@@ -20,25 +30,25 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
 
 - **Desktop** — windows with rounded corners (12 px) and buttons (6 px),
   a dock bar, desktop icons, and a login screen.
-- **Browser** — its own HTML/CSS/JavaScript engine (`kernel/src/browser/js.rs`,
-  ~4,855 lines). It renders real pages; it does not yet implement classes,
-  async/await, generators, regex, timers, fetch/XHR, modules, Proxy/Reflect,
-  Symbol/Map/Set/Promise or `document.write`. WebAssembly execution is
-  deferred (a parser exists).
+- **Browser** — its own HTML/CSS/JavaScript engine with a broad
+  V8-compatible surface (159/159 gap tests), CSS variables/`calc()`/media
+  queries, `localStorage`, and HTTPS via in-tree TLS 1.3 with the full
+  Mozilla root store (113 roots). WebAssembly execution is deferred
+  (a parser exists).
 - **Apps** — seven native Rust windows: Browser, Notepad, Paint, File
   Manager, Task Manager, User Manager and Terminal. The App Store dock icon
   is a stub ("coming soon") — the apps and games on the image are HTML files
   in `apps/` and `games/`.
-- **Files** — FAT32 filesystem on the boot disk, read and write
-  (`ls`, `cat`, `write`, `rm`, `writetest` from the serial shell). The
-  2 GB image holds the ~1 GB Qwen model file as well as the kernel and
-  system files; drives up to 128 GiB are usable on the IDE path, and
-  256 GiB has been audited only (LBA48/exFAT are future work, at the very
-  end of the todo list).
-- **Networking** — virtio-net, DHCP, plain HTTP fetch. TLS is partial
-  (ClientHello generates, the handshake is not complete) and HTTPS
-  currently returns `NetworkError` — plain HTTP only for now. A proper
-  TLS plan is recorded in the work notes; see [TODO.md](TODO.md).
+- **Files** — FAT32 and exFAT filesystems, read and write, with LBA48
+  addressing for drives up to 2 TiB (exFAT verified at 64 MiB and
+  256 GiB in QEMU).
+- **Networking** — virtio-net/e1000, DHCP, DNS, HTTP and HTTPS (in-tree
+  TLS 1.3, full Mozilla root store, no silent HTTP fallback).
+- **Local AI** — runs Qwen2.5 0.5B (Q4_K_M GGUF) on the bare metal,
+  verified answering in QEMU on x86, with an allowlisted tools layer
+  (e.g. a todo list) the model can call. Speech in/out is not done yet.
+- **Audio** — playback via Intel HDA with AC97 fallback, 48 kHz 16-bit
+  stereo. Capture is not done yet.
 - **Users** — multi-user support with SHA-256 authentication and sessions.
   Default logins: `admin` / `admin`, `user` / `user`.
 - **Fonts** — proportional (Arial-like) font for desktop UI and browser
@@ -64,28 +74,23 @@ The December 2026 build running in QEMU (1280×800). Windows have rounded corner
 
 More screenshots from the December 2026 tyre-kicking passes (including Terminal, Task Manager, User Manager, Paint and the login screen) are in `screenshots/`.
 
-## Current status (10 Dec 2026)
+## Current status (12 Dec 2026)
 
-- Tyre-kicking 1 (TK-01–TK-23) and tyre-kicking 2 (TK2-01–TK2-48) are
-  complete and pushed — 48/48 in the second pass.
-- Rounded window corners and buttons done; the blue-on-blue browser
-  problem fixed (the start page is now white with dark text).
-- LenaOS stage (local AI on x86): M1 GGUF v3 header/metadata parser +
-  `gguf` command done and verified in QEMU on a tiny generated file —
-  its push is being handled by the merge/push-all run Jeff approved on
-  10 Dec 2026. M2 done: boots at 512 MB / 1 GB / 2 GB RAM, 2 GB disk
-  image, heap sized at boot to half of available RAM up to 256 MB,
-  paged/streaming weight access (a 64 MiB tensor streams with a 17 KB
-  heap delta). M3 (Q4_K dequant + matmul + toy-model loop) and M4
-  (Qwen2.5 transformer + tokenizer) are in progress; M4's real-file
-  check needs the 1.5 B model file copied from the Pi 5.
-- No Qwen text loop yet, and no rename to LenaOS yet — the rename happens
-  only once Qwen runs, with approval.
+- x86_64: boots from UEFI into the desktop in QEMU; browser, networking,
+  audio playback and the local LLM all verified there.
+- ARM64: the full kernel boots on Raspberry Pi 3 in QEMU (15/15 tests);
+  Pi 4/5 targets build but have no QEMU model, and real Pi hardware is
+  untested — hardware testing comes last.
+- Hardening, V8-compatability gaps, TLS 1.3 with the full Mozilla root
+  store, LBA48 + exFAT, DNS/DHCP, RTC/time sync, entropy and a software
+  watchdog are done. DNS/NTP/public HTTPS still need a home-LAN or Pi
+  test — guest UDP egress is blocked in the dev VM.
+- Next: voice in/out, LLM tool loop end-to-end and inference speed,
+  browser cookies and PNG/JPEG. No third-party apps by design — this is
+  an appliance OS; local HTML5/CSS/JS single-page apps in its own browser
+  are the only other thing it runs.
 
-Programme, in order: M3, M4, proportional fonts (done locally, see
-TODO.md), Pi 5 port, hardening, full V8 compatability, TLS, then LBA48
-+ exFAT at the very end, then approaching a big partner. See
-[TODO.md](TODO.md) and [STATUS.md](STATUS.md).
+See [TODO.md](TODO.md) and [STATUS.md](STATUS.md).
 
 ## Quick start
 
@@ -147,7 +152,7 @@ users         - List user accounts
 launch notepad     - Open Notepad
 launch paint       - Open Paint
 launch browser     - Open WebbBrowser
-gguf <path>   - Parse a GGUF file header/metadata (M1; push pending, see above)
+gguf <path>   - Parse a GGUF file header/metadata
 heaptest <MB> - Allocate, verify and free a heap block (grown heap)
 reboot        - Reboot system
 shutdown      - Shutdown system
@@ -163,7 +168,7 @@ shutdown      - Shutdown system
 │  ├── Terminal, Browser                                 │
 ├─────────────────────────────────────────────────────────┤
 │  Browser Engine                                         │
-│  ├── HTML/CSS/JS Parsers (js.rs, ~4,855 lines)         │
+│  ├── HTML/CSS/JS engine (V8-compatible surface)        │
 │  ├── Layout & Rendering Engine                         │
 │  └── WebAssembly parser (execution deferred)           │
 ├─────────────────────────────────────────────────────────┤
@@ -173,14 +178,13 @@ shutdown      - Shutdown system
 │  ├── Input (PS/2 Keyboard, Mouse)                      │
 ├─────────────────────────────────────────────────────────┤
 │  Network Stack                                          │
-│  ├── Plain HTTP Client                                 │
-│  ├── TLS partial (ClientHello only; HTTPS not working) │
+│  ├── HTTP + HTTPS (in-tree TLS 1.3, Mozilla roots)     │
 │  ├── TCP/IP, DNS, DHCP                                 │
 ├─────────────────────────────────────────────────────────┤
 │  Kernel Core                                            │
-│  ├── Memory Management (heap: half of RAM, max 256 MB) │
+│  ├── Memory Management (heap sized at boot)            │
 │  ├── Process Scheduler                                 │
-│  ├── FAT32 filesystem, Storage (ATA/NVMe/AHCI)         │
+│  ├── FAT32 + exFAT, Storage (ATA LBA48/NVMe/AHCI)      │
 │  └── Interrupt Handling (IDT)                          │
 ├─────────────────────────────────────────────────────────┤
 │  UEFI Bootloader                                        │
@@ -194,14 +198,28 @@ shutdown      - Shutdown system
 
 | Component | Specification |
 |-----------|---------------|
-| **Architecture** | x86_64 |
-| **Boot** | UEFI |
+| **Architecture** | x86_64; ARM64 (Pi 3 boots in QEMU, Pi 4/5 build-only) |
+| **Boot** | UEFI (x86_64) |
 | **Kernel Base** | 0xFFFF800000100000 |
-| **Heap** | Half of available RAM, clamped to 8–256 MB |
+| **Heap** | Sized at boot from available RAM (768 MiB for the LLM) |
 | **Resolution** | 1280x800 (32-bit color, QEMU screenshots) |
 | **Memory** | 128 MB default in QEMU; 512 MB / 1 GB / 2 GB also boot |
-| **Storage** | 2 GB disk image (FAT32); drives up to 128 GiB usable on IDE |
-| **Network** | VirtIO networking, plain HTTP |
+| **Storage** | FAT32 and exFAT; LBA48 drives up to 2 TiB |
+| **Network** | VirtIO/e1000, DHCP, DNS, HTTP + HTTPS (TLS 1.3) |
+| **Local AI** | Qwen2.5 0.5B Q4_K_M verified in QEMU; allowlisted tools |
+
+## Models
+
+The local-intelligence models are GGUF files fetched separately from
+Hugging Face — they are not in this repo (size and licence). The
+inference engines that run them are in-tree; the weights are not ours.
+
+| Model | Source | Licence | Status |
+|-------|--------|---------|--------|
+| Qwen2.5-0.5B-Instruct Q4_K_M GGUF | Hugging Face (Qwen) | Apache-2.0 | Running in LenaOS (Stage 67, x86 QEMU) |
+| Qwen2.5-1.5B-Instruct Q4_K_M GGUF | Hugging Face (Qwen) | Apache-2.0 | Downloaded; not yet run (exceeds the current RAM cache) |
+| Whisper-tiny.en Q8_0 GGUF | [handy-computer/whisper-tiny.en-gguf](https://huggingface.co/handy-computer/whisper-tiny.en-gguf), conversion of openai/whisper-tiny.en | MIT | Downloaded 12 Dec 2026; speech-in not yet built |
+| Piper en_GB-cori-medium F16 GGUF | [cstr/piper-voices-GGUF](https://huggingface.co/cstr/piper-voices-GGUF), conversion of rhasspy/piper-voices | Public-domain dataset | Downloaded 12 Dec 2026; speech-out not yet built — formant synthesis planned first, Piper needs a phonemiser |
 
 ## Requirements compliance
 
@@ -211,13 +229,13 @@ From the original specification (`urs.md`):
 |---|-------------|--------|
 | 0 | UEFI Bootloader | ✅ Complete |
 | 1 | Minimal x64 OS | ✅ Complete |
-| 2 | Web Browser | ✅ Core complete, JS engine limits noted above |
+| 2 | Web Browser | ✅ Core complete, V8-compatible JS surface, TLS 1.3 |
 | 3 | Login/Desktop | ✅ Complete |
 | 4 | App Store | ❌ Not implemented (dock icon is a stub) |
 
 ## Documentation
 
-- [Status](STATUS.md) — current implementation status, 10 Dec 2026
+- [Status](STATUS.md) — current implementation status, 12 Dec 2026
 - [TODO](TODO.md) — programme of work, in order
 - [Build Instructions](docs/BUILD.md) — detailed build process
 - [Running Guide](docs/RUNNING.md) — how to run WebbOS
@@ -244,4 +262,5 @@ This project is licensed under the MIT License — see the [LICENSE](LICENSE) fi
 ---
 
 **WebbOS** — a lightweight operating system built on bare metal, written
-from scratch in Rust by LLMs (Kimi and Claude), with bugfixes by Meta Muse.
+from scratch in Rust by LLMs (originally Kimi and Claude, more recently
+Muse).

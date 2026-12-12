@@ -218,6 +218,8 @@ pub struct RunState {
     pub kv_v: Vec<f32>,
     pub row_buf: Vec<u8>,
     pub deq: Vec<f32>,
+    /// Reusable batched-prefill activation scratch (forward_batch).
+    pub batch_buf: Vec<f32>,
 }
 
 impl RunState {
@@ -239,6 +241,7 @@ impl RunState {
             kv_v: alloc::vec![0.0; model.n_layer * model.max_pos * model.kv_dim],
             row_buf: Vec::new(),
             deq: Vec::new(),
+            batch_buf: Vec::new(),
         }
     }
 }
@@ -393,6 +396,11 @@ pub fn forward_logits(
     if token >= model.vocab || pos >= model.max_pos {
         return Err(StreamError::BadTensorIndex);
     }
+    // One forward is ~10 s under TCG for a 0.5B model and a
+    // whole prompt/generation is minutes: stamp watchdog
+    // progress per token or the Stage 71 watchdog (120 s)
+    // reboot-loops any real inference.
+    crate::drivers::timer::watchdog_kick();
     // Embedding lookup: one dequantised row of token_embd.
     read_dequant_row(
         stream,
@@ -546,5 +554,206 @@ pub fn forward_logits(
         &mut st.row_buf,
         &mut st.deq,
     )?;
+    Ok(())
+}
+
+/// Batched prefill forward (Stage 72): run `tokens` at positions
+/// `pos0..pos0+tokens.len()` layer by layer, sharing each weight
+/// row across the whole batch via `gemv_batch` (dequantise once,
+/// dot per token). Attention stays per-token causal against the
+/// KV cache (earlier positions, including this batch's, are
+/// already written when a token attends). Logits for the LAST
+/// token are left in `st.logits` if `want_logits`; intermediate
+/// logits are never computed (prefill only needs KV + last).
+/// Numerically this is the same maths as repeated
+/// `forward_logits`; only summation order inside dots differs.
+pub fn forward_batch(
+    stream: &mut GgufStream,
+    model: &Model,
+    st: &mut RunState,
+    tokens: &[usize],
+    pos0: usize,
+    want_logits: bool,
+) -> Result<(), StreamError> {
+    use super::matmul::gemv_batch;
+    crate::drivers::timer::watchdog_kick();
+    let batch = tokens.len();
+    if batch == 0 || pos0 + batch > model.max_pos {
+        return Err(StreamError::BadTensorIndex);
+    }
+    for &t in tokens {
+        if t >= model.vocab {
+            return Err(StreamError::BadTensorIndex);
+        }
+    }
+    let (embd, kv_dim, ff) = (model.n_embd, model.kv_dim, model.n_ff);
+    // One reusable scratch allocation, split into activation
+    // buffers (allocating nine Vecs per chunk measurably cost).
+    let sizes = [
+        batch * embd,        // x
+        batch * embd,        // h
+        batch * embd,        // q
+        batch * kv_dim,      // k
+        batch * kv_dim,      // v
+        batch * embd,        // attn
+        batch * ff,          // gate
+        batch * ff,          // up
+        batch * embd.max(ff), // tmp
+    ];
+    let total: usize = sizes.iter().sum();
+    let mut buf = core::mem::take(&mut st.batch_buf);
+    if buf.len() < total {
+        buf.resize(total, 0.0);
+    }
+    let (x, rest) = buf.split_at_mut(sizes[0]);
+    let (h, rest) = rest.split_at_mut(sizes[1]);
+    let (q, rest) = rest.split_at_mut(sizes[2]);
+    let (k, rest) = rest.split_at_mut(sizes[3]);
+    let (v, rest) = rest.split_at_mut(sizes[4]);
+    let (attn, rest) = rest.split_at_mut(sizes[5]);
+    let (gate, rest) = rest.split_at_mut(sizes[6]);
+    let (up, rest) = rest.split_at_mut(sizes[7]);
+    let (tmp, _rest) = rest.split_at_mut(sizes[8]);
+
+    for (b, &t) in tokens.iter().enumerate() {
+        read_dequant_row(
+            stream,
+            model.tok_embd,
+            t,
+            &mut x[b * embd..(b + 1) * embd],
+            &mut st.row_buf,
+        )?;
+    }
+
+    let scale = 1.0 / sqrt_f32(model.head_dim as f32);
+    for l in 0..model.n_layer {
+        // --- attention ---
+        read_f32_tensor(stream, model.attn_norm[l], &mut st.w)?;
+        for b in 0..batch {
+            let (xs, hs) = (
+                &x[b * embd..(b + 1) * embd],
+                &mut h[b * embd..(b + 1) * embd],
+            );
+            rmsnorm(xs, &st.w, hs);
+        }
+        gemv_batch(stream, model.attn_q[l], &*h, &mut *q, batch, &mut st.row_buf, &mut st.deq)?;
+        gemv_batch(stream, model.attn_k[l], &*h, &mut *k, batch, &mut st.row_buf, &mut st.deq)?;
+        gemv_batch(stream, model.attn_v[l], &*h, &mut *v, batch, &mut st.row_buf, &mut st.deq)?;
+        for (bias, dst, stride) in [
+            (model.attn_q_bias[l], &mut *q, embd),
+            (model.attn_k_bias[l], &mut *k, kv_dim),
+            (model.attn_v_bias[l], &mut *v, kv_dim),
+        ] {
+            if let Some(bi) = bias {
+                read_f32_tensor(stream, bi, &mut st.w)?;
+                for b in 0..batch {
+                    for i in 0..stride {
+                        dst[b * stride + i] += st.w[i];
+                    }
+                }
+            }
+        }
+        for b in 0..batch {
+            let pos = pos0 + b;
+            apply_rope(&mut q[b * embd..(b + 1) * embd], model.head_dim, pos, model.rope_ln_base);
+            apply_rope(&mut k[b * kv_dim..(b + 1) * kv_dim], model.head_dim, pos, model.rope_ln_base);
+            let kv_off = (l * model.max_pos + pos) * kv_dim;
+            st.kv_k[kv_off..kv_off + kv_dim].copy_from_slice(&k[b * kv_dim..(b + 1) * kv_dim]);
+            st.kv_v[kv_off..kv_off + kv_dim].copy_from_slice(&v[b * kv_dim..(b + 1) * kv_dim]);
+        }
+        // GQA attention per token (causal: p <= its own pos).
+        for b in 0..batch {
+            let pos = pos0 + b;
+            for hq in 0..model.n_head {
+                let hkv = hq * model.n_kv / model.n_head;
+                let q_off = b * embd + hq * model.head_dim;
+                let mut max = f32::NEG_INFINITY;
+                for p in 0..=pos {
+                    let k_off = (l * model.max_pos + p) * kv_dim + hkv * model.head_dim;
+                    let s = dot(
+                        &q[q_off..q_off + model.head_dim],
+                        &st.kv_k[k_off..k_off + model.head_dim],
+                    ) * scale;
+                    st.scores[p] = s;
+                    if s > max {
+                        max = s;
+                    }
+                }
+                let mut sum = 0.0f32;
+                for p in 0..=pos {
+                    let e = exp_f32(st.scores[p] - max);
+                    st.scores[p] = e;
+                    sum += e;
+                }
+                let inv = 1.0 / sum;
+                for i in 0..model.head_dim {
+                    let mut acc = 0.0f32;
+                    for p in 0..=pos {
+                        let v_off =
+                            (l * model.max_pos + p) * kv_dim + hkv * model.head_dim + i;
+                        acc += st.scores[p] * inv * st.kv_v[v_off];
+                    }
+                    attn[b * embd + hq * model.head_dim + i] = acc;
+                }
+            }
+        }
+        gemv_batch(
+            stream,
+            model.attn_out[l],
+            &*attn,
+            &mut tmp[..batch * embd],
+            batch,
+            &mut st.row_buf,
+            &mut st.deq,
+        )?;
+        for i in 0..batch * embd {
+            x[i] += tmp[i];
+        }
+
+        // --- feed-forward (SwiGLU) ---
+        read_f32_tensor(stream, model.ffn_norm[l], &mut st.w)?;
+        for b in 0..batch {
+            let (xs, hs) = (
+                &x[b * embd..(b + 1) * embd],
+                &mut h[b * embd..(b + 1) * embd],
+            );
+            rmsnorm(xs, &st.w, hs);
+        }
+        gemv_batch(stream, model.ffn_gate[l], &*h, &mut *gate, batch, &mut st.row_buf, &mut st.deq)?;
+        gemv_batch(stream, model.ffn_up[l], &*h, &mut *up, batch, &mut st.row_buf, &mut st.deq)?;
+        for i in 0..batch * ff {
+            gate[i] = silu(gate[i]) * up[i];
+        }
+        gemv_batch(
+            stream,
+            model.ffn_down[l],
+            &*gate,
+            &mut tmp[..batch * embd],
+            batch,
+            &mut st.row_buf,
+            &mut st.deq,
+        )?;
+        for i in 0..batch * embd {
+            x[i] += tmp[i];
+        }
+    }
+
+    if !want_logits {
+        st.batch_buf = buf;
+        return Ok(());
+    }
+    read_f32_tensor(stream, model.output_norm, &mut st.w)?;
+    let last = batch - 1;
+    rmsnorm(&x[last * embd..(last + 1) * embd], &st.w, &mut st.h);
+    let out_idx = model.output.unwrap_or(model.tok_embd);
+    gemv(
+        stream,
+        out_idx,
+        &st.h,
+        &mut st.logits,
+        &mut st.row_buf,
+        &mut st.deq,
+    )?;
+    st.batch_buf = buf;
     Ok(())
 }
