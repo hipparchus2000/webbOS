@@ -171,9 +171,9 @@ impl BootInfoFrameAllocator {
     ///
     /// Frames come out in exactly the order `usable_frames` used to
     /// yield them (memory-map order, ascending within a region) —
-    /// lowest first, which the heap growth in `mm` relies on (heap
-    /// and page-table frames must stay below phys 0x40000000, the
-    /// bootloader's heap window). The old implementation re-scanned
+    /// lowest first, which the heap growth in `mm` relies on
+    /// (heap frames stay below 4 GiB, where their phys+offset
+    /// DMA aliases are valid). The old implementation re-scanned
     /// the whole map with `usable_frames().nth(next)` on every call
     /// (O(n^2) overall); with a 256 MB heap that is ~65k frames and
     /// the rescan dominates boot time, so the cursor is kept here
@@ -190,17 +190,9 @@ impl BootInfoFrameAllocator {
             }
             let addr = region.base.as_u64() + self.region_offset;
             self.region_offset += PAGE_SIZE as u64;
-            // Stage 67: never hand out frames inside the heap
-            // window phys range [0x40000000, +768MB): the offset
-            // map leaves it unmapped (bootloader heap hole), so a
-            // page-table frame there would fault on the mapper
-            // walk, and a heap frame there is only reachable via
-            // the heap's own 4KB mappings. With heap <=256MB this
-            // never triggered (frames stayed below the hole); a
-            // 768MB heap crosses it, so skip explicitly.
-            if (0x4000_0000..0x4000_0000 + 768 * 1024 * 1024).contains(&addr) {
-                continue;
-            }
+            // Stage 74: no heap-hole skip any more — the heap
+            // window moved above the offset map (mm HEAP_START),
+            // so every available frame is usable wherever it is.
             return Some(PhysFrame::containing_address(PhysAddr::new(addr)));
         }
     }

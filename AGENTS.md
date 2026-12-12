@@ -23,7 +23,7 @@ cargo +nightly-2025-01-15 build -p kernel --target x86_64-unknown-none -Z build-
 
 # Update disk image
 python3 scripts/update-image.py webbos.img "EFI/BOOT/BOOTX64.EFI" target/x86_64-unknown-uefi/debug/bootloader.efi
-python3 scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel
+python3 scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel-staged.elf
 
 # Run (128 MB default; 512 MB, 1 GB and 2 GB also boot cleanly)
 qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=webbos.img,if=ide -m 512M -smp 1 -display none -serial stdio
@@ -83,7 +83,7 @@ webbOS/
 ├── bootloader/          # UEFI bootloader
 │   └── src/
 │       ├── main.rs      # Entry point, kernel loading
-│       ├── paging.rs    # Page table setup (0–4 GB, except heap window)
+│       ├── paging.rs    # Page table setup (0–4 GB identity + offset)
 │       └── memory.rs    # Memory allocation
 ├── kernel/              # Kernel
 │   └── src/
@@ -91,7 +91,7 @@ webbOS/
 │       ├── ai/          # LenaOS stage: GGUF parser, streaming, transformer
 │       ├── arch/        # shim re-exporting arch/x86_64/ (Stage 51)
 │       ├── common/      # shared kernel subsystems (Stage 51)
-│       ├── mm/          # Memory management (heap: half of RAM, max 256 MB)
+│       ├── mm/          # Memory management (heap: half of RAM, max 1280 MiB)
 │       ├── drivers/     # Device drivers
 │       ├── net/         # Network stack (HTTP + HTTPS via TLS 1.3, Stage 62)
 │       ├── browser/     # Browser engine (js.rs ~4,855 lines)
@@ -132,14 +132,17 @@ cargo +nightly-2025-01-15 build -p bootloader --target x86_64-unknown-uefi -Z bu
 ```bash
 cargo +nightly-2025-01-15 build -p kernel --target x86_64-unknown-none -Z build-std=core,compiler_builtins,alloc
 ```
-**Output:** `target/x86_64-unknown-none/debug/kernel`
+**Output:** `target/x86_64-unknown-none/debug/kernel` (unstripped, ~40 MB);
+`bash build.sh --target x86_64` also stages `kernel-staged.elf`
+(debug info stripped, ~4.5 MB) — put that one on the disk image.
+Test boots use 512M RAM.
 
 ### 3. Update Disk Image
 The disk image `webbos.img` is a FAT32 filesystem. Use the Python script:
 
 ```bash
 python3 scripts/update-image.py webbos.img "EFI/BOOT/BOOTX64.EFI" target/x86_64-unknown-uefi/debug/bootloader.efi
-python3 scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel
+python3 scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel-staged.elf
 ```
 
 **Features:**
@@ -168,9 +171,14 @@ qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=webbos.img,if=ide -m 512
 ### Page Tables
 - **Kernel mapped with 4KB pages** (not 2MB large pages)
 - Kernel at physical 0x100000 is NOT 2MB aligned
-- **Bootloader maps 0–4 GB** identity and higher-half, except the
-  8–256 MB heap window at phys `0x40000000` (fixed for the >512 MB
-  boot loop, issue #80). The old "512 MB mapping" is gone.
+- **Bootloader maps 0–4 GB** identity and higher-half (offset),
+  whole, with no heap hole (Stage 74). The heap window sits
+  *above* the offset map at `0xFFFF800100000000`
+  (KERNEL_BASE+4 GiB), page-mapped by the kernel; growing it
+  inside the offset map collided with the framebuffer BAR at
+  phys `0xC0000000` on a 3 GiB boot. The kernel walks page
+  tables through the identity map, and the bootloader allocates
+  its tables below 4 GiB.
 
 ### Memory Layout
 | Region | Address | Size |
@@ -178,8 +186,8 @@ qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=webbos.img,if=ide -m 512
 | Kernel (phys) | 0x100000 | ~2 MB |
 | Kernel (virt) | 0xFFFF800000100000 | ~2 MB |
 | Stack | 0xFFFF800000500000 | 128 KB |
-| Heap | 0xFFFF800040000000 | Half of available RAM, clamped to 8–256 MB |
-| Framebuffer | 0xFFFF8000FD000000 | 3 MB |
+| Heap | 0xFFFF800100000000 | Half of available RAM, clamped to 8 MiB–1280 MiB (x86; 768 MiB max on Pi) |
+| Framebuffer | offset map (phys+KERNEL_BASE; ~0xFD000000 at ≤2 GiB RAM, 0xC0000000 at 3 GiB) | 3 MB |
 
 ### Kernel Entry Point
 The bootloader reads the ELF header's `e_entry` field — the entry

@@ -11,8 +11,46 @@
 //!
 //! Rules implemented (RFC 6265 / 6265bis, subset):
 //! - name=value plus Path, Domain, Expires, Max-Age (wins over
-//!   Expires), Secure, HttpOnly; SameSite and unknown attributes
-//!   are parsed and ignored.
+//!   Expires), Secure, HttpOnly, SameSite (Stage 74, below);
+//!   unknown attributes are parsed and ignored.
+//! - SameSite (Stage 74): Strict / Lax / None, enforced on
+//!   sending. No attribute (or an unrecognised value) defaults
+//!   to Lax, as in current browsers. `SameSite=None` without
+//!   `Secure` is rejected outright, so a None cookie is only
+//!   ever stored from https (or localhost) and only sent over
+//!   https. Sending is decided against the request context the
+//!   HTTP client carries (see `RequestContext`): the initiator
+//!   (the page that caused the request; None for a typed /
+//!   history top-level navigation) and whether this is a
+//!   top-level navigation with a safe method.
+//!     * same-site request: every cookie is sent;
+//!     * cross-site subresource / fetch / XHR / img / script:
+//!       only SameSite=None cookies are sent;
+//!     * cross-site top-level navigation, safe method
+//!       (GET/HEAD): Lax and None, never Strict;
+//!     * cross-site top-level navigation, unsafe method:
+//!       only None (Chrome's 2-minute Lax-Allow-Unsafe POST
+//!       heuristic is NOT implemented);
+//!     * no initiator (typed URL, back/forward): everything,
+//!       including Strict — it is a first-party context.
+//!   "Site" is schemeful (http://a.example and
+//!   https://a.example are cross-site) and uses the registrable
+//!   domain: last two labels, last three for a small built-in
+//!   list of two-level public suffixes (co.uk and friends).
+//!   There is no full public-suffix list in-tree, so a host
+//!   under an unlisted two-level suffix (e.g. foo.github.io)
+//!   is treated as same-site with its siblings — documented
+//!   limit. IP hosts and localhost are their own site, port
+//!   is ignored, as in the spec. A redirect to a different
+//!   site makes the rest of the chain cross-site (the HTTP
+//!   client rewrites the initiator on such a hop), so a typed
+//!   navigation that redirects cross-site does not carry the
+//!   target's Strict cookies. document.cookie is unaffected
+//!   by SameSite: the page is the top-level document, a
+//!   first-party context (there are no cross-site iframes in
+//!   this engine), so all non-HttpOnly cookies for the page
+//!   host are visible; setting one obeys the same
+//!   None-requires-Secure rule.
 //! - No Domain attribute = host-only cookie. A Domain attribute
 //!   must domain-match the request host or the cookie is rejected;
 //!   for IP hosts only an exact match is accepted (no suffix).
@@ -41,6 +79,54 @@ use spin::Mutex;
 use super::Url;
 use crate::println;
 
+/// SameSite mode (Stage 74). `Lax` is the default when the
+/// attribute is absent or unrecognised.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+impl SameSite {
+    fn as_str(self) -> &'static str {
+        match self {
+            SameSite::Strict => "strict",
+            SameSite::Lax => "lax",
+            SameSite::None => "none",
+        }
+    }
+    fn parse(s: &str) -> Option<Self> {
+        if s.eq_ignore_ascii_case("strict") {
+            Some(SameSite::Strict)
+        } else if s.eq_ignore_ascii_case("lax") {
+            Some(SameSite::Lax)
+        } else if s.eq_ignore_ascii_case("none") {
+            Some(SameSite::None)
+        } else {
+            None
+        }
+    }
+}
+
+/// Who caused a request, for SameSite sending decisions
+/// (Stage 74). Built by the HTTP client from the request's
+/// initiator / top-level flag; `document.cookie` does not use
+/// it (first-party context, see the module header).
+#[derive(Clone, Copy)]
+pub struct RequestContext<'a> {
+    /// URL of the page that initiated the request, or None
+    /// for a typed / history top-level navigation (no
+    /// initiator: a first-party context).
+    pub initiator: Option<&'a str>,
+    /// True for a top-level navigation (address bar, history,
+    /// and their redirect chains); false for subresources,
+    /// fetch/XHR, <img>, <script>.
+    pub top_level: bool,
+    /// GET/HEAD (RFC 9110 safe methods, as far as Lax cares).
+    pub method_safe: bool,
+}
+
 #[derive(Clone)]
 struct Cookie {
     name: String,
@@ -51,6 +137,7 @@ struct Cookie {
     expires: Option<u64>, // unix seconds; None = session
     secure: bool,
     http_only: bool,
+    same_site: SameSite,
     seq: u64, // creation order, for send ordering / eviction
 }
 
@@ -114,7 +201,9 @@ fn load() {
             let mut jar = JAR.lock();
             for line in text.lines() {
                 let f: Vec<&str> = line.split('\t').collect();
-                if f.len() != 8 {
+                // 8 fields: pre-Stage-74 file (SameSite defaults
+                // to Lax). 9 fields: + SameSite mode.
+                if f.len() != 8 && f.len() != 9 {
                     continue;
                 }
                 let expires: u64 = match f[5].parse() {
@@ -135,6 +224,11 @@ fn load() {
                     expires: Some(expires),
                     secure: f[6] == "1",
                     http_only: f[7] == "1",
+                    same_site: if f.len() == 9 {
+                        SameSite::parse(f[8]).unwrap_or(SameSite::Lax)
+                    } else {
+                        SameSite::Lax
+                    },
                     seq: 0, // renumbered below, file order = age order
                 });
             }
@@ -156,7 +250,7 @@ fn persist() {
     for c in jar.iter() {
         if let Some(exp) = c.expires {
             text.push_str(&alloc::format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 esc(&c.name),
                 esc(&c.value),
                 esc(&c.domain),
@@ -165,6 +259,7 @@ fn persist() {
                 exp,
                 if c.secure { 1 } else { 0 },
                 if c.http_only { 1 } else { 0 },
+                c.same_site.as_str(),
             ));
         }
     }
@@ -235,6 +330,97 @@ fn matches(c: &Cookie, scheme: &str, host: &str, path: &str, now: Option<u64>) -
         domain_match(&host, &c.domain)
     };
     domain_ok && path_match(path, &c.path)
+}
+
+/// Two-level public suffixes recognised when computing a
+/// site (Stage 74). Deliberately small — the common ones —
+/// rather than the full public-suffix list; see the module
+/// header for the consequence.
+const TWO_LEVEL_SUFFIXES: &[&str] = &[
+    "co.uk", "org.uk", "ac.uk", "gov.uk", "me.uk", "net.uk", "sch.uk", "nhs.uk", "police.uk",
+    "com.au", "net.au", "org.au", "edu.au", "gov.au", "asn.au", "id.au",
+    "co.nz", "org.nz", "net.nz", "ac.nz", "govt.nz", "school.nz",
+    "co.jp", "or.jp", "ne.jp", "ac.jp", "go.jp", "ad.jp", "ed.jp", "gr.jp", "lg.jp",
+    "com.br", "net.br", "org.br", "gov.br", "edu.br",
+    "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "ac.cn",
+    "com.tw", "net.tw", "org.tw", "edu.tw", "gov.tw", "idv.tw",
+    "co.kr", "or.kr", "ne.kr", "ac.kr", "go.kr", "re.kr", "pe.kr",
+    "co.in", "com.in", "net.in", "org.in", "ac.in", "gov.in", "edu.in", "firm.in", "gen.in", "ind.in",
+    "com.mx", "org.mx", "gob.mx", "edu.mx",
+    "com.ar", "net.ar", "org.ar", "gob.ar", "edu.ar",
+    "co.za", "org.za", "net.za", "ac.za", "gov.za", "edu.za",
+    "com.sg", "net.sg", "org.sg", "edu.sg", "gov.sg", "per.sg",
+    "com.hk", "net.hk", "org.hk", "edu.hk", "gov.hk", "idv.hk",
+    "com.pl", "net.pl", "org.pl", "edu.pl", "gov.pl",
+    "co.il", "org.il", "net.il", "ac.il", "gov.il", "muni.il",
+    "com.tr", "net.tr", "org.tr", "edu.tr", "gov.tr", "bel.tr", "info.tr",
+    "com.co", "net.co", "org.co", "edu.co", "gov.co",
+    "com.pe", "net.pe", "org.pe", "edu.pe", "gob.pe",
+    "com.ve", "net.ve", "org.ve", "edu.ve", "gob.ve",
+    "com.my", "net.my", "org.my", "edu.my", "gov.my",
+    "co.id", "or.id", "ac.id", "go.id", "sch.id", "web.id", "my.id",
+    "co.th", "or.th", "ac.th", "go.th", "in.th", "net.th",
+    "com.vn", "net.vn", "org.vn", "edu.vn", "gov.vn",
+    "com.ph", "net.ph", "org.ph", "edu.ph", "gov.ph",
+    "com.pk", "net.pk", "org.pk", "edu.pk", "gov.pk",
+    "com.bd", "net.bd", "org.bd", "ac.bd", "gov.bd",
+    "com.eg", "net.eg", "org.eg", "edu.eg", "gov.eg",
+    "com.ng", "net.ng", "org.ng", "edu.ng", "gov.ng",
+    "com.ua", "net.ua", "org.ua", "edu.ua", "gov.ua", "in.ua",
+    "com.ru", "net.ru", "org.ru",
+    "github.io", "gitlab.io", "herokuapp.com", "appspot.com", "firebaseapp.com",
+    "netlify.app", "vercel.app", "pages.dev", "workers.dev", "s3.amazonaws.com",
+    "azurewebsites.net", "cloudfront.net", "blogspot.com", "wordpress.com",
+];
+
+/// Registrable domain ("site" without scheme) for a host:
+/// the host itself for IPs, localhost and single labels;
+/// otherwise eTLD+1 per the small suffix list above.
+pub fn registrable_domain(host: &str) -> String {
+    let host = host.trim_end_matches('.').to_ascii_lowercase();
+    if host.is_empty() || is_ip(&host) || !host.contains('.') {
+        return host;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() <= 2 {
+        return host;
+    }
+    let last_two = alloc::format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    if TWO_LEVEL_SUFFIXES.contains(&last_two.as_str()) {
+        // eTLD is two labels: site is three (or the whole host
+        // if it has exactly three).
+        labels[labels.len() - 3..].join(".")
+    } else {
+        last_two
+    }
+}
+
+/// Schemeful same-site test between an initiator URL and a
+/// target (scheme, host). Unparseable initiator = cross-site
+/// (fail closed: Strict/Lax withheld).
+fn is_same_site(initiator: &str, scheme: &str, host: &str) -> bool {
+    let Ok(u) = Url::parse(initiator) else {
+        return false;
+    };
+    u.scheme.eq_ignore_ascii_case(scheme)
+        && registrable_domain(&u.host) == registrable_domain(host)
+}
+
+/// May this cookie be sent in this request context?
+/// (Stage 74; see the module header for the table.)
+fn same_site_allows(c: &Cookie, scheme: &str, host: &str, ctx: &RequestContext) -> bool {
+    let Some(initiator) = ctx.initiator else {
+        return true; // typed / history navigation: first-party
+    };
+    if is_same_site(initiator, scheme, host) {
+        return true;
+    }
+    // Cross-site from here.
+    match c.same_site {
+        SameSite::None => true,
+        SameSite::Strict => false,
+        SameSite::Lax => ctx.top_level && ctx.method_safe,
+    }
 }
 
 // ---- Set-Cookie parsing ----
@@ -361,6 +547,7 @@ fn parse_set_cookie(
     let mut max_age: Option<i64> = None;
     let mut secure = false;
     let mut http_only = false;
+    let mut same_site = SameSite::Lax; // default (Stage 74)
 
     for attr in parts {
         let attr = attr.trim();
@@ -393,7 +580,14 @@ fn parse_set_cookie(
                     http_only = true;
                 }
             }
-            _ => {} // SameSite etc.: parsed, ignored.
+            "samesite" => {
+                // Unrecognised value: attribute ignored, the
+                // Lax default stands (RFC 6265bis).
+                if let Some(mode) = SameSite::parse(v) {
+                    same_site = mode;
+                }
+            }
+            _ => {} // unknown attributes: parsed, ignored.
         }
     }
 
@@ -410,6 +604,11 @@ fn parse_set_cookie(
 
     if secure && scheme != "https" && host_l != "localhost" && host_l != "127.0.0.1" {
         return None; // Secure from an insecure origin: reject
+    }
+    if same_site == SameSite::None && !secure {
+        // RFC 6265bis: SameSite=None requires Secure. The
+        // whole cookie is rejected, not downgraded to Lax.
+        return None;
     }
 
     let now = now_unix();
@@ -462,6 +661,7 @@ fn parse_set_cookie(
             },
             secure,
             http_only,
+            same_site,
             seq: 0, // assigned on store
         })),
     }
@@ -546,9 +746,10 @@ pub fn store_from_response(url: &Url, set_cookies: &[String]) {
     }
 }
 
-/// The `Cookie` header value for a request to `url`, if any
-/// cookie matches. Expired cookies are pruned.
-pub fn header_for(url: &Url) -> Option<String> {
+/// The `Cookie` header value for a request to `url` in
+/// context `ctx` (Stage 74: SameSite is enforced here),
+/// if any cookie matches. Expired cookies are pruned.
+pub fn header_for(url: &Url, ctx: &RequestContext) -> Option<String> {
     load();
     let now = now_unix();
     let mut jar = JAR.lock();
@@ -563,7 +764,10 @@ pub fn header_for(url: &Url) -> Option<String> {
     }
     let mut hits: Vec<&Cookie> = jar
         .iter()
-        .filter(|c| matches(c, &url.scheme, &url.host, &url.path, now))
+        .filter(|c| {
+            matches(c, &url.scheme, &url.host, &url.path, now)
+                && same_site_allows(c, &url.scheme, &url.host, ctx)
+        })
         .collect();
     if hits.is_empty() {
         return None;

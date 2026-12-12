@@ -249,6 +249,9 @@ pub fn read_dequant_row(
         return Err(StreamError::BadTensorIndex);
     }
     let rb = row_bytes(ty, cols).ok_or(StreamError::UnknownTensorType)?;
+    if let Some(bytes) = stream.cached_range(idx, (row * rb) as u64, rb) {
+        return dequant_row(ty, bytes, out).map_err(|_| StreamError::UnknownTensorType);
+    }
     if row_buf.len() < rb {
         row_buf.resize(rb, 0);
     }
@@ -343,6 +346,20 @@ pub fn gemv(
         row_buf.resize(rb, 0);
     }
     for r in 0..rows {
+        // Stage 74: a disk-streamed 1.5B forward pass reads
+        // ~1.1 GB and can exceed the 120 s watchdog between the
+        // per-token kicks in transformer::forward; stamp
+        // progress inside the row loop too (cheap atomic store).
+        if r % 4096 == 0 {
+            crate::drivers::timer::watchdog_kick();
+        }
+        // Zero-copy row view when RAM-cached (Stage 74): no
+        // per-row memcpy of the weights.
+        if let Some(bytes) = stream.cached_range(idx, (r * rb) as u64, rb) {
+            y[r] = dequant_dot_xsums(ty, bytes, x, &deq[..nblocks])
+                .map_err(|_| StreamError::UnknownTensorType)?;
+            continue;
+        }
         let n = stream.read_tensor(idx, (r * rb) as u64, &mut row_buf[..rb])?;
         if n != rb {
             return Err(StreamError::TensorTruncated);
@@ -406,6 +423,22 @@ pub fn gemv_batch(
         }
     }
     for r in 0..rows {
+        if r % 4096 == 0 {
+            crate::drivers::timer::watchdog_kick();
+        }
+        // Zero-copy row view when RAM-cached (Stage 74), as in gemv.
+        if let Some(bytes) = stream.cached_range(idx, (r * rb) as u64, rb) {
+            for b in 0..batch {
+                ys[b * rows + r] = dequant_dot_xsums(
+                    ty,
+                    bytes,
+                    &xs[b * cols..(b + 1) * cols],
+                    &deq[b * nblocks..(b + 1) * nblocks],
+                )
+                .map_err(|_| StreamError::UnknownTensorType)?;
+            }
+            continue;
+        }
         let n = stream.read_tensor(idx, (r * rb) as u64, &mut row_buf[..rb])?;
         if n != rb {
             return Err(StreamError::TensorTruncated);

@@ -197,19 +197,26 @@ impl Session {
         let tool_response = tok.id_of(b"<tool_response>");
         let tool_call = tok.id_of(b"<tool_call>");
         let mut stream = GgufStream::open(model_path).map_err(|e| format!("open failed: {}", e))?;
+        // Model dims first (Stage 74): the RAM-cache budget must
+        // reserve the KV cache as well as working space. The old
+        // flat 32 MiB reserve was smaller than the 1.5B model's
+        // 58 MiB KV cache at SESSION_MAX_POS, so caching the model
+        // would have left RunState allocation to panic. If the
+        // model does not fit the budget it streams from disk.
+        let model = Model::from_parsed(&stream.parsed, SESSION_MAX_POS)
+            .map_err(|e| format!("model setup failed: {}", e))?;
         let free = super::stream::heap_free();
-        let budget = free.saturating_sub(32 * 1024 * 1024);
+        let budget = free.saturating_sub(model.kv_bytes() as u64 + 48 * 1024 * 1024);
         let t0 = ticks();
         let cached = stream.load_cache(budget);
         crate::println!(
-            "[ai] ask session: model {} bytes, ram_cache={} ({} ms), heap free {}",
+            "[ai] ask session: model {} bytes, ram_cache={} ({} ms), heap free {} (budget {})",
             stream.file_size,
             cached,
             ticks().saturating_sub(t0),
-            free
+            free,
+            budget
         );
-        let model = Model::from_parsed(&stream.parsed, SESSION_MAX_POS)
-            .map_err(|e| format!("model setup failed: {}", e))?;
         crate::println!(
             "[ai] ask model: embd={} layers={} heads={} kv={} ff={} vocab={} kv_cache={} bytes max_pos={}",
             model.n_embd,
@@ -472,6 +479,8 @@ pub fn cmd_ask(rest: &str) {
                 outcome.malformed,
                 ticks().saturating_sub(t_start)
             );
+            // Stage 74: optional Piper voice reply (ai pipervoice).
+            super::piper::speak_reply_if_enabled(&outcome.answer);
         }
         Err(e) => crate::println!("[ai] ask failed: {}", e),
     }

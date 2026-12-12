@@ -646,6 +646,25 @@ pub fn handle_command(rest: &str) {
                 Err(e) => println!("[audio] SAY FAILED: {}", e),
             }
         }
+        "saypiper" => {
+            // `audio saypiper [model.gguf] <text...>` — Piper VITS
+            // speech-out (Stage 74), default model /PIPER.GGUF,
+            // formant fallback if the model is absent.
+            let after = rest.trim().strip_prefix("saypiper").unwrap_or("").trim();
+            let (model, text) = match after.split_once(|c: char| c.is_whitespace()) {
+                Some((first, tail))
+                    if first.to_ascii_lowercase().ends_with(".gguf") =>
+                {
+                    (first, tail.trim())
+                }
+                _ => (crate::ai::piper::DEFAULT_MODEL, after),
+            };
+            if text.is_empty() {
+                println!("Usage: audio saypiper [model.gguf] <text...>");
+                return;
+            }
+            crate::ai::piper::speak(model, text);
+        }
         "record" => {
             // `audio record [ms]` — HDA capture (Stage 72 slice 3).
             let ms: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1000);
@@ -676,11 +695,12 @@ pub fn handle_command(rest: &str) {
             }
         }
         _ => {
-            println!("Usage: audio [info|probe|tone [freq_hz [dur_ms [hda|ac97|auto]]]|say <text...>|phon <text...>|blip|vadtest|record [ms]]");
+            println!("Usage: audio [info|probe|tone [freq_hz [dur_ms [hda|ac97|auto]]]|say <text...>|saypiper [model.gguf] <text...>|phon <text...>|blip|vadtest|record [ms]]");
             println!("  audio info   - Probe (once) and show audio devices");
             println!("  audio probe  - Re-probe audio devices");
             println!("  audio tone   - Play a sine tone (default 440 Hz, 500 ms, auto backend)");
             println!("  audio say    - Speak text (formant synth): audio say hello world");
+            println!("  audio saypiper - Speak text (Piper VITS, /PIPER.GGUF, formant fallback)");
             println!("  audio phon   - Show phonemes for text");
             println!("  audio blip   - Thinking blip (520 Hz, 150 ms)");
             println!("  audio vadtest- VAD/resampler golden self-test (synthetic PCM)");

@@ -25,13 +25,16 @@
 //! with KV-prefix session reuse), SSE2/NEON dot in `matmul`,
 //! batched prefill in `transformer`. Stage 73: `whisper`
 //! (speech-in: log-mel, conv stem, encoder-decoder, greedy decode,
-//! `ai transcribe`/`listen`/`voiceask`).
+//! `ai transcribe`/`listen`/`voiceask`). Stage 74: `piper`
+//! (speech-out: VITS text encoder + SDP mean path + coupling
+//! flow + HiFi-GAN, `audio saypiper` / `ai piper`).
 pub mod ask;
 pub mod cmd;
 pub mod dequant;
 pub mod gguf;
 pub mod math;
 pub mod matmul;
+pub mod piper;
 pub mod stream;
 pub mod tokenizer;
 pub mod tools;

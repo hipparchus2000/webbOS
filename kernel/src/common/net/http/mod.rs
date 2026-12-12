@@ -5,7 +5,9 @@
 //! Stage 73: `Content-Encoding: gzip` / `deflate` response
 //! bodies are decoded transparently in `Response::parse`
 //! (reusing the browser image module's inflate), and requests
-//! advertise `Accept-Encoding: gzip, deflate`. Plain
+//! advertise `Accept-Encoding: gzip, deflate, br`. Stage 74
+//! added the Brotli decoder (`brotli.rs`, full RFC 7932
+//! including the static dictionary). Plain
 //! (identity) responses are untouched; a corrupt compressed
 //! body is `HttpError::DecompressionFailed`, except on a
 //! redirect response, whose body is discarded so the redirect
@@ -23,6 +25,8 @@ use crate::net::socket::{Socket, SocketDomain, SocketType, SocketProtocol};
 use crate::tls::TlsStream;
 use crate::println;
 
+pub mod brotli;
+mod brotli_dict;
 pub mod cookies;
 
 /// HTTP methods
@@ -77,6 +81,15 @@ pub struct Request {
     pub headers: BTreeMap<String, String>,
     pub body: Vec<u8>,
     pub version: Version,
+    /// Stage 74 (SameSite): URL of the page that initiated
+    /// this request, or None for a typed / history top-level
+    /// navigation. Subresource, fetch/XHR, <img> and <script>
+    /// callers must set this (and clear `top_level`) or their
+    /// requests look first-party and Strict/Lax cookies leak
+    /// cross-site.
+    pub initiator: Option<String>,
+    /// Stage 74: top-level navigation (vs subresource/fetch).
+    pub top_level: bool,
 }
 
 impl Request {
@@ -88,6 +101,8 @@ impl Request {
             headers: BTreeMap::new(),
             body: Vec::new(),
             version: Version::Http11,
+            initiator: None,
+            top_level: true,
         })
     }
 
@@ -99,6 +114,8 @@ impl Request {
             headers: BTreeMap::new(),
             body,
             version: Version::Http11,
+            initiator: None,
+            top_level: true,
         };
         req.header("Content-Type", "application/x-www-form-urlencoded");
         Ok(req)
@@ -144,7 +161,7 @@ impl Request {
         // Accept
         result.extend_from_slice(b"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n");
         result.extend_from_slice(b"Accept-Language: en-US,en;q=0.5\r\n");
-        // Stage 73: gzip/deflate bodies are decoded in
+        // Stage 73/74: gzip/deflate/br bodies are decoded in
         // Response::parse. A caller-supplied Accept-Encoding
         // header (below) replaces this default rather than
         // duplicating it.
@@ -153,7 +170,7 @@ impl Request {
             .keys()
             .any(|k| k.eq_ignore_ascii_case("accept-encoding"))
         {
-            result.extend_from_slice(b"Accept-Encoding: gzip, deflate\r\n");
+            result.extend_from_slice(b"Accept-Encoding: gzip, deflate, br\r\n");
         }
         
         // Content-Length if body exists
@@ -564,7 +581,12 @@ impl Client {
         effective
             .headers
             .retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
-        if let Some(cookie) = cookies::header_for(&effective.url) {
+        let ctx = cookies::RequestContext {
+            initiator: effective.initiator.as_deref(),
+            top_level: effective.top_level,
+            method_safe: matches!(effective.method, Method::Get | Method::Head),
+        };
+        if let Some(cookie) = cookies::header_for(&effective.url, &ctx) {
             effective.headers.insert(String::from("Cookie"), cookie);
         }
         if effective.url.is_https() {
@@ -630,6 +652,8 @@ impl Client {
                 };
                 let new_req = Request {
                     method,
+                    initiator: redirect_initiator(req, &url),
+                    top_level: req.top_level,
                     url,
                     headers: req.headers.clone(),
                     body,
@@ -700,6 +724,8 @@ impl Client {
                 };
                 let new_req = Request {
                     method,
+                    initiator: redirect_initiator(req, &url),
+                    top_level: req.top_level,
                     url,
                     headers: req.headers.clone(),
                     body,
@@ -755,13 +781,13 @@ pub enum HttpError {
 const MAX_DECODED_BODY: usize = 16 * 1024 * 1024;
 
 /// Decode a response body per its Content-Encoding header
-/// (Stage 73). Codings are listed in the order they were
-/// applied, so they are removed in reverse. `identity` (and
-/// no header) returns the body untouched; `gzip`/`x-gzip`
-/// and `deflate` use the image module's inflate; anything
-/// else (e.g. `br`, which we never advertise) is an error
-/// rather than garbage handed to the parser. Empty bodies
-/// (HEAD, 204, redirects) are never decoded.
+/// (Stage 73, Brotli Stage 74). Codings are listed in the
+/// order they were applied, so they are removed in reverse.
+/// `identity` (and no header) returns the body untouched;
+/// `gzip`/`x-gzip` and `deflate` use the image module's
+/// inflate; `br` uses the Brotli decoder; anything else is
+/// an error rather than garbage handed to the parser. Empty
+/// bodies (HEAD, 204, redirects) are never decoded.
 fn decode_content_encoding(
     headers: &BTreeMap<String, String>,
     body: Vec<u8>,
@@ -784,6 +810,8 @@ fn decode_content_encoding(
             crate::browser::image::gunzip(&decoded, MAX_DECODED_BODY)
         } else if coding.eq_ignore_ascii_case("deflate") {
             crate::browser::image::http_deflate(&decoded, MAX_DECODED_BODY)
+        } else if coding.eq_ignore_ascii_case("br") {
+            brotli::brotli_decompress(&decoded, MAX_DECODED_BODY)
         } else {
             println!("[http] unsupported Content-Encoding: {}", coding);
             return Err(HttpError::DecompressionFailed);
@@ -828,6 +856,26 @@ fn parse_ipv4(s: &str) -> Option<Ipv4Address> {
 }
 
 /// Check if status code is redirect
+/// Stage 74 (SameSite): the initiator for a redirect hop.
+/// A hop to a different site (schemeful registrable domain)
+/// makes the rest of the chain cross-site: the previous
+/// hop's URL becomes the initiator, so the target's Strict
+/// cookies are withheld and its Lax cookies only go on a
+/// top-level safe-method navigation. This is what stops a
+/// typed navigation A -> 302 -> B from carrying B's Strict
+/// cookies, and a fetch A -> B -> A from regaining A's.
+/// A same-site hop keeps the original initiator untouched.
+fn redirect_initiator(req: &Request, next: &Url) -> Option<String> {
+    let same_site = req.url.scheme.eq_ignore_ascii_case(&next.scheme)
+        && cookies::registrable_domain(&req.url.host)
+            == cookies::registrable_domain(&next.host);
+    if same_site {
+        req.initiator.clone()
+    } else {
+        Some(alloc::format!("{}", req.url))
+    }
+}
+
 fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }

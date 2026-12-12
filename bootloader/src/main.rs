@@ -448,8 +448,9 @@ fn load_kernel() -> uefi::Result<usize> {
             // HARDENING (Stage 60): validate this segment before
             // copying. The file range must lie inside kernel.elf, and
             // the destination must lie in [KERNEL_LOAD_ADDR, 0x40000000)
-            // — the kernel links at 0x100000 and the heap window starts
-            // at phys 0x40000000 (see AGENTS.md) — and must not overlap
+            // — the kernel links at 0x100000 (the heap window is
+            // virtual, above the offset map, Stage 74) — and must
+            // not overlap
             // the temp file buffer the copy reads from. All with
             // checked arithmetic; a bad segment fails the load loudly
             // instead of corrupting memory.

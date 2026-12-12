@@ -244,13 +244,9 @@ impl AtaDrive {
             self.wait_drq()?;
             
             unsafe {
-                for _ in 0..256 {
-                    let word = read_port_word(self.base_port);
-                    buf[offset] = (word & 0xFF) as u8;
-                    buf[offset + 1] = (word >> 8) as u8;
-                    offset += 2;
-                }
+                read_sector_pio(self.base_port, &mut buf[offset..offset + 512]);
             }
+            offset += 512;
         }
 
         Ok(())
@@ -285,12 +281,9 @@ impl AtaDrive {
             self.wait_drq()?;
             
             unsafe {
-                for _ in 0..256 {
-                    let word = (buf[offset] as u16) | ((buf[offset + 1] as u16) << 8);
-                    write_port_word(self.base_port, word);
-                    offset += 2;
-                }
+                write_sector_pio(self.base_port, &buf[offset..offset + 512]);
             }
+            offset += 512;
         }
 
         // Flush cache
@@ -347,13 +340,9 @@ impl AtaDrive {
             self.wait_drq()?;
 
             unsafe {
-                for _ in 0..256 {
-                    let word = read_port_word(self.base_port);
-                    buf[offset] = (word & 0xFF) as u8;
-                    buf[offset + 1] = (word >> 8) as u8;
-                    offset += 2;
-                }
+                read_sector_pio(self.base_port, &mut buf[offset..offset + 512]);
             }
+            offset += 512;
         }
 
         Ok(())
@@ -396,12 +385,9 @@ impl AtaDrive {
             self.wait_drq()?;
 
             unsafe {
-                for _ in 0..256 {
-                    let word = (buf[offset] as u16) | ((buf[offset + 1] as u16) << 8);
-                    write_port_word(self.base_port, word);
-                    offset += 2;
-                }
+                write_sector_pio(self.base_port, &buf[offset..offset + 512]);
             }
+            offset += 512;
         }
 
         // Flush cache
@@ -690,6 +676,61 @@ unsafe fn write_port_word(port: u16, val: u16) {
         in("dx") port,
         in("ax") val,
         options(nomem, nostack)
+    );
+}
+
+/// Read one 512-byte sector from the ATA data port with
+/// `rep insw` (Stage 74). The old loop did 256 separate `in ax,dx`
+/// plus two byte stores per word; under QEMU TCG each port read is
+/// a device-model exit, and a streamed 1.5B model reads ~1.1 GB
+/// per token through this path. `rep insw` is one instruction for
+/// the whole sector (QEMU's string-IO handling transfers in
+/// chunks). Same wire protocol, same bytes: DRQ handling stays
+/// with the caller, one sector per call.
+///
+/// # Safety
+/// `buf` must be at least 512 bytes; the drive must be in DRQ
+/// state for this sector. aarch64: no I/O ports, fills 0xFF (the
+/// ATA probe never registers a drive there, so this is unreachable
+/// in practice — same convention as `read_port`).
+unsafe fn read_sector_pio(port: u16, buf: &mut [u8]) {
+    debug_assert!(buf.len() >= 512);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = port;
+        for b in &mut buf[..512] {
+            *b = 0xFF;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    asm!(
+        "cld",
+        "rep insw",
+        in("dx") port,
+        inout("rcx") 256usize => _,
+        inout("rdi") buf.as_mut_ptr() => _,
+        options(nostack)
+    );
+}
+
+/// Write one 512-byte sector to the ATA data port with
+/// `rep outsw` (Stage 74, the write twin of `read_sector_pio`).
+///
+/// # Safety
+/// `buf` must be at least 512 bytes; the drive must be in DRQ
+/// state for this sector. aarch64: no-op (see `read_sector_pio`).
+unsafe fn write_sector_pio(port: u16, buf: &[u8]) {
+    debug_assert!(buf.len() >= 512);
+    #[cfg(target_arch = "aarch64")]
+    let _ = (port, buf);
+    #[cfg(target_arch = "x86_64")]
+    asm!(
+        "cld",
+        "rep outsw",
+        in("dx") port,
+        inout("rcx") 256usize => _,
+        inout("rsi") buf.as_ptr() => _,
+        options(nostack, readonly)
     );
 }
 

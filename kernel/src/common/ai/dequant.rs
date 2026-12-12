@@ -381,11 +381,16 @@ pub fn dequant_dot_scalar(ty: u32, data: &[u8], x: &[f32]) -> Result<f32, &'stat
 /// Fused dequantise-and-dot, Stage 72 fast path. Per-type
 /// dispatch chosen by `ai dotbench` measurement under QEMU TCG
 /// (two runs, 12 Dec 2026; native Pi/NEON may rank differently):
-/// * Q4_0, Q4_K, F32, F16: unpack block levels into a stack
+/// * Q4_0, F32, F16: unpack block levels into a stack
 ///   buffer, one SIMD `dot` (SSE2/NEON, see matmul), scale once.
-///   Q4_0 measured ~2x scalar; Q4_K ~1.0-1.1x.
-/// * Q5_0/Q4_1/Q5_1, Q6_K: fused multi-accumulator
-///   (`dequant_dot_multiacc`). Q5_0 (most of Qwen2.5-0.5B)
+///   Q4_0 measured ~2x scalar.
+/// * Q5_0/Q4_1/Q5_1, Q6_K, Q4_K: fused multi-accumulator
+///   (`dequant_dot_multiacc`). Q4_K joined this group in Stage 74:
+///   it is most of Qwen2.5-1.5B, and `ai dotbench` measured the
+///   multiacc path at 47.0 Melem/s vs 43.0 for the buffer+SIMD
+///   dispatch (Stage 72 run) — the per-32-group horizontal sums in
+///   `dot` cost more than the 4-wide multiply-adds save. Q5_0
+///   (most of Qwen2.5-0.5B)
 ///   measured 1.36x scalar; buffer+SIMD was 0.58-0.76x there —
 ///   the stack-buffer stores and per-32 horizontal sums cost
 ///   more under TCG than the 4-wide multiply-adds save.
@@ -423,7 +428,7 @@ pub fn dequant_dot_xsums(
     }
     // Per-type dispatch (see doc comment above).
     match ty {
-        3 | 6 | 7 | 14 => return dequant_dot_multiacc(ty, data, x, xsums),
+        3 | 6 | 7 | 12 | 14 => return dequant_dot_multiacc(ty, data, x, xsums),
         8 => return dequant_dot_scalar(ty, data, x),
         _ => {}
     }

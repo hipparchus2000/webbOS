@@ -5,8 +5,9 @@ Rust by LLMs — originally Kimi and Claude, more recently Muse. It boots
 from UEFI on x86_64, and the full kernel also boots on ARM64 (Raspberry
 Pi 3 in QEMU; Pi 4/5 build-only so far, real hardware untested). It has
 its own browser with a JavaScript engine and in-tree TLS 1.3, a desktop with apps, FAT32
-and exFAT filesystems, networking, audio playback, and it runs a local LLM
-(Qwen2.5 0.5B) with an allowlisted tools layer — built to facilitate
+and exFAT filesystems, networking, audio playback, and it runs local LLMs
+(Qwen2.5 0.5B and 1.5B), speech-in (Whisper) and speech-out
+(Piper, with a formant fallback), with an allowlisted tools layer — built to facilitate
 airgapped local intelligence: a tiny attack surface by design, so it can
 run usefully with no network at all, though networking is there when
 wanted. Six small utility crates and the UEFI bindings aside, everything
@@ -44,11 +45,17 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   256 GiB in QEMU).
 - **Networking** — virtio-net/e1000, DHCP, DNS, HTTP and HTTPS (in-tree
   TLS 1.3, full Mozilla root store, no silent HTTP fallback).
-- **Local AI** — runs Qwen2.5 0.5B (Q4_K_M GGUF) on the bare metal,
-  verified answering in QEMU on x86, with an allowlisted tools layer
-  (e.g. a todo list) the model can call. Speech in/out is not done yet.
+- **Local AI** — runs Qwen2.5 0.5B and 1.5B (Q4_K_M GGUF) on the
+  bare metal, verified answering in QEMU on x86, with an allowlisted
+  tools layer (e.g. a todo list) the model can call. The 1.5B is
+  RAM-cached on a 3 GiB+ boot (heap up to 1280 MiB) and streams
+  from disk on smaller boots. Emulated (TCG) decode is ~36 s/token
+  for the 1.5B — that is an emulator rate, not a native one.
+  Speech-in is Whisper-tiny.en; speech-out is Piper (VITS) with a
+  formant fallback when the voice model is absent.
 - **Audio** — playback via Intel HDA with AC97 fallback, 48 kHz 16-bit
-  stereo. Capture is not done yet.
+  stereo, plus HDA capture with voice-activity detection (real-mic
+  fidelity unproven in QEMU).
 - **Users** — multi-user support with SHA-256 authentication and sessions.
   Default logins: `admin` / `admin`, `user` / `user`.
 - **Fonts** — proportional (Arial-like) font for desktop UI and browser
@@ -85,9 +92,12 @@ More screenshots from the December 2026 tyre-kicking passes (including Terminal,
   store, LBA48 + exFAT, DNS/DHCP, RTC/time sync, entropy and a software
   watchdog are done. DNS/NTP/public HTTPS still need a home-LAN or Pi
   test — guest UDP egress is blocked in the dev VM.
-- Voice in/out (formant speech-out, Whisper speech-in), the LLM tool
-  loop, browser cookies, PNG/JPEG (including progressive) and gzip
-  content-encoding are done. No third-party apps by design — this is
+- Voice in/out (Whisper speech-in; Piper speech-out with formant
+  fallback), Qwen2.5-1.5B (RAM-cached or disk-streamed), the LLM tool
+  loop, browser cookies (with SameSite enforcement), PNG/JPEG
+  (including progressive), GIF and WebP-lossless images, and
+  gzip/deflate/Brotli content-encoding are done (lossy WebP still
+  falls back to alt text). No third-party apps by design — this is
   an appliance OS; local HTML5/CSS/JS single-page apps in its own browser
   are the only other thing it runs.
 
@@ -124,7 +134,12 @@ cargo +nightly-2025-01-15 build -p kernel --target x86_64-unknown-none -Z build-
 
 # Update the disk image
 python3 scripts/update-image.py webbos.img "EFI/BOOT/BOOTX64.EFI" target/x86_64-unknown-uefi/debug/bootloader.efi
-python3 scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel
+python3 scripts/update-image.py webbos.img kernel.elf target/x86_64-unknown-none/debug/kernel-staged.elf
+
+# (build.sh --target x86_64 produces kernel-staged.elf: the kernel
+# with debug info stripped, ~4.5 MB vs ~40 MB unstripped — stage
+# that one; the unstripped ELF is kept for debugging. Test boots
+# here use 512M RAM.)
 
 # Run (128 MB is the default; 512 MB, 1 GB and 2 GB also boot cleanly)
 qemu-system-x86_64 -bios OVMF.fd -drive format=raw,file=webbos.img,if=ide -m 512M -smp 1 -display none -serial stdio
@@ -190,7 +205,7 @@ shutdown      - Shutdown system
 ├─────────────────────────────────────────────────────────┤
 │  UEFI Bootloader                                        │
 │  ├── ELF64 Kernel Loading (entry from e_entry)         │
-│  ├── Page Tables (0–4 GB mapped, except heap window)   │
+│  ├── Page Tables (0–4 GB identity + offset mapped)      │
 │  └── Higher-Half Kernel Mapping                        │
 └─────────────────────────────────────────────────────────┘
 ```
@@ -202,12 +217,12 @@ shutdown      - Shutdown system
 | **Architecture** | x86_64; ARM64 (Pi 3 boots in QEMU, Pi 4/5 build-only) |
 | **Boot** | UEFI (x86_64) |
 | **Kernel Base** | 0xFFFF800000100000 |
-| **Heap** | Sized at boot from available RAM (768 MiB for the LLM) |
+| **Heap** | Half of available RAM, 8 MiB–1280 MiB (x86; window above the offset map) |
 | **Resolution** | 1280x800 (32-bit color, QEMU screenshots) |
 | **Memory** | 128 MB default in QEMU; 512 MB / 1 GB / 2 GB also boot |
 | **Storage** | FAT32 and exFAT; LBA48 drives up to 2 TiB |
 | **Network** | VirtIO/e1000, DHCP, DNS, HTTP + HTTPS (TLS 1.3) |
-| **Local AI** | Qwen2.5 0.5B Q4_K_M verified in QEMU; allowlisted tools |
+| **Local AI** | Qwen2.5 0.5B + 1.5B Q4_K_M verified in QEMU; allowlisted tools |
 
 ## Models
 
@@ -218,9 +233,9 @@ inference engines that run them are in-tree; the weights are not ours.
 | Model | Source | Licence | Status |
 |-------|--------|---------|--------|
 | Qwen2.5-0.5B-Instruct Q4_K_M GGUF | Hugging Face (Qwen) | Apache-2.0 | Running in LenaOS (Stage 67, x86 QEMU) |
-| Qwen2.5-1.5B-Instruct Q4_K_M GGUF | Hugging Face (Qwen) | Apache-2.0 | Downloaded; not yet run (exceeds the current RAM cache) |
+| Qwen2.5-1.5B-Instruct Q4_K_M GGUF | Hugging Face (Qwen) | Apache-2.0 | Running in LenaOS (Stage 74, x86 QEMU: RAM-cached at 3 GiB, disk-streamed at 512 MiB) |
 | Whisper-tiny.en Q8_0 GGUF | [handy-computer/whisper-tiny.en-gguf](https://huggingface.co/handy-computer/whisper-tiny.en-gguf), conversion of openai/whisper-tiny.en | MIT | Running in LenaOS (Stage 73, x86 QEMU fixtures; real-mic capture unproven) |
-| Piper en_GB-cori-medium F16 GGUF | [cstr/piper-voices-GGUF](https://huggingface.co/cstr/piper-voices-GGUF), conversion of rhasspy/piper-voices | Public-domain dataset | Downloaded 12 Dec 2026; not yet built — formant speech-out is built, Piper needs a phonemiser |
+| Piper en_GB-cori-medium F16 GGUF | [cstr/piper-voices-GGUF](https://huggingface.co/cstr/piper-voices-GGUF), conversion of rhasspy/piper-voices | Public-domain dataset | Running in LenaOS (Stage 74, x86 QEMU; guest WAV correlates 1.0000 with host reference; formant fallback when absent) |
 
 ## Requirements compliance
 

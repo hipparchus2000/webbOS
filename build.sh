@@ -12,7 +12,8 @@
 #
 # Outputs:
 #   x86_64: target/x86_64-unknown-uefi/debug/bootloader.efi
-#           target/x86_64-unknown-none/debug/kernel
+#           target/x86_64-unknown-none/debug/kernel (unstripped)
+#           target/x86_64-unknown-none/debug/kernel-staged.elf (stripped, for disk image)
 #   pi*:    target/pi-<board>/kernel8.img
 #           (plus the bootloader and kernel ELFs alongside it)
 #
@@ -64,9 +65,16 @@ if [ "$TARGET" = "x86_64" ]; then
     echo "=== Building x86_64 (bootloader + kernel) ==="
     $CARGO build -p bootloader --target x86_64-unknown-uefi -Z build-std=core,compiler_builtins,alloc
     $CARGO build -p kernel --target x86_64-unknown-none -Z build-std=core,compiler_builtins,alloc
+    # Stage a stripped copy for the disk image (Stage 74, same as the
+    # Pi path): the dev ELF is ~40 MB, mostly DWARF the bootloader
+    # never loads; stripped it is ~4.5 MB, which keeps small images
+    # and low-RAM boots viable. Unstripped ELF kept for debugging.
+    llvm-objcopy --strip-debug target/x86_64-unknown-none/debug/kernel \
+        target/x86_64-unknown-none/debug/kernel-staged.elf
     echo "=== x86_64 build done ==="
     echo "  bootloader: target/x86_64-unknown-uefi/debug/bootloader.efi"
-    echo "  kernel:     target/x86_64-unknown-none/debug/kernel"
+    echo "  kernel:     target/x86_64-unknown-none/debug/kernel (unstripped)"
+    echo "  staged:     target/x86_64-unknown-none/debug/kernel-staged.elf (for disk image)"
     exit 0
 fi
 

@@ -55,14 +55,18 @@ fn check_dims(w: u32, h: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Decode PNG or JPEG by magic bytes.
+/// Decode PNG, JPEG, GIF or WebP by magic bytes.
 pub fn decode(data: &[u8]) -> Result<Image, &'static str> {
     if data.len() >= 8 && &data[..8] == b"\x89PNG\r\n\x1a\n" {
         decode_png(data)
     } else if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
         decode_jpeg(data)
+    } else if data.len() >= 6 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+        decode_gif(data)
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        decode_webp(data)
     } else {
-        Err("unsupported image format (not PNG/JPEG)")
+        Err("unsupported image format (not PNG/JPEG/GIF/WebP)")
     }
 }
 
@@ -1801,6 +1805,10 @@ pub fn format_name(data: &[u8]) -> &'static str {
         "PNG"
     } else if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xD8 {
         "JPEG"
+    } else if data.len() >= 6 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+        "GIF"
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        "WebP"
     } else {
         "unknown"
     }
@@ -1814,4 +1822,1046 @@ pub fn describe(img: &Image, data: &[u8]) -> String {
         img.height,
         data.len()
     )
+}
+
+// ================= GIF (Stage 74) =================
+//
+// GIF87a/89a, first frame only: the browser's image plumbing
+// is a single static `Image` (no animation timer re-render),
+// so an animated GIF shows its first frame composited on a
+// transparent logical-screen canvas — the same thing a
+// browser shows before the second frame's delay elapses.
+// LZW with variable code width and clear codes, interlaced
+// row order, global/local colour tables, graphic-control
+// transparency. Disposal methods and later frames are not
+// needed for frame 1 and are not parsed. Plain-text /
+// comment / application extensions are skipped as sub-block
+// chains.
+
+pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
+    if data.len() < 13 || (&data[..6] != b"GIF87a" && &data[..6] != b"GIF89a") {
+        return Err("gif: bad signature");
+    }
+    let le16 = |i: usize| -> usize { data[i] as usize | ((data[i + 1] as usize) << 8) };
+    let (screen_w, screen_h) = (le16(6) as u32, le16(8) as u32);
+    let packed = data[10];
+    let mut pos = 13usize;
+    let read_table = |data: &[u8], pos: &mut usize, size_code: u8| -> Result<Vec<[u8; 3]>, &'static str> {
+        let n = 1usize << (size_code + 1);
+        if *pos + n * 3 > data.len() {
+            return Err("gif: truncated colour table");
+        }
+        let mut table = Vec::with_capacity(n);
+        for i in 0..n {
+            table.push([data[*pos + i * 3], data[*pos + i * 3 + 1], data[*pos + i * 3 + 2]]);
+        }
+        *pos += n * 3;
+        Ok(table)
+    };
+    let global_table = if packed & 0x80 != 0 {
+        read_table(data, &mut pos, packed & 0x07)?
+    } else {
+        Vec::new()
+    };
+    // Graphic control state for the next image.
+    let mut trans_index: Option<u8> = None;
+    loop {
+        if pos >= data.len() {
+            return Err("gif: no image block");
+        }
+        match data[pos] {
+            0x3B => return Err("gif: trailer before any image"),
+            0x21 => {
+                // Extension: label byte, then sub-blocks.
+                if pos + 1 >= data.len() {
+                    return Err("gif: truncated extension");
+                }
+                let label = data[pos + 1];
+                pos += 2;
+                if label == 0xF9 {
+                    // Graphic control: fixed 4-byte block.
+                    if pos >= data.len() || data[pos] != 4 || pos + 6 > data.len() {
+                        return Err("gif: bad graphic control block");
+                    }
+                    let gce_packed = data[pos + 1];
+                    trans_index = if gce_packed & 0x01 != 0 {
+                        Some(data[pos + 4])
+                    } else {
+                        None
+                    };
+                    pos += 6; // size, 4 bytes, terminator
+                } else {
+                    // Skip sub-block chain.
+                    loop {
+                        if pos >= data.len() {
+                            return Err("gif: truncated extension data");
+                        }
+                        let n = data[pos] as usize;
+                        pos += 1;
+                        if n == 0 {
+                            break;
+                        }
+                        if pos + n > data.len() {
+                            return Err("gif: truncated extension data");
+                        }
+                        pos += n;
+                    }
+                }
+            }
+            0x2C => {
+                if pos + 10 > data.len() {
+                    return Err("gif: truncated image descriptor");
+                }
+                let (left, top) = (le16(pos + 1), le16(pos + 3));
+                let (iw, ih) = (le16(pos + 5), le16(pos + 7));
+                let ipacked = data[pos + 9];
+                pos += 10;
+                let table = if ipacked & 0x80 != 0 {
+                    read_table(data, &mut pos, ipacked & 0x07)?
+                } else if !global_table.is_empty() {
+                    global_table.clone()
+                } else {
+                    return Err("gif: no colour table");
+                };
+                if pos >= data.len() {
+                    return Err("gif: missing LZW minimum code size");
+                }
+                let min_code = data[pos];
+                pos += 1;
+                // Gather sub-block payload.
+                let mut compressed: Vec<u8> = Vec::new();
+                loop {
+                    if pos >= data.len() {
+                        return Err("gif: truncated image data");
+                    }
+                    let n = data[pos] as usize;
+                    pos += 1;
+                    if n == 0 {
+                        break;
+                    }
+                    if pos + n > data.len() {
+                        return Err("gif: truncated image data");
+                    }
+                    compressed.extend_from_slice(&data[pos..pos + n]);
+                    pos += n;
+                }
+                let indices = gif_lzw(&compressed, min_code, iw * ih)?;
+                // Canvas is the logical screen; a degenerate
+                // screen size falls back to the image size.
+                let (cw, ch) = if screen_w > 0 && screen_h > 0 {
+                    (screen_w, screen_h)
+                } else {
+                    (iw as u32, ih as u32)
+                };
+                check_dims(cw, ch)?;
+                let mut pixels = vec![0u32; cw as usize * ch as usize];
+                // Interlaced row order: passes starting at
+                // rows 0, 4, 2, 1 with steps 8, 8, 4, 2.
+                let row_order: Vec<usize> = if ipacked & 0x40 != 0 {
+                    let mut rows = Vec::with_capacity(ih);
+                    for (start, step) in [(0usize, 8usize), (4, 8), (2, 4), (1, 2)] {
+                        let mut y = start;
+                        while y < ih {
+                            rows.push(y);
+                            y += step;
+                        }
+                    }
+                    rows
+                } else {
+                    (0..ih).collect()
+                };
+                for (src_row, &y) in row_order.iter().enumerate() {
+                    for x in 0..iw {
+                        let idx = indices[src_row * iw + x];
+                        if Some(idx) == trans_index {
+                            continue; // transparent: leave canvas
+                        }
+                        let rgb = table
+                            .get(idx as usize)
+                            .ok_or("gif: palette index out of range")?;
+                        let (cx, cy) = (left + x, top + y);
+                        if cx < cw as usize && cy < ch as usize {
+                            pixels[cy * cw as usize + cx] = 0xFF00_0000
+                                | ((rgb[0] as u32) << 16)
+                                | ((rgb[1] as u32) << 8)
+                                | rgb[2] as u32;
+                        }
+                    }
+                }
+                return Ok(Image { width: cw, height: ch, pixels });
+            }
+            _ => return Err("gif: unknown block type"),
+        }
+    }
+}
+
+/// GIF LZW decompression to exactly `expected` palette
+/// indices (a short stream is an error; surplus indices
+/// after the image is full are ignored, as encoders pad).
+fn gif_lzw(data: &[u8], min_code: u8, expected: usize) -> Result<Vec<u8>, &'static str> {
+    if !(2..=8).contains(&min_code) {
+        return Err("gif: bad LZW minimum code size");
+    }
+    let clear = 1u16 << min_code;
+    let eoi = clear + 1;
+    // Dictionary as (prefix code, suffix byte) chains; entry
+    // < clear is a literal. 4096 entries max (12-bit codes).
+    let mut prefix = [0u16; 4096];
+    let mut suffix = [0u8; 4096];
+    let mut out: Vec<u8> = Vec::with_capacity(expected);
+    let mut bit_pos = 0usize;
+    let total_bits = data.len() * 8;
+    let read_code = |bit_pos: &mut usize, width: u32| -> Option<u16> {
+        if *bit_pos + width as usize > total_bits {
+            return None;
+        }
+        let mut v = 0u32;
+        for i in 0..width as usize {
+            let p = *bit_pos + i;
+            v |= (((data[p / 8] >> (p % 8)) & 1) as u32) << i;
+        }
+        *bit_pos += width as usize;
+        Some(v as u16)
+    };
+    let mut width = min_code as u32 + 1;
+    let mut next_code = eoi + 1;
+    let mut prev: Option<u16> = None;
+    let mut stack: Vec<u8> = Vec::new();
+    while out.len() < expected {
+        let Some(code) = read_code(&mut bit_pos, width) else {
+            break;
+        };
+        if code == clear {
+            width = min_code as u32 + 1;
+            next_code = eoi + 1;
+            prev = None;
+            continue;
+        }
+        if code == eoi {
+            break;
+        }
+        // Expand the string for `code` (KwKwK: code == the
+        // next dictionary slot means prev-string + its own
+        // first byte).
+        stack.clear();
+        let first_byte: u8;
+        if code < next_code {
+            let mut c = code;
+            while c >= clear {
+                stack.push(suffix[c as usize]);
+                c = prefix[c as usize];
+            }
+            first_byte = c as u8;
+            stack.push(first_byte);
+        } else if code == next_code {
+            let Some(p) = prev else {
+                return Err("gif: LZW code with no previous string");
+            };
+            let mut c = p;
+            while c >= clear {
+                stack.push(suffix[c as usize]);
+                c = prefix[c as usize];
+            }
+            first_byte = c as u8;
+            stack.push(first_byte);
+            // The extra trailing byte is the string's first
+            // byte, emitted first after reversal below by
+            // pushing it under the stack.
+            // (Handled by inserting at the front of output
+            // order: see emit loop.)
+            // Emit: reversed stack, then first_byte again.
+            for &b in stack.iter().rev() {
+                out.push(b);
+            }
+            out.push(first_byte);
+            // Add dictionary entry prev + first_byte.
+            if next_code < 4096 {
+                prefix[next_code as usize] = p;
+                suffix[next_code as usize] = first_byte;
+                next_code += 1;
+                if next_code == (1 << width) && width < 12 {
+                    width += 1;
+                }
+            }
+            prev = Some(code);
+            continue;
+        } else {
+            return Err("gif: LZW code out of range");
+        }
+        for &b in stack.iter().rev() {
+            out.push(b);
+        }
+        if let Some(p) = prev {
+            if next_code < 4096 {
+                prefix[next_code as usize] = p;
+                suffix[next_code as usize] = first_byte;
+                next_code += 1;
+                // Code width grows as soon as the next slot
+                // to be assigned reaches 2^width: the encoder
+                // is one dictionary entry ahead of the
+                // decoder, so it widens before emitting a
+                // code that needs the extra bit (verified
+                // against PIL-encoded noise/gradient GIFs
+                // that fill the 12-bit dictionary).
+                if next_code == (1 << width) && width < 12 {
+                    width += 1;
+                }
+            }
+        }
+        prev = Some(code);
+    }
+    if out.len() < expected {
+        return Err("gif: LZW stream short of image size");
+    }
+    out.truncate(expected);
+    Ok(out)
+}
+
+// ================= WebP lossless (VP8L, Stage 74) =================
+//
+// RIFF container + VP8L bitstream per the WebP Lossless
+// Bitstream Specification: all four transforms (predictor,
+// cross-colour, subtract-green, colour-indexing with pixel
+// bundling), meta prefix codes (entropy image), colour
+// cache, LZ77 backward references with the 120-entry
+// neighbourhood distance map, simple + normal prefix codes.
+// Extended files (VP8X) with a VP8L image chunk work, as do
+// animated files (first frame only, like GIF: the image
+// plumbing is a single static Image). Lossy VP8 (with or
+// without ALPH alpha) is NOT decoded yet and returns a
+// distinct error so the caller falls back to alt text —
+// see STATUS.md.
+
+struct Vp8lBits<'a> {
+    data: &'a [u8],
+    pos: usize, // bit position
+}
+
+impl<'a> Vp8lBits<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+    fn read(&mut self, n: u32) -> Result<u32, &'static str> {
+        if self.pos + n as usize > self.data.len() * 8 {
+            return Err("webp: truncated bitstream");
+        }
+        let mut v = 0u32;
+        for i in 0..n as usize {
+            let p = self.pos + i;
+            v |= (((self.data[p / 8] >> (p % 8)) & 1) as u32) << i;
+        }
+        self.pos += n as usize;
+        Ok(v)
+    }
+}
+
+/// Canonical prefix code for VP8L. `single` is the
+/// one-symbol tree (decodes consuming no bits); an empty
+/// code errors if used.
+struct Vp8lHuff {
+    counts: [u16; 16],
+    symbols: Vec<u16>,
+    single: Option<u16>,
+    empty: bool,
+}
+
+impl Vp8lHuff {
+    fn from_lengths(lengths: &[u8]) -> Result<Self, &'static str> {
+        let mut counts = [0u16; 16];
+        let mut nonzero = 0usize;
+        let mut last_sym = 0u16;
+        for (i, &l) in lengths.iter().enumerate() {
+            if l > 15 {
+                return Err("webp: bad code length");
+            }
+            if l > 0 {
+                counts[l as usize] += 1;
+                nonzero += 1;
+                last_sym = i as u16;
+            }
+        }
+        if nonzero == 0 {
+            return Ok(Self { counts, symbols: Vec::new(), single: None, empty: true });
+        }
+        if nonzero == 1 {
+            // Single leaf: length must be 1 per spec, and it
+            // consumes no bits when used.
+            return Ok(Self { counts, symbols: Vec::new(), single: Some(last_sym), empty: false });
+        }
+        // Full-tree check: sum of 2^-len == 1.
+        let mut left: i32 = 1;
+        for len in 1..16 {
+            left <<= 1;
+            left -= counts[len] as i32;
+            if left < 0 {
+                return Err("webp: over-subscribed prefix code");
+            }
+        }
+        // Incomplete codes (left > 0) are accepted: the
+        // canonical codes that exist still decode, and a
+        // stream that uses a missing path errors in decode.
+        // (libwebp's table builder likewise fills the gaps;
+        // its encoder can emit incomplete codes when code
+        // lengths are truncated by max_symbol.)
+        let _ = left;
+        let mut offsets = [0u16; 16];
+        for i in 1..15 {
+            offsets[i + 1] = offsets[i] + counts[i];
+        }
+        let total: usize = counts.iter().map(|&c| c as usize).sum();
+        let mut symbols = vec![0u16; total];
+        for (sym, &l) in lengths.iter().enumerate() {
+            if l != 0 {
+                symbols[offsets[l as usize] as usize] = sym as u16;
+                offsets[l as usize] += 1;
+            }
+        }
+        Ok(Self { counts, symbols, single: None, empty: false })
+    }
+
+    fn decode(&self, br: &mut Vp8lBits) -> Result<u16, &'static str> {
+        if let Some(s) = self.single {
+            return Ok(s);
+        }
+        if self.empty {
+            return Err("webp: empty prefix code used");
+        }
+        let mut code: i32 = 0;
+        let mut first: i32 = 0;
+        let mut index: i32 = 0;
+        for len in 1..16 {
+            code = (code << 1) | br.read(1)? as i32;
+            let count = self.counts[len] as i32;
+            if code - count < first {
+                return Ok(self.symbols[(index + (code - first)) as usize]);
+            }
+            index += count;
+            first = (first + count) << 1;
+        }
+        Err("webp: bad prefix code")
+    }
+}
+
+/// Read one prefix code (simple or normal) for an alphabet
+/// of `alphabet` symbols.
+fn vp8l_read_huff(br: &mut Vp8lBits, alphabet: usize) -> Result<Vp8lHuff, &'static str> {
+    if br.read(1)? == 1 {
+        // Simple: 1 or 2 symbols, each length 1.
+        let num = br.read(1)? as usize + 1;
+        let is_first_8bits = br.read(1)?;
+        let sym0 = br.read(1 + 7 * is_first_8bits)? as usize;
+        let mut lengths = vec![0u8; alphabet];
+        if sym0 >= alphabet {
+            return Err("webp: simple-code symbol out of range");
+        }
+        lengths[sym0] = 1;
+        if num == 2 {
+            let sym1 = br.read(8)? as usize;
+            if sym1 >= alphabet {
+                return Err("webp: simple-code symbol out of range");
+            }
+            lengths[sym1] = 1;
+        }
+        return Vp8lHuff::from_lengths(&lengths);
+    }
+    // Normal: code-length code, then lengths.
+    const ORDER: [usize; 19] = [17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let num_cl = 4 + br.read(4)? as usize;
+    let mut cl_lengths = [0u8; 19];
+    for i in 0..num_cl {
+        cl_lengths[ORDER[i]] = br.read(3)? as u8;
+    }
+    let cl_code = Vp8lHuff::from_lengths(&cl_lengths)?;
+    let max_symbol = if br.read(1)? == 0 {
+        alphabet
+    } else {
+        let length_nbits = 2 + 2 * br.read(3)?;
+        2 + br.read(length_nbits)? as usize
+    };
+    if max_symbol > alphabet {
+        return Err("webp: max_symbol beyond alphabet");
+    }
+    let mut lengths = vec![0u8; alphabet];
+    let mut i = 0usize;
+    let mut prev_nonzero = 8u8;
+    // max_symbol counts code-length *symbols read* (each
+    // literal or repeat instruction), not positions filled:
+    // a repeat instruction counts once however many lengths
+    // it emits. (Spec: "maximum number of different read
+    // symbols"; libwebp decrements it once per iteration.)
+    let mut read_symbols = 0usize;
+    while i < alphabet && read_symbols < max_symbol {
+        read_symbols += 1;
+        let sym = cl_code.decode(br)?;
+        match sym {
+            0..=15 => {
+                lengths[i] = sym as u8;
+                if sym != 0 {
+                    prev_nonzero = sym as u8;
+                }
+                i += 1;
+            }
+            16 => {
+                let rep = 3 + br.read(2)? as usize;
+                if i + rep > alphabet {
+                    return Err("webp: code-length repeat overflow");
+                }
+                for _ in 0..rep {
+                    lengths[i] = prev_nonzero;
+                    i += 1;
+                }
+            }
+            17 => {
+                let rep = 3 + br.read(3)? as usize;
+                if i + rep > alphabet {
+                    return Err("webp: code-length repeat overflow");
+                }
+                i += rep;
+            }
+            18 => {
+                let rep = 11 + br.read(7)? as usize;
+                if i + rep > alphabet {
+                    return Err("webp: code-length repeat overflow");
+                }
+                i += rep;
+            }
+            _ => return Err("webp: bad code-length symbol"),
+        }
+    }
+    Vp8lHuff::from_lengths(&lengths)
+}
+
+struct Vp8lGroup {
+    codes: [Vp8lHuff; 5], // green/length/cache, red, blue, alpha, distance
+}
+
+fn vp8l_read_group(br: &mut Vp8lBits, cache_size: usize) -> Result<Vp8lGroup, &'static str> {
+    Ok(Vp8lGroup {
+        codes: [
+            vp8l_read_huff(br, 256 + 24 + cache_size)?,
+            vp8l_read_huff(br, 256)?,
+            vp8l_read_huff(br, 256)?,
+            vp8l_read_huff(br, 256)?,
+            vp8l_read_huff(br, 40)?,
+        ],
+    })
+}
+
+/// Length/distance prefix value (spec §5.2.2).
+fn vp8l_prefix_value(br: &mut Vp8lBits, prefix: u16) -> Result<usize, &'static str> {
+    if prefix < 4 {
+        return Ok(prefix as usize + 1);
+    }
+    let extra_bits = (prefix as u32 - 2) >> 1;
+    let offset = (2 + (prefix as u32 & 1)) << extra_bits;
+    Ok((offset + br.read(extra_bits)? + 1) as usize)
+}
+
+/// The 120 neighbourhood distance offsets (dx, dy-up),
+/// spec §5.2.2, in code order.
+const VP8L_DIST_MAP: [(i32, i32); 120] = [
+    (0, 1), (1, 0), (1, 1), (-1, 1), (0, 2), (2, 0), (1, 2), (-1, 2), (2, 1), (-2, 1),
+    (2, 2), (-2, 2), (0, 3), (3, 0), (1, 3), (-1, 3), (3, 1), (-3, 1), (2, 3), (-2, 3),
+    (3, 2), (-3, 2), (0, 4), (4, 0), (1, 4), (-1, 4), (4, 1), (-4, 1), (3, 3), (-3, 3),
+    (2, 4), (-2, 4), (4, 2), (-4, 2), (0, 5), (3, 4), (-3, 4), (4, 3), (-4, 3), (5, 0),
+    (1, 5), (-1, 5), (5, 1), (-5, 1), (2, 5), (-2, 5), (5, 2), (-5, 2), (4, 4), (-4, 4),
+    (3, 5), (-3, 5), (5, 3), (-5, 3), (0, 6), (6, 0), (1, 6), (-1, 6), (6, 1), (-6, 1),
+    (2, 6), (-2, 6), (6, 2), (-6, 2), (4, 5), (-4, 5), (5, 4), (-5, 4), (3, 6), (-3, 6),
+    (6, 3), (-6, 3), (0, 7), (7, 0), (1, 7), (-1, 7), (5, 5), (-5, 5), (7, 1), (-7, 1),
+    (4, 6), (-4, 6), (6, 4), (-6, 4), (2, 7), (-2, 7), (7, 2), (-7, 2), (3, 7), (-3, 7),
+    (7, 3), (-7, 3), (5, 6), (-5, 6), (6, 5), (-6, 5), (8, 0), (4, 7), (-4, 7), (7, 4),
+    (-7, 4), (8, 1), (8, 2), (6, 6), (-6, 6), (8, 3), (5, 7), (-5, 7), (7, 5), (-7, 5),
+    (8, 4), (6, 7), (-6, 7), (7, 6), (-7, 6), (8, 5), (7, 7), (-7, 7), (8, 6), (8, 7),
+];
+
+/// Decode an entropy-coded image (no transforms, no meta
+/// prefix) of w x h ARGB pixels. Used for transform data,
+/// palettes and the entropy image.
+fn vp8l_decode_entropy_image(
+    br: &mut Vp8lBits,
+    w: usize,
+    h: usize,
+) -> Result<Vec<u32>, &'static str> {
+    let (cache_bits, cache_size) = vp8l_read_cache_info(br)?;
+    let group = vp8l_read_group(br, cache_size)?;
+    vp8l_decode_pixels(br, w, h, &[group], None, 0, cache_bits)
+}
+
+fn vp8l_read_cache_info(br: &mut Vp8lBits) -> Result<(u32, usize), &'static str> {
+    if br.read(1)? == 0 {
+        Ok((0, 0))
+    } else {
+        let bits = br.read(4)?;
+        if !(1..=11).contains(&bits) {
+            return Err("webp: bad colour-cache size");
+        }
+        Ok((bits, 1usize << bits))
+    }
+}
+
+/// Core pixel loop. `entropy` is (image, prefix_bits,
+/// entropy_width) when meta prefix codes are in use.
+fn vp8l_decode_pixels(
+    br: &mut Vp8lBits,
+    w: usize,
+    h: usize,
+    groups: &[Vp8lGroup],
+    entropy: Option<(&[u32], u32, usize)>,
+    _unused: u32,
+    cache_bits: u32,
+) -> Result<Vec<u32>, &'static str> {
+    let total = w.checked_mul(h).ok_or("webp: image too large")?;
+    let mut pixels: Vec<u32> = Vec::with_capacity(total);
+    let mut cache: Vec<u32> = if cache_bits > 0 {
+        vec![0u32; 1usize << cache_bits]
+    } else {
+        Vec::new()
+    };
+    let cache_insert = |cache: &mut Vec<u32>, px: u32| {
+        if cache_bits > 0 {
+            let idx = (0x1e35a7bdu32.wrapping_mul(px) >> (32 - cache_bits)) as usize;
+            cache[idx] = px;
+        }
+    };
+    while pixels.len() < total {
+        let (x, y) = (pixels.len() % w, pixels.len() / w);
+        let group = match entropy {
+            Some((img, prefix_bits, ew)) => {
+                let pos = (y >> prefix_bits) * ew + (x >> prefix_bits);
+                let meta = ((img[pos] >> 8) & 0xFFFF) as usize;
+                groups.get(meta).ok_or("webp: meta prefix code out of range")?
+            }
+            None => &groups[0],
+        };
+        let sym = group.codes[0].decode(br)?;
+        if sym < 256 {
+            let green = sym as u32;
+            let red = group.codes[1].decode(br)? as u32;
+            let blue = group.codes[2].decode(br)? as u32;
+            let alpha = group.codes[3].decode(br)? as u32;
+            let px = (alpha << 24) | (red << 16) | (green << 8) | blue;
+            pixels.push(px);
+            cache_insert(&mut cache, px);
+        } else if sym < 256 + 24 {
+            let length = vp8l_prefix_value(br, sym - 256)?;
+            let dist_sym = group.codes[4].decode(br)?;
+            let dist_code = vp8l_prefix_value(br, dist_sym)?;
+            let dist = if dist_code <= 120 {
+                let (dx, dy) = VP8L_DIST_MAP[dist_code - 1];
+                let d = dx + dy * w as i32;
+                if d < 1 { 1 } else { d as usize }
+            } else {
+                dist_code - 120
+            };
+            if dist > pixels.len() {
+                return Err("webp: backward reference before image start");
+            }
+            if length > total - pixels.len() {
+                return Err("webp: backward reference overruns image");
+            }
+            let start = pixels.len() - dist;
+            for i in 0..length {
+                let px = pixels[start + i];
+                pixels.push(px);
+                cache_insert(&mut cache, px);
+            }
+        } else {
+            let idx = (sym - 280) as usize;
+            let px = *cache.get(idx).ok_or("webp: colour-cache index out of range")?;
+            pixels.push(px);
+            cache_insert(&mut cache, px);
+        }
+    }
+    Ok(pixels)
+}
+
+enum Vp8lTransform {
+    Predictor { size_bits: u32, tiles: Vec<u32>, tile_w: usize, width: usize },
+    CrossColor { size_bits: u32, tiles: Vec<u32>, tile_w: usize, width: usize },
+    SubtractGreen { width: usize },
+    ColorIndex { palette: Vec<u32>, width_bits: u32, width: usize },
+}
+
+impl Vp8lTransform {
+    fn width(&self) -> usize {
+        match self {
+            Vp8lTransform::Predictor { width, .. }
+            | Vp8lTransform::CrossColor { width, .. }
+            | Vp8lTransform::SubtractGreen { width }
+            | Vp8lTransform::ColorIndex { width, .. } => *width,
+        }
+    }
+}
+
+fn div_round_up(n: usize, d: usize) -> usize {
+    (n + d - 1) / d
+}
+
+/// Decode a VP8L bitstream (the chunk payload, starting at
+/// the 0x2f signature) to ARGB pixels.
+fn decode_vp8l(data: &[u8]) -> Result<Image, &'static str> {
+    let mut br = Vp8lBits::new(data);
+    if br.read(8)? != 0x2f {
+        return Err("webp: bad VP8L signature");
+    }
+    let width = br.read(14)? as usize + 1;
+    let height = br.read(14)? as usize + 1;
+    let _alpha_is_used = br.read(1)?;
+    if br.read(3)? != 0 {
+        return Err("webp: unsupported VP8L version");
+    }
+    check_dims(width as u32, height as u32)?;
+
+    // Transforms, in stream order. `cur_w` is the coded width
+    // at this stage (colour indexing narrows it).
+    let mut transforms: Vec<Vp8lTransform> = Vec::new();
+    let mut seen = [false; 4];
+    let mut cur_w = width;
+    while br.read(1)? == 1 {
+        let ttype = br.read(2)? as usize;
+        if seen[ttype] {
+            return Err("webp: duplicate transform");
+        }
+        seen[ttype] = true;
+        match ttype {
+            0 | 1 => {
+                let size_bits = br.read(3)? + 2;
+                let tile_w = div_round_up(cur_w, 1 << size_bits);
+                let tile_h = div_round_up(height, 1 << size_bits);
+                let tiles = vp8l_decode_entropy_image(&mut br, tile_w, tile_h)?;
+                if ttype == 0 {
+                    transforms.push(Vp8lTransform::Predictor {
+                        size_bits, tiles, tile_w, width: cur_w,
+                    });
+                } else {
+                    transforms.push(Vp8lTransform::CrossColor {
+                        size_bits, tiles, tile_w, width: cur_w,
+                    });
+                }
+            }
+            2 => transforms.push(Vp8lTransform::SubtractGreen { width: cur_w }),
+            _ => {
+                let num_colors = br.read(8)? as usize + 1;
+                let mut palette = vp8l_decode_entropy_image(&mut br, num_colors, 1)?;
+                // Palette is delta-coded per channel.
+                for i in 1..palette.len() {
+                    palette[i] = add_argb(palette[i], palette[i - 1]);
+                }
+                let width_bits = if num_colors <= 2 {
+                    3
+                } else if num_colors <= 4 {
+                    2
+                } else if num_colors <= 16 {
+                    1
+                } else {
+                    0
+                };
+                transforms.push(Vp8lTransform::ColorIndex {
+                    palette, width_bits, width: cur_w,
+                });
+                cur_w = div_round_up(cur_w, 1 << width_bits);
+            }
+        }
+    }
+
+    // Main image: colour-cache info, meta prefix, groups, pixels.
+    let (cache_bits, cache_size) = vp8l_read_cache_info(&mut br)?;
+    let mut entropy_img: Vec<u32> = Vec::new();
+    let mut prefix_bits = 0u32;
+    let mut entropy_w = 0usize;
+    let num_groups = if br.read(1)? == 1 {
+        prefix_bits = br.read(3)? + 2;
+        entropy_w = div_round_up(cur_w, 1 << prefix_bits);
+        let entropy_h = div_round_up(height, 1 << prefix_bits);
+        entropy_img = vp8l_decode_entropy_image(&mut br, entropy_w, entropy_h)?;
+        let max_meta = entropy_img
+            .iter()
+            .map(|p| ((p >> 8) & 0xFFFF) as usize)
+            .max()
+            .unwrap_or(0);
+        if max_meta >= 2048 {
+            return Err("webp: too many prefix-code groups");
+        }
+        max_meta + 1
+    } else {
+        1
+    };
+    let mut groups: Vec<Vp8lGroup> = Vec::with_capacity(num_groups);
+    for _ in 0..num_groups {
+        groups.push(vp8l_read_group(&mut br, cache_size)?);
+    }
+    let entropy = if entropy_img.is_empty() {
+        None
+    } else {
+        Some((entropy_img.as_slice(), prefix_bits, entropy_w))
+    };
+    let mut pixels = vp8l_decode_pixels(&mut br, cur_w, height, &groups, entropy, 0, cache_bits)?;
+    let mut img_w = cur_w;
+
+    // Inverse transforms, last-read first.
+    for t in transforms.iter().rev() {
+        match t {
+            Vp8lTransform::SubtractGreen { .. } => {
+                for px in pixels.iter_mut() {
+                    let g = (*px >> 8) & 0xFF;
+                    let r = (((*px >> 16) & 0xFF) + g) & 0xFF;
+                    let b = ((*px & 0xFF) + g) & 0xFF;
+                    *px = (*px & 0xFF00_FF00) | (r << 16) | b;
+                }
+            }
+            Vp8lTransform::ColorIndex { palette, width_bits, width: out_w } => {
+                let per = 1usize << width_bits;
+                let bits_each = 8 / per;
+                let mask = (1u32 << bits_each) - 1;
+                let mut out = vec![0u32; out_w * height];
+                for y in 0..height {
+                    for x in 0..*out_w {
+                        let packed = pixels[y * img_w + x / per];
+                        let idx = ((packed >> 8) >> ((x % per) * bits_each)) & mask;
+                        out[y * out_w + x] =
+                            palette.get(idx as usize).copied().unwrap_or(0);
+                    }
+                }
+                pixels = out;
+                img_w = *out_w;
+            }
+            Vp8lTransform::Predictor { size_bits, tiles, tile_w, .. } => {
+                vp8l_inverse_predictor(&mut pixels, img_w, height, *size_bits, tiles, *tile_w)?;
+            }
+            Vp8lTransform::CrossColor { size_bits, tiles, tile_w, .. } => {
+                vp8l_inverse_cross_color(&mut pixels, img_w, height, *size_bits, tiles, *tile_w);
+            }
+        }
+        debug_assert_eq!(img_w, t.width());
+    }
+    if img_w != width {
+        return Err("webp: transform width mismatch");
+    }
+    Ok(Image { width: width as u32, height: height as u32, pixels })
+}
+
+/// Per-channel wrapping add of two ARGB pixels.
+fn add_argb(a: u32, b: u32) -> u32 {
+    let mut out = 0u32;
+    for shift in [0, 8, 16, 24] {
+        let v = ((a >> shift) & 0xFF) + ((b >> shift) & 0xFF);
+        out |= (v & 0xFF) << shift;
+    }
+    out
+}
+
+fn avg2_px(a: u32, b: u32) -> u32 {
+    let mut out = 0u32;
+    for shift in [0, 8, 16, 24] {
+        out |= ((((a >> shift) & 0xFF) + ((b >> shift) & 0xFF)) / 2) << shift;
+    }
+    out
+}
+
+fn vp8l_predict(mode: u32, l: u32, t: u32, tl: u32, tr: u32) -> Result<u32, &'static str> {
+    Ok(match mode {
+        0 => 0xFF00_0000,
+        1 => l,
+        2 => t,
+        3 => tr,
+        4 => tl,
+        5 => avg2_px(avg2_px(l, tr), t),
+        6 => avg2_px(l, tl),
+        7 => avg2_px(l, t),
+        8 => avg2_px(tl, t),
+        9 => avg2_px(t, tr),
+        10 => avg2_px(avg2_px(l, tl), avg2_px(t, tr)),
+        11 => {
+            // Select: L or T, whichever is closer (Manhattan)
+            // to L + T - TL per channel.
+            let (mut pl, mut pt) = (0i32, 0i32);
+            for shift in [0, 8, 16, 24] {
+                let (lv, tv, tlv) = (
+                    ((l >> shift) & 0xFF) as i32,
+                    ((t >> shift) & 0xFF) as i32,
+                    ((tl >> shift) & 0xFF) as i32,
+                );
+                let p = lv + tv - tlv;
+                pl += (p - lv).abs();
+                pt += (p - tv).abs();
+            }
+            if pl < pt { l } else { t }
+        }
+        12 | 13 => {
+            let mut out = 0u32;
+            for shift in [0, 8, 16, 24] {
+                let (lv, tv, tlv) = (
+                    ((l >> shift) & 0xFF) as i32,
+                    ((t >> shift) & 0xFF) as i32,
+                    ((tl >> shift) & 0xFF) as i32,
+                );
+                let v = if mode == 12 {
+                    lv + tv - tlv
+                } else {
+                    let a = (lv + tv) / 2;
+                    a + (a - tlv) / 2
+                };
+                out |= (v.clamp(0, 255) as u32) << shift;
+            }
+            out
+        }
+        _ => return Err("webp: bad predictor mode"),
+    })
+}
+
+fn vp8l_inverse_predictor(
+    pixels: &mut [u32],
+    w: usize,
+    h: usize,
+    size_bits: u32,
+    tiles: &[u32],
+    tile_w: usize,
+) -> Result<(), &'static str> {
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let pred = if x == 0 && y == 0 {
+                0xFF00_0000
+            } else if y == 0 {
+                pixels[i - 1] // top row: L
+            } else if x == 0 {
+                pixels[i - w] // left column: T
+            } else {
+                let tile = tiles[(y >> size_bits) * tile_w + (x >> size_bits)];
+                let mode = (tile >> 8) & 0xFF;
+                let l = pixels[i - 1];
+                let t = pixels[i - w];
+                let tl = pixels[i - w - 1];
+                // Rightmost column: TR is the leftmost pixel
+                // of the current row (spec §4.1).
+                let tr = if x + 1 < w { pixels[i - w + 1] } else { pixels[y * w] };
+                vp8l_predict(mode, l, t, tl, tr)?
+            };
+            pixels[i] = add_argb(pixels[i], pred);
+        }
+    }
+    Ok(())
+}
+
+fn vp8l_inverse_cross_color(
+    pixels: &mut [u32],
+    w: usize,
+    h: usize,
+    size_bits: u32,
+    tiles: &[u32],
+    tile_w: usize,
+) {
+    // Tile pixel channels: red = red_to_blue multiplier,
+    // green = green_to_blue, blue = green_to_red (each a
+    // signed 3.5 fixed-point value). Channel values fed to
+    // the delta are signed bytes.
+    let delta = |t: u8, c: u8| -> i32 { ((t as i8 as i32) * (c as i8 as i32)) >> 5 };
+    for y in 0..h {
+        for x in 0..w {
+            let i = y * w + x;
+            let tile = tiles[(y >> size_bits) * tile_w + (x >> size_bits)];
+            let green_to_red = (tile & 0xFF) as u8;
+            let green_to_blue = ((tile >> 8) & 0xFF) as u8;
+            let red_to_blue = ((tile >> 16) & 0xFF) as u8;
+            let px = pixels[i];
+            let green = ((px >> 8) & 0xFF) as u8;
+            let red = ((px >> 16) & 0xFF) as i32 + delta(green_to_red, green);
+            let blue = (px & 0xFF) as i32
+                + delta(green_to_blue, green)
+                + delta(red_to_blue, (red & 0xFF) as u8);
+            pixels[i] = (px & 0xFF00_FF00)
+                | (((red & 0xFF) as u32) << 16)
+                | ((blue & 0xFF) as u32);
+        }
+    }
+}
+
+/// WebP container: simple VP8L, extended VP8X+VP8L, and
+/// animated (first ANMF frame, composited on the canvas).
+/// Lossy VP8 returns a distinct error.
+pub fn decode_webp(data: &[u8]) -> Result<Image, &'static str> {
+    if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
+        return Err("webp: bad RIFF header");
+    }
+    let mut canvas: Option<(u32, u32)> = None;
+    let mut pos = 12usize;
+    while pos + 8 <= data.len() {
+        let fourcc = &data[pos..pos + 4];
+        let size = u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]])
+            as usize;
+        let start = pos + 8;
+        if start + size > data.len() {
+            return Err("webp: truncated chunk");
+        }
+        let chunk = &data[start..start + size];
+        match fourcc {
+            b"VP8L" => return decode_vp8l(chunk),
+            b"VP8 " => {
+                return Err("webp: lossy VP8 not supported yet (lossless VP8L only)");
+            }
+            b"VP8X" => {
+                if chunk.len() < 10 {
+                    return Err("webp: short VP8X");
+                }
+                let w = (chunk[4] as u32) | ((chunk[5] as u32) << 8) | ((chunk[6] as u32) << 16);
+                let h = (chunk[7] as u32) | ((chunk[8] as u32) << 8) | ((chunk[9] as u32) << 16);
+                canvas = Some((w + 1, h + 1));
+            }
+            b"ANIM" => {} // background colour + loop count: first frame only
+            b"ANMF" => {
+                // Frame header 16 bytes, then sub-chunks.
+                if chunk.len() < 16 {
+                    return Err("webp: short ANMF");
+                }
+                let fx = ((chunk[0] as usize) | ((chunk[1] as usize) << 8)
+                    | ((chunk[2] as usize) << 16)) * 2;
+                let fy = ((chunk[3] as usize) | ((chunk[4] as usize) << 8)
+                    | ((chunk[5] as usize) << 16)) * 2;
+                let mut sub = 16usize;
+                while sub + 8 <= chunk.len() {
+                    let scc = &chunk[sub..sub + 4];
+                    let ssize = u32::from_le_bytes([
+                        chunk[sub + 4], chunk[sub + 5], chunk[sub + 6], chunk[sub + 7],
+                    ]) as usize;
+                    let sstart = sub + 8;
+                    if sstart + ssize > chunk.len() {
+                        return Err("webp: truncated ANMF sub-chunk");
+                    }
+                    let schunk = &chunk[sstart..sstart + ssize];
+                    match scc {
+                        b"VP8L" => {
+                            let frame = decode_vp8l(schunk)?;
+                            let (cw, ch) = canvas.unwrap_or((frame.width, frame.height));
+                            check_dims(cw, ch)?;
+                            if fx == 0 && fy == 0 && cw == frame.width && ch == frame.height {
+                                return Ok(frame);
+                            }
+                            let mut pixels = vec![0u32; cw as usize * ch as usize];
+                            for y in 0..frame.height as usize {
+                                for x in 0..frame.width as usize {
+                                    let (cx, cy) = (fx + x, fy + y);
+                                    if cx < cw as usize && cy < ch as usize {
+                                        pixels[cy * cw as usize + cx] =
+                                            frame.pixels[y * frame.width as usize + x];
+                                    }
+                                }
+                            }
+                            return Ok(Image { width: cw, height: ch, pixels });
+                        }
+                        b"VP8 " => {
+                            return Err(
+                                "webp: lossy VP8 not supported yet (lossless VP8L only)",
+                            );
+                        }
+                        _ => {}
+                    }
+                    sub = sstart + ssize + (ssize & 1);
+                }
+                return Err("webp: ANMF without image data");
+            }
+            _ => {} // ICCP / EXIF / XMP / ALPH (lossy alpha): skip
+        }
+        pos = start + size + (size & 1);
+    }
+    Err("webp: no image chunk")
 }

@@ -116,8 +116,13 @@ impl Browser {
         // Parse URL
         let parsed_url = Url::parse(url)?;
         
-        // Fetch resource
-        let content = self.fetch(&parsed_url)?;
+        // Fetch resource. Stage 74: a navigation from the
+        // address bar / history has no initiator page (there
+        // is no link-click or form navigation in this engine
+        // yet), so it is a first-party top-level context for
+        // SameSite; a cross-site redirect hop rewrites that
+        // inside the HTTP client.
+        let content = self.fetch_ctx(&parsed_url, None, true)?;
         println!("[browser] navigate: fetched {} bytes", content.len());
 
         // The fetch succeeded and this is an HTML page: record it
@@ -209,11 +214,27 @@ impl Browser {
         Ok(())
     }
 
-    /// Fetch resource from URL
+    /// Fetch a subresource (<script src>, <img>) for the
+    /// current page: Stage 74 SameSite context is the page
+    /// URL as initiator, not top-level.
     fn fetch(&self, url: &Url) -> Result<Vec<u8>, BrowserError> {
+        let initiator = if self.current_url.is_empty() {
+            None
+        } else {
+            Some(self.current_url.as_str())
+        };
+        self.fetch_ctx(url, initiator, false)
+    }
+
+    fn fetch_ctx(
+        &self,
+        url: &Url,
+        initiator: Option<&str>,
+        top_level: bool,
+    ) -> Result<Vec<u8>, BrowserError> {
         match url.scheme.as_str() {
-            "http" => self.fetch_http(url, false),
-            "https" => self.fetch_http(url, true),
+            "http" => self.fetch_http(url, false, initiator, top_level),
+            "https" => self.fetch_http(url, true, initiator, top_level),
             "file" => self.fetch_file(url),
             _ => Err(BrowserError::UnsupportedProtocol),
         }
@@ -223,7 +244,7 @@ impl Browser {
     ///
     /// The old version was a placeholder returning an empty page, so the
     /// browser could never load anything from the network.
-    fn fetch_http(&self, url: &Url, tls: bool) -> Result<Vec<u8>, BrowserError> {
+    fn fetch_http(&self, url: &Url, tls: bool, initiator: Option<&str>, top_level: bool) -> Result<Vec<u8>, BrowserError> {
         // Stage 62: https now goes through the real TLS 1.3 client
         // (net::http::get -> request_https). The old code rejected
         // https here even after TLS landed in fetch()/XHR, so the
@@ -251,7 +272,16 @@ impl Browser {
             full = alloc::format!("{}?{}", full, url.query);
         }
 
-        match crate::net::http::get(&full) {
+        // Stage 74: build the request explicitly so the
+        // SameSite context (initiator / top-level) travels
+        // with it; http::get would default to a typed
+        // navigation.
+        let request = crate::net::http::Request::get(&full).map(|mut r| {
+            r.initiator = initiator.map(String::from);
+            r.top_level = top_level;
+            r
+        });
+        match request.and_then(|r| crate::net::http::request(&r)) {
             Ok(resp) => {
                 // TK-20: an HTTP error status is a failure, not a page.
                 // fetch_http used to return Ok(resp.body) for ANY status,

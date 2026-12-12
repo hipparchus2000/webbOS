@@ -331,42 +331,29 @@ pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
         
         // Map a large region of physical memory to higher half.
         // This covers 0-4GB mapped at 0xFFFF800000000000, with 2MB
-        // large pages — EXCEPT the kernel heap window (see below).
+        // large pages.
         // The 4GB reach is required, not cosmetic (found 10 Dec
-        // 2026): the kernel walks these tables through the offset
-        // mapping (phys + KERNEL_BASE) whenever it maps a page, and
-        // OVMF puts the bootloader's own page tables anywhere in
-        // RAM — with only a 512MB window the walk faulted on a
-        // table at phys 0x3df93000 (#PF, CR2 0xffff80003df93800,
-        // triple fault, boot loop) at -m 1024M. The same fault hit
-        // the bootloader's own identity address first (RIP
-        // 0x3df27799): the identity map below is what fixes that
-        // one; this map is what fixes the kernel-side walk.
-        // HEAP HOLE: the kernel heap lives at virt
-        // 0xFFFF800040000000 (phys 0x40000000, up to HEAP_MAX_SIZE —
-        // must match HEAP_START/HEAP_MAX_SIZE in kernel/src/mm/mod.rs)
-        // and the kernel maps it itself with 4KB pages via map_to,
-        // which errors ParentEntryHugePage when the parent PD entry is
-        // already a 2MB huge page. So the 2MB pages covering the
-        // whole maximum heap window are left unmapped here; map_to
-        // creates fresh PTs for them. (Tried first with the heap
-        // huge-mapped: "heap initialization failed:
-        // ParentEntryHugePage".) The window is the MAXIMUM heap:
-        // the kernel sizes its heap from the RAM actually installed
-        // (half of available RAM, clamped to the maximum), so on a
-        // small-RAM boot most of this window stays unused — the
-        // unmapped pages cost nothing but address space.
-        // Invariant the kernel relies on: heap frames are handed out
-        // lowest-first by BootInfoFrameAllocator and the heap is at
-        // most half of RAM, so heap and page-table frames always sit
-        // below phys 0x40000000 and are never inside this hole.
-        const HEAP_PHYS_START: u64 = 0x40000000;
-        const HEAP_PHYS_SIZE: u64 = 768 * 1024 * 1024; // must match HEAP_MAX_SIZE in kernel mm
+        // 2026): OVMF puts the bootloader's own page tables
+        // anywhere in RAM — with only a 512MB window the walk
+        // faulted on a table at phys 0x3df93000 (#PF, CR2
+        // 0xffff80003df93800, triple fault, boot loop) at -m
+        // 1024M, and the same fault hit the bootloader's own
+        // identity address first (RIP 0x3df27799). Stage 74: the
+        // kernel now walks tables through the identity map
+        // below; this offset map is how the kernel proper
+        // reaches RAM/MMIO (phys + KERNEL_BASE).
+        // Stage 74: NO heap hole in this map any more. The kernel
+        // heap used to live inside the offset map at
+        // KERNEL_BASE+0x40000000, so the 2MB pages covering its
+        // window were left unmapped for the kernel's 4KB map_to.
+        // That capped the heap at 768 MiB, and growing the window
+        // in place collides with device BARs (the QEMU
+        // framebuffer sits at phys 0xC0000000 on a 3 GiB boot).
+        // The heap now lives ABOVE the offset map at
+        // KERNEL_BASE+4 GiB (kernel mm HEAP_START), where nothing
+        // else is mapped, so phys 0-4 GiB is mapped whole here.
         for i in 0..2048u64 { // 2048 * 2MB = 4GB
             let phys = i * 0x200000;
-            if phys >= HEAP_PHYS_START && phys < HEAP_PHYS_START + HEAP_PHYS_SIZE {
-                continue; // kernel heap: kernel maps it with 4KB pages
-            }
             let virt = 0xFFFF_8000_0000_0000 + phys;
             manager.map_large_page(
                 virt,
@@ -394,13 +381,11 @@ pub fn setup_kernel_paging(kernel_size: usize) -> uefi::Result<PhysAddr, ()> {
             )?;
         }
         
-        // Map framebuffer at 0x80000000 (2GB) - used by QEMU for VESA
-        // Map just one 2MB page for now
-        manager.map_large_page(
-            0xFFFF_8000_8000_0000u64,  // Virtual: 0xFFFF800080000000
-            PhysAddr::new(0x80000000),  // Physical: 0x80000000
-            flags::PRESENT | flags::WRITABLE,
-        )?;
+        // Stage 74: the old legacy framebuffer large page at virt
+        // 0xFFFF800080000000 (phys 0x80000000) is gone — it was
+        // redundant: the offset map above already maps that phys
+        // address at that virt, and the real framebuffer
+        // (boot-info address) is reached the same way.
         
         Ok(manager.pml4_addr())
     }

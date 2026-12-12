@@ -240,13 +240,24 @@ impl GgufStream {
         self.file.seek(0);
         let mut off = 0usize;
         while off < data.len() {
-            // Whole-model cache load is ~1 min under TCG; keep
-            // the Stage 71 watchdog fed (see transformer).
+            // Whole-model cache load is minutes under TCG for a
+            // 1.5B model; keep the Stage 71 watchdog fed (see
+            // transformer). Stage 74: read in 4 MiB chunks — a
+            // single read() of the whole file kicked the watchdog
+            // only once, so a >120 s load (the 1.5B, or any load
+            // on a contended host) would reboot mid-load. Progress
+            // prints every 256 MiB so a slow load is visible.
             crate::drivers::timer::watchdog_kick();
-            match self.file.read(&mut data[off..]) {
+            let chunk = (data.len() - off).min(4 * 1024 * 1024);
+            match self.file.read(&mut data[off..off + chunk]) {
                 Ok(0) => { crate::println!("[ai] cache load EOF at {}/{}", off, data.len()); return false; }
                 Err(e) => { crate::println!("[ai] cache load error at {}/{}: {:?}", off, data.len(), e); return false; }
-                Ok(n) => off += n,
+                Ok(n) => {
+                    off += n;
+                    if off % (256 * 1024 * 1024) < chunk && off < data.len() {
+                        crate::println!("[ai] cache load {}/{} bytes", off, data.len());
+                    }
+                }
             }
         }
         self.cache = Some(data);
@@ -255,6 +266,28 @@ impl GgufStream {
 
     pub fn is_cached(&self) -> bool {
         self.cache.is_some()
+    }
+
+    /// Zero-copy view of `len` bytes of tensor `index` at `offset`
+    /// when the whole file is RAM-cached (Stage 74). The GEMV row
+    /// loop used to `read_tensor` every row into a scratch buffer
+    /// even when cached — a full extra copy of the model per token
+    /// (~1.1 GB of memcpy for the 1.5B). Returns None when not
+    /// cached or the range is invalid; callers fall back to
+    /// `read_tensor`, which reports the proper error.
+    pub fn cached_range(&self, index: usize, offset: u64, len: usize) -> Option<&[u8]> {
+        let cache = self.cache.as_ref()?;
+        let t = self.parsed.tensors.get(index)?;
+        let size = t.size_bytes()?;
+        if offset.checked_add(len as u64)? > size {
+            return None;
+        }
+        let start = self
+            .parsed
+            .data_offset
+            .checked_add(t.offset)?
+            .checked_add(offset)? as usize;
+        cache.get(start..start.checked_add(len)?)
     }
 
     /// Stream a whole tensor in `STREAM_PAGE` pages, folding the

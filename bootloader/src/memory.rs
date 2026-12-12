@@ -5,10 +5,15 @@
 use uefi::boot::{allocate_pages, AllocateType, MemoryType};
 use webbos_shared::types::PhysAddr;
 
-/// Allocate a contiguous block of pages
+/// Allocate a contiguous block of pages below 4 GiB. Only used
+/// for page tables (Stage 74): the kernel walks them through the
+/// bootloader's 0-4 GiB identity map, so a table above 4 GiB on a
+/// large-RAM machine would be unreachable. AnyPages placed them
+/// near the top of RAM, which is also inside the kernel heap
+/// hole in the offset map on a 3 GiB boot.
 pub fn alloc_pages(count: usize) -> uefi::Result<PhysAddr, ()> {
     let pages = allocate_pages(
-        AllocateType::AnyPages,
+        AllocateType::MaxAddress(0xFFFF_FFFF),
         MemoryType::LOADER_DATA,
         count,
     )?;

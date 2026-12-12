@@ -24,28 +24,51 @@ pub const PHYSICAL_MEMORY_OFFSET: u64 = KERNEL_BASE;
 #[cfg(target_arch = "aarch64")]
 pub const PHYSICAL_MEMORY_OFFSET: u64 = 0;
 
-/// Kernel heap start address
+/// Kernel heap start address. Stage 74: the x86 heap window moved
+/// OUT of the physical offset map, to KERNEL_BASE + 4 GiB. It used
+/// to sit at offset 0x40000000 (1 GiB) with a matching unmapped
+/// hole in the bootloader's offset map, capping the heap at
+/// 768 MiB. Growing it in place does not work: at offset
+/// 0x80000000 the window [2 GiB, +1280 MiB) contains the QEMU
+/// framebuffer's physical address on a 3 GiB boot (0xC0000000),
+/// so framebuffer writes through phys+offset landed in heap
+/// memory and corrupted the allocator (GPF at the login screen,
+/// observed). Any in-offset window can collide with a device
+/// BAR. Above the 4 GiB offset map there is nothing to collide
+/// with: the bootloader maps phys 0-4 GiB at KERNEL_BASE+0..4 GiB
+/// with no hole, and the heap occupies the next 1280 MiB of
+/// virtual space, page-mapped by the kernel onto frames from
+/// anywhere in RAM.
 #[cfg(target_arch = "x86_64")]
-pub const HEAP_START: u64 = KERNEL_BASE + 0x40000000; // 1GB after kernel base
+pub const HEAP_START: u64 = KERNEL_BASE + 0x1_0000_0000; // 4GB after kernel base
 /// aarch64 heap window: fixed 16 MiB window inside the Pi identity
 /// map, above the kernel, stack and bootloader staging area — the
 /// same design as `arch/aarch64/common/kernel-mm/mod.rs`.
 #[cfg(target_arch = "aarch64")]
 pub const HEAP_START: u64 = 0x1000000; // 16 MiB
 /// Maximum kernel heap size (issue #83). The heap is a page-mapped
-/// region, so this is not structural: the bootloader leaves the whole
-/// window at phys 0x40000000 unmapped in its 2MB-page map
-/// (`bootloader/src/paging.rs` HEAP_PHYS_SIZE, must match this), and
-/// the kernel maps as much of it as the RAM allows with 4KB pages.
-/// The heap actually used is half of the available RAM, clamped to
-/// [HEAP_MIN_SIZE, HEAP_MAX_SIZE] and rounded down to a 2MB boundary
-/// (so it always covers whole bootloader 2MB pages): 8 MB minimum so
-/// a small-RAM boot keeps the old heap, 256 MB maximum. Half of RAM
-/// leaves the other half for page tables, the framebuffer, DMA and
-/// whatever the kernel maps later; frames are handed out lowest-first
-/// by BootInfoFrameAllocator, so heap and page-table frames always
-/// sit below phys 0x40000000 and never inside the bootloader's hole.
-pub const HEAP_MAX_SIZE: u64 = 768 * 1024 * 1024; // 768MB max heap (Stage 67: RAM-cache a 0.5B GGUF)
+/// region, so this is not structural: the kernel maps as much of
+/// the window above the offset map as the RAM allows with 4KB
+/// pages. The heap actually used is half of the available RAM,
+/// clamped to [HEAP_MIN_SIZE, HEAP_MAX_SIZE] and rounded down to
+/// a 2MB boundary: 8 MB minimum so a small-RAM boot keeps the old
+/// heap. Half of RAM leaves the other half for page tables, the
+/// framebuffer, DMA and whatever the kernel maps later. Heap
+/// frames are handed out lowest-first and the heap is at most
+/// 1280 MiB, so frames stay below 4 GiB where their phys+offset
+/// DMA aliases are valid.
+/// x86 maximum 1280 MiB (Stage 74): enough to RAM-cache the
+/// Qwen2.5-1.5B Q4_K_M GGUF (1065 MiB) plus its KV cache and
+/// tokenizer with the 32 MiB reserve the `ai` commands keep, on a
+/// 3 GiB+ boot (heap = half of RAM).
+/// aarch64 stays at 768 MiB: the Pi heap is a fixed identity-mapped
+/// window from 16 MiB and no Pi target has been verified with a
+/// larger one (Pi 3 has 1 GiB RAM total; a 1.5B model there is a
+/// disk-streaming proposition, not a RAM-cache one).
+#[cfg(target_arch = "x86_64")]
+pub const HEAP_MAX_SIZE: u64 = 1280 * 1024 * 1024;
+#[cfg(target_arch = "aarch64")]
+pub const HEAP_MAX_SIZE: u64 = 768 * 1024 * 1024;
 /// Minimum kernel heap size (the old fixed size)
 pub const HEAP_MIN_SIZE: u64 = 8 * 1024 * 1024; // 8MB heap minimum
 /// Heap size chosen at boot (set by `init`, read by `print_stats`)
@@ -107,8 +130,16 @@ pub unsafe fn init(boot_info: &'static BootInfo) {
     };
     #[cfg(target_arch = "x86_64")]
     {
-        // Initialize paging
-        let mut mapper = crate::arch::paging::init(PHYSICAL_MEMORY_OFFSET);
+        // Initialize paging. Stage 74: the mapper walks page
+        // tables through the IDENTITY map (offset 0), not the
+        // offset map. OVMF places the bootloader's own page
+        // tables near the top of RAM; the identity map covers
+        // 0-4 GiB with no holes, and the bootloader now allocates
+        // its tables below 4 GiB, so identity walks are always
+        // valid wherever the tables landed. (The offset map is
+        // still how the kernel proper reaches RAM/MMIO; only
+        // table walks changed.)
+        let mut mapper = crate::arch::paging::init(0);
 
         // Initialize frame allocator
         let mut frame_allocator = BootInfoFrameAllocator::init(memory_map);
@@ -217,7 +248,8 @@ pub fn phys_to_virt(addr: PhysAddr) -> VirtAddr {
 pub fn virt_to_phys(addr: VirtAddr) -> Option<PhysAddr> {
     #[cfg(target_arch = "x86_64")]
     {
-        return crate::arch::paging::translate_addr(addr.as_u64(), PHYSICAL_MEMORY_OFFSET)
+        // Table walk via the identity map, as in `init` above.
+        return crate::arch::paging::translate_addr(addr.as_u64(), 0)
             .map(|p| PhysAddr::new(p.as_u64()));
     }
     #[cfg(target_arch = "aarch64")]

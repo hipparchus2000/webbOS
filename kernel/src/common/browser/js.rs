@@ -8818,6 +8818,16 @@ impl JsContext {
         for (k, v) in headers {
             req.header(k, v);
         }
+        // Stage 74 (SameSite): fetch/XHR/module imports are
+        // subresource requests initiated by the page, never
+        // top-level navigations — cross-site, only
+        // SameSite=None cookies go out.
+        req.initiator = if self.base_url.is_empty() {
+            None
+        } else {
+            Some(self.base_url.clone())
+        };
+        req.top_level = false;
         crate::net::http::request(&req).map_err(|_| ())
     }
 

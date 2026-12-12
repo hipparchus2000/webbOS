@@ -46,6 +46,9 @@ pub fn handle_command(rest: &str) {
         Some("listen") => super::whisper::cmd_listen(rest),
         Some("voiceask") => super::whisper::cmd_voiceask(rest),
         Some("whispertest") => super::whisper::cmd_whispertest(),
+        Some("piper") => super::piper::cmd_piper(rest),
+        Some("pipervoice") => super::piper::cmd_pipervoice(rest),
+        Some("pipertest") => super::piper::cmd_pipertest(),
         Some("dequant") => cmd_dequant(parts),
         Some("fwd1") => cmd_fwd1(parts),
         Some("bench") => cmd_bench(parts),
@@ -76,6 +79,9 @@ fn print_usage() {
     crate::println!("[ai]   ai listen <model> [ms]              - HDA capture + VAD + transcribe");
     crate::println!("[ai]   ai voiceask <whisper> <wav|record[:ms]> <llm> <table> - transcribe then ai ask");
     crate::println!("[ai]   ai whispertest                      - Whisper front-end golden legs");
+    crate::println!("[ai]   ai piper <model.gguf> <text...>     - Piper VITS speech-out (formant fallback)");
+    crate::println!("[ai]   ai pipervoice <model.gguf|off>      - speak ai ask answers with Piper");
+    crate::println!("[ai]   ai pipertest                        - Piper phoneme/spline golden legs");
 }
 
 fn parse_usize(s: &str) -> Option<usize> {
@@ -659,17 +665,6 @@ fn cmd_run(rest: &str) {
             return;
         }
     };
-    // Cache the whole model in RAM if free heap allows (leave 64MB).
-    let free = super::stream::heap_free();
-    let budget = free.saturating_sub(32 * 1024 * 1024);
-    crate::println!("[ai] heap free {} bytes, cache budget {}", free, budget);
-    let t0 = crate::drivers::timer::ticks();
-    let cached = stream.load_cache(budget);
-    let cache_ms = crate::drivers::timer::ticks().saturating_sub(t0);
-    crate::println!(
-        "[ai] run: model {} bytes, ram_cache={} ({} ms), prompt {} tokens, max_new {}",
-        stream.file_size, cached, cache_ms, ids.len(), max_new
-    );
     let max_pos = ids.len() + max_new + 8;
     let model = match Model::from_parsed(&stream.parsed, max_pos) {
         Ok(m) => m,
@@ -678,12 +673,30 @@ fn cmd_run(rest: &str) {
             return;
         }
     };
+    // Cache the whole model in RAM if free heap allows, reserving
+    // the KV cache plus 32 MiB working space (Stage 74: the flat
+    // reserve alone was smaller than a 1.5B KV cache). Otherwise
+    // the model streams from disk row by row.
+    let free = super::stream::heap_free();
+    let budget = free.saturating_sub(model.kv_bytes() as u64 + 32 * 1024 * 1024);
+    crate::println!("[ai] heap free {} bytes, cache budget {}", free, budget);
+    let t0 = crate::drivers::timer::ticks();
+    let cached = stream.load_cache(budget);
+    let cache_ms = crate::drivers::timer::ticks().saturating_sub(t0);
+    crate::println!(
+        "[ai] run: model {} bytes, ram_cache={} ({} ms), prompt {} tokens, max_new {}",
+        stream.file_size, cached, cache_ms, ids.len(), max_new
+    );
     crate::println!(
         "[ai] model: embd={} layers={} heads={} kv={} ff={} vocab={} kv_cache={} bytes",
         model.n_embd, model.n_layer, model.n_head, model.n_kv,
         model.n_ff, model.vocab, model.kv_bytes()
     );
     let mut st = RunState::new(&model);
+    crate::println!(
+        "[ai] footprint: heap free {} bytes after model cache + KV + state",
+        super::stream::heap_free()
+    );
     // Prefill (batched, Stage 72: weight rows dequantised once
     // per 16-token chunk instead of once per token).
     let t0 = crate::drivers::timer::ticks();
