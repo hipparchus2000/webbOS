@@ -23,7 +23,9 @@
 //! generates real Qwen2.5 text; Stage 68: `tools` (tool_call
 //! parse + todo dispatch); Stage 72: `ask` (tool loop end-to-end
 //! with KV-prefix session reuse), SSE2/NEON dot in `matmul`,
-//! batched prefill in `transformer`.
+//! batched prefill in `transformer`. Stage 73: `whisper`
+//! (speech-in: log-mel, conv stem, encoder-decoder, greedy decode,
+//! `ai transcribe`/`listen`/`voiceask`).
 pub mod ask;
 pub mod cmd;
 pub mod dequant;
@@ -34,5 +36,6 @@ pub mod stream;
 pub mod tokenizer;
 pub mod tools;
 pub mod transformer;
+pub mod whisper;
 
 pub use cmd::handle_command;

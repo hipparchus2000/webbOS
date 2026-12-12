@@ -496,6 +496,41 @@ pub fn play_pcm(mono: &[i16], rate: u32) -> Result<&'static str, &'static str> {
     play_pcm_locked(&mut state, mono, rate, "auto", "PCM")
 }
 
+/// Capture one utterance (Stage 73, for Whisper): HDA capture for
+/// `ms`, decimate 48 kHz stereo -> 16 kHz mono, VAD-trim to the
+/// first utterance when one completes (else the whole buffer —
+/// speech running to the end, or silence, which the caller can
+/// judge from the RMS it prints). Returns 16 kHz mono samples.
+/// The mic->PCM fidelity of this path is a real-hardware gate:
+/// QEMU has no deterministic non-silent input source (design §6),
+/// so in QEMU this proves DMA + decimation + VAD plumbing on
+/// silence only.
+pub fn capture_utterance_ms(ms: u32) -> Result<alloc::vec::Vec<i16>, &'static str> {
+    let ms = ms.clamp(100, 30_000);
+    let mut state = STATE.lock();
+    if !state.probed {
+        probe_locked(&mut state);
+    }
+    let h = state.hda.as_mut().ok_or("no intel-hda device")?;
+    let rep = h.capture(ms)?;
+    println!("[audio] RECORD hda OK frames={} lpib={} raw_rms={} raw_peak={} adc={} pin={}",
+        rep.frames, rep.lpib, rep.raw_rms, rep.raw_peak, rep.adc, rep.pin);
+    let mono = pcm::decimate48_stereo_to_16k_mono(&rep.stereo);
+    println!("[audio] record 16k mono: {} samples rms {} peak {}",
+        mono.len(), pcm::rms(&mono) as u32, pcm::peak(&mono));
+    match pcm::vad_trim(&mono) {
+        Some(utt) => {
+            println!("[audio] vad utterance: {} samples ({} ms)",
+                utt.len(), utt.len() * 1000 / pcm::CAPTURE_RATE as usize);
+            Ok(utt)
+        }
+        None => {
+            println!("[audio] vad: no complete utterance, using whole capture");
+            Ok(mono)
+        }
+    }
+}
+
 /// Thinking blip (Python `play_thinking_sound`): 520 Hz, 150 ms,
 /// sine envelope, amplitude 0.25, generated at 22050 Hz.
 pub fn thinking_blip() -> Result<&'static str, &'static str> {

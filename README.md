@@ -85,8 +85,9 @@ More screenshots from the December 2026 tyre-kicking passes (including Terminal,
   store, LBA48 + exFAT, DNS/DHCP, RTC/time sync, entropy and a software
   watchdog are done. DNS/NTP/public HTTPS still need a home-LAN or Pi
   test — guest UDP egress is blocked in the dev VM.
-- Next: voice in/out, LLM tool loop end-to-end and inference speed,
-  browser cookies and PNG/JPEG. No third-party apps by design — this is
+- Voice in/out (formant speech-out, Whisper speech-in), the LLM tool
+  loop, browser cookies, PNG/JPEG (including progressive) and gzip
+  content-encoding are done. No third-party apps by design — this is
   an appliance OS; local HTML5/CSS/JS single-page apps in its own browser
   are the only other thing it runs.
 
@@ -218,8 +219,8 @@ inference engines that run them are in-tree; the weights are not ours.
 |-------|--------|---------|--------|
 | Qwen2.5-0.5B-Instruct Q4_K_M GGUF | Hugging Face (Qwen) | Apache-2.0 | Running in LenaOS (Stage 67, x86 QEMU) |
 | Qwen2.5-1.5B-Instruct Q4_K_M GGUF | Hugging Face (Qwen) | Apache-2.0 | Downloaded; not yet run (exceeds the current RAM cache) |
-| Whisper-tiny.en Q8_0 GGUF | [handy-computer/whisper-tiny.en-gguf](https://huggingface.co/handy-computer/whisper-tiny.en-gguf), conversion of openai/whisper-tiny.en | MIT | Downloaded 12 Dec 2026; speech-in not yet built |
-| Piper en_GB-cori-medium F16 GGUF | [cstr/piper-voices-GGUF](https://huggingface.co/cstr/piper-voices-GGUF), conversion of rhasspy/piper-voices | Public-domain dataset | Downloaded 12 Dec 2026; speech-out not yet built — formant synthesis planned first, Piper needs a phonemiser |
+| Whisper-tiny.en Q8_0 GGUF | [handy-computer/whisper-tiny.en-gguf](https://huggingface.co/handy-computer/whisper-tiny.en-gguf), conversion of openai/whisper-tiny.en | MIT | Running in LenaOS (Stage 73, x86 QEMU fixtures; real-mic capture unproven) |
+| Piper en_GB-cori-medium F16 GGUF | [cstr/piper-voices-GGUF](https://huggingface.co/cstr/piper-voices-GGUF), conversion of rhasspy/piper-voices | Public-domain dataset | Downloaded 12 Dec 2026; not yet built — formant speech-out is built, Piper needs a phonemiser |
 
 ## Requirements compliance
 

@@ -70,6 +70,13 @@ pub enum MetaValue {
     Bool(bool),
     Str(String),
     Array { elem_type: u32, len: u64 },
+    /// Captured string array (Stage 73, opt-in via
+    /// `parse_from_opts(.., true)`): the Whisper tokenizer token
+    /// list lives in metadata, unlike Qwen's external table file.
+    StrArray(Vec<String>),
+    /// Captured integer array (Stage 73, opt-in): Whisper
+    /// suppress-token lists.
+    IntArray(Vec<i64>),
 }
 
 impl MetaValue {
@@ -84,6 +91,8 @@ impl MetaValue {
             MetaValue::Array { elem_type, len } => {
                 alloc::format!("<array of {} x {}>", elem_type, len)
             }
+            MetaValue::StrArray(v) => alloc::format!("<{} strings>", v.len()),
+            MetaValue::IntArray(v) => alloc::format!("<{} ints>", v.len()),
         }
     }
 }
@@ -393,8 +402,10 @@ impl<S: ByteSource> Reader<S> {
     }
 
     /// Read one metadata value of the given type tag, skipping array
-    /// elements (only the count is kept).
-    fn value(&mut self, ty: u32) -> Result<MetaValue, GgufError> {
+    /// elements (only the count is kept) unless `capture` is set for
+    /// this key (Stage 73: tokenizer tokens + suppress lists; the
+    /// caller decides per key, everything else is still skipped).
+    fn value(&mut self, ty: u32, capture: bool) -> Result<MetaValue, GgufError> {
         Ok(match ty {
             0 => MetaValue::Uint(self.u8()? as u64),
             1 => MetaValue::Int(self.i8()? as i64),
@@ -410,6 +421,24 @@ impl<S: ByteSource> Reader<S> {
                 let len = self.u64()?;
                 if len > 10_000_000 {
                     return Err(GgufError::CountTooLarge);
+                }
+                if capture && elem_type == 8 {
+                    let mut out = Vec::new();
+                    for _ in 0..len {
+                        out.push(self.string()?);
+                    }
+                    return Ok(MetaValue::StrArray(out));
+                }
+                if capture && matches!(elem_type, 4 | 5) {
+                    let mut out = Vec::new();
+                    for _ in 0..len {
+                        out.push(if elem_type == 5 {
+                            self.i32()? as i64
+                        } else {
+                            self.u32()? as i64
+                        });
+                    }
+                    return Ok(MetaValue::IntArray(out));
                 }
                 // Skip the elements; strings are length-prefixed.
                 for _ in 0..len {
@@ -466,6 +495,18 @@ const MAX_STORED_HEADER_BYTES: u64 = 16 * 1024 * 1024;
 /// is never read here. The source must be positioned at the start of
 /// the file, and is borrowed so the caller keeps it for tensor reads.
 pub fn parse_from<S: ByteSource>(src: &mut S) -> Result<GgufFile, GgufError> {
+    parse_from_opts(src, false)
+}
+
+/// `parse_from` with opt-in capture of the metadata arrays the
+/// Whisper slice needs (`tokenizer.ggml.tokens`,
+/// `stt.whisper.suppress_tokens`,
+/// `stt.whisper.begin_suppress_tokens`). Off by default: a Qwen
+/// header's 151k-token array stays skipped exactly as before.
+pub fn parse_from_opts<S: ByteSource>(
+    src: &mut S,
+    capture_arrays: bool,
+) -> Result<GgufFile, GgufError> {
     let mut r = Reader::new(src);
     let magic = r.u32()?;
     if magic != 0x46554747 {
@@ -486,12 +527,37 @@ pub fn parse_from<S: ByteSource>(src: &mut S) -> Result<GgufFile, GgufError> {
     for _ in 0..metadata_kv_count {
         let key = r.string()?;
         let value_type = r.u32()?;
-        let value = r.value(value_type)?;
+        let capture = capture_arrays
+            && matches!(
+                key.as_str(),
+                "tokenizer.ggml.tokens"
+                    | "stt.whisper.suppress_tokens"
+                    | "stt.whisper.begin_suppress_tokens"
+            );
+        let value = r.value(value_type, capture)?;
         stored_bytes = stored_bytes.saturating_add(key.len() as u64);
-        if let MetaValue::Str(s) = &value {
-            stored_bytes = stored_bytes.saturating_add(s.len() as u64);
+        match &value {
+            MetaValue::Str(s) => {
+                stored_bytes = stored_bytes.saturating_add(s.len() as u64);
+            }
+            MetaValue::StrArray(v) => {
+                for s in v {
+                    stored_bytes = stored_bytes
+                        .saturating_add(s.len() as u64 + 24);
+                }
+            }
+            MetaValue::IntArray(v) => {
+                stored_bytes =
+                    stored_bytes.saturating_add(v.len() as u64 * 8);
+            }
+            _ => {}
         }
-        if stored_bytes > MAX_STORED_HEADER_BYTES {
+        let cap = if capture_arrays {
+            MAX_STORED_HEADER_BYTES * 4
+        } else {
+            MAX_STORED_HEADER_BYTES
+        };
+        if stored_bytes > cap {
             return Err(GgufError::CountTooLarge);
         }
         metadata.push((key, value));
@@ -585,8 +651,14 @@ pub fn print_summary(file: &GgufFile, file_size: usize) {
         crate::println!("[gguf] file_type: {}", ft);
     }
     if let Some(v) = file.get("tokenizer.ggml.tokens") {
-        if let MetaValue::Array { len, .. } = v {
-            crate::println!("[gguf] tokenizer tokens: {}", len);
+        match v {
+            MetaValue::Array { len, .. } => {
+                crate::println!("[gguf] tokenizer tokens: {}", len);
+            }
+            MetaValue::StrArray(v) => {
+                crate::println!("[gguf] tokenizer tokens: {} (captured)", v.len());
+            }
+            _ => {}
         }
     }
     match file.total_tensor_bytes() {

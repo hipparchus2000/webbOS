@@ -42,6 +42,10 @@ pub fn handle_command(rest: &str) {
         Some("asktoy") => super::ask::cmd_asktoy(),
         Some("askreset") => super::ask::cmd_askreset(),
         Some("dotbench") => super::ask::cmd_dotbench(rest),
+        Some("transcribe") => super::whisper::cmd_transcribe(rest),
+        Some("listen") => super::whisper::cmd_listen(rest),
+        Some("voiceask") => super::whisper::cmd_voiceask(rest),
+        Some("whispertest") => super::whisper::cmd_whispertest(),
         Some("dequant") => cmd_dequant(parts),
         Some("fwd1") => cmd_fwd1(parts),
         Some("bench") => cmd_bench(parts),
@@ -68,6 +72,10 @@ fn print_usage() {
     crate::println!("[ai]   ai asktoy                           - scripted tool-loop legs");
     crate::println!("[ai]   ai askreset                         - drop ask session / model cache");
     crate::println!("[ai]   ai dotbench [model]                 - scalar vs SIMD dot + batched prefill bench");
+    crate::println!("[ai]   ai transcribe <model> <wav|record[:ms]> - Whisper speech-to-text");
+    crate::println!("[ai]   ai listen <model> [ms]              - HDA capture + VAD + transcribe");
+    crate::println!("[ai]   ai voiceask <whisper> <wav|record[:ms]> <llm> <table> - transcribe then ai ask");
+    crate::println!("[ai]   ai whispertest                      - Whisper front-end golden legs");
 }
 
 fn parse_usize(s: &str) -> Option<usize> {

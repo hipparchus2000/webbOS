@@ -152,9 +152,19 @@ impl GgufStream {
     /// only heap use is the metadata/tensor-table vectors plus the
     /// one-cluster window — independent of the file size.
     pub fn open(path: &str) -> Result<Self, StreamError> {
+        Self::open_opts(path, false)
+    }
+
+    /// Open with the tokenizer/suppress metadata arrays captured
+    /// (Stage 73 Whisper; see `gguf::parse_from_opts`).
+    pub fn open_with_arrays(path: &str) -> Result<Self, StreamError> {
+        Self::open_opts(path, true)
+    }
+
+    fn open_opts(path: &str, capture_arrays: bool) -> Result<Self, StreamError> {
         let mut file = boot_disk::open_paged(path).ok_or(StreamError::NotFound)?;
         let file_size = file.size();
-        let parsed = gguf::parse_from(&mut file)?;
+        let parsed = gguf::parse_from_opts(&mut file, capture_arrays)?;
         Ok(GgufStream {
             file,
             cache: None,

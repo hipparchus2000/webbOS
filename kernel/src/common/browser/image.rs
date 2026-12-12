@@ -1,5 +1,8 @@
 //! Image decoding (Stage 72, browser leftovers): DEFLATE inflate,
 //! PNG and baseline JPEG, from scratch, no external crates.
+//! Stage 73 adds gzip/deflate body decoding (for HTTP
+//! Content-Encoding, reusing the PNG inflate) and progressive
+//! JPEG (SOF2: spectral selection + successive approximation).
 //!
 //! Decoded form is `Image { width, height, pixels }` with pixels
 //! as 0xAARRGGBB u32s, matching the render framebuffer.
@@ -9,13 +12,16 @@
 //! allows per type; all five row filters; Adam7 interlace;
 //! PLTE + tRNS. CRCs are not verified.
 //!
-//! JPEG: baseline (SOF0) and extended sequential (SOF1) Huffman
-//! DCT, 1-component grey and 3-component YCbCr, arbitrary
-//! sampling factors up to 4x4 per component (covers 4:4:4,
-//! 4:2:2, 4:2:0, 4:1:1), restart markers, 8-bit samples.
-//! Progressive (SOF2), arithmetic coding, lossless, 12-bit and
-//! 4-component (CMYK/YCCK) are rejected with an error, so the
-//! caller falls back to alt text rather than rendering garbage.
+//! JPEG: baseline (SOF0), extended sequential (SOF1) and
+//! progressive (SOF2) Huffman DCT, 1-component grey and
+//! 3-component YCbCr, arbitrary sampling factors up to 4x4 per
+//! component (covers 4:4:4, 4:2:2, 4:2:0, 4:1:1), restart
+//! markers, 8-bit samples. Progressive scans may use spectral
+//! selection (Ss/Se) and successive approximation (Ah/Al, DC
+//! and AC first + refinement scans, EOB runs). Arithmetic
+//! coding, lossless, 12-bit and 4-component (CMYK/YCCK) are
+//! rejected with an error, so the caller falls back to alt
+//! text rather than rendering garbage.
 //!
 //! Caps (heap): each dimension <= 4096, <= 1,048,576 pixels.
 
@@ -167,6 +173,17 @@ const CLEN_ORDER: [usize; 19] = [
 
 /// Raw DEFLATE stream -> bytes, capped at `max_out`.
 pub fn inflate(data: &[u8], max_out: usize) -> Result<Vec<u8>, &'static str> {
+    Ok(inflate_consumed(data, max_out)?.0)
+}
+
+/// As `inflate`, also returning the number of input bytes the
+/// DEFLATE stream occupied (rounded up to a byte boundary) —
+/// gzip needs it to find its CRC32/ISIZE trailer and any
+/// following member.
+fn inflate_consumed(
+    data: &[u8],
+    max_out: usize,
+) -> Result<(Vec<u8>, usize), &'static str> {
     let mut br = BitReader::new(data);
     let mut out: Vec<u8> = Vec::new();
     loop {
@@ -305,7 +322,8 @@ pub fn inflate(data: &[u8], max_out: usize) -> Result<Vec<u8>, &'static str> {
             break;
         }
     }
-    Ok(out)
+    let consumed = br.pos + if br.bit > 0 { 1 } else { 0 };
+    Ok((out, consumed))
 }
 
 /// zlib stream (RFC 1950): 2-byte header, DEFLATE, Adler-32
@@ -325,6 +343,138 @@ pub fn unzlib(data: &[u8], max_out: usize) -> Result<Vec<u8>, &'static str> {
         return Err("zlib: preset dictionary unsupported");
     }
     inflate(&data[2..], max_out)
+}
+
+/// CRC-32 (IEEE, as used by gzip) of `data`.
+fn crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (i, entry) in table.iter_mut().enumerate() {
+        let mut c = i as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 {
+                0xEDB8_8320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
+        }
+        *entry = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+/// gzip stream (RFC 1952) -> bytes, capped at `max_out`
+/// (Stage 73, for HTTP `Content-Encoding: gzip`). Handles the
+/// optional FEXTRA/FNAME/FCOMMENT/FHCRC header fields and
+/// multi-member streams; each member's CRC32 and ISIZE are
+/// verified, so a corrupt body is an error rather than garbage
+/// handed to the HTML parser. Trailing zero padding after the
+/// last member is tolerated.
+pub fn gunzip(data: &[u8], max_out: usize) -> Result<Vec<u8>, &'static str> {
+    let mut out: Vec<u8> = Vec::new();
+    let mut pos = 0usize;
+    loop {
+        // Header: ID1 ID2 CM FLG MTIME(4) XFL OS.
+        if pos + 10 > data.len() {
+            return Err("gzip: truncated header");
+        }
+        if data[pos] != 0x1F || data[pos + 1] != 0x8B {
+            return Err("gzip: bad magic");
+        }
+        if data[pos + 2] != 8 {
+            return Err("gzip: not deflate");
+        }
+        let flg = data[pos + 3];
+        if flg & 0xE0 != 0 {
+            return Err("gzip: reserved flag bits set");
+        }
+        let header_start = pos;
+        pos += 10;
+        if flg & 0x04 != 0 {
+            // FEXTRA: XLEN (LE16) + XLEN bytes.
+            if pos + 2 > data.len() {
+                return Err("gzip: truncated FEXTRA");
+            }
+            let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+            pos += 2;
+            if pos + xlen > data.len() {
+                return Err("gzip: truncated FEXTRA");
+            }
+            pos += xlen;
+        }
+        for flag in [0x08u8, 0x10] {
+            // FNAME, then FCOMMENT: zero-terminated.
+            if flg & flag != 0 {
+                while pos < data.len() && data[pos] != 0 {
+                    pos += 1;
+                }
+                if pos >= data.len() {
+                    return Err("gzip: unterminated name/comment");
+                }
+                pos += 1; // the NUL
+            }
+        }
+        if flg & 0x02 != 0 {
+            // FHCRC: low 16 bits of the header CRC32.
+            if pos + 2 > data.len() {
+                return Err("gzip: truncated FHCRC");
+            }
+            let want = u16::from_le_bytes([data[pos], data[pos + 1]]);
+            if crc32(&data[header_start..pos]) as u16 != want {
+                return Err("gzip: header CRC mismatch");
+            }
+            pos += 2;
+        }
+        if out.len() > max_out {
+            return Err("gzip: output too large");
+        }
+        let (member, consumed) = inflate_consumed(&data[pos..], max_out - out.len())?;
+        pos += consumed;
+        // Trailer: CRC32 + ISIZE, both LE32.
+        if pos + 8 > data.len() {
+            return Err("gzip: truncated trailer");
+        }
+        let want_crc = u32::from_le_bytes([data[pos], data[pos + 1], data[pos + 2], data[pos + 3]]);
+        let want_size =
+            u32::from_le_bytes([data[pos + 4], data[pos + 5], data[pos + 6], data[pos + 7]]);
+        pos += 8;
+        if crc32(&member) != want_crc {
+            return Err("gzip: CRC mismatch");
+        }
+        if member.len() as u64 & 0xFFFF_FFFF != want_size as u64 {
+            return Err("gzip: ISIZE mismatch");
+        }
+        out.extend_from_slice(&member);
+        if pos >= data.len() {
+            return Ok(out);
+        }
+        if data[pos..].iter().all(|&b| b == 0) {
+            return Ok(out); // zero padding after last member
+        }
+        // Otherwise another member must follow.
+    }
+}
+
+/// HTTP `Content-Encoding: deflate` body -> bytes, capped at
+/// `max_out`. RFC 9110 defines "deflate" as the zlib format
+/// (RFC 1950); some old servers send raw DEFLATE instead, so a
+/// body whose first two bytes are not a valid zlib header is
+/// tried as raw DEFLATE. A body with a valid zlib header is
+/// only ever decoded as zlib — never reinterpreted as raw if
+/// that fails.
+pub fn http_deflate(data: &[u8], max_out: usize) -> Result<Vec<u8>, &'static str> {
+    let zlib_header_ok = data.len() >= 2
+        && data[0] & 0x0F == 8
+        && (data[0] as u32 * 256 + data[1] as u32) % 31 == 0
+        && data[1] & 0x20 == 0;
+    if zlib_header_ok {
+        unzlib(data, max_out)
+    } else {
+        inflate(data, max_out)
+    }
 }
 
 // ================= PNG =================
@@ -624,7 +774,7 @@ fn png_pixel(
     Ok(((a as u32) << 24) | ((r as u32) << 16) | ((g as u32) << 8) | b as u32)
 }
 
-// ================= JPEG (baseline) =================
+// ================= JPEG (baseline + progressive) =================
 
 const ZIGZAG: [usize; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26, 33, 40, 48, 41, 34, 27,
@@ -690,8 +840,19 @@ impl<'a> JpegBits<'a> {
             marker: None,
         }
     }
-    fn fill(&mut self) {
-        while self.nbits <= 24 {
+    /// Load entropy bytes until at least `need` bits are
+    /// buffered. Deliberately loads no more than needed
+    /// (Stage 73): the old fill-to-32-bits over-buffered, so
+    /// at a restart marker / scan end the buffered-byte count
+    /// included 0xFF padding inserted at the marker and the
+    /// rewind in `rewind_to_marker` overshot into entropy
+    /// data before an earlier restart marker (progressive
+    /// EOB-run blocks consume no bits, so this repeated).
+    /// With need-based loading, `nbits < 8` after every
+    /// `bits()` call and `pos` is exactly the next unread
+    /// byte — the marker at a scan/restart boundary.
+    fn fill(&mut self, need: u32) {
+        while self.nbits < need {
             if self.pos >= self.data.len() {
                 // Pad with 1 bits past the end (truncated scans
                 // then fail on marker/dimension checks).
@@ -735,7 +896,7 @@ impl<'a> JpegBits<'a> {
             return Ok(0);
         }
         if self.nbits < n {
-            self.fill();
+            self.fill(n);
         }
         let shift = self.nbits - n;
         let v = (self.acc >> shift) & ((1u32 << n) - 1);
@@ -743,9 +904,14 @@ impl<'a> JpegBits<'a> {
         self.acc &= (1u32 << self.nbits) - 1;
         Ok(v)
     }
-    /// Discard bits to the next byte boundary and consume a
-    /// restart marker if present. Returns the marker byte seen.
-    fn restart(&mut self) -> Option<u8> {
+    /// Discard the partial byte in `acc` and scan forward
+    /// from `pos` to the next marker (FF followed by a byte
+    /// that is not 00 stuffing or FF fill). With need-based
+    /// filling `pos` is already at the marker at a scan or
+    /// restart boundary; the scan only skips fill bytes.
+    /// Returns the position of the marker's FF byte, or None
+    /// at EOF.
+    fn rewind_to_marker(&mut self) -> Option<usize> {
         // Drop partial-byte bits: bits already pulled from the
         // stream beyond the byte boundary are padding 1s or the
         // start of the marker. Rewind: whole bytes buffered in
@@ -755,20 +921,33 @@ impl<'a> JpegBits<'a> {
         self.acc = 0;
         self.nbits = 0;
         self.marker = None;
-        // Now scan for FF Dn (skipping fill FFs).
         while self.pos + 1 < self.data.len() {
             if self.data[self.pos] == 0xFF && self.data[self.pos + 1] != 0x00 {
-                let m = self.data[self.pos + 1];
-                if m == 0xFF {
-                    self.pos += 1;
+                if self.data[self.pos + 1] == 0xFF {
+                    self.pos += 1; // fill byte
                     continue;
                 }
-                self.pos += 2;
-                return Some(m);
+                return Some(self.pos);
             }
             self.pos += 1;
         }
         None
+    }
+
+    /// Discard bits to the next byte boundary and consume a
+    /// restart marker if present. Returns the marker byte seen.
+    fn restart(&mut self) -> Option<u8> {
+        let at = self.rewind_to_marker()?;
+        let m = self.data[at + 1];
+        self.pos = at + 2;
+        Some(m)
+    }
+
+    /// End of a progressive scan: position of the next marker
+    /// (not consumed), or the end of the data if there is none
+    /// (missing EOI — the caller renders what it has).
+    fn finish_scan_pos(&mut self) -> usize {
+        self.rewind_to_marker().unwrap_or(self.data.len())
     }
 }
 
@@ -859,10 +1038,24 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image, &'static str> {
     let (mut width, mut height) = (0u32, 0u32);
     let mut comps: Vec<JpegComp> = Vec::new();
     let mut restart_interval = 0usize;
+    // Progressive (SOF2, Stage 73): coefficients accumulate
+    // over multiple scans, then render at EOI. `coeffs[ci]` is
+    // a raster of 8x8 blocks (quantised coefficients, raster
+    // order within a block) covering the MCU-padded grid;
+    // `coeff_dims[ci]` is its (blocks_x, blocks_y).
+    let mut progressive = false;
+    let mut seen_scan = false;
+    let mut coeffs: Vec<Vec<[i32; 64]>> = Vec::new();
+    let mut coeff_dims: Vec<(usize, usize)> = Vec::new();
 
     loop {
         // Find next marker.
         if pos + 1 >= data.len() {
+            if progressive && seen_scan {
+                // Missing EOI after complete scans: render
+                // what was decoded rather than failing.
+                return render_coeffs(width, height, &comps, &qtables, &coeffs, &coeff_dims);
+            }
             return Err("jpeg: truncated (no scan)");
         }
         if data[pos] != 0xFF {
@@ -879,11 +1072,24 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image, &'static str> {
         pos += 2;
         match marker {
             0xD8 => {}                       // SOI again
-            0xD9 => return Err("jpeg: EOI before scan"),
+            0xD9 => {
+                // EOI
+                if progressive && seen_scan {
+                    return render_coeffs(
+                        width,
+                        height,
+                        &comps,
+                        &qtables,
+                        &coeffs,
+                        &coeff_dims,
+                    );
+                }
+                return Err("jpeg: EOI before scan");
+            }
             0x01 | 0xD0..=0xD7 => {}         // standalone
-            0xC2 => return Err("jpeg: progressive JPEG unsupported"),
-            0xC0 | 0xC1 => {
-                // SOF0/SOF1
+            0xC0 | 0xC1 | 0xC2 => {
+                // SOF0/SOF1 (sequential) / SOF2 (progressive)
+                progressive = marker == 0xC2;
                 let (seg, next) = segment(data, pos)?;
                 if seg.len() < 6 {
                     return Err("jpeg: short SOF");
@@ -918,10 +1124,23 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image, &'static str> {
                         dc_pred: 0,
                     });
                 }
+                if progressive {
+                    let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
+                    let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
+                    let mcus_x = (width as usize + hmax * 8 - 1) / (hmax * 8);
+                    let mcus_y = (height as usize + vmax * 8 - 1) / (vmax * 8);
+                    coeffs.clear();
+                    coeff_dims.clear();
+                    for c in comps.iter() {
+                        let (bx, by) = (mcus_x * c.h, mcus_y * c.v);
+                        coeffs.push(vec![[0i32; 64]; bx * by]);
+                        coeff_dims.push((bx, by));
+                    }
+                }
                 pos = next;
             }
             0xC3..=0xCF if marker != 0xC4 && marker != 0xC8 && marker != 0xCC => {
-                return Err("jpeg: unsupported frame type (not baseline)");
+                return Err("jpeg: unsupported frame type");
             }
             0xDB => {
                 // DQT
@@ -1000,8 +1219,12 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image, &'static str> {
                 pos = next;
             }
             0xDA => {
-                // SOS: decode the scan and finish. (Baseline has
-                // a single interleaved scan.)
+                // SOS. Baseline: a single interleaved scan,
+                // decoded and finished here. Progressive: one
+                // of several scans (DC or AC, possibly a
+                // single component), decoded into `coeffs`;
+                // the marker loop then continues to the next
+                // scan / EOI.
                 let (seg, next) = segment(data, pos)?;
                 if comps.is_empty() || width == 0 {
                     return Err("jpeg: scan before frame");
@@ -1010,30 +1233,67 @@ pub fn decode_jpeg(data: &[u8]) -> Result<Image, &'static str> {
                     return Err("jpeg: short SOS");
                 }
                 let ns = seg[0] as usize;
-                if ns != comps.len() || seg.len() < 1 + ns * 2 {
-                    return Err("jpeg: unsupported scan (non-interleaved?)");
+                if ns == 0 || ns > comps.len() || seg.len() < 1 + ns * 2 + 3 {
+                    return Err("jpeg: bad SOS component count");
                 }
+                let mut scan_comps: Vec<usize> = Vec::new();
                 for i in 0..ns {
                     let id = seg[1 + i * 2];
                     let tt = seg[2 + i * 2];
-                    let comp = comps
-                        .iter_mut()
-                        .find(|c| c.id == id)
+                    let ci = comps
+                        .iter()
+                        .position(|c| c.id == id)
                         .ok_or("jpeg: scan component not in frame")?;
-                    comp.dc_table = (tt >> 4) as usize & 3;
-                    comp.ac_table = (tt & 0x0F) as usize & 3;
+                    comps[ci].dc_table = (tt >> 4) as usize & 3;
+                    comps[ci].ac_table = (tt & 0x0F) as usize & 3;
+                    scan_comps.push(ci);
                 }
-                return decode_scan(
+                // Spectral selection / successive approximation.
+                let ss = seg[1 + ns * 2] as usize;
+                let se = seg[2 + ns * 2] as usize;
+                let ah = (seg[3 + ns * 2] >> 4) as usize;
+                let al = (seg[3 + ns * 2] & 0x0F) as usize;
+                if !progressive {
+                    if ns != comps.len() {
+                        return Err("jpeg: unsupported scan (non-interleaved?)");
+                    }
+                    return decode_scan(
+                        data,
+                        next,
+                        width,
+                        height,
+                        &mut comps,
+                        &qtables,
+                        &dc_tables,
+                        &ac_tables,
+                        restart_interval,
+                    );
+                }
+                if ss > se || se > 63 || ah > 13 || al > 13 {
+                    return Err("jpeg: bad progressive scan parameters");
+                }
+                if ss > 0 && ns != 1 {
+                    // AC scans are always single-component.
+                    return Err("jpeg: interleaved AC scan");
+                }
+                pos = decode_prog_scan(
                     data,
                     next,
                     width,
                     height,
                     &mut comps,
-                    &qtables,
+                    &scan_comps,
+                    ss,
+                    se,
+                    ah,
+                    al,
                     &dc_tables,
                     &ac_tables,
                     restart_interval,
-                );
+                    &mut coeffs,
+                    &coeff_dims,
+                )?;
+                seen_scan = true;
             }
             _ => {
                 // APPn / COM / DNL etc.: skip segment.
@@ -1155,7 +1415,21 @@ fn decode_scan(
         }
     }
 
-    // Upsample (nearest) + colour-convert.
+    render_planes(width, height, comps, &plane_dims, &planes)
+}
+
+/// Upsample (nearest) + colour-convert per-component sample
+/// planes to the output image. Shared by the baseline scan
+/// decoder and the progressive coefficient renderer.
+fn render_planes(
+    width: u32,
+    height: u32,
+    comps: &[JpegComp],
+    plane_dims: &[(usize, usize)],
+    planes: &[Vec<u8>],
+) -> Result<Image, &'static str> {
+    let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
+    let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
     let mut pixels = vec![0xFF000000u32; width as usize * height as usize];
     let sample = |ci: usize, x: usize, y: usize| -> u8 {
         let c = &comps[ci];
@@ -1188,6 +1462,326 @@ fn decode_scan(
         height,
         pixels,
     })
+}
+
+/// One progressive scan (Stage 73): decode entropy data at
+/// `start` into the accumulated coefficients, returning the
+/// position of the next marker. DC scans (Ss=0) may be
+/// interleaved over several components (MCU order, as
+/// baseline) or single-component (block raster); AC scans
+/// (Ss>0) are always single-component block raster.
+#[allow(clippy::too_many_arguments)]
+fn decode_prog_scan(
+    data: &[u8],
+    start: usize,
+    width: u32,
+    height: u32,
+    comps: &mut [JpegComp],
+    scan_comps: &[usize],
+    ss: usize,
+    se: usize,
+    ah: usize,
+    al: usize,
+    dc_tables: &[Option<JpegHuff>; 4],
+    ac_tables: &[Option<JpegHuff>; 4],
+    restart_interval: usize,
+    coeffs: &mut [Vec<[i32; 64]>],
+    coeff_dims: &[(usize, usize)],
+) -> Result<usize, &'static str> {
+    let hmax = comps.iter().map(|c| c.h).max().unwrap_or(1);
+    let vmax = comps.iter().map(|c| c.v).max().unwrap_or(1);
+    let mut br = JpegBits::new(data, start);
+    let mut eobrun: usize = 0;
+    for &ci in scan_comps {
+        comps[ci].dc_pred = 0;
+    }
+
+    // Decode one block of component `ci` at block-grid
+    // position (bx, by). A macro because it borrows `br`,
+    // `comps`, `coeffs` and `eobrun` together.
+    macro_rules! block {
+        ($ci:expr, $bx:expr, $by:expr) => {{
+            let ci = $ci;
+            let (blocks_x, _blocks_y) = coeff_dims[ci];
+            let coef = &mut coeffs[ci][$by * blocks_x + $bx];
+            let dc_table = dc_tables[comps[ci].dc_table].as_ref();
+            let ac_table = ac_tables[comps[ci].ac_table].as_ref();
+            decode_prog_block(
+                &mut br,
+                &mut comps[ci].dc_pred,
+                dc_table,
+                ac_table,
+                ss,
+                se,
+                ah,
+                al,
+                coef,
+                &mut eobrun,
+            )?;
+        }};
+    }
+    macro_rules! restart_check {
+        ($count:expr) => {
+            if restart_interval > 0 && $count > 0 && $count % restart_interval == 0 {
+                match br.restart() {
+                    Some(0xD0..=0xD7) => {}
+                    _ => return Err("jpeg: expected restart marker"),
+                }
+                for c in comps.iter_mut() {
+                    c.dc_pred = 0;
+                }
+                eobrun = 0;
+            }
+        };
+    }
+
+    if scan_comps.len() > 1 {
+        // Interleaved (DC) scan: MCU raster, as baseline.
+        let mcus_x = (width as usize + hmax * 8 - 1) / (hmax * 8);
+        let mcus_y = (height as usize + vmax * 8 - 1) / (vmax * 8);
+        let mut mcu_count = 0usize;
+        for my in 0..mcus_y {
+            for mx in 0..mcus_x {
+                restart_check!(mcu_count);
+                for &ci in scan_comps {
+                    let (ch, cv) = (comps[ci].h, comps[ci].v);
+                    for by in 0..cv {
+                        for bx in 0..ch {
+                            block!(ci, mx * ch + bx, my * cv + by);
+                        }
+                    }
+                }
+                mcu_count += 1;
+            }
+        }
+    } else {
+        // Single-component scan: block raster over the
+        // component's sampled dimensions (which can be
+        // smaller than the MCU-padded coefficient grid at
+        // the right/bottom edges; block coordinates coincide).
+        let ci = scan_comps[0];
+        let (ch, cv) = (comps[ci].h, comps[ci].v);
+        let comp_w = (width as usize * ch + hmax - 1) / hmax;
+        let comp_h = (height as usize * cv + vmax - 1) / vmax;
+        let blocks_x = ((comp_w + 7) / 8).min(coeff_dims[ci].0);
+        let blocks_y = ((comp_h + 7) / 8).min(coeff_dims[ci].1);
+        let mut block_count = 0usize;
+        for by in 0..blocks_y {
+            for bx in 0..blocks_x {
+                restart_check!(block_count);
+                block!(ci, bx, by);
+                block_count += 1;
+            }
+        }
+    }
+    Ok(br.finish_scan_pos())
+}
+
+/// Decode one 8x8 block of a progressive scan into `coef`
+/// (quantised coefficients, raster order). `eobrun` is the
+/// AC end-of-block run state carried across blocks.
+#[allow(clippy::too_many_arguments)]
+fn decode_prog_block(
+    br: &mut JpegBits,
+    dc_pred: &mut i32,
+    dc_table: Option<&JpegHuff>,
+    ac_table: Option<&JpegHuff>,
+    ss: usize,
+    se: usize,
+    ah: usize,
+    al: usize,
+    coef: &mut [i32; 64],
+    eobrun: &mut usize,
+) -> Result<(), &'static str> {
+    if ss == 0 {
+        // DC scan.
+        if ah == 0 {
+            // First: differential, value shifted up by Al.
+            let table = dc_table.ok_or("jpeg: missing DC table")?;
+            let t = table.decode(br)? as u32;
+            if t > 15 {
+                return Err("jpeg: bad DC category");
+            }
+            *dc_pred += receive_extend(br, t)?;
+            coef[0] = *dc_pred << al;
+        } else {
+            // Refinement: one bit, ORed into place (the DC
+            // successive-approximation value is the arithmetic
+            // shift of the coefficient, so the refinement bit
+            // is simply the next two's-complement bit).
+            if br.bit()? == 1 {
+                coef[0] |= 1i32 << al;
+            }
+        }
+        return Ok(());
+    }
+
+    // AC scan (single component). Coefficients are
+    // sign-magnitude under successive approximation: the
+    // first scan sends the full magnitude shifted by Al, a
+    // coefficient that first becomes nonzero in a refinement
+    // scan has magnitude exactly 1<<Al, and each refinement
+    // scan may add 1<<Al to an existing magnitude.
+    let table = ac_table.ok_or("jpeg: missing AC table")?;
+    let p1: i32 = 1 << al;
+    // Correction bit for an already-nonzero coefficient.
+    macro_rules! correct {
+        ($idx:expr) => {
+            if coef[$idx] != 0 && br.bit()? == 1 && coef[$idx] & p1 == 0 {
+                coef[$idx] += if coef[$idx] > 0 { p1 } else { -p1 };
+            }
+        };
+    }
+
+    if ah == 0 {
+        // AC first scan.
+        if *eobrun > 0 {
+            *eobrun -= 1;
+            return Ok(());
+        }
+        let mut k = ss;
+        while k <= se {
+            let rs = table.decode(br)?;
+            let (run, size) = ((rs >> 4) as usize, rs & 0x0F);
+            if size == 0 {
+                if run == 15 {
+                    k += 16; // ZRL
+                    continue;
+                }
+                // EOB run: 2^run blocks, plus `run` extra bits.
+                *eobrun = 1usize << run;
+                if run > 0 {
+                    *eobrun += br.bits(run as u32)? as usize;
+                }
+                *eobrun -= 1; // this block
+                break;
+            }
+            if size > 15 {
+                return Err("jpeg: bad AC size in first scan");
+            }
+            // Full shifted magnitude (unlike a refinement
+            // scan, where a newly-nonzero coefficient is
+            // exactly +/-1<<Al).
+            let val = receive_extend(br, size as u32)?;
+            k += run;
+            if k > se {
+                return Err("jpeg: AC coefficient overflow");
+            }
+            coef[ZIGZAG[k]] = val * p1;
+            k += 1;
+        }
+        return Ok(());
+    }
+
+    // AC refinement scan.
+    if *eobrun > 0 {
+        // No new coefficients in this block, but every
+        // already-nonzero coefficient still gets its
+        // correction bit.
+        for k in ss..=se {
+            correct!(ZIGZAG[k]);
+        }
+        *eobrun -= 1;
+        return Ok(());
+    }
+    let mut k = ss;
+    while k <= se {
+        let rs = table.decode(br)?;
+        let (run, size) = ((rs >> 4) as usize, rs & 0x0F);
+        let new_sign: i32 = if size == 0 {
+            if run < 15 {
+                // EOB run starts here: correction bits for
+                // the remaining nonzero coefficients in this
+                // block follow the run-length extra bits.
+                *eobrun = 1usize << run;
+                if run > 0 {
+                    *eobrun += br.bits(run as u32)? as usize;
+                }
+                for kk in k..=se {
+                    correct!(ZIGZAG[kk]);
+                }
+                *eobrun -= 1; // this block
+                return Ok(());
+            }
+            0 // ZRL: 16 still-zero coefficients
+        } else {
+            if size != 1 {
+                return Err("jpeg: bad AC size in refinement scan");
+            }
+            // Sign bit comes before the correction bits of
+            // the nonzero coefficients skipped over below.
+            if br.bit()? == 1 {
+                1
+            } else {
+                -1
+            }
+        };
+        // Advance over still-zero coefficients, consuming a
+        // correction bit for each already-nonzero coefficient
+        // passed. For a new coefficient, `run` zeros are
+        // skipped and it lands on the next zero; for ZRL,
+        // exactly 16 zeros are skipped and nothing lands.
+        let mut zeros_left = if new_sign != 0 { run + 1 } else { 16 };
+        loop {
+            if k > se {
+                return Err("jpeg: AC refinement run overflow");
+            }
+            let idx = ZIGZAG[k];
+            if coef[idx] != 0 {
+                correct!(idx);
+            } else {
+                zeros_left -= 1;
+                if zeros_left == 0 {
+                    break; // k is the target / last skipped zero
+                }
+            }
+            k += 1;
+        }
+        if new_sign != 0 {
+            coef[ZIGZAG[k]] = new_sign * p1;
+        }
+        k += 1;
+    }
+    Ok(())
+}
+
+/// Render accumulated progressive coefficients: dequantise,
+/// IDCT each block into sample planes, then the shared
+/// upsample/colour-convert.
+fn render_coeffs(
+    width: u32,
+    height: u32,
+    comps: &[JpegComp],
+    qtables: &[Option<[u16; 64]>; 4],
+    coeffs: &[Vec<[i32; 64]>],
+    coeff_dims: &[(usize, usize)],
+) -> Result<Image, &'static str> {
+    let mut planes: Vec<Vec<u8>> = Vec::new();
+    let mut plane_dims: Vec<(usize, usize)> = Vec::new();
+    for (ci, c) in comps.iter().enumerate() {
+        let qtable = qtables[c.tq].as_ref().ok_or("jpeg: missing quant table")?;
+        let (blocks_x, blocks_y) = coeff_dims[ci];
+        let (pw, ph) = (blocks_x * 8, blocks_y * 8);
+        let mut plane = vec![0u8; pw * ph];
+        for by in 0..blocks_y {
+            for bx in 0..blocks_x {
+                let src = &coeffs[ci][by * blocks_x + bx];
+                let mut coef = [0i32; 64];
+                for i in 0..64 {
+                    coef[i] = src[i] * qtable[i] as i32;
+                }
+                let mut block = [0u8; 64];
+                idct_block(&coef, &mut block);
+                for row in 0..8 {
+                    let dst = (by * 8 + row) * pw + bx * 8;
+                    plane[dst..dst + 8].copy_from_slice(&block[row * 8..row * 8 + 8]);
+                }
+            }
+        }
+        planes.push(plane);
+        plane_dims.push((pw, ph));
+    }
+    render_planes(width, height, comps, &plane_dims, &planes)
 }
 
 fn clamp8(v: f32) -> u8 {

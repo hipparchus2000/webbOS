@@ -160,7 +160,11 @@ impl DesktopUI {
     pub fn new() -> Self {
         let mut ui = Self {
             menu_bar_height: 24,
-            dock_height: 64,
+            // Issue #3: 64 px left no room for the label under a
+            // 48 px icon (label at icon_y+52, 8 px tall, straddled
+            // the dock's bottom edge / screen edge). 80 px holds
+            // icon + label with 10 px padding top and bottom.
+            dock_height: 80,
             dock_icon_size: 48,
             dock_icons: Vec::new(),
             desktop_icons: Vec::new(),
@@ -215,6 +219,18 @@ impl DesktopUI {
         }
     }
 
+    /// Issue #2: open the File Manager showing directory `path`
+    /// (desktop folder icons, and the dock Files icon with "/").
+    /// Raises the window and resets scroll/selection via
+    /// `fm_navigate`, exactly like opening it from the dock.
+    fn open_file_manager_at(&mut self, path: &str) {
+        println!("[desktop] Opening file manager window at {}", path);
+        self.filemanager_open = true;
+        // TK-10: a newly opened window comes to the front.
+        self.raise(WinId::FileManager);
+        self.fm_navigate(path);
+    }
+
     /// Update mouse position
     pub fn update_mouse(&mut self, x: i32, y: i32) {
         self.old_mouse_x = self.mouse_x;
@@ -233,11 +249,10 @@ impl DesktopUI {
         // Calculate dock position (centered at bottom). Stage 11:
         // one icon per hosted app, so the apps are openable by mouse
         // as well as by the serial `launch` command.
-        let screen_width = 1280; // Default, will be updated on draw
-        let dock_width = (self.dock_icon_size + 16) * 8; // 8 icons with padding
-        let dock_x = (screen_width - dock_width) / 2;
-        let dock_y = 800 - self.dock_height - 8; // 8px from bottom
-
+        // Positions are placeholders for the default 1280x800
+        // screen; `layout_dock_icons` (called from `draw_dock`
+        // with the real framebuffer size) is authoritative, so
+        // click hit-testing always matches what was drawn.
         // (label, char, icon path, app name)
         let defs: [(&str, char, Option<&str>, &str); 8] = [
             ("Browser", 'B', Some("system/icons/globe_icon_64.png"), "browser"),
@@ -251,10 +266,9 @@ impl DesktopUI {
         ];
         self.dock_icons = defs
             .iter()
-            .enumerate()
-            .map(|(i, (label, ch, path, app))| Icon {
-                x: dock_x as i32 + 8 + (i as i32) * 64,
-                y: dock_y as i32 + 8,
+            .map(|(label, ch, path, app)| Icon {
+                x: 0,
+                y: 0,
                 width: self.dock_icon_size,
                 height: self.dock_icon_size,
                 label: label.to_string(),
@@ -264,6 +278,26 @@ impl DesktopUI {
                 is_folder: false,
             })
             .collect();
+        self.layout_dock_icons(1280, 800);
+    }
+
+    /// Issue #3: place the dock icons for the actual screen size.
+    /// The dock bar is `dock_height` (80) px tall, 8 px above the
+    /// bottom edge; icons sit 10 px below the bar's top so the
+    /// 8 px label under each 48 px icon (at icon_y+52..+60) ends
+    /// 10 px above the bar's bottom — fully inside the dock and
+    /// on screen at any height, instead of the old fixed-800 px
+    /// layout whose labels straddled the bottom edge.
+    /// Returns the dock bar's (x, y, width) for `draw_dock`.
+    fn layout_dock_icons(&mut self, screen_w: u32, screen_h: u32) -> (i32, i32, u32) {
+        let dock_width = (self.dock_icon_size + 16) * self.dock_icons.len() as u32 + 16;
+        let dock_x = (screen_w.saturating_sub(dock_width) / 2) as i32;
+        let dock_y = screen_h.saturating_sub(self.dock_height + 8) as i32;
+        for (i, icon) in self.dock_icons.iter_mut().enumerate() {
+            icon.x = dock_x + 16 + (i as i32) * 64;
+            icon.y = dock_y + 10;
+        }
+        (dock_x, dock_y, dock_width)
     }
 
     fn setup_desktop_icons(&mut self) {
@@ -313,8 +347,8 @@ impl DesktopUI {
         self.draw_menu_bar(driver, screen_w);
 
         // Draw desktop icons
-        for icon in &self.desktop_icons {
-            self.draw_desktop_icon(driver, icon);
+        for (idx, icon) in self.desktop_icons.iter().enumerate() {
+            self.draw_desktop_icon(driver, icon, self.selected_icon == Some(idx));
         }
 
         // Draw windows in stacking order (TK-10): back to front, so
@@ -1105,17 +1139,17 @@ impl DesktopUI {
         driver.draw_text_prop(time_str, (screen_w - 60) as i32, 6, palette::MENU_BAR_TEXT, 1);
     }
 
-    fn draw_dock(&self, driver: &mut VesaDriver, screen_w: u32, screen_h: u32) {
-        let dock_width = (self.dock_icon_size + 16) * self.dock_icons.len() as u32 + 16;
-        let dock_x = (screen_w - dock_width) / 2;
-        let dock_y = screen_h - self.dock_height - 8;
+    fn draw_dock(&mut self, driver: &mut VesaDriver, screen_w: u32, screen_h: u32) {
+        // Issue #3: relayout for the real screen size first, so
+        // the bar, icons, labels and click targets all agree.
+        let (dock_x, dock_y, dock_width) = self.layout_dock_icons(screen_w, screen_h);
 
         // Dock background: rounded, as the old comment promised
         // ("rounded rectangle - simplified as rectangle") — the
         // 12 px radius matches the windows above it.
         driver.fill_rounded_rect_border(
-            dock_x as i32,
-            dock_y as i32,
+            dock_x,
+            dock_y,
             dock_width,
             self.dock_height,
             WINDOW_RADIUS,
@@ -1277,17 +1311,25 @@ impl DesktopUI {
         }
     }
 
-    fn draw_desktop_icon(&self, driver: &mut VesaDriver, icon: &Icon) {
+    fn draw_desktop_icon(&self, driver: &mut VesaDriver, icon: &Icon, selected: bool) {
         use crate::desktop::embedded_icons;
 
-        // Icon background (slightly rounded)
-        driver.fill_rect(
-            icon.x,
-            icon.y,
-            icon.width,
-            icon.height - 16, // Space for label
-            palette::ICON_BG
-        );
+        // Issue #3: no opaque white square behind the icon. The
+        // embedded folder artwork is mostly transparent (alpha 0
+        // around the folder), so it composites straight onto the
+        // desktop background; the old ICON_BG fill_rect is what
+        // drew the white squares. Selection (single click) gets a
+        // translucent dark rounded highlight instead — it was
+        // previously not rendered at all.
+        if selected {
+            driver.fill_rounded_rect_blend(
+                icon.x - 4,
+                icon.y - 4,
+                icon.width + 8,
+                icon.height + 8,
+                8,
+            );
+        }
 
         // Draw embedded icon if available based on icon_path
         let icon_drawn = if let Some(ref path) = icon.icon_path {
@@ -1305,10 +1347,12 @@ impl DesktopUI {
         };
 
         // Fallback to character display if no icon was drawn
+        // (white on the desktop background now that the white
+        // square is gone — issue #3).
         if !icon_drawn {
             let char_x = icon.x + (icon.width as i32 / 2) - 16;
             let char_y = icon.y + 12;
-            driver.draw_char(icon.icon_char, char_x, char_y, palette::TEXT_BLACK, 4);
+            driver.draw_char(icon.icon_char, char_x, char_y, palette::TEXT_WHITE, 4);
         }
 
         // Label (below icon)
@@ -1845,15 +1889,20 @@ impl DesktopUI {
                             // terminal, taskmanager, usermanager, paint)
                             return true;
                         } else if app_name == "filemanager" {
-                            println!("[desktop] Opening file manager window");
-                            self.filemanager_open = true;
-                            // TK-10: a newly opened window comes to the front.
-                            self.raise(WinId::FileManager);
-                            self.fm_navigate("/"); // TK2-30: root, scroll/selection reset
+                            self.open_file_manager_at("/"); // TK2-30: root, scroll/selection reset
                             return true; // Redraw needed
                         }
                     }
-                    _ => {}
+                    // Issue #2: a folder icon opens the File
+                    // Manager at its path (no dock icon uses this
+                    // today; desktop folders go through
+                    // handle_double_click, but the action must not
+                    // be a silent no-op wherever it is clicked).
+                    IconAction::OpenFolder(path) => {
+                        self.open_file_manager_at(&path);
+                        return true; // Redraw needed
+                    }
+                    IconAction::None => {}
                 }
                 return true; // Redraw needed
             }
@@ -2108,13 +2157,34 @@ impl DesktopUI {
 
     pub fn handle_double_click(&mut self, x: i32, y: i32) -> bool {
         // TK2-30: a double-click on a File Manager row navigates
-        // into a directory; everywhere else a double-click is
-        // still just a single click.
+        // into a directory.
         if let Some(WinId::FileManager) = self.top_window_at(x, y) {
             if self.handle_fm_double_click(x, y) {
                 return true;
             }
         }
+        // Issue #2: a double-click on a desktop folder icon
+        // (Documents/Downloads) opens the File Manager at that
+        // folder — the same select-then-open pattern as File
+        // Manager rows, since a single click on a desktop icon
+        // only selects it. Only when no window covers the icon:
+        // a covered icon must not steal a click meant for the
+        // window on top (handle_click's stacking rule).
+        if self.top_window_at(x, y).is_none() {
+            for (idx, icon) in self.desktop_icons.iter().enumerate() {
+                if x >= icon.x && x < icon.x + icon.width as i32 &&
+                   y >= icon.y && y < icon.y + icon.height as i32 {
+                    if let IconAction::OpenFolder(path) = icon.action.clone() {
+                        println!("[desktop] Opening folder icon: {} ({})", icon.label, path);
+                        self.selected_icon = Some(idx);
+                        self.open_file_manager_at(&path);
+                        return true; // Redraw needed
+                    }
+                    break;
+                }
+            }
+        }
+        // Everywhere else a double-click is still just a single click.
         self.handle_click(x, y)
     }
 

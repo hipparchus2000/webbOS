@@ -1,6 +1,15 @@
 //! HTTP/HTTPS Client
 //!
 //! HTTP/1.1 and HTTP/2 client implementation for WebbOS.
+//!
+//! Stage 73: `Content-Encoding: gzip` / `deflate` response
+//! bodies are decoded transparently in `Response::parse`
+//! (reusing the browser image module's inflate), and requests
+//! advertise `Accept-Encoding: gzip, deflate`. Plain
+//! (identity) responses are untouched; a corrupt compressed
+//! body is `HttpError::DecompressionFailed`, except on a
+//! redirect response, whose body is discarded so the redirect
+//! (and its cookies) still work.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -135,7 +144,17 @@ impl Request {
         // Accept
         result.extend_from_slice(b"Accept: text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8\r\n");
         result.extend_from_slice(b"Accept-Language: en-US,en;q=0.5\r\n");
-        result.extend_from_slice(b"Accept-Encoding: identity\r\n");
+        // Stage 73: gzip/deflate bodies are decoded in
+        // Response::parse. A caller-supplied Accept-Encoding
+        // header (below) replaces this default rather than
+        // duplicating it.
+        if !self
+            .headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("accept-encoding"))
+        {
+            result.extend_from_slice(b"Accept-Encoding: gzip, deflate\r\n");
+        }
         
         // Content-Length if body exists
         if !self.body.is_empty() {
@@ -210,7 +229,7 @@ impl Response {
         let status_text = parts[2..].join(" ");
         
         // Parse headers
-        let mut headers = BTreeMap::new();
+        let mut headers: BTreeMap<String, String> = BTreeMap::new();
         let mut set_cookies: Vec<String> = Vec::new();
         let header_lines = core::str::from_utf8(&header_data[status_line_end + 1..])
             .map_err(|_| HttpError::InvalidResponse)?;
@@ -222,12 +241,34 @@ impl Response {
                 if name == "set-cookie" {
                     set_cookies.push(value.clone());
                 }
+                if name == "content-encoding" {
+                    // Repeated Content-Encoding headers are
+                    // equivalent to one comma-joined header
+                    // (RFC 9110 §8.4); combining preserves the
+                    // full coding list for the decoder below.
+                    if let Some(existing) = headers.get_mut(&name) {
+                        existing.push_str(", ");
+                        existing.push_str(&value);
+                        continue;
+                    }
+                }
                 headers.insert(name, value);
             }
         }
         
-        // Check for Content-Length
-        let body = if let Some(len_str) = headers.get("content-length") {
+        // Wire body: chunked transfer coding wins over
+        // Content-Length when both are present (RFC 9112
+        // §6.3); otherwise Content-Length, else read to close.
+        let chunked = headers
+            .get("transfer-encoding")
+            .map(|v| {
+                v.split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("chunked"))
+            })
+            .unwrap_or(false);
+        let wire_body = if chunked {
+            Self::decode_chunked(&data[body_start..])?
+        } else if let Some(len_str) = headers.get("content-length") {
             let content_len: usize = len_str.parse().map_err(|_| HttpError::InvalidResponse)?;
             if data.len() >= body_start + content_len {
                 data[body_start..body_start + content_len].to_vec()
@@ -235,15 +276,29 @@ impl Response {
                 // Incomplete body
                 Vec::new()
             }
-        } else if headers.get("transfer-encoding").map(|v| v == "chunked").unwrap_or(false) {
-            // Handle chunked encoding (simplified)
-            Self::decode_chunked(&data[body_start..])?
         } else {
             // Read rest of data
             data[body_start..].to_vec()
         };
-        
-        let body_len = body.len();
+        let body_len = wire_body.len();
+
+        // Stage 73: decode Content-Encoding (gzip/deflate)
+        // transparently. Headers are left as received (fetch
+        // exposes them); only the body changes. A redirect's
+        // body is never rendered, so an undecodable one is
+        // discarded rather than failing the redirect — its
+        // Set-Cookie headers are still stored by the caller.
+        let body = match decode_content_encoding(&headers, wire_body) {
+            Ok(decoded) => decoded,
+            Err(e) if is_redirect(status) => {
+                println!(
+                    "[http] discarding undecodable {} redirect body ({:?})",
+                    status, e
+                );
+                Vec::new()
+            }
+            Err(e) => return Err(e),
+        };
         
         Ok((Self {
             version,
@@ -261,16 +316,20 @@ impl Response {
         let mut pos = 0;
         
         loop {
+            if pos >= data.len() {
+                break;
+            }
             // Find end of chunk size line
             let line_end = data[pos..].iter()
                 .position(|&b| b == b'\n')
                 .ok_or(HttpError::InvalidResponse)?;
             
-            // Parse chunk size (hex)
+            // Parse chunk size (hex; ignore chunk extensions)
             let size_line = core::str::from_utf8(&data[pos..pos + line_end])
                 .map_err(|_| HttpError::InvalidResponse)?
                 .trim();
-            let chunk_size = usize::from_str_radix(size_line, 16)
+            let size_str = size_line.split(';').next().unwrap_or("").trim();
+            let chunk_size = usize::from_str_radix(size_str, 16)
                 .map_err(|_| HttpError::InvalidResponse)?;
             
             if chunk_size == 0 {
@@ -284,7 +343,17 @@ impl Response {
                 return Err(HttpError::InvalidResponse);
             }
             result.extend_from_slice(&data[pos..pos + chunk_size]);
-            pos += chunk_size + 2; // Skip CRLF
+            pos += chunk_size;
+            // Skip the trailing CRLF; a stream that ends right
+            // after the chunk data (close-delimited) is
+            // tolerated instead of slicing past the end.
+            if pos + 2 <= data.len() && &data[pos..pos + 2] == b"\r\n" {
+                pos += 2;
+            } else if pos >= data.len() {
+                break;
+            } else {
+                return Err(HttpError::InvalidResponse);
+            }
         }
         
         Ok(result)
@@ -672,7 +741,59 @@ pub enum HttpError {
     Timeout = 4,
     TooManyRedirects = 5,
     TlsError = 6,
+    /// Stage 73: Content-Encoding body could not be decoded
+    /// (corrupt gzip/deflate, unsupported coding, or decoded
+    /// size over the cap).
+    DecompressionFailed = 7,
     Unknown = 255,
+}
+
+/// Cap on a decoded response body (Stage 73): bounds a
+/// decompression bomb well inside the guest heap. Plain
+/// bodies keep their existing (uncapped, read-to-close)
+/// behaviour.
+const MAX_DECODED_BODY: usize = 16 * 1024 * 1024;
+
+/// Decode a response body per its Content-Encoding header
+/// (Stage 73). Codings are listed in the order they were
+/// applied, so they are removed in reverse. `identity` (and
+/// no header) returns the body untouched; `gzip`/`x-gzip`
+/// and `deflate` use the image module's inflate; anything
+/// else (e.g. `br`, which we never advertise) is an error
+/// rather than garbage handed to the parser. Empty bodies
+/// (HEAD, 204, redirects) are never decoded.
+fn decode_content_encoding(
+    headers: &BTreeMap<String, String>,
+    body: Vec<u8>,
+) -> Result<Vec<u8>, HttpError> {
+    if body.is_empty() {
+        return Ok(body);
+    }
+    let Some(encoding) = headers.get("content-encoding") else {
+        return Ok(body);
+    };
+    let mut decoded = body;
+    for coding in encoding.rsplit(',') {
+        let coding = coding.trim();
+        if coding.is_empty() || coding.eq_ignore_ascii_case("identity") {
+            continue;
+        }
+        let result = if coding.eq_ignore_ascii_case("gzip")
+            || coding.eq_ignore_ascii_case("x-gzip")
+        {
+            crate::browser::image::gunzip(&decoded, MAX_DECODED_BODY)
+        } else if coding.eq_ignore_ascii_case("deflate") {
+            crate::browser::image::http_deflate(&decoded, MAX_DECODED_BODY)
+        } else {
+            println!("[http] unsupported Content-Encoding: {}", coding);
+            return Err(HttpError::DecompressionFailed);
+        };
+        decoded = result.map_err(|e| {
+            println!("[http] {} body decode failed: {}", coding, e);
+            HttpError::DecompressionFailed
+        })?;
+    }
+    Ok(decoded)
 }
 
 /// Resolve hostname to IP

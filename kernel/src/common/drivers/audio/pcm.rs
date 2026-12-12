@@ -254,6 +254,23 @@ impl Vad {
     }
 }
 
+/// Offline VAD trim (Stage 73): run the detector over a complete
+/// 16 kHz mono buffer (a fixed-length capture, or a WAV file) and
+/// return the first utterance (pre-roll + speech + tail) if one
+/// completes. `None` when no utterance completes — silence, or
+/// speech that runs to the end of the buffer without the hangover
+/// (the caller then uses the whole buffer; Whisper's own silence
+/// padding handles the tail). A partial final frame is ignored.
+pub fn vad_trim(samples: &[i16]) -> Option<Vec<i16>> {
+    let mut vad = Vad::new(VAD_THRESHOLD);
+    for frame in samples.chunks_exact(VAD_FRAME) {
+        if vad.push_frame(frame) {
+            return Some(vad.take_utterance());
+        }
+    }
+    None
+}
+
 /// Encode 16-bit mono PCM as a WAV file (44-byte header).
 pub fn wav_encode_mono(samples: &[i16], rate: u32) -> Vec<u8> {
     let data_len = (samples.len() * 2) as u32;
@@ -399,6 +416,19 @@ pub fn vad_selftest() -> (u32, u32) {
     let alias = decimate48_stereo_to_16k_mono(&tone12);
     let alias_rms = rms(&alias[4000..12000]);
     check("decimate-alias-reject", alias_rms < 700.0, (alias_rms as u64, 7071));
+
+    // 7. Offline vad_trim (Stage 73): burst buffer trims to the
+    // same 24 frames as leg 3; pure silence returns None.
+    let mut buf = Vec::new();
+    for i in 0..80 {
+        buf.extend_from_slice(if (20..30).contains(&i) { &loud } else { &silence });
+    }
+    let trimmed = vad_trim(&buf);
+    check("vad-trim-burst",
+        trimmed.as_ref().map(|t| t.len()) == Some(24 * VAD_FRAME),
+        (trimmed.map(|t| t.len() / VAD_FRAME).unwrap_or(0) as u64, 24));
+    check("vad-trim-silence-none",
+        vad_trim(&alloc::vec![0i16; 40 * VAD_FRAME]).is_none(), (0, 0));
 
     crate::println!("[vadtest] {}/{} passed", passed, total);
     (passed, total)
