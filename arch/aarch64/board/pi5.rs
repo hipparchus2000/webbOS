@@ -70,6 +70,11 @@ pub const RP1_GPIO_BASE: u64 = 0x1F00_0D00_00;
 pub const RP1_XHCI_BASE: u64 = 0x1F02_0000_00;
 /// Second RP1 xHCI controller.
 pub const RP1_XHCI_BASE2: u64 = 0x1F03_0000_00;
+/// RP1 Ethernet (Cadence GEM MAC, not GENET). Inside the RP1
+/// window the MMU already maps as EXTRA_DEVICE, but reaching it
+/// needs the BCM2712 PCIe link to RP1 brought up first — the
+/// same gate as RP1 xHCI/USB audio. See docs/STAGE75-USB.md.
+pub const RP1_ETHERNET_BASE: u64 = 0x1F00_1000_00;
 /// GIC-400 base (distributor at +0x1000, CPU interface at +0x2000).
 pub const GIC_BASE: u64 = 0x107F_FF80_00;
 /// System timer (on-SoC window + 0x3000).

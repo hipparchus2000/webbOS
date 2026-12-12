@@ -29,6 +29,10 @@ pub enum X509Error {
     Expired,
     NotYetValid,
     HostnameMismatch,
+    /// Extended key usage present but does not permit this use
+    /// (Stage 76: leaf without serverAuth, OCSP responder
+    /// without OCSP-signing).
+    WrongKeyUsage,
 }
 
 /// OID value bytes (without tag/length) for the algorithms we know.
@@ -52,6 +56,25 @@ mod oid {
     pub const COMMON_NAME: &[u8] = &[0x55, 0x04, 0x03];
     pub const SAN: &[u8] = &[0x55, 0x1d, 0x11];
     pub const BASIC_CONSTRAINTS: &[u8] = &[0x55, 0x1d, 0x13];
+    pub const EXT_KEY_USAGE: &[u8] = &[0x55, 0x1d, 0x25];
+    /// authorityInfoAccess 1.3.6.1.5.5.7.1.1
+    pub const AIA: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x01, 0x01];
+    /// cRLDistributionPoints 2.5.29.31
+    pub const CDP: &[u8] = &[0x55, 0x1d, 0x1f];
+    /// id-ad-ocsp 1.3.6.1.5.5.7.48.1 (AIA access method)
+    pub const AD_OCSP: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x30, 0x01];
+}
+
+/// EKU purpose OIDs (value bytes) checked by this kernel.
+pub mod eku {
+    /// anyExtendedKeyUsage 2.5.29.37.0
+    pub const ANY: &[u8] = &[0x55, 0x1d, 0x25, 0x00];
+    /// serverAuth 1.3.6.1.5.5.7.3.1
+    pub const SERVER_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
+    /// clientAuth 1.3.6.1.5.5.7.3.2
+    pub const CLIENT_AUTH: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+    /// OCSP signing 1.3.6.1.5.5.7.3.9
+    pub const OCSP_SIGNING: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x09];
 }
 
 /// Signature scheme of a certificate or CertificateVerify message.
@@ -82,6 +105,9 @@ pub struct Certificate {
     pub signature: Vec<u8>,
     pub issuer: Vec<u8>,
     pub subject: Vec<u8>,
+    /// Certificate serial number (DER INTEGER contents, Stage 75
+    /// revocation checks compare against CRL/OCSP serials).
+    pub serial: Vec<u8>,
     pub not_before: u64,
     pub not_after: u64,
     pub public_key: PublicKey,
@@ -90,6 +116,37 @@ pub struct Certificate {
     pub common_name: String,
     /// basicConstraints cA value; None if the extension is absent.
     pub is_ca: Option<bool>,
+    /// extKeyUsage purposes (OID value bytes); None if absent
+    /// (absent = unrestricted, per RFC 5280).
+    pub ext_key_usage: Option<Vec<Vec<u8>>>,
+    /// OCSP responder URIs from authorityInfoAccess (Stage 76
+    /// revocation fetching).
+    pub ocsp_urls: Vec<String>,
+    /// CRL distribution point URIs (Stage 76 revocation fetching).
+    pub crl_urls: Vec<String>,
+    /// subjectPublicKey BIT STRING contents (the raw key bytes;
+    /// OCSP CertID issuerKeyHash is the hash of exactly this).
+    pub spki_bits: Vec<u8>,
+}
+
+impl Certificate {
+    /// True when EKU is absent (unrestricted) or lists `purpose`
+    /// (or anyEKU).
+    pub fn eku_allows(&self, purpose: &[u8]) -> bool {
+        match &self.ext_key_usage {
+            None => true,
+            Some(list) => list.iter().any(|o| o == purpose || o == eku::ANY),
+        }
+    }
+    /// True only when EKU is present AND lists `purpose`
+    /// explicitly (delegated OCSP responders must carry the
+    /// OCSP-signing EKU — absence is not permission there).
+    pub fn eku_has(&self, purpose: &[u8]) -> bool {
+        match &self.ext_key_usage {
+            None => false,
+            Some(list) => list.iter().any(|o| o == purpose),
+        }
+    }
 }
 
 /// Minimal DER reader: bounds-checked TLV walking.
@@ -244,7 +301,7 @@ fn parse_pss_params(params: Option<&[u8]>) -> Result<(RsaHash, usize), X509Error
     Ok((hash, salt_len))
 }
 
-fn parse_sig_scheme(alg_value: &[u8]) -> Result<SigScheme, X509Error> {
+pub fn parse_sig_scheme(alg_value: &[u8]) -> Result<SigScheme, X509Error> {
     let (alg_oid, params) = parse_alg_id(alg_value)?;
     if alg_oid == oid::SHA256_WITH_RSA {
         Ok(SigScheme::RsaPkcs1(RsaHash::Sha256))
@@ -393,6 +450,72 @@ fn parse_san(ext_value: &[u8]) -> (Vec<String>, Vec<[u8; 4]>) {
     (dns, ips)
 }
 
+
+/// Parse extKeyUsage value: SEQUENCE OF OID.
+fn parse_eku(ext_value: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let mut r = Der::new(ext_value).seq().ok()?;
+    let mut out = Vec::new();
+    while !r.is_empty() {
+        let (tag, v) = r.read_tlv().ok()?;
+        if tag == 0x06 {
+            out.push(v.to_vec());
+        }
+    }
+    Some(out)
+}
+
+/// Parse authorityInfoAccess: SEQUENCE OF AccessDescription
+/// { accessMethod OID, accessLocation GeneralName }. Collect the
+/// URI ([6] IA5String) of every OCSP description.
+fn parse_aia_ocsp(ext_value: &[u8]) -> Vec<String> {
+    let mut urls = Vec::new();
+    let Ok(mut r) = Der::new(ext_value).seq() else {
+        return urls;
+    };
+    while !r.is_empty() {
+        let Ok(mut desc) = r.seq() else { break };
+        let Ok(method) = desc.expect(0x06) else { break };
+        let Ok((tag, loc)) = desc.read_tlv() else { break };
+        if method == oid::AD_OCSP && tag == 0x86 {
+            if let Ok(uri) = core::str::from_utf8(loc) {
+                if uri.len() <= 512 {
+                    urls.push(String::from(uri));
+                }
+            }
+        }
+    }
+    urls
+}
+
+/// Collect every [6] URI inside a cRLDistributionPoints value.
+/// The nesting (DistributionPoint [0] -> name [0] -> GeneralNames
+/// -> [6] URI) is walked generically with a depth bound rather
+/// than hard-coding each layer; only IA5 URI leaves are taken.
+fn parse_cdp_uris(ext_value: &[u8]) -> Vec<String> {
+    fn walk(buf: &[u8], depth: usize, out: &mut Vec<String>) {
+        if depth > 6 || out.len() >= 8 {
+            return;
+        }
+        let mut r = Der::new(buf);
+        while !r.is_empty() {
+            let Ok((tag, v)) = r.read_tlv() else { return };
+            if tag == 0x86 {
+                if let Ok(uri) = core::str::from_utf8(v) {
+                    if uri.len() <= 512 && uri.contains("://") {
+                        out.push(String::from(uri));
+                    }
+                }
+            } else if tag & 0x20 != 0 {
+                // Constructed: recurse into the contents.
+                walk(v, depth + 1, out);
+            }
+        }
+    }
+    let mut urls = Vec::new();
+    walk(ext_value, 0, &mut urls);
+    urls
+}
+
 /// Parse one DER certificate.
 pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
     let mut top = Der::new(der);
@@ -419,7 +542,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
     if !tbs_r.is_empty() && tbs_r.buf[tbs_r.pos] == 0xa0 {
         let (_, _) = tbs_r.read_tlv()?;
     }
-    let _serial = tbs_r.expect(0x02)?;
+    let serial = tbs_r.expect(0x02)?.to_vec();
     let _sig_alg2 = tbs_r.expect(0x30)?;
     let issuer = tbs_r.expect(0x30)?.to_vec();
     // validity SEQUENCE { notBefore, notAfter }
@@ -437,6 +560,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
     let (spki_oid, spki_params) = parse_alg_id(spki_alg_value)?;
     let spki_bitstring = spki.expect(0x03)?;
     let spki_bits = bit_string_contents(spki_bitstring)?;
+    let spki_bits_owned = spki_bits.to_vec();
     let public_key = if spki_oid == oid::RSA_ENCRYPTION {
         let mut rsa_r = Der::new(spki_bits);
         let rsa_value = rsa_r.expect(0x30)?;
@@ -469,6 +593,9 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
     let mut san_dns = Vec::new();
     let mut san_ip = Vec::new();
     let mut is_ca: Option<bool> = None;
+    let mut ext_key_usage: Option<Vec<Vec<u8>>> = None;
+    let mut ocsp_urls: Vec<String> = Vec::new();
+    let mut crl_urls: Vec<String> = Vec::new();
     while !tbs_r.is_empty() {
         let (tag, v) = tbs_r.read_tlv()?;
         if tag != 0xa3 {
@@ -489,6 +616,12 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
                 let (d, i) = parse_san(ext_value);
                 san_dns = d;
                 san_ip = i;
+            } else if ext_oid == oid::EXT_KEY_USAGE {
+                ext_key_usage = parse_eku(ext_value);
+            } else if ext_oid == oid::AIA {
+                ocsp_urls = parse_aia_ocsp(ext_value);
+            } else if ext_oid == oid::CDP {
+                crl_urls = parse_cdp_uris(ext_value);
             } else if ext_oid == oid::BASIC_CONSTRAINTS {
                 // value: SEQUENCE { BOOLEAN cA DEFAULT FALSE, ... }
                 // cA TRUE is encoded 01 01 FF.
@@ -511,6 +644,7 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
         signature,
         issuer,
         subject,
+        serial,
         not_before,
         not_after,
         public_key,
@@ -518,6 +652,10 @@ pub fn parse_certificate(der: &[u8]) -> Result<Certificate, X509Error> {
         san_ip,
         common_name,
         is_ca,
+        ext_key_usage,
+        ocsp_urls,
+        crl_urls,
+        spki_bits: spki_bits_owned,
     })
 }
 
@@ -652,6 +790,14 @@ pub fn verify_chain(
     let leaf = parse_certificate(&chain_der[0])?;
     check_hostname(&leaf, host)?;
     check_validity(&leaf, now_unix)?;
+    // Stage 76 EKU: a leaf whose extKeyUsage excludes serverAuth
+    // (e.g. a clientAuth-only cert presented by a server) is
+    // rejected. Absent EKU = unrestricted (RFC 5280). Intermediate
+    // EKU constraints are not enforced — documented limit.
+    if !leaf.eku_allows(eku::SERVER_AUTH) {
+        crate::println!("[x509] leaf EKU does not permit serverAuth — rejecting");
+        return Err(X509Error::WrongKeyUsage);
+    }
     let mut certs: Vec<Certificate> = alloc::vec![leaf];
     for der in &chain_der[1..] {
         if let Ok(c) = parse_certificate(der) {

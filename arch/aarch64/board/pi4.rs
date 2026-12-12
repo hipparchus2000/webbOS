@@ -52,3 +52,12 @@ pub const AUX_UART_BASE: u64 = 0xFE21_5000;
 pub const PCIE_BASE: u64 = 0xFE00_0000 + 0x0180_0000;
 /// EMMC (SDIO0, not the SD card slot on Pi 4).
 pub const EMMC_BASE: u64 = 0xFE30_0000;
+/// GENET Ethernet MAC (BCM2711, "GENET v5", BCM54213PE PHY over
+/// RGMII). Stage 75 note: 0xFD580000 is BELOW the FE000000
+/// peripheral window this board maps (PERIPHERAL_BASE/SIZE), so
+/// the MMU does not cover it yet — a GENET driver must first add
+/// a device window for 0xFD580000 (or widen the peripheral
+/// window down), then do UMAC/DMA-ring/MDIO bring-up. No QEMU
+/// raspi4b model exists, so none of that is verifiable here;
+/// see docs/STAGE75-USB.md.
+pub const GENET_BASE: u64 = 0xFD58_0000;

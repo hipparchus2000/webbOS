@@ -18,10 +18,24 @@
 //! hub driver (`hub::enumerate_hub`), which walks the ports and
 //! enumerates what hangs off them; anything else goes to the HID
 //! driver. `enumerate_device` is that dispatcher.
+//!
+//! Stage 75 dispatch order: hub, then USB Audio (`uac`, claimed
+//! by config-descriptor shape), then HID. Stage 76 inserts mass
+//! storage (`msc`, BOT/SCSI) and Bluetooth (`bt`, HCI transport)
+//! before UAC, and UAC gained capture (isochronous IN). Every enumerated
+//! device is also recorded in a discovery registry
+//! (`discovered_devices`) with its config descriptor: the
+//! SMSC95xx Ethernet driver lives in the full kernel's net stack
+//! (`net::drivers::smsc95xx`), which this module cannot depend
+//! on (it also compiles into kernel-pi, which has no net stack),
+//! so it claims its device from the registry lazily instead.
 
+pub mod bt;
 pub mod dwc_otg;
 pub mod hid;
 pub mod hub;
+pub mod msc;
+pub mod uac;
 
 use crate::println;
 
@@ -212,19 +226,100 @@ pub fn poll() {
     hid::poll();
 }
 
+/// One enumerated device, recorded for drivers that live
+/// outside this module (SMSC95xx Ethernet in the net stack).
+#[derive(Clone, Copy)]
+pub struct DiscoveredDevice {
+    pub addr: u8,
+    pub vid: u16,
+    pub pid: u16,
+    pub dev_class: u8,
+    pub config_len: usize,
+    pub config: [u8; 512],
+}
+
+lazy_static! {
+    static ref DISCOVERED: Mutex<alloc::vec::Vec<DiscoveredDevice>> =
+        Mutex::new(alloc::vec::Vec::new());
+}
+
+/// Snapshot of every device enumerated so far.
+pub fn discovered_devices() -> alloc::vec::Vec<DiscoveredDevice> {
+    DISCOVERED.lock().clone()
+}
+
 /// Enumerate one device at `addr`, dispatching on its class:
 /// class 9 (hub) goes to the hub driver, which walks the hub's
-/// ports and enumerates what hangs off them; anything else goes
-/// to the HID driver. `depth` is the hub nesting depth (0 for a
-/// device on the root port).
+/// ports and enumerates what hangs off them; USB Audio is
+/// claimed by config shape; anything else goes to the HID
+/// driver. `depth` is the hub nesting depth (0 for a device on
+/// the root port).
 pub(crate) fn enumerate_device(addr: u8, depth: u8) -> Result<(), UsbError> {
     let desc = dwc_otg::get_device_descriptor(addr)?;
+    let vid = desc.id_vendor;
+    let pid = desc.id_product;
     println!(
-        "[usb] Device at address {}: class={}, subclass={}, protocol={}",
-        addr, desc.b_device_class, desc.b_device_subclass, desc.b_device_protocol
+        "[usb] Device at address {}: {:04x}:{:04x} class={}, subclass={}, protocol={}, configs={}",
+        addr, vid, pid, desc.b_device_class, desc.b_device_subclass, desc.b_device_protocol,
+        desc.b_num_configurations
     );
+    // Log every configuration's interfaces: multi-config devices
+    // (QEMU usb-net: RNDIS + CDC-ECM) are otherwise invisible.
+    for cfg_idx in 0..desc.b_num_configurations {
+        let mut cfg = [0u8; 512];
+        if let Ok(n) = dwc_otg::get_config_descriptor_index(addr, cfg_idx, &mut cfg) {
+            let mut off = 0usize;
+            while off + 2 <= n {
+                let len = cfg[off] as usize;
+                if len < 2 || off + len > n {
+                    break;
+                }
+                if cfg[off + 1] == 0x04 && len >= 9 {
+                    println!(
+                        "[usb]   config {} iface {} alt {} class={} sub={} proto={}",
+                        cfg_idx, cfg[off + 2], cfg[off + 3], cfg[off + 5], cfg[off + 6],
+                        cfg[off + 7]
+                    );
+                }
+                off += len;
+            }
+        }
+    }
+    // Record discovery (config descriptor included) for the
+    // net-stack SMSC95xx driver, which claims by VID/PID.
+    let mut config = [0u8; 512];
+    let config_len = dwc_otg::get_config_descriptor(addr, &mut config).unwrap_or(0);
+    {
+        let mut discovered = DISCOVERED.lock();
+        discovered.retain(|d| d.addr != addr);
+        discovered.push(DiscoveredDevice {
+            addr,
+            vid,
+            pid,
+            dev_class: desc.b_device_class,
+            config_len,
+            config,
+        });
+    }
     if desc.b_device_class == hub::CLASS_HUB {
         hub::enumerate_hub(addr, depth)
+    } else if vid == 0x0424 && pid == 0xEC00 {
+        // SMSC LAN9512/9514 USB-Ethernet (QEMU usb-net, and the
+        // real Pi 3's Ethernet half of the LAN9514). Claimed
+        // lazily by net::drivers::smsc95xx from the registry.
+        println!("[usb] SMSC95xx Ethernet at address {} (net driver claims it)", addr);
+        Ok(())
+    } else if desc.b_device_class == 0x02 {
+        // CDC Ethernet (QEMU usb-net RNDIS/ECM): claimed lazily
+        // by net::drivers::cdc_ecm from the registry.
+        println!("[usb] CDC Ethernet at address {} (net driver claims it)", addr);
+        Ok(())
+    } else if matches!(msc::enumerate_device(addr, &config[..config_len]), Ok(true)) {
+        Ok(())
+    } else if matches!(bt::enumerate_device(addr, &config[..config_len]), Ok(true)) {
+        Ok(())
+    } else if matches!(uac::enumerate_device(addr, &config[..config_len]), Ok(true)) {
+        Ok(())
     } else {
         hid::enumerate_device(addr)
     }
@@ -270,6 +365,15 @@ pub fn print_info() {
     println!("USB Subsystem Status:");
     println!("  Initialized: {}", state.initialized);
     println!("  Device state: {:?}", state.device_state);
-    
+    drop(state);
+    for d in discovered_devices() {
+        println!(
+            "  discovered addr {} {:04x}:{:04x} class={}",
+            d.addr, d.vid, d.pid, d.dev_class
+        );
+    }
     hid::print_info();
+    uac::print_info();
+    msc::print_info();
+    bt::print_info();
 }

@@ -182,7 +182,13 @@ pub struct LayoutTree {
 
 /// Perform layout on document
 pub fn layout(document: &Document, viewport_width: u32, viewport_height: u32) -> Result<LayoutTree, BrowserError> {
-    let mut root_box = build_layout_tree(&document.root, &LayoutStyles::default(), "")?;
+    // Stage 76 browser text scaling: the accessibility text scale
+    // (a11y text 2) scales the root font size here and every
+    // CSS-declared font-size in compute_styles, so page text —
+    // not just the desktop chrome — gets larger and reflows.
+    let mut root_styles = LayoutStyles::default();
+    root_styles.font_size *= crate::platform::text_scale() as f32;
+    let mut root_box = build_layout_tree(&document.root, &root_styles, "")?;
     
     // Calculate layout
     let containing_block = Dimensions {
@@ -429,7 +435,10 @@ fn compute_styles(element: &Element, inherited: &LayoutStyles) -> LayoutStyles {
             }
             "font-size" => {
                 if let Some(size) = parse_length(val) {
-                    styles.font_size = size;
+                    // Declared sizes scale once (inherited sizes
+                    // arrive already scaled from the parent, so
+                    // they must not be scaled again here).
+                    styles.font_size = size * crate::platform::text_scale() as f32;
                 }
             }
             "font-weight" => {

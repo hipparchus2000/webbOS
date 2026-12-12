@@ -150,6 +150,60 @@ pub fn decimate48_stereo_to_16k_mono(stereo: &[i16]) -> Vec<i16> {
     out
 }
 
+
+
+/// Deinterleave 16-bit PCM bytes to mono by channel averaging
+/// (Stage 76 USB capture packet processing; short packets are
+/// padded with silence by the caller to keep the sample clock).
+pub fn deinterleave_mono(bytes: &[u8], channels: usize) -> Vec<i16> {
+    let channels = channels.max(1);
+    let frames = bytes.len() / (channels * 2);
+    let mut out = Vec::with_capacity(frames);
+    for i in 0..frames {
+        let mut acc: i32 = 0;
+        for c in 0..channels {
+            let o = (i * channels + c) * 2;
+            acc += i16::from_le_bytes([bytes[o], bytes[o + 1]]) as i32;
+        }
+        out.push((acc / channels as i32) as i16);
+    }
+    out
+}
+
+/// Resample mono PCM at `rate` to 16 kHz mono (Stage 76: USB
+/// capture at the device rate -> Whisper/VAD rate). 48 kHz goes
+/// through the FIR decimator (via a stereo duplicate); other
+/// rates use linear interpolation, adequate for speech and
+/// honest about aliasing above 8 kHz.
+pub fn resample_mono_to_16k(mono: &[i16], rate: u32) -> Vec<i16> {
+    if mono.is_empty() || rate == 0 {
+        return Vec::new();
+    }
+    if rate == CAPTURE_RATE {
+        return mono.to_vec();
+    }
+    if rate == 48_000 {
+        let mut stereo = Vec::with_capacity(mono.len() * 2);
+        for &s in mono {
+            stereo.push(s);
+            stereo.push(s);
+        }
+        return decimate48_stereo_to_16k_mono(&stereo);
+    }
+    let out_len = (mono.len() as u64 * CAPTURE_RATE as u64 / rate as u64) as usize;
+    let mut out = Vec::with_capacity(out_len);
+    let step = rate as f32 / CAPTURE_RATE as f32;
+    for i in 0..out_len {
+        let pos = i as f32 * step;
+        let idx = pos as usize;
+        let frac = pos - idx as f32;
+        let a = mono[idx.min(mono.len() - 1)] as f32;
+        let b = mono[(idx + 1).min(mono.len() - 1)] as f32;
+        out.push((a + (b - a) * frac) as i16);
+    }
+    out
+}
+
 /// Voice-activity detector: port of the Python `listen_and_record`
 /// state machine (see constants above for the time constants).
 ///
@@ -429,6 +483,37 @@ pub fn vad_selftest() -> (u32, u32) {
         (trimmed.map(|t| t.len() / VAD_FRAME).unwrap_or(0) as u64, 24));
     check("vad-trim-silence-none",
         vad_trim(&alloc::vec![0i16; 40 * VAD_FRAME]).is_none(), (0, 0));
+
+    // 8. USB-capture resample to 16 kHz (Stage 76): 48k and
+    // 44.1k lengths, DC preserved.
+    let dc48m = alloc::vec![3000i16; 48000];
+    let r48 = resample_mono_to_16k(&dc48m, 48000);
+    check("resample48-len", r48.len() == 16000, (r48.len() as u64, 16000));
+    let dc44 = alloc::vec![3000i16; 44100];
+    let r44 = resample_mono_to_16k(&dc44, 44100);
+    check(
+        "resample44-len-dc",
+        r44.len() == 16000 && (rms(&r44) - 3000.0).abs() < 30.0,
+        (r44.len() as u64, rms(&r44) as u64),
+    );
+    check(
+        "resample16-identity",
+        resample_mono_to_16k(&dc44[..16000], 16000).len() == 16000,
+        (16000, 16000),
+    );
+
+    // 9. Capture deinterleave (Stage 76): stereo packet bytes
+    // channel-average to mono; mono passes through.
+    let mut pkt = Vec::new();
+    for (l, r) in [(1000i16, 3000i16), (-2000, 2000), (500, 500)] {
+        pkt.extend_from_slice(&l.to_le_bytes());
+        pkt.extend_from_slice(&r.to_le_bytes());
+    }
+    check(
+        "deinterleave-stereo",
+        deinterleave_mono(&pkt, 2) == alloc::vec![2000, 0, 500],
+        (3, 3),
+    );
 
     crate::println!("[vadtest] {}/{} passed", passed, total);
     (passed, total)

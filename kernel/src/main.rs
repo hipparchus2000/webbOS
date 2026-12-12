@@ -89,6 +89,16 @@ mod users;
 mod desktop;
 #[path = "common/login_screen.rs"]
 mod login_screen;
+// Stage 75 slice B: first-boot setup, installer, signed OTA updates.
+#[path = "common/setup/mod.rs"]
+mod setup;
+#[path = "common/install/mod.rs"]
+mod install;
+#[path = "common/ota/mod.rs"]
+mod ota;
+// Stage 75 slice C: platform features (clipboard/display/a11y/i18n/PDF/vault/...).
+#[path = "common/platform/mod.rs"]
+mod platform;
 
 use arch::cpu;
 use arch::interrupts;
@@ -259,6 +269,23 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     }
     println!("[mm] Memory management initialized");
 
+    // Stage 75 platform: display modes enumerated by the
+    // bootloader + ACPI power tables (RSDP from UEFI config).
+    {
+        let count = (boot_info.display_mode_count as usize).min(32);
+        let modes: alloc::vec::Vec<platform::DisplayMode> = boot_info.display_modes[..count]
+            .iter()
+            .map(|m| platform::DisplayMode {
+                index: m.index,
+                width: m.width,
+                height: m.height,
+                stride: m.stride,
+            })
+            .collect();
+        platform::init_display(&modes, boot_info.display_current);
+        platform::init_acpi(boot_info.rsdp_addr.map(|a| a.as_u64()).unwrap_or(0));
+    }
+
     // Initialize interrupt handling (x86 IDT; aarch64 vectors +
     // intc were installed in the early Pi block above, before the
     // MMU — re-running intc::init() here would reset the tick).
@@ -316,6 +343,7 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     // kernel/src/storage/ata.rs. The FAT read is 256 sectors.
     println!("\n[fs] Mounting boot disk FAT32...");
     if crate::fs::boot_disk::mount_boot_disk() {
+        platform::load_settings();
         println!("[fs] FAT32 mounted");
         match crate::fs::boot_disk::read_file("/hello.html") {
             Some(data) => {
@@ -434,6 +462,7 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
             
             // Set mouse screen dimensions to match framebuffer
             drivers::input::set_mouse_screen_dimensions(fb_info.width as i32, fb_info.height as i32);
+            drivers::usb::xhci::set_screen_dimensions(fb_info.width as i32, fb_info.height as i32);
             println!("[input] Mouse screen dimensions set to {}x{}", fb_info.width, fb_info.height);
             
             // Drawing test disabled - see LOGIN_SCREEN_NOTES.md
@@ -490,6 +519,19 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     arch::intc::enable_timer_tick();
     interrupts::enable();
     println!("[interrupts] Interrupts enabled (timer, keyboard, mouse)");
+
+    // USB host (Stage 75): xHCI on x86 (PCI class probe; no
+    // controller = PS/2 only, not an error). After interrupts
+    // are enabled because enumeration waits are tick-based.
+    // Pi 3 USB is DWC2 (initialised above); Pi 4/5 xHCI is gated
+    // on PCIe/RP1 bring-up — see docs/STAGE75-USB.md.
+    println!("\n[usb] Initializing USB host...");
+    drivers::usb::init();
+    println!(
+        "[usb] xHCI keyboard={} mouse={}",
+        drivers::usb::is_keyboard_connected(),
+        drivers::usb::is_mouse_connected()
+    );
 
     println!("\n✓ WebbOS kernel initialized successfully!");
     println!("\nSystem is ready. Type 'help' for available commands.");
@@ -646,6 +688,10 @@ fn desktop_event_loop() {
 
             // Stage 61: fire due JS timers on the current page.
             browser::poll_timers();
+
+            // Stage 75: pump xHCI events (HID reports inject into
+            // the same keyboard queue / mouse atomics as PS/2).
+            drivers::usb::poll();
 
             // Poll mouse from timer (reads atomic position, generates events)
             if let Some(event) = drivers::input::poll_mouse_from_timer() {
@@ -811,6 +857,14 @@ fn desktop_event_loop() {
 /// Main kernel loop
 fn kernel_main() -> ! {
     drivers::timer::watchdog_arm();
+    // Stage 75: reaching the main loop is the OTA boot-success
+    // criterion — a pending update is marked good here (the
+    // bootloader counts attempts and rolls back if we never get
+    // this far). Then first-boot setup runs before the login
+    // screen on an installed system (state=pending); legacy images
+    // without SETUP.TXT skip it and boot as before.
+    ota::mark_boot_good();
+    setup::maybe_run_first_boot();
     let mut buffer = [0u8; 256];
     let mut pos = 0;
     // TK2-36: command history (last 32, consecutive duplicates
@@ -851,6 +905,11 @@ fn kernel_main() -> ! {
             // No key pressed: pump the network RX queue so background
             // traffic (DHCP/DNS/TCP) is handled at the serial prompt too.
             if key_opt.is_none() {
+                // Stage 75 power: idle HLT instead of spinning.
+                // Timer/keyboard/serial IRQs wake it; net + JS
+                // timers still pump every wake (1000 Hz tick).
+                platform::note_idle_halt();
+                cpu::halt();
                 net::poll();
                 // Stage 61: fire due JS timers on the current page.
                 browser::poll_timers();
@@ -1173,9 +1232,430 @@ fn run_ping(host: &str) {
     );
 }
 
+
+/// Stage 75 platform shell commands. Returns true when handled.
+fn process_platform_command(cmd_str: &str) -> bool {
+    use platform::{KeyboardLayout, Locale};
+    let mut parts = cmd_str.splitn(2, ' ');
+    let verb = parts.next().unwrap_or("");
+    let rest = parts.next().unwrap_or("").trim();
+    match verb {
+        "platformtest" => {
+            platform::selftest();
+            true
+        }
+        "clip" => {
+            if let Some(text) = rest.strip_prefix("set ") {
+                println!("clipboard: {} bytes stored", platform::clipboard_set(text));
+            } else if rest == "clear" {
+                platform::clipboard_clear();
+                println!("clipboard cleared");
+            } else if rest.is_empty() {
+                let text = platform::clipboard_get();
+                println!("clipboard ({} bytes): {}", text.len(), text);
+            } else {
+                println!("Usage: clip | clip set <text> | clip clear");
+            }
+            true
+        }
+        "display" => {
+            if let Some(mode) = rest.strip_prefix("set ") {
+                let mode = mode.trim();
+                match mode.split_once('x') {
+                    Some((w, h)) => {
+                        let (Ok(w), Ok(h)) = (w.parse::<u32>(), h.parse::<u32>()) else {
+                            println!("display: bad mode '{}' (want WxH)", mode);
+                            return true;
+                        };
+                        if !platform::display_modes().is_empty()
+                            && !platform::display_mode_supported(w, h)
+                        {
+                            println!("display: {}x{} is not an enumerated GOP mode", w, h);
+                        } else if crate::fs::boot_disk::write_file(
+                            "/display.cfg",
+                            alloc::format!("{}x{}\n", w, h).as_bytes(),
+                        ) {
+                            println!(
+                                "display: {}x{} written to /display.cfg — applies on reboot (GOP SetMode is bootloader-only)",
+                                w, h
+                            );
+                        } else {
+                            println!("display: could not write /display.cfg");
+                        }
+                    }
+                    None => println!("Usage: display set <W>x<H>"),
+                }
+            } else {
+                let modes = platform::display_modes();
+                if modes.is_empty() {
+                    println!("display: no GOP modes recorded (non-UEFI boot?)");
+                }
+                for m in &modes {
+                    println!(
+                        "  mode {}: {}x{} stride {}{}",
+                        m.index,
+                        m.width,
+                        m.height,
+                        m.stride,
+                        if m.index == platform::display_current_index() {
+                            " (current)"
+                        } else {
+                            ""
+                        }
+                    );
+                }
+            }
+            true
+        }
+        "a11y" => {
+            match rest {
+                "contrast on" => platform::set_high_contrast(true),
+                "contrast off" => platform::set_high_contrast(false),
+                "text 1" => {
+                    platform::set_text_scale(1);
+                    crate::browser::relayout();
+                }
+                "text 2" => {
+                    platform::set_text_scale(2);
+                    crate::browser::relayout();
+                }
+                "reader on" => platform::set_screen_reader(true),
+                "reader off" => platform::set_screen_reader(false),
+                "next" => match crate::browser::a11y_focus_next() {
+                    Some(desc) => {
+                        println!("a11y focus: {}", desc);
+                        platform::speak(&desc);
+                    }
+                    None => println!("a11y: no focusable page content (open a page first)"),
+                },
+                "activate" => {
+                    if crate::browser::a11y_activate() {
+                        println!("a11y: activated focused element");
+                    } else {
+                        println!("a11y: nothing activatable focused");
+                    }
+                }
+                "read" => {
+                    let items = crate::browser::a11y_items();
+                    if items.is_empty() {
+                        println!("a11y: no readable page content");
+                    }
+                    for (i, item) in items.iter().enumerate() {
+                        println!("a11y [{}] {}: {}", i + 1, item.role, item.text);
+                    }
+                    // Speak the first stop so `a11y read` is audible
+                    // proof, not just a list; Tab/`a11y next` walks.
+                    if let Some(first) = items.first() {
+                        platform::speak(&alloc::format!("{}: {}", first.role, first.text));
+                    }
+                }
+                "" => {}
+                _ => {
+                    if let Some(text) = rest.strip_prefix("speak ") {
+                        // Direct speech test, independent of reader
+                        // state: synthesise + play, report status.
+                        println!("[reader] {}", crate::drivers::audio::say_text(text));
+                    } else {
+                        println!("Usage: a11y contrast on|off | a11y text 1|2 | a11y reader on|off | a11y next|activate|read | a11y speak <text>");
+                    }
+                }
+            }
+            println!(
+                "a11y: high contrast {}, text scale {}, screen reader {} (Tab: dock/page stops, Enter: open/activate)",
+                if platform::high_contrast() { "on" } else { "off" },
+                platform::text_scale(),
+                if platform::screen_reader() { "on" } else { "off" }
+            );
+            true
+        }
+        "locale" => {
+            if let Some(layout) = rest.strip_prefix("layout ") {
+                match layout.trim() {
+                    "uk" => platform::set_keyboard_layout(KeyboardLayout::Uk),
+                    "us" => platform::set_keyboard_layout(KeyboardLayout::Us),
+                    _ => println!("Usage: locale layout uk|us"),
+                }
+            } else if !rest.is_empty() {
+                match Locale::from_name(rest) {
+                    Some(loc) => platform::set_locale(loc),
+                    None => println!("Usage: locale en-GB|en-US|de-DE | locale layout uk|us"),
+                }
+            }
+            let rtc = crate::drivers::timer::read_rtc();
+            println!(
+                "locale {} layout {} date {} number {} money {}",
+                platform::locale().name(),
+                platform::keyboard_layout().name(),
+                platform::format_date(rtc.year as u32, rtc.month as u32, rtc.day as u32),
+                platform::format_int(1234567),
+                platform::format_money(123456)
+            );
+            true
+        }
+        "pdf" => {
+            let mut args = rest.split_whitespace();
+            let Some(path) = args.next() else {
+                println!("Usage: pdf <path> [render]");
+                return true;
+            };
+            let render = args.next() == Some("render");
+            match crate::fs::boot_disk::read_file(path) {
+                Some(data) => match platform::pdf::parse(&data) {
+                    Ok(doc) => {
+                        println!(
+                            "pdf: version {} {} page(s) {} object(s) {} text bytes",
+                            doc.version,
+                            doc.page_count,
+                            doc.object_count,
+                            doc.text.len()
+                        );
+                        for line in doc.lines.iter().take(40) {
+                            println!("  {}", line);
+                        }
+                        if render {
+                            // Stage 76: vector rasteriser first
+                            // (paths/fills/images/text); text-layout
+                            // fallback if the page cannot rasterise.
+                            match platform::pdf::render_page_to_framebuffer(&data) {
+                                Ok(stats) => println!(
+                                    "pdf: vector render: {} filled, {} stroked, {} text run(s), {} image(s), {} unsupported op(s), fonts {:?}",
+                                    stats.paths_filled,
+                                    stats.paths_stroked,
+                                    stats.text_runs,
+                                    stats.images,
+                                    stats.unsupported_ops,
+                                    stats.fonts
+                                ),
+                                Err(e) => {
+                                    println!("pdf: vector render failed ({}); text-layout fallback", e);
+                                    let drawn = platform::pdf::render_text_page(&doc.lines, 0);
+                                    println!("pdf: rendered {} line(s) to framebuffer", drawn);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => println!("pdf: {}", e),
+                },
+                None => println!("pdf: cannot read {}", path),
+            }
+            true
+        }
+        "vault" => {
+            // vault format <pass> [sectors] | vault write <pass> <text>
+            // vault read <pass> | vault info <pass>
+            let mut args = rest.splitn(3, ' ');
+            let sub = args.next().unwrap_or("");
+            let pass = args.next().unwrap_or("");
+            let arg = args.next().unwrap_or("");
+            if pass.is_empty() {
+                println!("Usage: vault format|write|read|info <passphrase> [text]");
+                return true;
+            }
+            match sub {
+                "format" => {
+                    let sectors: u32 = arg.trim().parse().unwrap_or(64);
+                    let vault = platform::vault::Vault::format(pass, sectors.clamp(1, 8192));
+                    if crate::fs::boot_disk::write_file("/vault.img", &vault.image) {
+                        println!(
+                            "vault: formatted /vault.img ({} sectors, {} bytes, XChaCha20-Poly1305 + PBKDF2)",
+                            vault.sector_count,
+                            vault.image.len()
+                        );
+                    } else {
+                        println!("vault: could not write /vault.img");
+                    }
+                }
+                "write" => match crate::fs::boot_disk::read_file("/vault.img") {
+                    Some(image) => match platform::vault::Vault::open(pass, image) {
+                        Ok(mut vault) => {
+                            let mut sector = [0u8; platform::vault::SECTOR_SIZE];
+                            let bytes = arg.as_bytes();
+                            let n = bytes.len().min(sector.len());
+                            sector[..n].copy_from_slice(&bytes[..n]);
+                            vault.write_sector(0, &sector);
+                            if crate::fs::boot_disk::write_file("/vault.img", &vault.image) {
+                                println!(
+                                    "vault: wrote {} bytes to sector 0 (format v{}, generation {}, write counter {})",
+                                    n,
+                                    vault.version,
+                                    vault.sector_generation(0),
+                                    vault.write_counter
+                                );
+                            } else {
+                                println!("vault: write-back failed");
+                            }
+                        }
+                        Err(e) => println!("vault: {}", e),
+                    },
+                    None => println!("vault: no /vault.img (vault format first)"),
+                },
+                "read" | "info" => match crate::fs::boot_disk::read_file("/vault.img") {
+                    Some(image) => match platform::vault::Vault::open(pass, image) {
+                        Ok(vault) => {
+                            println!(
+                                "vault: unlocked, {} sectors, format v{}, write counter {}, sector 0 generation {}",
+                                vault.sector_count,
+                                vault.version,
+                                vault.write_counter,
+                                vault.sector_generation(0)
+                            );
+                            if sub == "read" {
+                                match vault.read_sector(0) {
+                                    Some(sector) => {
+                                        let text = alloc::string::String::from_utf8_lossy(&sector);
+                                        println!("vault sector 0: {}", text.trim_end_matches('\0'));
+                                    }
+                                    None => println!("vault: sector 0 authentication FAILED"),
+                                }
+                            }
+                        }
+                        Err(e) => println!("vault: {}", e),
+                    },
+                    None => println!("vault: no /vault.img (vault format first)"),
+                },
+                _ => println!("Usage: vault format|write|read|info <passphrase> [text]"),
+            }
+            true
+        }
+        "power" => {
+            let acpi = platform::acpi_power();
+            println!(
+                "power: ACPI FADT {} PM1a_CNT={:#x} PM1b_CNT={:#x} _S5_={:?} _S3_={:?}",
+                if acpi.fadt_found { "found" } else { "not found" },
+                acpi.pm1a_cnt,
+                acpi.pm1b_cnt,
+                acpi.slp_typ_s5,
+                acpi.slp_typ_s3
+            );
+            println!(
+                "power: FACS={:#x} waking_vector={:#x} x_waking_vector={:#x} PM1a_EVT={:#x} evt_len={} cnt_len={} SMI_CMD={:#x} ACPI_ENABLE={:#x} SCI_EN={}",
+                acpi.facs_addr,
+                acpi.waking_vector,
+                acpi.x_waking_vector,
+                acpi.pm1a_evt,
+                acpi.pm1_evt_len,
+                acpi.pm1_cnt_len,
+                acpi.smi_cmd,
+                acpi.acpi_enable,
+                acpi.sci_en
+            );
+            println!("power: S3 suspend parsed (above) but not entered: resume needs a real-mode wake trampoline below 1 MiB restoring long mode/page tables/stack plus device re-init; gate documented in docs/STAGE76_PLATFORM.md");
+            println!("power: thermal {}", platform::thermal_report());
+            println!("power: idle HLT count {}", platform::idle_halts());
+            true
+        }
+        "revoke" => {
+            // revoke check <leaf.der> <issuer.der>: fetch OCSP/CRL
+            // from the leaf's AIA/CDP URIs over HTTP and verify
+            // (Stage 76). The TLS handshake runs the same path
+            // automatically when no staple is presented.
+            let mut args = rest.split_whitespace();
+            match (args.next(), args.next(), args.next()) {
+                (Some("check"), Some(leaf_path), Some(issuer_path)) => {
+                    let leaf_der = crate::fs::boot_disk::read_file(leaf_path);
+                    let issuer_der = crate::fs::boot_disk::read_file(issuer_path);
+                    match (leaf_der, issuer_der) {
+                        (Some(ld), Some(id)) => {
+                            match (
+                                crate::tls::x509::parse_certificate(&ld),
+                                crate::tls::x509::parse_certificate(&id),
+                            ) {
+                                (Ok(leaf), Ok(issuer)) => {
+                                    println!(
+                                        "revoke: leaf serial {:02x?} ocsp={:?} crl={:?}",
+                                        leaf.serial, leaf.ocsp_urls, leaf.crl_urls
+                                    );
+                                    let now = crate::drivers::timer::wall_clock_unix();
+                                    let status = platform::revocation::check_fetched(
+                                        &leaf, &issuer, now,
+                                    );
+                                    println!("revoke: fetched status {:?}", status);
+                                }
+                                (Err(e), _) => println!("revoke: leaf parse failed: {:?}", e),
+                                (_, Err(e)) => println!("revoke: issuer parse failed: {:?}", e),
+                            }
+                        }
+                        _ => println!("revoke: cannot read {} / {}", leaf_path, issuer_path),
+                    }
+                }
+                _ => println!("Usage: revoke check <leaf.der> <issuer.der>"),
+            }
+            true
+        }
+        "print" => {
+            let mut args = rest.split_whitespace();
+            let (Some(path), Some(ip_str)) = (args.next(), args.next()) else {
+                println!("Usage: print <path> <printer-ip> [port]");
+                return true;
+            };
+            let port: u16 = args.next().and_then(|p| p.parse().ok()).unwrap_or(platform::IPP_PORT);
+            let mut ip = [0u8; 4];
+            let mut ok = true;
+            for (i, part) in ip_str.split('.').enumerate() {
+                if i >= 4 {
+                    ok = false;
+                    break;
+                }
+                match part.parse::<u8>() {
+                    Ok(v) => ip[i] = v,
+                    Err(_) => ok = false,
+                }
+            }
+            if !ok {
+                println!("print: bad IP '{}'", ip_str);
+                return true;
+            }
+            match crate::fs::boot_disk::read_file(path) {
+                Some(data) => {
+                    let format = if data.starts_with(b"%PDF-") {
+                        "application/pdf"
+                    } else {
+                        "text/plain"
+                    };
+                    println!("{}", platform::print_document(ip, port, path, format, &data));
+                }
+                None => println!("print: cannot read {}", path),
+            }
+            true
+        }
+        "spool" => {
+            let jobs = platform::spool_jobs();
+            if jobs.is_empty() {
+                println!("spool: empty");
+            }
+            for job in jobs {
+                println!(
+                    "  job {} {} {} {} bytes {}",
+                    job.id, job.name, job.format, job.bytes, job.state
+                );
+            }
+            true
+        }
+        "bluetooth" => {
+            // Stage 76: USB HCI transport on both host stacks;
+            // `usb bt` probes a dongle or runs the loopback
+            // fixture. QEMU here has no dongle model.
+            #[cfg(target_arch = "aarch64")]
+            let present = usb::bt::present();
+            #[cfg(not(target_arch = "aarch64"))]
+            let present = drivers::usb::xhci::bt_present();
+            println!(
+                "bluetooth: HCI/L2CAP logic + USB transport present; dongle enumerated: {}",
+                present
+            );
+            println!("bluetooth: gate is a physical dongle (QEMU has no BT dongle model); try 'usb bt'");
+            true
+        }
+        _ => false,
+    }
+}
+
 fn process_command(cmd: &[u8]) {
     let cmd_str = core::str::from_utf8(cmd).unwrap_or("").trim();
 
+    if process_platform_command(cmd_str) {
+        return;
+    }
     // Commands with arguments (the match below only handles exact strings).
     if let Some(url) = cmd_str.strip_prefix("fetch ") {
         let url = url.trim();
@@ -1367,6 +1847,44 @@ fn process_command(cmd: &[u8]) {
                 },
                 None => println!("tlsroots: cannot read {}", rest),
             }
+        }
+        return;
+    }
+    if cmd_str == "usb" || cmd_str.starts_with("usb ") {
+        // Stage 75: xHCI controller/device status. Stage 76:
+        // `usb msc` read evidence, `usb msc test` explicit
+        // write/readback on the last block, `usb bt` Bluetooth
+        // transport probe / loopback fixture. On Pi the DWC2
+        // stack answers the same subcommands.
+        let sub = cmd_str.strip_prefix("usb").unwrap_or("").trim();
+        drivers::usb::poll();
+        match sub {
+            "" | "status" => {
+                drivers::usb::print_status();
+                #[cfg(target_arch = "aarch64")]
+                usb::print_info();
+            }
+            "msc" => {
+                if !drivers::usb::xhci::msc_selftest_read() {
+                    #[cfg(target_arch = "aarch64")]
+                    usb::msc::selftest_read();
+                }
+            }
+            "msc test" => {
+                if !drivers::usb::xhci::msc_selftest_write() {
+                    #[cfg(target_arch = "aarch64")]
+                    usb::msc::selftest_write();
+                }
+            }
+            "bt" => {
+                #[cfg(target_arch = "aarch64")]
+                if usb::bt::present() {
+                    usb::bt::probe();
+                    return;
+                }
+                drivers::usb::xhci::bt_probe_or_fixture();
+            }
+            _ => println!("Usage: usb [status|msc|msc test|bt]"),
         }
         return;
     }
@@ -1707,6 +2225,21 @@ fn process_command(cmd: &[u8]) {
         return;
     }
 
+    // Stage 75 slice B: setup / install / ota. Bare forms included
+    // (each handler prints usage/status for empty rest).
+    if cmd_str == "setup" || cmd_str.starts_with("setup ") {
+        setup::handle_command(cmd_str.strip_prefix("setup").unwrap_or("").trim());
+        return;
+    }
+    if cmd_str == "install" || cmd_str.starts_with("install ") {
+        install::handle_command(cmd_str.strip_prefix("install").unwrap_or("").trim());
+        return;
+    }
+    if cmd_str == "ota" || cmd_str.starts_with("ota ") {
+        ota::handle_command(cmd_str.strip_prefix("ota").unwrap_or("").trim());
+        return;
+    }
+
     match cmd_str {
         "" => {}
         "help" => {
@@ -1756,9 +2289,23 @@ fn process_command(cmd: &[u8]) {
             println!("  writetest  - Write <size> pattern bytes to a file (e.g., writetest /big.txt 5000)");
             println!("  heaptest   - Allocate <megabytes> on the heap, stamp one byte per page, verify, free");
             println!("  spawn      - Create a process (e.g., spawn testproc)");
+            println!("  setup      - First-boot setup: setup [status|run|reset|hostname <n>|timezone <z>]");
+            println!("  install    - Install to a target disk: install <device> confirm (erases target)");
+            println!("  ota        - Signed updates: ota [status|verify <pkg>|apply <pkg> [force]|rollback]");
             println!("  show       - Re-enter the graphical desktop");
             println!("  reboot     - Reboot the system");
             println!("  shutdown   - Shutdown the system");
+            println!("  clip       - Clipboard: clip | clip set <text> | clip clear");
+            println!("  display    - GOP modes; display set <W>x<H> (applies on reboot)");
+            println!("  a11y       - Accessibility: a11y contrast on/off, a11y text 1/2");
+            println!("  locale     - Locale/layout: locale en-GB|en-US|de-DE, locale layout uk|us");
+            println!("  pdf        - PDF viewer: pdf <path> [render]");
+            println!("  vault      - Encrypted volume: vault format|write|read <pass> [text]");
+            println!("  power      - ACPI power/thermal/idle report");
+            println!("  print      - IPP print: print <path> <ip> [port]; spool lists jobs");
+            println!("  bluetooth  - Bluetooth status; usb bt probes transport/fixture");
+            println!("  usb        - USB status; usb msc|msc test|bt");
+            println!("  platformtest - Stage 75 platform self-test");
         }
         "info" => {
             println!("System Information:");

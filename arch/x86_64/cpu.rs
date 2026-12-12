@@ -202,6 +202,14 @@ pub fn reboot() -> ! {
 /// harmless here, and a successful write powers off before we return.
 /// If none of them works, fall back to the halt loop.
 pub fn shutdown() -> ! {
+    // Stage 75: correct ACPI S5 via FADT PM1 control + DSDT
+    // _S5_ SLP_TYP when the tables parsed; guessed QEMU ports
+    // below remain the fallback.
+    if crate::platform::acpi_shutdown() {
+        loop {
+            unsafe { core::arch::asm!("cli; hlt", options(nomem, nostack)) };
+        }
+    }
     unsafe {
         // QEMU (piix/q35 with SeaBIOS or OVMF): PM1a_CNT_BLK at 0x604.
         core::arch::asm!(

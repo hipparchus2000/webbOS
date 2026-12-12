@@ -133,6 +133,9 @@ pub struct RenderContext {
     /// TK2-06: vertical scroll offset in px; render() shifts the
     /// layout tree up by this amount.
     pub scroll_y: f32,
+    /// Stage 76 screen-reader focus: DOM path of the focused
+    /// element, outlined after the page renders.
+    pub focus_path: Option<alloc::string::String>,
 }
 
 impl RenderContext {
@@ -144,6 +147,7 @@ impl RenderContext {
             viewport_width: 800,
             viewport_height: 600,
             scroll_y: 0.0,
+            focus_path: None,
         }
     }
     
@@ -177,6 +181,16 @@ impl RenderContext {
 /// drawn at all). Boxes fully above the viewport draw off-screen and
 /// are clipped by set_pixel / fill_rect bounds checks.
 pub fn render(layout_tree: &LayoutTree, framebuffer: &mut Framebuffer, scroll_y: f32) -> Result<(), BrowserError> {
+    render_focus(layout_tree, framebuffer, scroll_y, None)
+}
+
+/// Render with an optional screen-reader focus outline (Stage 76).
+pub fn render_focus(
+    layout_tree: &LayoutTree,
+    framebuffer: &mut Framebuffer,
+    scroll_y: f32,
+    focus_path: Option<&str>,
+) -> Result<(), BrowserError> {
     println!("[render] render() start, fb {}x{}", framebuffer.width, framebuffer.height);
     // TK-05: paint the canvas with the body's background colour. A
     // real browser paints the body background over the whole viewport,
@@ -196,9 +210,36 @@ pub fn render(layout_tree: &LayoutTree, framebuffer: &mut Framebuffer, scroll_y:
 
     // Render root box, shifted up by the scroll offset.
     render_box(&layout_tree.root, framebuffer, 0.0, -scroll_y)?;
+    // Screen-reader focus outline: 2px magenta box around the
+    // focused element's layout box (deepest match wins).
+    if let Some(path) = focus_path {
+        if let Some((x, y, w, h)) = find_box(&layout_tree.root, path, 0.0, -scroll_y) {
+            let color = 0xFFFF00FF;
+            framebuffer.fill_rect(x - 2, y - 2, (w + 4).max(0) as u32, 2, color);
+            framebuffer.fill_rect(x - 2, y + h, (w + 4).max(0) as u32, 2, color);
+            framebuffer.fill_rect(x - 2, y - 2, 2, (h + 4).max(0) as u32, color);
+            framebuffer.fill_rect(x + w, y - 2, 2, (h + 4).max(0) as u32, color);
+        }
+    }
     println!("[render] render_box done");
 
     Ok(())
+}
+
+/// Absolute (x, y, w, h) of the deepest box with `dom_path`.
+fn find_box(b: &LayoutBox, path: &str, ox: f32, oy: f32) -> Option<(i32, i32, i32, i32)> {
+    let ax = b.x + ox;
+    let ay = b.y + oy;
+    for child in b.children.iter().rev() {
+        if let Some(found) = find_box(child, path, ax, ay) {
+            return Some(found);
+        }
+    }
+    if b.dom_path.as_deref() == Some(path) && (b.width > 0.0 || b.height > 0.0) {
+        Some((ax as i32, ay as i32, b.width as i32, b.height as i32))
+    } else {
+        None
+    }
 }
 
 /// Render a layout box

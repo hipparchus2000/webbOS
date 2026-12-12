@@ -16,19 +16,24 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use crate::drivers::vesa::{self, VesaDriver, colors};
 use crate::println;
 
-/// macOS-style color palette
+/// macOS-style color palette. Stage 75 accessibility: when high
+/// contrast is on, the main surfaces flip to black/yellow/white
+/// (WCAG-style maximum contrast); constants become functions so
+/// every existing call site follows the setting.
 mod palette {
-    pub const MENU_BAR_BG: u32 = 0xFFEFEFEF;      // Light gray
-    pub const MENU_BAR_TEXT: u32 = 0xFF000000;    // Black
-    pub const DOCK_BG: u32 = 0xCC1A1A1A;          // Semi-transparent dark (80% opacity)
-    pub const DOCK_BORDER: u32 = 0x99000000;       // Semi-transparent black
-    pub const ICON_BG: u32 = 0xFFFFFFFF;          // White
-    pub const ICON_SELECTED: u32 = 0xFF0080FF;    // Blue
-    pub const DESKTOP_BG: u32 = 0xFF2B5B84;       // Nice blue
-    pub const WINDOW_BG: u32 = 0xFFFFFFFF;        // White
-    pub const WINDOW_TITLE: u32 = 0xFFE0E0E0;     // Light gray
-    pub const TEXT_BLACK: u32 = 0xFF000000;
-    pub const TEXT_WHITE: u32 = 0xFFFFFFFF;
+    fn hc() -> bool {
+        crate::platform::high_contrast()
+    }
+    pub fn menu_bar_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFFEFEFEF } }
+    pub fn menu_bar_text() -> u32 { if hc() { 0xFFFFFF00 } else { 0xFF000000 } }
+    pub fn dock_bg() -> u32 { if hc() { 0xFF000000 } else { 0xCC1A1A1A } }
+    pub fn dock_border() -> u32 { if hc() { 0xFFFFFF00 } else { 0x99000000 } }
+    pub fn icon_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFFFFFFFF } }
+    pub fn desktop_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFF2B5B84 } }
+    pub fn window_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFFFFFFFF } }
+    pub fn window_title() -> u32 { if hc() { 0xFF222222 } else { 0xFFE0E0E0 } }
+    pub fn text_black() -> u32 { if hc() { 0xFFFFFF00 } else { 0xFF000000 } }
+    pub fn text_white() -> u32 { 0xFFFFFFFF }
 }
 
 /// Desktop icon
@@ -72,6 +77,9 @@ pub struct DesktopUI {
     dock_icons: Vec<Icon>,
     desktop_icons: Vec<Icon>,
     selected_icon: Option<usize>,
+    /// Stage 75 keyboard-only navigation: Tab cycles this dock
+    /// focus index, Enter activates it. None = no keyboard focus.
+    dock_focus: Option<usize>,
     mouse_x: i32,
     mouse_y: i32,
     old_mouse_x: i32,
@@ -169,6 +177,7 @@ impl DesktopUI {
             dock_icons: Vec::new(),
             desktop_icons: Vec::new(),
             selected_icon: None,
+            dock_focus: None,
             mouse_x: 640,
             mouse_y: 400,
             old_mouse_x: 640,
@@ -341,7 +350,7 @@ impl DesktopUI {
         let screen_h = info.height;
 
         // Draw desktop background
-        driver.clear(palette::DESKTOP_BG);
+        driver.clear(palette::desktop_bg());
 
         // Draw menu bar
         self.draw_menu_bar(driver, screen_w);
@@ -535,12 +544,12 @@ impl DesktopUI {
     fn get_background_color(&self, x: i32, y: i32, screen_w: u32, screen_h: u32) -> u32 {
         // Bounds check first
         if x < 0 || y < 0 || x >= screen_w as i32 || y >= screen_h as i32 {
-            return palette::DESKTOP_BG; // Return default for out of bounds
+            return palette::desktop_bg(); // Return default for out of bounds
         }
 
         // Menu bar area
         if y < self.menu_bar_height as i32 {
-            return palette::MENU_BAR_BG;
+            return palette::menu_bar_bg();
         }
 
         // Dock area - check for underflow
@@ -554,7 +563,7 @@ impl DesktopUI {
                     let dock_x = (screen_w - dock_width) / 2;
 
                     if x >= dock_x as i32 && x < (dock_x + dock_width) as i32 {
-                        return palette::DOCK_BG;
+                        return palette::dock_bg();
                     }
                 }
             }
@@ -565,12 +574,12 @@ impl DesktopUI {
             if x >= self.browser_pos.0 && x < (self.browser_pos.0 + BROWSER_WIDTH as i32) &&
                y >= self.browser_pos.1 && y < (self.browser_pos.1 + BROWSER_HEIGHT as i32) {
                 // Inside browser - would need more detailed check
-                return palette::WINDOW_BG;
+                return palette::window_bg();
             }
         }
 
         // Default desktop background
-        palette::DESKTOP_BG
+        palette::desktop_bg()
     }
 
     /// Pixels in the corner cutouts of a rounded rect
@@ -640,7 +649,7 @@ impl DesktopUI {
             BROWSER_HEIGHT,
             WINDOW_RADIUS,
             0xFF888888,
-            palette::WINDOW_BG
+            palette::window_bg()
         );
 
         // Title bar: rounded top corners, square bottom edge, inset
@@ -651,7 +660,7 @@ impl DesktopUI {
             BROWSER_WIDTH - 2,
             32,
             WINDOW_RADIUS - 1,
-            palette::WINDOW_TITLE
+            palette::window_title()
         );
 
         // Title text (TK-17: was bx+72 to clear the green
@@ -660,7 +669,7 @@ impl DesktopUI {
         // behind them, so they promised controls that did not exist —
         // leaving only the red close circle, as on app windows, so
         // the title goes back to bx+40, clear of it).
-        driver.draw_text_prop("WebbOS Browser", bx + 40, by + 10, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop("WebbOS Browser", bx + 40, by + 10, palette::text_black(), 1);
 
         // Traffic light button: close (red) only. TK2-12 removed the
         // yellow (minimise) and green (maximise) circles — no such
@@ -711,7 +720,7 @@ impl DesktopUI {
             0xFFCCCCCC,
             0xFFE0E0E0
         );
-        driver.draw_text_prop("Go", go_x + 20, go_y + 8, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop("Go", go_x + 20, go_y + 8, palette::text_black(), 1);
 
         // Content area: blit the rendered page if one is loaded,
         // otherwise show the welcome message.
@@ -724,11 +733,11 @@ impl DesktopUI {
             );
         });
         if page_drawn.is_none() {
-            driver.draw_text_prop("Welcome to WebbOS Browser!", bx + 40, content_y, palette::TEXT_BLACK, 2);
+            driver.draw_text_prop("Welcome to WebbOS Browser!", bx + 40, content_y, palette::text_black(), 2);
             driver.draw_text_prop("A minimal web browser built into the OS", bx + 40, content_y + 40, 0xFF666666, 1);
 
             // Some demo content
-            driver.draw_text_prop("Features:", bx + 40, content_y + 80, palette::TEXT_BLACK, 1);
+            driver.draw_text_prop("Features:", bx + 40, content_y + 80, palette::text_black(), 1);
             driver.draw_text_prop("- HTML5 parsing engine", bx + 60, content_y + 100, 0xFF666666, 1);
             driver.draw_text_prop("- CSS3 styling support", bx + 60, content_y + 120, 0xFF666666, 1);
             driver.draw_text_prop("- JavaScript with DOM and events", bx + 60, content_y + 140, 0xFF666666, 1);
@@ -737,10 +746,10 @@ impl DesktopUI {
 
         // Navigation buttons (rounded)
         driver.fill_rounded_rect_border(bx + 10, by + 40, 30, 28, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
-        driver.draw_text_prop("<", bx + 20, by + 48, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop("<", bx + 20, by + 48, palette::text_black(), 1);
 
         driver.fill_rounded_rect_border(bx + 45, by + 40, 30, 28, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
-        driver.draw_text_prop(">", bx + 55, by + 48, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop(">", bx + 55, by + 48, palette::text_black(), 1);
 
         // The page blit above is rectangular: restore the corner
         // cutouts so the window keeps its rounded corners.
@@ -836,12 +845,12 @@ impl DesktopUI {
         // Window shadow + background + border, all rounded.
         // TK-02: blended shadow (see browser window above).
         driver.fill_rounded_rect_blend(fx + 4, fy + 4, FM_WIDTH, FM_HEIGHT, WINDOW_RADIUS);
-        driver.fill_rounded_rect_border(fx, fy, FM_WIDTH, FM_HEIGHT, WINDOW_RADIUS, 0xFF888888, palette::WINDOW_BG);
+        driver.fill_rounded_rect_border(fx, fy, FM_WIDTH, FM_HEIGHT, WINDOW_RADIUS, 0xFF888888, palette::window_bg());
         // Title bar: rounded top corners, square bottom edge.
-        driver.fill_rounded_rect_top(fx + 1, fy + 1, FM_WIDTH - 2, 32, WINDOW_RADIUS - 1, palette::WINDOW_TITLE);
+        driver.fill_rounded_rect_top(fx + 1, fy + 1, FM_WIDTH - 2, 32, WINDOW_RADIUS - 1, palette::window_title());
         let title = format!(
             "File Manager - {} ({} entries)", self.fm_path, self.filemanager_entries.len());
-        driver.draw_text_prop(&title, fx + 40, fy + 10, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop(&title, fx + 40, fy + 10, palette::text_black(), 1);
         // Close (red)
         driver.fill_circle(fx + 12, fy + 16, 6, 0xFFFF5F56);
 
@@ -854,7 +863,7 @@ impl DesktopUI {
             if self.fm_selected == Some(idx) {
                 driver.fill_rect(fx + 8, y - 2, FM_WIDTH - 32, 18, 0xFFCCE5FF);
             }
-            driver.draw_text_prop(&name, fx + 20, y, palette::TEXT_BLACK, 1);
+            driver.draw_text_prop(&name, fx + 20, y, palette::text_black(), 1);
             y += 20;
         }
         if self.fm_display_count() == 0 {
@@ -883,9 +892,9 @@ impl DesktopUI {
         let h = APP_H as u32;
         // TK-02: blended shadow (see browser window above).
         driver.fill_rounded_rect_blend(x + 4, y + 4, w, h, WINDOW_RADIUS);
-        driver.fill_rounded_rect_border(x, y, w, h, WINDOW_RADIUS, 0xFF888888, palette::WINDOW_BG);
-        driver.fill_rounded_rect_top(x + 1, y + 1, w - 2, 32, WINDOW_RADIUS - 1, palette::WINDOW_TITLE);
-        driver.draw_text_prop(app.title(), x + 40, y + 10, palette::TEXT_BLACK, 1);
+        driver.fill_rounded_rect_border(x, y, w, h, WINDOW_RADIUS, 0xFF888888, palette::window_bg());
+        driver.fill_rounded_rect_top(x + 1, y + 1, w - 2, 32, WINDOW_RADIUS - 1, palette::window_title());
+        driver.draw_text_prop(app.title(), x + 40, y + 10, palette::text_black(), 1);
         driver.fill_circle(x + 12, y + 16, 6, 0xFFFF5F56);
 
         let content_y = y + 68;
@@ -897,25 +906,27 @@ impl DesktopUI {
                 // Proportional wrap (#86): the width is in pixels,
                 // not characters — a proportional line fits more
                 // narrow glyphs than wide ones.
+                let scale = crate::platform::text_scale();
+                let line_h = 14 * scale as i32;
                 let lines = wrap_lines(&app.note_text, (w as i32 - 24) as usize);
                 let mut ly = content_y + 8;
-                for line in lines.iter().take(((content_h - 16) / 14) as usize) {
-                    driver.draw_text_prop(line, x + 12, ly, palette::TEXT_BLACK, 1);
-                    ly += 14;
+                for line in lines.iter().take(((content_h - 16) / line_h) as usize) {
+                    driver.draw_text_prop(line, x + 12, ly, palette::text_black(), scale);
+                    ly += line_h;
                 }
                 // Text cursor at the end of the text
-                driver.draw_text_prop("_", x + 12, ly, palette::TEXT_BLACK, 1);
+                driver.draw_text_prop("_", x + 12, ly, palette::text_black(), 1);
                 // TK2-40: unsaved-changes dialog over the note.
                 if app.confirm_close {
                     let px = x + 130;
                     let py = y + 200;
                     driver.fill_rounded_rect_border(px, py, 500, 150, 8, 0xFF888888, 0xFFFFFFFF);
-                    driver.draw_text_prop("Unsaved changes", px + 20, py + 16, palette::TEXT_BLACK, 1);
+                    driver.draw_text_prop("Unsaved changes", px + 20, py + 16, palette::text_black(), 1);
                     driver.draw_text_prop("Save before closing?", px + 20, py + 44, 0xFF666666, 1);
                     for (i, label) in ["Save", "Discard", "Cancel"].iter().enumerate() {
                         let (bx, by, bw, bh) = Self::confirm_close_buttons(x, y)[i];
                         driver.fill_rounded_rect_border(bx, by, bw as u32, bh as u32, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
-                        driver.draw_text_prop(label, bx + 8, by + 8, palette::TEXT_BLACK, 1);
+                        driver.draw_text_prop(label, bx + 8, by + 8, palette::text_black(), 1);
                     }
                 }
             }
@@ -936,7 +947,7 @@ impl DesktopUI {
                 let mut ly = content_y + 8;
                 for line in app.term_lines.iter().skip(start).take(max_lines) {
                     let shown: String = line.chars().take(((w as i32 - 24) / 8) as usize).collect();
-                    driver.draw_text(&shown, x + 12, ly, palette::TEXT_BLACK, 1);
+                    driver.draw_text(&shown, x + 12, ly, palette::text_black(), 1);
                     ly += 14;
                 }
                 if scroll > 0 {
@@ -945,8 +956,8 @@ impl DesktopUI {
                         x + 12, ly, 0xFF666666, 1);
                 } else {
                     let prompt = format!("$ {}", app.term_input);
-                    driver.draw_text(&prompt, x + 12, ly, palette::TEXT_BLACK, 1);
-                    driver.draw_text("_", x + 12 + (prompt.len() as i32) * 8, ly, palette::TEXT_BLACK, 1);
+                    driver.draw_text(&prompt, x + 12, ly, palette::text_black(), 1);
+                    driver.draw_text("_", x + 12 + (prompt.len() as i32) * 8, ly, palette::text_black(), 1);
                 }
                 // Scrollbar: only when there is more than a
                 // screenful. The thumb shows where the visible
@@ -968,10 +979,10 @@ impl DesktopUI {
                         procs.len(),
                         crate::mm::allocator::used_heap(),
                         crate::mm::allocator::free_heap()),
-                    x + 12, content_y + 8, palette::TEXT_BLACK, 1);
+                    x + 12, content_y + 8, palette::text_black(), 1);
                 // Task table header/rows stay monospace (#86):
                 // the columns are aligned by character position.
-                driver.draw_text("PID  State  Name        Threads", x + 12, content_y + 28, palette::TEXT_BLACK, 1);
+                driver.draw_text("PID  State  Name        Threads", x + 12, content_y + 28, palette::text_black(), 1);
                 let mut ly = content_y + 48;
                 for p in procs.iter().take(((content_h - 56) / 20) as usize) {
                     if app.selected_pid == Some(p.pid) {
@@ -979,7 +990,7 @@ impl DesktopUI {
                     }
                     driver.draw_text(
                         &format!("{:>3}  {:<6} {:<11} {}", p.pid, p.state, p.name, p.threads),
-                        x + 12, ly, palette::TEXT_BLACK, 1);
+                        x + 12, ly, palette::text_black(), 1);
                     ly += 20;
                 }
                 // TK-19: explain the count. Only the idle process and
@@ -1004,7 +1015,7 @@ impl DesktopUI {
                 let users = crate::users::list_users();
                 // User table header/rows stay monospace (#86),
                 // same reason as the task table.
-                driver.draw_text("ID    Username      Type   Status    Home", x + 12, content_y + 8, palette::TEXT_BLACK, 1);
+                driver.draw_text("ID    Username      Type   Status    Home", x + 12, content_y + 8, palette::text_black(), 1);
                 let mut ly = content_y + 28;
                 for u in users.iter().take(((content_h - 56) / 20) as usize) {
                     if app.selected_user == Some(u.id) {
@@ -1016,7 +1027,7 @@ impl DesktopUI {
                             if u.is_admin { "admin" } else { "user" },
                             if u.is_active { "active" } else { "inactive" },
                             u.home_directory),
-                        x + 12, ly, palette::TEXT_BLACK, 1);
+                        x + 12, ly, palette::text_black(), 1);
                     ly += 20;
                 }
                 if app.add_stage > 0 {
@@ -1024,7 +1035,7 @@ impl DesktopUI {
                     let value = if app.add_stage == 1 { &app.add_username } else { &app.add_password };
                     driver.draw_text_prop(
                         &format!("{}{}_  (Enter when done, 4+ chars)", label, value),
-                        x + 12, y + h as i32 - 24, palette::TEXT_BLACK, 1);
+                        x + 12, y + h as i32 - 24, palette::text_black(), 1);
                 }
             }
             AppKind::Paint => {
@@ -1051,12 +1062,12 @@ impl DesktopUI {
                 // control. "-" / "+" step it by 2 (1..15); the
                 // status line moved into the canvas (below) to make
                 // room on this row.
-                driver.draw_text_prop("Size:", x + 404, y + 44, palette::TEXT_BLACK, 1);
+                driver.draw_text_prop("Size:", x + 404, y + 44, palette::text_black(), 1);
                 for (bx, label) in [(x + 448, "-"), (x + 500, "+")] {
                     driver.fill_rounded_rect_border(bx, y + 38, 24, 24, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
-                    driver.draw_text_prop(label, bx + 8, y + 44, palette::TEXT_BLACK, 1);
+                    driver.draw_text_prop(label, bx + 8, y + 44, palette::text_black(), 1);
                 }
-                driver.draw_text_prop(&format!("{}", app.paint_size), x + 476, y + 44, palette::TEXT_BLACK, 1);
+                driver.draw_text_prop(&format!("{}", app.paint_size), x + 476, y + 44, palette::text_black(), 1);
                 // Canvas
                 let cx = x + 8;
                 let cy = content_y;
@@ -1086,7 +1097,7 @@ impl DesktopUI {
         let bx = x + 12 + idx * 90;
         let by = y + 38;
         driver.fill_rounded_rect_border(bx, by, 80, 24, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
-        driver.draw_text_prop(label, bx + 8, by + 6, palette::TEXT_BLACK, 1);
+        driver.draw_text_prop(label, bx + 8, by + 6, palette::text_black(), 1);
     }
 
     /// Hit-test one toolbar button (same geometry as the draw above).
@@ -1113,12 +1124,12 @@ impl DesktopUI {
 
     fn draw_menu_bar(&self, driver: &mut VesaDriver, screen_w: u32) {
         // Menu bar background
-        driver.fill_rect(0, 0, screen_w, self.menu_bar_height, palette::MENU_BAR_BG);
+        driver.fill_rect(0, 0, screen_w, self.menu_bar_height, palette::menu_bar_bg());
 
         // TK2-45: the full title, not a lone "W" — "WebbOS" is
         // 43 px in the proportional font (#86), and the clock
         // starts at the right.
-        driver.draw_text_prop("WebbOS", 10, 6, palette::MENU_BAR_TEXT, 1);
+        driver.draw_text_prop("WebbOS", 10, 6, palette::menu_bar_text(), crate::platform::text_scale());
 
         // TK-15: show the real time from the CMOS RTC instead of the
         // hardcoded "12:00" placeholder. QEMU's RTC is UTC, which is
@@ -1136,7 +1147,7 @@ impl DesktopUI {
         time_buf[3] = b'0' + rtc.minute / 10;
         time_buf[4] = b'0' + rtc.minute % 10;
         let time_str = core::str::from_utf8(&time_buf).unwrap_or("12:00");
-        driver.draw_text_prop(time_str, (screen_w - 60) as i32, 6, palette::MENU_BAR_TEXT, 1);
+        driver.draw_text_prop(time_str, (screen_w - 60) as i32, 6, palette::menu_bar_text(), 1);
     }
 
     fn draw_dock(&mut self, driver: &mut VesaDriver, screen_w: u32, screen_h: u32) {
@@ -1153,13 +1164,18 @@ impl DesktopUI {
             dock_width,
             self.dock_height,
             WINDOW_RADIUS,
-            palette::DOCK_BORDER,
-            palette::DOCK_BG
+            palette::dock_border(),
+            palette::dock_bg()
         );
 
         // Draw dock icons
-        for icon in &self.dock_icons {
+        for (idx, icon) in self.dock_icons.iter().enumerate() {
             self.draw_dock_icon(driver, icon);
+            // Stage 75: keyboard focus ring (Tab navigation).
+            if self.dock_focus == Some(idx) {
+                driver.draw_rect(icon.x - 3, icon.y - 3, icon.width + 6, icon.height + 6, 0xFFFFFF00);
+                driver.draw_rect(icon.x - 4, icon.y - 4, icon.width + 8, icon.height + 8, 0xFFFFFF00);
+            }
         }
     }
 
@@ -1172,7 +1188,7 @@ impl DesktopUI {
             icon.y,
             icon.width,
             icon.height,
-            palette::ICON_BG
+            palette::icon_bg()
         );
 
         // Icon border
@@ -1181,7 +1197,7 @@ impl DesktopUI {
             icon.y,
             icon.width,
             icon.height,
-            palette::DOCK_BORDER
+            palette::dock_border()
         );
 
         // Draw embedded icon if available based on icon_path.
@@ -1245,12 +1261,12 @@ impl DesktopUI {
         if !icon_drawn {
             let char_x = icon.x + (icon.width as i32 / 2) - 8;
             let char_y = icon.y + (icon.height as i32 / 2) - 8;
-            driver.draw_char(icon.icon_char, char_x, char_y, palette::TEXT_BLACK, 2);
+            driver.draw_char(icon.icon_char, char_x, char_y, palette::text_black(), 2);
         }
 
         // Label (below icon)
         let label_x = icon.x + (icon.width as i32 / 2) - (crate::drivers::vesa::prop_text_width(&icon.label, 1) / 2);
-        driver.draw_text_prop(&icon.label, label_x, icon.y + icon.height as i32 + 4, palette::TEXT_WHITE, 1);
+        driver.draw_text_prop(&icon.label, label_x, icon.y + icon.height as i32 + 4, palette::text_white(), 1);
     }
 
     /// Draw an RGBA icon scaled down to fit a box (never scaled up),
@@ -1352,12 +1368,12 @@ impl DesktopUI {
         if !icon_drawn {
             let char_x = icon.x + (icon.width as i32 / 2) - 16;
             let char_y = icon.y + 12;
-            driver.draw_char(icon.icon_char, char_x, char_y, palette::TEXT_WHITE, 4);
+            driver.draw_char(icon.icon_char, char_x, char_y, palette::text_white(), 4);
         }
 
         // Label (below icon)
         let label_x = icon.x + (icon.width as i32 / 2) - (crate::drivers::vesa::prop_text_width(&icon.label, 1) / 2);
-        driver.draw_text_prop(&icon.label, label_x, icon.y + icon.height as i32 - 12, palette::TEXT_WHITE, 1);
+        driver.draw_text_prop(&icon.label, label_x, icon.y + icon.height as i32 - 12, palette::text_white(), 1);
     }
 
 
@@ -2049,6 +2065,156 @@ impl DesktopUI {
     /// Route a typed key to the browser URL bar when it has focus.
     /// Returns true if the key was consumed (redraw needed).
     pub fn handle_key(&mut self, ascii: u8) -> bool {
+        // Stage 75 clipboard (Ctrl+C/X/V/A arrive as control
+        // codes 3/24/22/1 from the input driver) + keyboard-only
+        // navigation (Tab cycles dock focus, Enter activates).
+        match ascii {
+            3 | 24 => {
+                // Copy (3) / cut (24) the focused text field.
+                let text = if let Some(app) = &self.app_window {
+                    match app.kind {
+                        crate::desktop::apps::AppKind::Notepad => Some(app.note_text.clone()),
+                        crate::desktop::apps::AppKind::Terminal => Some(app.term_input.clone()),
+                        _ => None,
+                    }
+                } else if self.browser_open {
+                    Some(if self.browser_url_focused {
+                        self.browser_url.clone()
+                    } else {
+                        crate::browser::current_url()
+                    })
+                } else {
+                    None
+                };
+                if let Some(text) = text {
+                    crate::platform::clipboard_set(&text);
+                    if ascii == 24 {
+                        if let Some(app) = &mut self.app_window {
+                            match app.kind {
+                                crate::desktop::apps::AppKind::Notepad => app.note_text.clear(),
+                                crate::desktop::apps::AppKind::Terminal => app.term_input.clear(),
+                                _ => {}
+                            }
+                        } else if self.browser_url_focused {
+                            self.browser_url.clear();
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            }
+            22 => {
+                // Paste into the focused field (printable + newline
+                // for Notepad; single-line fields strip newlines).
+                let text = crate::platform::clipboard_get();
+                if text.is_empty() {
+                    return false;
+                }
+                if let Some(app) = &mut self.app_window {
+                    match app.kind {
+                        crate::desktop::apps::AppKind::Notepad => {
+                            for ch in text.chars() {
+                                if app.note_text.len() >= 4000 {
+                                    break;
+                                }
+                                if ch == '\n' || (0x20..0x7F).contains(&(ch as u32)) {
+                                    app.note_text.push(ch);
+                                }
+                            }
+                            return true;
+                        }
+                        crate::desktop::apps::AppKind::Terminal => {
+                            for ch in text.chars() {
+                                if app.term_input.len() >= 100 {
+                                    break;
+                                }
+                                if (0x20..0x7F).contains(&(ch as u32)) {
+                                    app.term_input.push(ch);
+                                }
+                            }
+                            return true;
+                        }
+                        _ => return false,
+                    }
+                }
+                if self.browser_open && self.browser_url_focused {
+                    for ch in text.chars() {
+                        if self.browser_url.len() >= 512 {
+                            break;
+                        }
+                        if (0x20..0x7F).contains(&(ch as u32)) {
+                            self.browser_url.push(ch);
+                        }
+                    }
+                    return true;
+                }
+                return false;
+            }
+            1 => {
+                // Ctrl+A: select-all == copy-all in this UI (no
+                // selection model yet); same source as Ctrl+C.
+                return self.handle_key(3);
+            }
+            9 if self.browser_open && !self.browser_url_focused && self.app_window.is_none() => {
+                // Tab in the browser: cycle screen-reader stops on
+                // the page (Stage 76), speaking each when the
+                // reader is on. Dock Tab resumes when the browser
+                // window is closed.
+                match crate::browser::a11y_focus_next() {
+                    Some(desc) => {
+                        crate::platform::speak(&desc);
+                        return true;
+                    }
+                    None => return false,
+                }
+            }
+            9 => {
+                // Tab: cycle dock focus (keyboard-only navigation).
+                let n = self.dock_icons.len();
+                if n == 0 {
+                    return false;
+                }
+                self.dock_focus = Some(match self.dock_focus {
+                    Some(i) => (i + 1) % n,
+                    None => 0,
+                });
+                println!(
+                    "[a11y] dock focus {} ({})",
+                    self.dock_focus.unwrap(),
+                    self.dock_icons[self.dock_focus.unwrap()].label
+                );
+                let label = self.dock_icons[self.dock_focus.unwrap()].label.clone();
+                crate::platform::speak(&label);
+                return true;
+            }
+            b'\n' | b'\r' if self.browser_open
+                && !self.browser_url_focused
+                && self.app_window.is_none() =>
+            {
+                // Enter activates the screen-reader focused
+                // link/button on the page (Stage 76). If nothing
+                // activatable is focused, fall through by
+                // returning false is wrong (key would type into
+                // the page) — consume it either way.
+                crate::browser::a11y_activate();
+                return true;
+            }
+            b'\n' | b'\r' if self.dock_focus.is_some()
+                && self.app_window.is_none()
+                && !self.browser_url_focused =>
+            {
+                // Enter activates the Tab-focused dock icon, via
+                // the same click path a mouse press takes.
+                let idx = self.dock_focus.unwrap();
+                let (cx, cy) = {
+                    let icon = &self.dock_icons[idx];
+                    (icon.x + icon.width as i32 / 2, icon.y + icon.height as i32 / 2)
+                };
+                println!("[a11y] activating dock icon {}", self.dock_icons[idx].label);
+                return self.handle_click(cx, cy);
+            }
+            _ => {}
+        }
         // Stage 11: an open app window has keyboard focus first.
         if self.app_window.is_some() && self.handle_app_key(ascii) {
             return true;

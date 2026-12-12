@@ -8,6 +8,7 @@ pub mod audio;
 pub mod storage;
 pub mod vesa;
 pub mod input;
+pub mod usb;
 
 use crate::println;
 

@@ -18,6 +18,7 @@ pub mod wasm;
 pub mod layout;
 pub mod render;
 pub mod image;
+pub mod vp8;
 
 use crate::println;
 
@@ -54,6 +55,26 @@ impl BrowserConfig {
     }
 }
 
+/// Stage 76: one animated <img> (GIF/WebP) on the current
+/// page. Frames are pre-composited by image::decode_animation;
+/// poll_timers swaps the element's image when a frame comes
+/// due and re-renders.
+pub struct AnimState {
+    /// DOM path of the <img> element.
+    path: String,
+    frames: Vec<Arc<image::Image>>,
+    durations_ms: Vec<u32>,
+    current: usize,
+    /// Tick (1 ms) at which the next frame is due.
+    next_due: u64,
+    /// Loops remaining after the current one; None = forever.
+    /// A loop_count of 0 in the file means forever; a finite
+    /// count N plays the sequence N times in total, then
+    /// stops on the last frame.
+    loops_left: Option<u32>,
+    finished: bool,
+}
+
 /// Browser instance
 pub struct Browser {
     /// Browser configuration
@@ -76,6 +97,21 @@ pub struct Browser {
     pub scroll_y: f32,
     /// Render context
     pub render_context: render::RenderContext,
+    /// Stage 76: animated images on the current page.
+    pub animations: Vec<AnimState>,
+    /// Stage 76 screen-reader focus index into a11y_items().
+    pub a11y_focus: Option<usize>,
+}
+
+/// One screen-reader stop on the page (Stage 76): role + spoken
+/// text + DOM path (for the focus outline / Enter activation).
+#[derive(Debug, Clone)]
+pub struct A11yItem {
+    pub role: &'static str,
+    pub text: String,
+    pub dom_path: String,
+    /// Enter activates this item (link/button).
+    pub activatable: bool,
 }
 
 impl Browser {
@@ -103,6 +139,8 @@ impl Browser {
             title: String::from("New Tab"),
             scroll_y: 0.0,
             render_context,
+            animations: Vec::new(),
+            a11y_focus: None,
         }
     }
 
@@ -112,6 +150,8 @@ impl Browser {
         // TK2-06: a new page starts at the top.
         self.scroll_y = 0.0;
         self.render_context.scroll_y = 0.0;
+        self.a11y_focus = None;
+        self.render_context.focus_path = None;
         
         // Parse URL
         let parsed_url = Url::parse(url)?;
@@ -147,6 +187,7 @@ impl Browser {
                 self.document = None;
                 self.render_context.layout_tree = None;
                 self.js = None;
+                self.animations.clear();
                 let document = html::parse(&content)?;
                 println!("[browser] navigate: parsed OK");
                 let document = Arc::new(Mutex::new(document));
@@ -475,6 +516,50 @@ impl Browser {
                 }
             };
             let Some(bytes) = bytes else { continue };
+            // Stage 76: animated GIF/WebP first; stills fall
+            // through to the single-image decode below.
+            if let Some(anim) = image::decode_animation(&bytes) {
+                let frame_pixels = (anim.width as usize) * (anim.height as usize);
+                total_pixels += frame_pixels * anim.frames.len();
+                if total_pixels > 2_097_152 {
+                    println!("[browser] img skipped (page pixel cap): {}", src);
+                    continue;
+                }
+                println!(
+                    "[browser] img animated {} {}x{} frames={} loop={} src={}",
+                    image::format_name(&bytes),
+                    anim.width,
+                    anim.height,
+                    anim.frames.len(),
+                    anim.loop_count,
+                    src
+                );
+                let durations_ms: Vec<u32> =
+                    anim.frames.iter().map(|f| f.duration_ms.max(20)).collect();
+                let frames: Vec<Arc<image::Image>> =
+                    anim.frames.into_iter().map(|f| Arc::new(f.image)).collect();
+                {
+                    let mut doc = doc_rc.lock();
+                    if let Some(elem) = html::element_at_mut(&mut doc, path) {
+                        elem.image = Some(frames[0].clone());
+                    }
+                }
+                self.animations.push(AnimState {
+                    path: String::from(path.as_str()),
+                    next_due: crate::drivers::timer::ticks()
+                        .saturating_add(durations_ms[0] as u64),
+                    loops_left: if anim.loop_count == 0 {
+                        None
+                    } else {
+                        Some(anim.loop_count - 1)
+                    },
+                    frames,
+                    durations_ms,
+                    current: 0,
+                    finished: false,
+                });
+                continue;
+            }
             match image::decode(&bytes) {
                 Ok(img) => {
                     total_pixels += (img.width as usize) * (img.height as usize);
@@ -502,6 +587,67 @@ impl Browser {
         }
     }
 
+    /// Stage 76: swap in the next frame of every animated
+    /// image whose deadline has passed (catching up multiple
+    /// frames if the loop was busy). Returns whether any
+    /// frame changed, so the caller re-layouts/re-renders.
+    fn poll_animations(&mut self) -> bool {
+        if self.animations.is_empty() {
+            return false;
+        }
+        let now = crate::drivers::timer::ticks();
+        let Some(doc_rc) = self.document.clone() else {
+            return false;
+        };
+        let mut changed = false;
+        for anim in self.animations.iter_mut() {
+            if anim.finished || now < anim.next_due {
+                continue;
+            }
+            // Advance, possibly several frames.
+            let mut guard = 0;
+            while now >= anim.next_due && !anim.finished && guard < 1024 {
+                guard += 1;
+                if anim.current + 1 < anim.frames.len() {
+                    anim.current += 1;
+                } else {
+                    match anim.loops_left {
+                        None => anim.current = 0,
+                        Some(0) => {
+                            anim.finished = true;
+                            break;
+                        }
+                        Some(n) => {
+                            anim.loops_left = Some(n - 1);
+                            anim.current = 0;
+                        }
+                    }
+                }
+                anim.next_due = anim
+                    .next_due
+                    .saturating_add(anim.durations_ms[anim.current] as u64);
+                // If we fell far behind, do not burst through
+                // whole loops: restart the schedule from now.
+                if anim.next_due + 1000 < now {
+                    anim.next_due = now.saturating_add(anim.durations_ms[anim.current] as u64);
+                    break;
+                }
+            }
+            let mut doc = doc_rc.lock();
+            if let Some(elem) = html::element_at_mut(&mut doc, &anim.path) {
+                elem.image = Some(anim.frames[anim.current].clone());
+                changed = true;
+                println!(
+                    "[browser] anim {} frame {}/{}",
+                    anim.path,
+                    anim.current,
+                    anim.frames.len()
+                );
+            }
+        }
+        changed
+    }
+
     /// Perform layout
     fn layout(&mut self) -> Result<(), BrowserError> {
         if let Some(ref doc) = self.document {
@@ -509,6 +655,185 @@ impl Browser {
             self.render_context.layout_tree = Some(tree);
         }
         Ok(())
+    }
+
+
+    /// Re-run layout + render (e.g. after the accessibility text
+    /// scale changed — Stage 76 browser text scaling).
+    pub fn relayout(&mut self) {
+        let _ = self.layout();
+        let _ = self.render();
+        println!(
+            "[browser] relayout text_scale={} content_height={:?}",
+            crate::platform::text_scale(),
+            self.content_height()
+        );
+    }
+
+    /// Screen-reader stops on the current page, in document
+    /// order: headings, links, buttons, form fields, images
+    /// (alt text), and text blocks (paragraphs/list items/cells).
+    /// aria-label wins over text content where present. Bounded
+    /// (256 stops, 200 chars each) like everything else here.
+    pub fn a11y_items(&self) -> Vec<A11yItem> {
+        let mut out: Vec<A11yItem> = Vec::new();
+        let Some(doc) = &self.document else {
+            return out;
+        };
+        fn clean(text: &str) -> String {
+            let mut s = String::new();
+            let mut last_space = true;
+            for ch in text.chars() {
+                if ch.is_whitespace() {
+                    if !last_space {
+                        s.push(' ');
+                        last_space = true;
+                    }
+                } else {
+                    s.push(ch);
+                    last_space = false;
+                }
+                if s.len() >= 200 {
+                    break;
+                }
+            }
+            String::from(s.trim())
+        }
+        fn walk(elem: &html::Element, path: &str, out: &mut Vec<A11yItem>) {
+            if out.len() >= 256 {
+                return;
+            }
+            let tag = elem.tag.as_str();
+            if matches!(tag, "head" | "script" | "style" | "meta" | "link" | "title") {
+                return;
+            }
+            let label = elem
+                .get_attr("aria-label")
+                .map(clean)
+                .filter(|t| !t.is_empty());
+            let text = label.unwrap_or_else(|| clean(&html::text_content(elem)));
+            let item = match tag {
+                "h1" | "h2" | "h3" | "h4" | "h5" | "h6" if !text.is_empty() => Some(A11yItem {
+                    role: "heading",
+                    text,
+                    dom_path: String::from(path),
+                    activatable: false,
+                }),
+                "a" if !text.is_empty() => Some(A11yItem {
+                    role: "link",
+                    text,
+                    dom_path: String::from(path),
+                    activatable: true,
+                }),
+                "button" if !text.is_empty() => Some(A11yItem {
+                    role: "button",
+                    text,
+                    dom_path: String::from(path),
+                    activatable: true,
+                }),
+                "input" => {
+                    let name = elem
+                        .get_attr("aria-label")
+                        .or_else(|| elem.get_attr("placeholder"))
+                        .or_else(|| elem.get_attr("name"))
+                        .unwrap_or("text field");
+                    Some(A11yItem {
+                        role: "text field",
+                        text: clean(name),
+                        dom_path: String::from(path),
+                        activatable: false,
+                    })
+                }
+                "img" => {
+                    let alt = elem.get_attr("alt").unwrap_or("");
+                    if alt.is_empty() {
+                        None
+                    } else {
+                        Some(A11yItem {
+                            role: "image",
+                            text: clean(alt),
+                            dom_path: String::from(path),
+                            activatable: false,
+                        })
+                    }
+                }
+                "p" | "li" | "td" | "th" | "blockquote" | "figcaption" if !text.is_empty() => {
+                    Some(A11yItem {
+                        role: "text",
+                        text,
+                        dom_path: String::from(path),
+                        activatable: false,
+                    })
+                }
+                _ => None,
+            };
+            if let Some(item) = item {
+                out.push(item);
+                // Headings/links/buttons/text blocks are leaves for
+                // reading purposes; do not also emit their children.
+                if matches!(tag, "h1" | "h2" | "h3" | "h4" | "h5" | "h6" | "a" | "button" | "p" | "li" | "td" | "th") {
+                    return;
+                }
+            }
+            for (i, child) in elem.children.iter().enumerate() {
+                if let html::Node::Element(child_elem) = child {
+                    let child_path = if path.is_empty() {
+                        alloc::format!("{}", i)
+                    } else {
+                        alloc::format!("{}/{}", path, i)
+                    };
+                    walk(child_elem, &child_path, out);
+                }
+            }
+        }
+        walk(&doc.lock().root, "", &mut out);
+        out
+    }
+
+    /// Move screen-reader focus to the next stop (wrapping),
+    /// outline it, and return its spoken description
+    /// ("link: Example"). None when the page has no stops.
+    pub fn a11y_focus_next(&mut self) -> Option<String> {
+        let items = self.a11y_items();
+        if items.is_empty() {
+            return None;
+        }
+        let idx = match self.a11y_focus {
+            Some(i) => (i + 1) % items.len(),
+            None => 0,
+        };
+        self.a11y_focus = Some(idx);
+        let item = &items[idx];
+        self.render_context.focus_path = Some(item.dom_path.clone());
+        let _ = self.render();
+        let desc = alloc::format!("{}: {}", item.role, item.text);
+        println!("[a11y] browser focus {}/{} {}", idx + 1, items.len(), desc);
+        Some(desc)
+    }
+
+    /// Activate the focused stop (Enter): links/buttons dispatch
+    /// their click handlers, then re-layout/render. Returns
+    /// whether a handler ran.
+    pub fn a11y_activate(&mut self) -> bool {
+        let items = self.a11y_items();
+        let Some(idx) = self.a11y_focus else {
+            return false;
+        };
+        let Some(item) = items.get(idx) else {
+            return false;
+        };
+        if !item.activatable {
+            return false;
+        }
+        let path = item.dom_path.clone();
+        println!("[a11y] activating {}: {}", item.role, item.text);
+        let handled = match self.js.as_mut() {
+            Some(ctx) => ctx.dispatch_click(&path),
+            None => false,
+        };
+        let _ = self.layout();
+        let _ = self.render();
+        handled
     }
 
     /// Dispatch a click at page coordinates (x, y) in the rendered
@@ -584,7 +909,12 @@ impl Browser {
 
         if let Some(ref tree) = self.render_context.layout_tree {
             if let Some(ref mut fb) = self.render_context.framebuffer {
-                render::render(tree, fb, self.render_context.scroll_y)?;
+                render::render_focus(
+                    tree,
+                    fb,
+                    self.render_context.scroll_y,
+                    self.render_context.focus_path.as_deref(),
+                )?;
             }
         }
         Ok(())
@@ -858,12 +1188,51 @@ pub fn navigate(url: &str) -> Result<(), BrowserError> {
 /// there is no page or no timer is due.
 pub fn poll_timers() {
     if let Some(ref mut browser) = *BROWSER.lock() {
+        let mut dirty = false;
         if let Some(ctx) = browser.js.as_mut() {
             if ctx.pump_timers() {
-                let _ = browser.layout();
-                let _ = browser.render();
+                dirty = true;
             }
         }
+        // Stage 76: advance animated images whose frame is due.
+        if browser.poll_animations() {
+            dirty = true;
+        }
+        if dirty {
+            let _ = browser.layout();
+            let _ = browser.render();
+        }
+    }
+}
+
+/// Re-layout + re-render the current page (text-scale change).
+pub fn relayout() {
+    if let Some(ref mut browser) = *BROWSER.lock() {
+        browser.relayout();
+    }
+}
+
+/// Screen-reader stops on the current page (Stage 76).
+pub fn a11y_items() -> Vec<A11yItem> {
+    match &*BROWSER.lock() {
+        Some(browser) => browser.a11y_items(),
+        None => Vec::new(),
+    }
+}
+
+/// Advance screen-reader focus; returns the spoken description.
+pub fn a11y_focus_next() -> Option<String> {
+    match &mut *BROWSER.lock() {
+        Some(browser) => browser.a11y_focus_next(),
+        None => None,
+    }
+}
+
+/// Activate the screen-reader focused element (Enter).
+pub fn a11y_activate() -> bool {
+    match &mut *BROWSER.lock() {
+        Some(browser) => browser.a11y_activate(),
+        None => false,
     }
 }
 

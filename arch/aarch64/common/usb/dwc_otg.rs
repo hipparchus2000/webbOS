@@ -41,6 +41,21 @@
 //!   maintenance (clean before OUT, invalidate after IN) is done
 //!   here so the same code is correct on the real Pi, where the
 //!   framebuffer already proved the caches are on.
+//! Stage 75 additions:
+//! - Bulk IN/OUT transfers (`bulk_in_transfer` /
+//!   `bulk_out_transfer`) for the SMSC95xx USB-Ethernet driver,
+//!   and isochronous OUT (`isoch_out_transfer`) for USB Audio
+//!   (UAC). All three share the interrupt-IN transfer core.
+//! - DMA bounce buffer grown 512 -> 4096 bytes: an Ethernet
+//!   frame plus the SMSC95xx RX/TX headers does not fit in 512.
+//! - Data toggles are now keyed by (address, endpoint, direction):
+//!   bulk IN and OUT endpoints can share an endpoint number, and
+//!   the old (address, endpoint) key would alias their toggles.
+//! - Control OUT data length is bounds-checked against the DMA
+//!   buffer (the IN path already was; OUT copied unchecked).
+//! Stage 76 additions:
+//! - Isochronous IN (`isoch_in_transfer`) for UAC capture, and
+//!   `clear_halt` + `reset_toggles` for BOT stall recovery.
 //! - Channel leak fixed: the donor's `control_transfer` /
 //!   `interrupt_in_transfer` returned `?` early on error without
 //!   freeing the channel, so 8 failed enumerations exhausted all
@@ -427,7 +442,13 @@ lazy_static! {
 /// by endpoint. Single-core polled use only, like the rest of this
 /// driver; entries are never freed (a keyboard keeps its toggle
 /// for the life of the boot).
-static mut TOGGLES: [(u8, u8, u32); 8] = [(0, 0, PID_DATA0); 8];
+static mut TOGGLES: [(u8, u8, u32); 16] = [(0, 0, PID_DATA0); 16];
+
+/// Toggle key: endpoint number with direction in bit 7 (bulk IN
+/// and OUT can share a number but not a toggle).
+fn toggle_key(endpoint: u8, is_in: bool) -> u8 {
+    endpoint | if is_in { 0x80 } else { 0 }
+}
 
 /// The PID to send next for this endpoint.
 fn toggle_for(device_addr: u8, endpoint: u8) -> u32 {
@@ -441,17 +462,18 @@ fn toggle_for(device_addr: u8, endpoint: u8) -> u32 {
     }
 }
 
-/// DMA bounce buffer: one 512-byte, word-aligned buffer for every
+/// DMA bounce buffer: one 4096-byte, word-aligned buffer for every
 /// USB transfer. Callers pass stack slices (`[u8; 8]` setup packets,
 /// `&mut desc` for descriptors) that are not guaranteed word-aligned,
 /// and the DWC2 DMA engine requires word-aligned addresses. OUT data
 /// is copied in and cache-cleaned before the transfer; IN data lands
-/// here and is copied out after an invalidate. 512 bytes covers the
-/// largest transfer this driver makes (a 256-byte configuration
-/// descriptor read). Single-core polled use only — no concurrent
+/// here and is copied out after an invalidate. 4096 bytes covers
+/// the largest transfer this driver makes (an Ethernet frame
+/// plus SMSC95xx headers, ~1.6 KB; configuration descriptors are
+/// far smaller). Single-core polled use only — no concurrent
 /// transfers exist, so one buffer is enough.
-static mut DMA_BUF: [u32; 128] = [0; 128];
-const DMA_BUF_LEN: usize = 512;
+static mut DMA_BUF: [u32; 1024] = [0; 1024];
+const DMA_BUF_LEN: usize = 4096;
 
 /// DMA buffer as a byte slice (for the copy in/out).
 fn dma_buf() -> *mut u8 {
@@ -692,9 +714,9 @@ fn free_channel(ch_num: usize) {
     let mut state = DWC_OTG.lock();
     state.channels[ch_num] = Channel::new();
     
+    halt_channel(ch_num);
     unsafe {
         let ch_base = REG_HC_BASE + (ch_num as u64) * REG_HC_OFFSET;
-        write_reg(ch_base + REG_HCCHAR, HCCHAR_CHDIS);
         write_reg(ch_base + REG_HCINTMSK, 0);
     }
 }
@@ -741,7 +763,10 @@ fn configure_channel(
             hcchar |= HCCHAR_EP_DIR;
         }
         
-        if endpoint_type == EP_TYPE_INTERRUPT {
+        if endpoint_type == EP_TYPE_INTERRUPT || endpoint_type == EP_TYPE_ISOCHRONOUS {
+            // Periodic transfer: start on an odd frame. The core
+            // toggles this per frame; QEMU's dwc2 schedules the
+            // transfer in the next frame either way.
             hcchar |= HCCHAR_ODDFRM;
         }
         
@@ -823,6 +848,45 @@ fn dma_unstage_in(dest: &mut [u8], len: usize) {
     }
 }
 
+/// Halt a channel and wait for the halt to take effect.
+///
+/// Stage 75: a timed-out bulk-IN poll (the Ethernet RX path
+/// polls with a 1 ms timeout against a NAK-ing endpoint) must
+/// not leave the channel enabled. `free_channel` only wrote
+/// CHDIS without waiting, so the next transfer reconfigured a
+/// live channel: stale completions then reported garbage
+/// lengths and DMA raced the new transfer (observed as
+/// zero-filled RX frames with plausible lengths). The DWC2
+/// halt sequence is CHDIS+CHENA together, then wait for
+/// HCINT.CH_HALTED.
+fn halt_channel(ch_num: usize) {
+    unsafe {
+        let ch_base = REG_HC_BASE + (ch_num as u64) * REG_HC_OFFSET;
+        let hcchar = read_reg(ch_base + REG_HCCHAR);
+        if hcchar & HCCHAR_CHENA == 0 {
+            return;
+        }
+        write_reg(
+            ch_base + REG_HCCHAR,
+            hcchar | HCCHAR_CHDIS | HCCHAR_CHENA,
+        );
+        // Bounded wait for the halt; QEMU's dwc2 halts
+        // immediately, real hardware within a frame or two.
+        for _ in 0..1_000_000 {
+            let hcint = read_reg(ch_base + REG_HCINT);
+            if hcint & HCINT_CH_HALTED != 0 {
+                write_reg(ch_base + REG_HCINT, hcint);
+                break;
+            }
+            if read_reg(ch_base + REG_HCCHAR) & HCCHAR_CHENA == 0 {
+                break;
+            }
+            core::arch::asm!("nop", options(nomem, nostack));
+        }
+        write_reg(ch_base + REG_HCINT, 0xFFFF_FFFF);
+    }
+}
+
 /// Wait for a channel to complete.
 /// Returns the number of bytes actually transferred:
 /// `expected_len - remaining`, where `remaining` is the HCTSIZ
@@ -838,6 +902,7 @@ fn wait_channel(ch_num: usize, expected_len: usize, timeout_ms: u64) -> Result<u
     loop {
         spins += 1;
         if spins > 10_000_000 {
+            halt_channel(ch_num);
             return Err(UsbError::Timeout);
         }
         unsafe {
@@ -852,14 +917,13 @@ fn wait_channel(ch_num: usize, expected_len: usize, timeout_ms: u64) -> Result<u
                 // Read transfer size to determine bytes transferred
                 let hctsiz = read_reg(ch_base + REG_HCTSIZ);
                 let remaining = (hctsiz & 0x7FFFF) as usize;
-
                 return Ok(expected_len.saturating_sub(remaining));
             }
             
             // Check for errors
             if (hcint & (HCINT_STALL | HCINT_XACT_ERR | HCINT_BBL_ERR)) != 0 {
                 write_reg(ch_base + REG_HCINT, hcint);
-                
+                halt_channel(ch_num);
                 if (hcint & HCINT_STALL) != 0 {
                     return Err(UsbError::Stall);
                 }
@@ -868,6 +932,7 @@ fn wait_channel(ch_num: usize, expected_len: usize, timeout_ms: u64) -> Result<u
             
             // Check for timeout
             if crate::timer::get_ticks() - start > timeout_ms {
+                halt_channel(ch_num);
                 return Err(UsbError::Timeout);
             }
             
@@ -950,6 +1015,9 @@ fn control_transfer_on(
                 dma_unstage_in(buffer, bytes_transferred);
             }
         } else {
+            if data_len > DMA_BUF_LEN {
+                return Err(UsbError::IoError);
+            }
             // OUT: copy the caller's bytes into the bounce buffer
             // and DMA from there.
             if let Some(buffer) = data {
@@ -991,23 +1059,114 @@ pub fn interrupt_in_transfer(
     buffer: &mut [u8],
 ) -> Result<usize, UsbError> {
     let ch = alloc_channel()?;
-    let result = interrupt_in_on(ch, device_addr, endpoint, max_packet_size, buffer);
+    let result = transfer_in_on(
+        ch,
+        device_addr,
+        endpoint,
+        EP_TYPE_INTERRUPT,
+        max_packet_size,
+        buffer,
+        100,
+        true,
+    );
     free_channel(ch);
     result
 }
 
-fn interrupt_in_on(
-    ch: usize,
+/// Bulk IN transfer (Stage 75: SMSC95xx Ethernet RX).
+/// `buffer` is filled with up to `buffer.len()` bytes; returns
+/// the byte count. A NAK-ing device (no frame queued) times out
+/// after `timeout_ms` — callers poll with a short timeout.
+pub fn bulk_in_transfer(
     device_addr: u8,
     endpoint: u8,
     max_packet_size: u16,
     buffer: &mut [u8],
+    timeout_ms: u64,
 ) -> Result<usize, UsbError> {
-    configure_channel(ch, device_addr, endpoint, EP_TYPE_INTERRUPT, max_packet_size, true)?;
+    // Packet-at-a-time accumulation (Stage 75). A single
+    // multi-packet channel transfer (pkt_cnt > 1) proved
+    // unreliable against QEMU's dwc2 + usb-net: completions
+    // reported zero bytes with half the packet count consumed,
+    // frames arrived concatenated or truncated, and HCTSIZ
+    // remaining did not match the bytes DMAed. Issuing one
+    // packet per channel transfer and stopping at the short
+    // packet (or ZLP) that ends a bulk transfer gives exact
+    // frame boundaries and per-packet toggle handling, at the
+    // cost of more channel setups — irrelevant at Ethernet
+    // frame rates on a polled single-core appliance.
+    let mps = max_packet_size as usize;
+    if mps == 0 || buffer.len() > DMA_BUF_LEN {
+        return Err(UsbError::IoError);
+    }
+    let mut total = 0usize;
+    loop {
+        if total >= buffer.len() {
+            return Ok(total);
+        }
+        let want = mps.min(buffer.len() - total);
+        let ch = alloc_channel()?;
+        let result = transfer_in_on(
+            ch,
+            device_addr,
+            endpoint,
+            EP_TYPE_BULK,
+            max_packet_size,
+            &mut buffer[total..total + want],
+            timeout_ms,
+            true,
+        );
+        free_channel(ch);
+        match result {
+            Ok(0) => {
+                // ZLP: end of transfer. Zero total means the
+                // device had nothing (or sent an empty frame).
+                return if total == 0 {
+                    Err(UsbError::Timeout)
+                } else {
+                    Ok(total)
+                };
+            }
+            Ok(n) => {
+                total += n;
+                if n < want {
+                    // Short packet ends the bulk transfer.
+                    return Ok(total);
+                }
+            }
+            Err(UsbError::Timeout) => {
+                return if total == 0 {
+                    Err(UsbError::Timeout)
+                } else {
+                    Ok(total)
+                };
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn transfer_in_on(
+    ch: usize,
+    device_addr: u8,
+    endpoint: u8,
+    endpoint_type: u8,
+    max_packet_size: u16,
+    buffer: &mut [u8],
+    timeout_ms: u64,
+    use_toggle: bool,
+) -> Result<usize, UsbError> {
+    configure_channel(ch, device_addr, endpoint, endpoint_type, max_packet_size, true)?;
 
     // Data toggle: alternate DATA0/DATA1 per successful transfer
-    // for this endpoint (the donor always sent DATA0).
-    let pid = toggle_for(device_addr, endpoint);
+    // for this endpoint+direction. Isochronous has no toggle
+    // (always DATA0).
+    let key = toggle_key(endpoint, true);
+    let pid = if use_toggle {
+        toggle_for(device_addr, key)
+    } else {
+        PID_DATA0
+    };
     let len = buffer.len();
     if len > DMA_BUF_LEN {
         return Err(UsbError::IoError);
@@ -1017,9 +1176,212 @@ fn interrupt_in_on(
     unsafe {
         start_transfer(ch, pid, dma, len)?;
     }
-    let transferred = wait_channel(ch, len, 100)?;
+    let transferred = wait_channel(ch, len, timeout_ms)?;
     dma_unstage_in(buffer, transferred);
-    advance_toggle(device_addr, endpoint);
+    // The core alternates the toggle per packet within the
+    // transfer, so the next transfer's starting PID flips only
+    // when an odd number of packets moved.
+    if use_toggle {
+        let packets = (transferred + max_packet_size as usize - 1) / max_packet_size as usize;
+        if packets % 2 == 1 {
+            advance_toggle(device_addr, key);
+        }
+    }
+    Ok(transferred)
+}
+
+/// Bulk OUT transfer (Stage 75: SMSC95xx Ethernet TX).
+pub fn bulk_out_transfer(
+    device_addr: u8,
+    endpoint: u8,
+    max_packet_size: u16,
+    data: &[u8],
+    timeout_ms: u64,
+) -> Result<usize, UsbError> {
+    bulk_out_transfer_zlp(device_addr, endpoint, max_packet_size, data, timeout_ms, true)
+}
+
+/// Bulk OUT with explicit ZLP control (Stage 76: BOT data phase
+/// must not inject a ZLP mid-transfer when chunking a large
+/// write through the 4 KiB DMA buffer).
+pub fn bulk_out_transfer_zlp(
+    device_addr: u8,
+    endpoint: u8,
+    max_packet_size: u16,
+    data: &[u8],
+    timeout_ms: u64,
+    send_zlp: bool,
+) -> Result<usize, UsbError> {
+    // Packet-at-a-time, like bulk IN (see bulk_in_transfer):
+    // multi-packet channel completions misreported the byte
+    // count against QEMU's dwc2 (a 301-byte frame "completed"
+    // with 64 bytes transferred). One packet per transfer is
+    // exact, and a short final packet ends the transfer; an
+    // exact multiple of mps gets a terminating ZLP.
+    let mps = max_packet_size as usize;
+    if mps == 0 || data.len() > DMA_BUF_LEN {
+        return Err(UsbError::IoError);
+    }
+    let mut total = 0usize;
+    loop {
+        let end = (total + mps).min(data.len());
+        let ch = alloc_channel()?;
+        let result = transfer_out_on(
+            ch,
+            device_addr,
+            endpoint,
+            EP_TYPE_BULK,
+            max_packet_size,
+            &data[total..end],
+            timeout_ms,
+            true,
+        );
+        free_channel(ch);
+        let n = result?;
+        total += n;
+        if end >= data.len() {
+            if send_zlp && data.len() % mps == 0 && !data.is_empty() {
+                // Terminating zero-length packet.
+                let ch = alloc_channel()?;
+                let zlp = transfer_out_on(
+                    ch,
+                    device_addr,
+                    endpoint,
+                    EP_TYPE_BULK,
+                    max_packet_size,
+                    &[],
+                    timeout_ms,
+                    true,
+                );
+                free_channel(ch);
+                zlp?;
+            }
+            return Ok(total);
+        }
+        if n == 0 {
+            return Err(UsbError::TransferError);
+        }
+    }
+}
+
+/// Isochronous OUT transfer (Stage 75: USB Audio playback).
+/// One call sends `data` as ceil(len/mps) isochronous packets in
+/// consecutive frames; the caller paces calls at the frame rate
+/// (1 ms for full-speed UAC). Isochronous has no handshake and
+/// no data toggle (always DATA0), so completion means the core
+/// put the packets on the wire, not that the device ACKed.
+pub fn isoch_out_transfer(
+    device_addr: u8,
+    endpoint: u8,
+    max_packet_size: u16,
+    data: &[u8],
+    timeout_ms: u64,
+) -> Result<usize, UsbError> {
+    let ch = alloc_channel()?;
+    let result = transfer_out_on(
+        ch,
+        device_addr,
+        endpoint,
+        EP_TYPE_ISOCHRONOUS,
+        max_packet_size,
+        data,
+        timeout_ms,
+        false,
+    );
+    free_channel(ch);
+    result
+}
+
+
+/// Isochronous IN transfer (Stage 76: USB Audio capture).
+/// One call receives one isochronous packet (up to
+/// `buffer.len()` bytes) in the next frame; the caller paces
+/// calls at the frame rate. No handshake, no data toggle.
+pub fn isoch_in_transfer(
+    device_addr: u8,
+    endpoint: u8,
+    max_packet_size: u16,
+    buffer: &mut [u8],
+    timeout_ms: u64,
+) -> Result<usize, UsbError> {
+    let ch = alloc_channel()?;
+    let result = transfer_in_on(
+        ch,
+        device_addr,
+        endpoint,
+        EP_TYPE_ISOCHRONOUS,
+        max_packet_size,
+        buffer,
+        timeout_ms,
+        false,
+    );
+    free_channel(ch);
+    result
+}
+
+/// Forget the data toggles for one endpoint (both directions):
+/// CLEAR_FEATURE(ENDPOINT_HALT) resets the device toggle to
+/// DATA0, so the host side must too (BOT stall recovery).
+pub fn reset_toggles(device_addr: u8, endpoint: u8) {
+    unsafe {
+        for entry in TOGGLES.iter_mut() {
+            if entry.0 == device_addr
+                && (entry.1 == toggle_key(endpoint, true)
+                    || entry.1 == toggle_key(endpoint, false))
+            {
+                entry.2 = PID_DATA0;
+            }
+        }
+    }
+}
+
+/// CLEAR_FEATURE(ENDPOINT_HALT) for `endpoint` (with direction
+/// bit) plus host toggle reset: BOT stall recovery.
+pub fn clear_halt(device_addr: u8, endpoint_addr: u8) -> Result<(), UsbError> {
+    let setup = SetupPacket::new(
+        0x02, // OUT, standard, endpoint
+        0x01, // CLEAR_FEATURE
+        0,    // ENDPOINT_HALT
+        endpoint_addr as u16,
+        0,
+    );
+    control_transfer(device_addr, 0, &setup, None, 0)?;
+    reset_toggles(device_addr, endpoint_addr & 0x0F);
+    Ok(())
+}
+
+fn transfer_out_on(
+    ch: usize,
+    device_addr: u8,
+    endpoint: u8,
+    endpoint_type: u8,
+    max_packet_size: u16,
+    data: &[u8],
+    timeout_ms: u64,
+    use_toggle: bool,
+) -> Result<usize, UsbError> {
+    configure_channel(ch, device_addr, endpoint, endpoint_type, max_packet_size, false)?;
+    if data.len() > DMA_BUF_LEN {
+        return Err(UsbError::IoError);
+    }
+    let key = toggle_key(endpoint, false);
+    let pid = if use_toggle {
+        toggle_for(device_addr, key)
+    } else {
+        PID_DATA0
+    };
+    let dma = dma_stage_out(data);
+    unsafe {
+        start_transfer(ch, pid, dma, data.len())?;
+    }
+    let transferred = wait_channel(ch, data.len(), timeout_ms)?;
+    if use_toggle {
+        let packets =
+            (transferred + max_packet_size as usize - 1) / max_packet_size as usize;
+        if packets % 2 == 1 {
+            advance_toggle(device_addr, key);
+        }
+    }
     Ok(transferred)
 }
 
@@ -1087,6 +1449,25 @@ pub fn get_config_descriptor(device_addr: u8, buffer: &mut [u8]) -> Result<usize
         len as u16,
     );
     
+    control_transfer(device_addr, 0, &setup, Some(buffer), len)
+}
+
+/// Get configuration descriptor by index (Stage 75: QEMU's
+/// usb-net offers RNDIS as config 0 and CDC-ECM as config 1;
+/// the ECM driver needs to read and select config 1).
+pub fn get_config_descriptor_index(
+    device_addr: u8,
+    index: u8,
+    buffer: &mut [u8],
+) -> Result<usize, UsbError> {
+    let len = buffer.len();
+    let setup = SetupPacket::new(
+        0x80,
+        REQ_GET_DESCRIPTOR,
+        ((DESC_CONFIGURATION as u16) << 8) | index as u16,
+        0,
+        len as u16,
+    );
     control_transfer(device_addr, 0, &setup, Some(buffer), len)
 }
 

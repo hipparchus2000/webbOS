@@ -343,8 +343,23 @@ impl KeyboardDriver {
         
         let ascii = if is_release {
             0
+        } else if self.ctrl_pressed {
+            // Stage 75 clipboard: Ctrl+letter as control codes
+            // 1..=26 (Ctrl+C=3, Ctrl+V=22, Ctrl+X=24, Ctrl+A=1)
+            // so the desktop key path (u8) can see them; modifiers
+            // were previously dropped before the UI.
+            let base = scancode_to_ascii(keycode, false, false);
+            if base.is_ascii_lowercase() {
+                base - b'a' + 1
+            } else {
+                0
+            }
         } else {
-            scancode_to_ascii(keycode, self.shift_pressed, self.caps_lock)
+            crate::platform::layout_remap(
+                keycode,
+                self.shift_pressed,
+                scancode_to_ascii(keycode, self.shift_pressed, self.caps_lock),
+            )
         };
         
         Some(InputEvent {
@@ -973,6 +988,44 @@ pub fn get_key() -> Option<InputEvent> {
         }
     }
     None
+}
+
+/// Inject a keyboard event from a non-PS/2 source (Stage 75:
+/// USB HID over xHCI). Queued exactly like a PS/2 IRQ event, so
+/// the desktop batch drain and `console::getchar` consume USB
+/// keys with no special casing.
+pub fn inject_key_event(event: InputEvent) {
+    let mut manager = INPUT_MANAGER.lock();
+    if manager.events.len() < 1024 {
+        manager.events.push_back(event);
+    }
+}
+
+/// Inject an absolute mouse state from a non-PS/2 source
+/// (Stage 75: USB HID over xHCI). Updates the same atomics the
+/// PS/2 IRQ handler updates, including the TK-03/TK2-14
+/// press/release latches, so `poll_mouse_from_timer`,
+/// `mouse_position`, `mouse_buttons` and `take_button_press`
+/// all see USB mouse input identically to PS/2.
+pub fn inject_mouse_state(x: i32, y: i32, buttons: u8) {
+    let screen_w = SCREEN_WIDTH.load(Ordering::Relaxed);
+    let screen_h = SCREEN_HEIGHT.load(Ordering::Relaxed);
+    let x = x.max(0).min(screen_w - 1);
+    let y = y.max(0).min(screen_h - 1);
+    MOUSE_X.store(x, Ordering::Relaxed);
+    MOUSE_Y.store(y, Ordering::Relaxed);
+    let new_btns = (buttons & 0x07) as u64;
+    let old_btns = MOUSE_BTNS.swap(new_btns, Ordering::Relaxed);
+    if new_btns & 0x01 != 0 && old_btns & 0x01 == 0 {
+        MOUSE_PRESS_X.store(x, Ordering::Relaxed);
+        MOUSE_PRESS_Y.store(y, Ordering::Relaxed);
+        MOUSE_PRESS_PENDING.store(1, Ordering::Relaxed);
+    }
+    if new_btns & 0x01 == 0 && old_btns & 0x01 != 0 {
+        MOUSE_RELEASE_X.store(x, Ordering::Relaxed);
+        MOUSE_RELEASE_Y.store(y, Ordering::Relaxed);
+        MOUSE_RELEASE_PENDING.store(1, Ordering::Relaxed);
+    }
 }
 
 pub fn print_info() {

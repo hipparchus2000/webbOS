@@ -87,11 +87,81 @@ lazy_static! {
     static ref MOUNTED_FS: Mutex<Option<MountedFs>> = Mutex::new(None);
 }
 
+/// EFI System Partition type GUID, in on-disk (mixed-endian) byte
+/// order: C12A7328-F81F-11D2-BA4B-00A0C93EC93B.
+const ESP_TYPE_GUID: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+    0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
+
+/// If the disk is GPT-partitioned (Stage 75 installer output),
+/// return (first_lba, sector_count) of the EFI System Partition
+/// (or the first partition if none is typed ESP). A superfloppy
+/// FAT32/exFAT volume at sector 0 returns None and mounts as
+/// before — every pre-Stage-75 image is that shape.
+fn gpt_esp_partition(disk: &Arc<crate::storage::boot_disk::BootDisk>) -> Option<(u64, u64)> {
+    let mut mbr = [0u8; 512];
+    disk.read_blocks(0, 1, &mut mbr).ok()?;
+    // Protective MBR: partition entry 0 has type 0xEE.
+    if mbr[446 + 4] != 0xEE {
+        return None;
+    }
+    let mut hdr = [0u8; 512];
+    disk.read_blocks(1, 1, &mut hdr).ok()?;
+    if &hdr[..8] != b"EFI PART" {
+        println!("[boot_disk] Protective MBR but no GPT header; not mounting via GPT");
+        return None;
+    }
+    let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
+    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().ok()?) as usize;
+    let entry_size = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as usize;
+    if entry_size < 56 || entry_size > 512 || num_entries == 0 || num_entries > 1024 {
+        println!("[boot_disk] GPT geometry implausible (entries={} size={}); refusing", num_entries, entry_size);
+        return None;
+    }
+    // Entries are read a sector at a time; entry_size divides 512
+    // in every sane GPT (128 in ours).
+    let mut first: Option<(u64, u64)> = None;
+    let mut sector = [0u8; 512];
+    let mut cur_sector = u64::MAX;
+    for i in 0..num_entries {
+        let byte_off = i * entry_size;
+        let lba = entries_lba + (byte_off / 512) as u64;
+        if lba != cur_sector {
+            disk.read_blocks(lba, 1, &mut sector).ok()?;
+            cur_sector = lba;
+        }
+        let e = &sector[byte_off % 512..byte_off % 512 + entry_size.min(512 - byte_off % 512)];
+        if e.len() < 56 || e[..16].iter().all(|&b| b == 0) {
+            continue; // unused entry
+        }
+        let first_lba = u64::from_le_bytes(e[32..40].try_into().ok()?);
+        let last_lba = u64::from_le_bytes(e[40..48].try_into().ok()?);
+        if last_lba < first_lba {
+            continue;
+        }
+        let part = (first_lba, last_lba - first_lba + 1);
+        if e[..16] == ESP_TYPE_GUID {
+            println!("[boot_disk] GPT ESP at LBA {} ({} sectors)", part.0, part.1);
+            return Some(part);
+        }
+        if first.is_none() {
+            first = Some(part);
+        }
+    }
+    if let Some(part) = first {
+        println!("[boot_disk] GPT: no ESP-typed partition; using first at LBA {} ({} sectors)", part.0, part.1);
+    }
+    first
+}
+
 /// Mount the boot disk, FAT32 or exFAT. Call once, after
 /// storage::init(). Returns true if the mount succeeded. Detection
 /// reads sector 0: an "EXFAT   " signature at offset 3 mounts as
 /// exFAT, anything else tries FAT32 (whose own mount validation
-/// refuses a non-FAT32 volume loudly).
+/// refuses a non-FAT32 volume loudly). A GPT disk (Stage 75
+/// installer output) mounts its ESP partition instead, via an
+/// offset wrapper; superfloppy images are unaffected.
 pub fn mount_boot_disk() -> bool {
     let disk = match crate::storage::boot_disk::get_boot_disk() {
         Some(d) => d,
@@ -100,13 +170,19 @@ pub fn mount_boot_disk() -> bool {
             return false;
         }
     };
+    let (start_lba, sector_count) = gpt_esp_partition(&disk)
+        .unwrap_or((0, disk.block_count()));
+    let wrapped = || {
+        Box::new(OffsetDiskWrapper { disk: disk.clone(), start_lba, sector_count })
+            as Box<dyn BlockDevice>
+    };
 
-    // Probe sector 0 for the exFAT signature.
+    // Probe the volume's sector 0 for the exFAT signature.
     let mut probe = [0u8; 512];
-    let is_exfat = disk.read_blocks(0, 1, &mut probe).is_ok()
+    let is_exfat = disk.read_blocks(start_lba, 1, &mut probe).is_ok()
         && &probe[3..11] == b"EXFAT   ";
     if is_exfat {
-        return match ExFatFs::new(Box::new(BootDiskWrapper(disk))) {
+        return match ExFatFs::new(wrapped()) {
             Ok(fs) => {
                 println!("[boot_disk] exFAT mounted on boot disk");
                 let fs = Arc::new(fs);
@@ -122,7 +198,7 @@ pub fn mount_boot_disk() -> bool {
         };
     }
 
-    match Fat32Fs::new(Box::new(BootDiskWrapper(disk))) {
+    match Fat32Fs::new(wrapped()) {
         Ok(fs) => {
             println!("[boot_disk] FAT32 mounted on boot disk");
             let fs = Arc::new(fs);
@@ -144,32 +220,46 @@ pub fn mount_boot_disk() -> bool {
 }
 
 /// Wrapper so Arc<storage::boot_disk::BootDisk> can be used as a
-/// Box<dyn BlockDevice> for the FAT32 driver.
-struct BootDiskWrapper(Arc<crate::storage::boot_disk::BootDisk>);
+/// Box<dyn BlockDevice> for the FAT32/exFAT drivers, optionally
+/// offset to a GPT partition (Stage 75; start_lba=0 for the legacy
+/// superfloppy layout). Accesses are bounds-checked against the
+/// partition so a corrupt filesystem cannot scribble over the GPT
+/// or a neighbouring partition through this wrapper.
+pub struct OffsetDiskWrapper {
+    pub disk: Arc<crate::storage::boot_disk::BootDisk>,
+    pub start_lba: u64,
+    pub sector_count: u64,
+}
 
-impl BlockDevice for BootDiskWrapper {
+impl BlockDevice for OffsetDiskWrapper {
     fn name(&self) -> &str {
-        self.0.name()
+        self.disk.name()
     }
 
     fn block_size(&self) -> usize {
-        self.0.block_size()
+        self.disk.block_size()
     }
 
     fn block_count(&self) -> u64 {
-        self.0.block_count()
+        self.sector_count
     }
 
     fn read_blocks(&self, start: u64, count: usize, buf: &mut [u8]) -> Result<(), StorageError> {
-        self.0.read_blocks(start, count, buf)
+        if start.checked_add(count as u64).map_or(true, |end| end > self.sector_count) {
+            return Err(StorageError::InvalidArgument);
+        }
+        self.disk.read_blocks(self.start_lba + start, count, buf)
     }
 
     fn write_blocks(&self, start: u64, count: usize, buf: &[u8]) -> Result<(), StorageError> {
-        self.0.write_blocks(start, count, buf)
+        if start.checked_add(count as u64).map_or(true, |end| end > self.sector_count) {
+            return Err(StorageError::InvalidArgument);
+        }
+        self.disk.write_blocks(self.start_lba + start, count, buf)
     }
 
     fn flush(&self) -> Result<(), StorageError> {
-        self.0.flush()
+        self.disk.flush()
     }
 }
 
@@ -317,10 +407,9 @@ pub fn list_dir(path: &str) -> Option<Vec<alloc::string::String>> {
 /// failure (no debug line): TK2-48 — lets the shell tell "not a
 /// directory" from "no such file" after a list fails.
 pub fn is_file(path: &str) -> bool {
-    let Some(fs) = MOUNTED_FS.lock().clone() else {
-        return false;
-    };
-    fs.read_file(path).is_ok()
+    // Stage 76: probe via the streaming reader, not read_file —
+    // is_file on a multi-hundred-MB file must not load it.
+    open_reader_quiet(path).is_some()
 }
 
 /// True when `path` names a directory on the boot disk. Quiet on
@@ -332,4 +421,135 @@ pub fn is_dir(path: &str) -> bool {
         return false;
     };
     fs.list_dir(path).is_ok()
+}
+
+/// Streaming reader over the boot disk (Stage 76): FAT32 or exFAT
+/// paged cursor behind one interface. Heap use is one cluster
+/// window regardless of file size.
+pub enum StreamReader {
+    Fat(PagedFile),
+    ExFat(crate::fs::exfat::ExFatPagedFile),
+}
+
+impl StreamReader {
+    pub fn size(&self) -> u64 {
+        match self {
+            StreamReader::Fat(f) => f.size(),
+            StreamReader::ExFat(f) => f.size(),
+        }
+    }
+    pub fn seek(&mut self, offset: u64) {
+        match self {
+            StreamReader::Fat(f) => f.seek(offset),
+            StreamReader::ExFat(f) => f.seek(offset),
+        }
+    }
+    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::fs::FsError> {
+        match self {
+            StreamReader::Fat(f) => f.read(buf),
+            StreamReader::ExFat(f) => f.read(buf),
+        }
+    }
+    pub fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), crate::fs::FsError> {
+        match self {
+            StreamReader::Fat(f) => f.read_exact(buf),
+            StreamReader::ExFat(f) => f.read_exact(buf),
+        }
+    }
+}
+
+/// Streaming writer over the boot disk (Stage 76): known-size
+/// file, chain preallocated, chunks written cluster by cluster,
+/// directory entry swapped on `finish`. See the per-filesystem
+/// `create_stream_writer`.
+pub enum StreamWriter {
+    Fat(crate::fs::fat32::StreamWriter),
+    ExFat(crate::fs::exfat::ExFatStreamWriter),
+}
+
+impl StreamWriter {
+    pub fn write_chunk(&mut self, data: &[u8]) -> Result<(), crate::fs::FsError> {
+        match self {
+            StreamWriter::Fat(w) => w.write_chunk(data),
+            StreamWriter::ExFat(w) => w.write_chunk(data),
+        }
+    }
+    pub fn finish(self) -> Result<(), crate::fs::FsError> {
+        match self {
+            StreamWriter::Fat(w) => w.finish(),
+            StreamWriter::ExFat(w) => w.finish(),
+        }
+    }
+    pub fn abort(self) {
+        match self {
+            StreamWriter::Fat(w) => w.abort(),
+            StreamWriter::ExFat(w) => w.abort(),
+        }
+    }
+}
+
+/// Open a boot-disk file for streaming reads (either filesystem).
+pub fn open_reader(path: &str) -> Option<StreamReader> {
+    match open_reader_quiet(path) {
+        Some(r) => Some(r),
+        None => {
+            println!("[boot_disk] open_reader {} failed", path);
+            None
+        }
+    }
+}
+
+/// Quiet variant for existence probes (`is_file`): no log line.
+pub fn open_reader_quiet(path: &str) -> Option<StreamReader> {
+    let fs = MOUNTED_FS.lock().clone()?;
+    match fs {
+        MountedFs::Fat32(fs) => fs.open_paged(path).ok().map(StreamReader::Fat),
+        MountedFs::ExFat(fs) => fs.open_paged(path).ok().map(StreamReader::ExFat),
+    }
+}
+
+/// Create a streaming writer for a known-size boot-disk file.
+pub fn create_writer(path: &str, size: u64) -> Option<StreamWriter> {
+    let fs = MOUNTED_FS.lock().clone()?;
+    let result = match fs {
+        MountedFs::Fat32(fs) => fs.create_stream_writer(path, size).map(StreamWriter::Fat),
+        MountedFs::ExFat(fs) => fs.create_stream_writer(path, size).map(StreamWriter::ExFat),
+    };
+    match result {
+        Ok(w) => Some(w),
+        Err(e) => {
+            println!("[boot_disk] create_writer {} ({} bytes) failed: {:?}", path, size, e);
+            None
+        }
+    }
+}
+
+/// Stream-copy `src` to `dst` on the boot disk in 64 KiB chunks
+/// (Stage 76). Returns bytes copied. The destination is replaced
+/// atomically-ish (new chain + entry swap) by the writer.
+pub fn copy_file_streaming(src: &str, dst: &str) -> Option<u64> {
+    let mut reader = open_reader(src)?;
+    let size = reader.size();
+    let mut writer = create_writer(dst, size)?;
+    let mut buf = alloc::vec![0u8; 64 * 1024];
+    let mut done: u64 = 0;
+    while done < size {
+        let want = ((size - done) as usize).min(buf.len());
+        if reader.read_exact(&mut buf[..want]).is_err() {
+            writer.abort();
+            return None;
+        }
+        if writer.write_chunk(&buf[..want]).is_err() {
+            writer.abort();
+            return None;
+        }
+        done += want as u64;
+    }
+    match writer.finish() {
+        Ok(()) => Some(done),
+        Err(e) => {
+            println!("[boot_disk] copy {} -> {} finish failed: {:?}", src, dst, e);
+            None
+        }
+    }
 }

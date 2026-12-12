@@ -119,6 +119,19 @@ pub mod timer {
         }
     }
 
+    /// Software-watchdog kick (Stage 71 API). No watchdog is armed
+    /// in the bring-up kernel, so this is a no-op; it exists so the
+    /// common AI stack (Piper, Stage 74) compiles here unchanged.
+    pub fn watchdog_kick() {}
+
+    /// Watchdog timeout (Stage 71 API shape; never armed here).
+    pub const WD_TIMEOUT_MS: u64 = 120_000;
+
+    /// No watchdog is armed in the bring-up kernel: never stale.
+    pub fn watchdog_stale() -> bool {
+        false
+    }
+
     /// Print timer statistics.
     pub fn print_stats() {
         println!("Timer Statistics (Pi generic timer, CNTVCT):");
@@ -129,3 +142,15 @@ pub mod timer {
         println!("  RTC: none on Pi (read_rtc is a stub)");
     }
 }
+
+/// Audio shim (Stage 75 integration): the common AI stack's Piper
+/// module (Stage 74) calls `drivers::audio::{tts, pcm, play_pcm}`,
+/// which broke the bring-up build when `ai` gained `pub mod piper`.
+/// `tts`/`pcm` are pure (only `crate::ai::math` + `println!`), so
+/// re-host them by path exactly like the other common modules.
+/// There is no audio output device wired in the bring-up kernel
+/// (the full kernel has UAC playback, Stage 75), so `play_pcm`
+/// honestly reports no device; Piper still synthesises and writes
+/// /PIPER.WAV.
+#[path = "audio_shim.rs"]
+pub mod audio;

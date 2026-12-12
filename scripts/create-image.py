@@ -439,7 +439,7 @@ def add_directory_recursive(f, bpb, parent_cluster, source_dir, target_name):
     return dir_cluster
 
 
-def create_webbos_image(output_path, bootloader_path=None, kernel_path=None, size_mb=64, system_dir='system'):
+def create_webbos_image(output_path, bootloader_path=None, kernel_path=None, size_mb=64, system_dir='system', extra_files=None):
     """
     Create a complete WebbOS disk image.
     
@@ -512,7 +512,13 @@ def create_webbos_image(output_path, bootloader_path=None, kernel_path=None, siz
                 add_directory_recursive(f, bpb, bpb['root_cluster'], games_dir, 'GAMES')
         else:
             print(f"  Warning: System directory not found at {system_dir}")
-    
+
+        # Stage 75: extra root files (SETUP.TXT pending marker,
+        # OTAKEY.TXT update key) as (8.3 name, bytes) pairs.
+        for name, data in (extra_files or []):
+            add_file_to_image(f, bpb, bpb['root_cluster'], name, data)
+            print(f"  Added {name} ({len(data)} bytes)")
+
     print(f"\nDisk image created successfully: {output_path}")
     print(f"Image size: {size_mb}MB")
     return output_path
@@ -552,7 +558,11 @@ Examples:
                         help='Create empty image without files')
     parser.add_argument('--system-dir', default='system',
                         help='Path to system directory containing apps, games, etc. (default: system)')
-    
+    parser.add_argument('--setup-pending', action='store_true',
+                        help='Stage 75: write SETUP.TXT state=pending so first boot runs setup')
+    parser.add_argument('--ota-key', default=None,
+                        help='Stage 75: path to OTA public key file to add as OTAKEY.TXT')
+
     args = parser.parse_args()
     
     if args.empty:
@@ -562,8 +572,16 @@ Examples:
         bootloader = args.bootloader
         kernel = args.kernel
     
+    extra_files = []
+    if args.setup_pending:
+        extra_files.append(('SETUP.TXT', b'state=pending\n'))
+    if args.ota_key:
+        with open(args.ota_key, 'rb') as f:
+            extra_files.append(('OTAKEY.TXT', f.read()))
+
     try:
-        create_webbos_image(args.output, bootloader, kernel, args.size, args.system_dir)
+        create_webbos_image(args.output, bootloader, kernel, args.size, args.system_dir,
+                            extra_files=extra_files)
     except ValueError as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)

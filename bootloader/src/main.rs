@@ -10,13 +10,14 @@
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 use uefi::boot::{allocate_pages, AllocateType, MemoryType};
 use uefi::mem::memory_map::{MemoryMap, MemoryMapOwned};
 use uefi::proto::media::file::{File, FileAttribute, FileMode};
 use uefi::{boot, system, Status};
 use uefi::CString16;
-use webbos_shared::bootinfo::{BootInfo, FramebufferInfo, PixelFormat, BOOTINFO_MAGIC, BOOTINFO_VERSION};
+use webbos_shared::bootinfo::{BootInfo, DisplayMode, FramebufferInfo, PixelFormat, BOOTINFO_MAGIC, BOOTINFO_VERSION};
 use webbos_shared::types::{MemoryRegion, MemoryRegionType, PhysAddr, VirtAddr, ByteSize};
 
 mod memory;
@@ -156,6 +157,13 @@ fn main() -> Status {
     };
     boot_println!("Kernel stack: top={:?}", stack_top);
 
+    // Stage 75 OTA: if an update is pending boot verification,
+    // count this attempt; if the new kernel already failed to come
+    // up twice, restore the backup kernel before loading. Entirely
+    // best-effort: any error here logs and boots kernel.elf as-is —
+    // the update machinery must never brick the boot path.
+    ota_boot_check();
+
     // Load kernel from disk
     let kernel_size = match load_kernel() {
         Ok(size) => size,
@@ -175,8 +183,11 @@ fn main() -> Status {
         }
     };
 
-    // Get framebuffer info
-    let framebuffer_info = get_framebuffer_info();
+    // Get framebuffer info (Stage 75: enumerate GOP modes and
+    // apply /display.cfg selection before ExitBootServices —
+    // SetMode is only legal here, never in the kernel).
+    let (framebuffer_info, display_modes, display_mode_count, display_current) =
+        get_framebuffer_info();
     if framebuffer_info.is_valid() {
         boot_println!("Framebuffer: {}x{} @ {:?}", 
             framebuffer_info.width, 
@@ -235,6 +246,9 @@ fn main() -> Status {
         // Pi bootloader, which runs MMU-off and leaves this None);
         // record the PML4 address so the kernel can find them.
         (*boot_info_ptr).page_table_addr = Some(_page_tables);
+        (*boot_info_ptr).display_modes = display_modes;
+        (*boot_info_ptr).display_mode_count = display_mode_count;
+        (*boot_info_ptr).display_current = display_current;
     }
 
     // Convert memory map to kernel format
@@ -321,6 +335,188 @@ struct Elf64Phdr {
 
 const ELFMAG: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const PT_LOAD: u32 = 1;
+
+/// Stage 75 OTA boot-attempt counting + rollback (see
+/// kernel/src/common/ota/mod.rs for the state machine). Reads
+/// `otastate.txt` from the boot volume; while `state=pending` each
+/// boot increments `attempts` and rewrites the file. The kernel
+/// marks `state=good` when it reaches its main loop. If attempts
+/// exceed OTA_MAX_ATTEMPTS, the new kernel never came up:
+/// `kernel.bak` is restored over `kernel.elf` and the state becomes
+/// `rolled-back`. Best-effort throughout: failures log and return,
+/// and the normal kernel load proceeds.
+const OTA_MAX_ATTEMPTS: u32 = 2;
+
+fn ota_boot_check() {
+    let Ok(fs) = boot::get_image_file_system(boot::image_handle()) else {
+        return;
+    };
+    let mut fs = fs;
+    let Ok(mut root) = fs.open_volume() else {
+        return;
+    };
+    // Read the state file; absent (the normal case on a system that
+    // has never taken an update) means nothing to do.
+    let Ok(handle) = root.open(
+        uefi::cstr16!("otastate.txt"),
+        FileMode::Read,
+        FileAttribute::empty(),
+    ) else {
+        return;
+    };
+    let Some(mut file) = handle.into_regular_file() else {
+        return;
+    };
+    let mut buf = [0u8; 1024];
+    let Ok(n) = file.read(&mut buf) else {
+        return;
+    };
+    drop(file);
+    let Ok(text) = core::str::from_utf8(&buf[..n]) else {
+        boot_println!("[ota] otastate.txt is not UTF-8; ignoring");
+        return;
+    };
+    let (mut state, mut version, mut attempts, mut files) =
+        (String::new(), 0u32, 0u32, String::new());
+    for line in text.lines() {
+        if let Some((k, v)) = line.trim().split_once('=') {
+            match k.trim() {
+                "state" => state = String::from(v.trim()),
+                "version" => version = v.trim().parse().unwrap_or(0),
+                "attempts" => attempts = v.trim().parse().unwrap_or(0),
+                "files" => files = String::from(v.trim()),
+                _ => {}
+            }
+        }
+    }
+    if state != "pending" {
+        return;
+    }
+    attempts += 1;
+
+    let write_state = |root: &mut uefi::proto::media::file::Directory,
+                       state: &str,
+                       attempts: u32|
+     -> bool {
+        let text = alloc::format!(
+            "state={}\nversion={}\nattempts={}\nfiles={}\n",
+            state, version, attempts, files
+        );
+        // Delete + recreate: truncating in place via set_info is
+        // the fiddlier path and a shorter new file must not leave a
+        // stale tail.
+        if let Ok(old) = root.open(
+            uefi::cstr16!("otastate.txt"),
+            FileMode::ReadWrite,
+            FileAttribute::empty(),
+        ) {
+            let _ = old.delete();
+        }
+        let Ok(handle) = root.open(
+            uefi::cstr16!("otastate.txt"),
+            FileMode::CreateReadWrite,
+            FileAttribute::empty(),
+        ) else {
+            return false;
+        };
+        let Some(mut f) = handle.into_regular_file() else {
+            return false;
+        };
+        f.write(text.as_bytes()).is_ok() && f.flush().is_ok()
+    };
+
+    if attempts <= OTA_MAX_ATTEMPTS {
+        boot_println!(
+            "[ota] Update v{} pending: boot attempt {}/{}",
+            version, attempts, OTA_MAX_ATTEMPTS
+        );
+        if !write_state(&mut root, "pending", attempts) {
+            boot_println!("[ota] WARNING: could not record boot attempt");
+        }
+        return;
+    }
+
+    // The updated kernel never reached its main loop. Restore the
+    // backup kernel, then boot it.
+    boot_println!(
+        "[ota] Update v{} failed to boot {} times; rolling back to kernel.bak",
+        version, OTA_MAX_ATTEMPTS
+    );
+    let restored = (|| -> bool {
+        let Ok(handle) = root.open(
+            uefi::cstr16!("kernel.bak"),
+            FileMode::Read,
+            FileAttribute::empty(),
+        ) else {
+            boot_println!("[ota] ERROR: kernel.bak not found; cannot roll back");
+            return false;
+        };
+        let Some(mut bak) = handle.into_regular_file() else {
+            return false;
+        };
+        let Ok(info) = bak.get_boxed_info::<uefi::proto::media::file::FileInfo>() else {
+            return false;
+        };
+        let size = info.file_size() as usize;
+        let mut data = alloc::vec![0u8; size];
+        match bak.read(&mut data) {
+            Ok(n) if n == size => {}
+            _ => {
+                boot_println!("[ota] ERROR: short read on kernel.bak");
+                return false;
+            }
+        }
+        drop(bak);
+        if let Ok(old) = root.open(
+            uefi::cstr16!("kernel.elf"),
+            FileMode::ReadWrite,
+            FileAttribute::empty(),
+        ) {
+            if old.delete().is_err() {
+                boot_println!("[ota] ERROR: could not delete broken kernel.elf");
+                return false;
+            }
+        }
+        let Ok(handle) = root.open(
+            uefi::cstr16!("kernel.elf"),
+            FileMode::CreateReadWrite,
+            FileAttribute::empty(),
+        ) else {
+            boot_println!("[ota] ERROR: could not create kernel.elf for rollback");
+            return false;
+        };
+        let Some(mut f) = handle.into_regular_file() else {
+            return false;
+        };
+        // UEFI write may take partial buffers; loop until done.
+        let mut off = 0;
+        while off < data.len() {
+            match f.write(&data[off..]) {
+                Ok(()) => break,
+                Err(e) if *e.data() > 0 => off += e.data(),
+                Err(_) => {
+                    boot_println!("[ota] ERROR: write failed during rollback");
+                    return false;
+                }
+            }
+        }
+        if f.flush().is_err() {
+            boot_println!("[ota] ERROR: flush failed during rollback");
+            return false;
+        }
+        boot_println!("[ota] Restored kernel.elf from kernel.bak ({} bytes)", size);
+        true
+    })();
+    if restored {
+        if !write_state(&mut root, "rolled-back", 0) {
+            boot_println!("[ota] WARNING: could not record rolled-back state");
+        }
+    } else {
+        // Keep the attempt count so the next boot retries rollback
+        // rather than booting the broken kernel forever uncounted.
+        let _ = write_state(&mut root, "pending", attempts);
+    }
+}
 
 /// Load kernel from disk and parse ELF
 fn load_kernel() -> uefi::Result<usize> {
@@ -565,47 +761,143 @@ fn allocate_boot_info() -> uefi::Result<PhysAddr, ()> {
     Ok(PhysAddr::new(pages.as_ptr() as u64))
 }
 
-/// Get framebuffer information from GOP
-fn get_framebuffer_info() -> FramebufferInfo {
+/// Read the optional display-mode request file (Stage 75):
+/// /display.cfg containing "WIDTHxHEIGHT" (written by the kernel
+/// shell `display set WxH`). None = keep the firmware default.
+fn read_display_request() -> Option<(u32, u32)> {
+    let fs = boot::get_image_file_system(boot::image_handle()).ok()?;
+    let mut fs = fs;
+    let mut root = fs.open_volume().ok()?;
+    let file = root
+        .open(
+            uefi::cstr16!("display.cfg"),
+            FileMode::Read,
+            FileAttribute::empty(),
+        )
+        .ok()?;
+    let mut file = file.into_regular_file()?;
+    let mut buf = [0u8; 64];
+    let n = file.read(&mut buf).ok()?;
+    let text = core::str::from_utf8(&buf[..n]).ok()?.trim();
+    let (w, h) = text.split_once('x')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// Get framebuffer information from GOP, enumerating every mode
+/// (Stage 75). If /display.cfg requests a mode that exists, it is
+/// selected with SetMode here — the only point in the boot where
+/// that is legal. Returns (framebuffer, modes, count, current).
+fn get_framebuffer_info() -> (FramebufferInfo, [DisplayMode; 32], u32, u32) {
     use uefi::proto::console::gop::{GraphicsOutput, PixelFormat as GopPixelFormat};
-    
+
+    let mut modes = [DisplayMode::default(); 32];
     let handle = match boot::get_handle_for_protocol::<GraphicsOutput>() {
         Ok(h) => h,
-        Err(_) => return FramebufferInfo::default(),
+        Err(_) => return (FramebufferInfo::default(), modes, 0, u32::MAX),
     };
-    
+
     let mut gop = match boot::open_protocol_exclusive::<GraphicsOutput>(handle) {
         Ok(g) => g,
-        Err(_) => return FramebufferInfo::default(),
+        Err(_) => return (FramebufferInfo::default(), modes, 0, u32::MAX),
     };
-    
+
+    // Enumerate. The uefi crate's Mode index is private; the
+    // iterator yields modes in index order, so position = index.
+    let mut count = 0u32;
+    let mut mode_objs = alloc::vec::Vec::new();
+    for (i, mode) in gop.modes().enumerate() {
+        let info = mode.info();
+        let (width, height) = info.resolution();
+        if (count as usize) < modes.len() {
+            modes[count as usize] = DisplayMode {
+                index: i as u32,
+                width: width as u32,
+                height: height as u32,
+                stride: info.stride() as u32,
+            };
+            count += 1;
+        }
+        mode_objs.push(mode);
+    }
+    boot_println!("GOP: {} display mode(s) enumerated", count);
+    for m in &modes[..count as usize] {
+        boot_println!("GOP mode {}: {}x{} stride {}", m.index, m.width, m.height, m.stride);
+    }
+
+    if let Some((want_w, want_h)) = read_display_request() {
+        boot_println!("display.cfg requests {}x{}", want_w, want_h);
+        let mut applied = false;
+        for mode in &mode_objs {
+            let (width, height) = mode.info().resolution();
+            if width as u32 == want_w && height as u32 == want_h {
+                match gop.set_mode(mode) {
+                    Ok(()) => {
+                        boot_println!("GOP mode set to {}x{}", want_w, want_h);
+                        applied = true;
+                    }
+                    Err(e) => boot_println!("GOP set_mode {}x{} failed: {:?}", want_w, want_h, e),
+                }
+                break;
+            }
+        }
+        if !applied {
+            boot_println!("display.cfg mode {}x{} not available; keeping default", want_w, want_h);
+        }
+    }
+
     let mode = gop.current_mode_info();
     let stride = mode.stride();
     let (width, height) = mode.resolution();
-    
+    // Current index: first enumerated mode matching the active
+    // resolution + stride (the crate does not expose the index).
+    let mut current = u32::MAX;
+    for m in &modes[..count as usize] {
+        if m.width == width as u32 && m.height == height as u32 && m.stride == stride as u32 {
+            current = m.index;
+            break;
+        }
+    }
+
     let (format, bpp) = match mode.pixel_format() {
         GopPixelFormat::Rgb => (PixelFormat::Rgb, 32),
         GopPixelFormat::Bgr => (PixelFormat::Bgr, 32),
         GopPixelFormat::Bitmask { .. } => (PixelFormat::Rgb, 32),
-        GopPixelFormat::BltOnly => return FramebufferInfo::default(),
+        GopPixelFormat::BltOnly => return (FramebufferInfo::default(), modes, count, current),
     };
-    
-    FramebufferInfo {
-        addr: PhysAddr::new(gop.frame_buffer().as_mut_ptr() as u64),
-        virt_addr: None,
-        width: width as u32,
-        height: height as u32,
-        bpp,
-        pitch: (stride * 4) as u32,
-        format,
-    }
+
+    (
+        FramebufferInfo {
+            addr: PhysAddr::new(gop.frame_buffer().as_mut_ptr() as u64),
+            virt_addr: None,
+            width: width as u32,
+            height: height as u32,
+            bpp,
+            pitch: (stride * 4) as u32,
+            format,
+        },
+        modes,
+        count,
+        current,
+    )
 }
 
-/// Get RSDP address for ACPI
+/// Get RSDP address for ACPI (Stage 75: real lookup in the UEFI
+/// configuration table, ACPI 2.0 GUID preferred — the kernel
+/// parses RSDP -> XSDT -> FADT for power management).
 fn get_rsdp_addr() -> Option<PhysAddr> {
-    // Try to get RSDP from system configuration table
-    // This is a simplified version - full implementation would search config tables
-    None
+    use uefi::table::cfg::{ACPI2_GUID, ACPI_GUID};
+    system::with_config_table(|entries| {
+        for guid in [ACPI2_GUID, ACPI_GUID] {
+            for entry in entries {
+                if entry.guid == guid && !entry.address.is_null() {
+                    boot_println!("ACPI RSDP at {:p}", entry.address);
+                    return Some(PhysAddr::new(entry.address as u64));
+                }
+            }
+        }
+        boot_println!("ACPI RSDP not found in config table");
+        None
+    })
 }
 
 /// Allocate kernel stack at fixed physical address 0x2000000

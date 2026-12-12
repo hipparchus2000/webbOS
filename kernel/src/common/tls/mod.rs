@@ -315,6 +315,11 @@ impl TlsConnection {
         exts.extend_from_slice(&0x0000u16.to_be_bytes());
         exts.extend_from_slice(&(sni.len() as u16).to_be_bytes());
         exts.extend_from_slice(&sni);
+        // status_request (OCSP stapling, Stage 75): type ocsp(1),
+        // empty responder_id_list, empty request_extensions.
+        exts.extend_from_slice(&0x0005u16.to_be_bytes());
+        exts.extend_from_slice(&0x0005u16.to_be_bytes());
+        exts.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]);
         // supported_groups: x25519 only.
         exts.extend_from_slice(&0x000au16.to_be_bytes());
         exts.extend_from_slice(&0x0004u16.to_be_bytes());
@@ -835,6 +840,7 @@ impl TlsStream {
         // 3. EncryptedExtensions / Certificate / CertificateVerify /
         //    Finished — all encrypted with the server handshake keys.
         let mut cert_der: Vec<Vec<u8>> = Vec::new();
+        let mut stapled_ocsp: Option<Vec<u8>> = None;
         let mut cert_verify: Option<(x509::SigScheme, Vec<u8>)> = None;
         loop {
             let (ht, body) = self.next_handshake_message(true, deadline)?;
@@ -854,7 +860,9 @@ impl TlsStream {
                     return Err(TlsError::HandshakeFailure);
                 }
                 HandshakeType::Certificate => {
-                    cert_der = parse_certificate_message(&body)?;
+                    let (certs, ocsp) = parse_certificate_message(&body)?;
+                    cert_der = certs;
+                    stapled_ocsp = ocsp;
                     self.conn.transcript.extend_from_slice(&{
                         let mut m = Vec::with_capacity(4 + body.len());
                         m.push(ht as u8);
@@ -874,6 +882,70 @@ impl TlsStream {
                         scheme,
                         &signature,
                     )?;
+                    // Revocation (Stage 75 staple, Stage 76
+                    // fetching): a stapled OCSP response is
+                    // verified hard-fail (revoked/invalid kills
+                    // the handshake). With no staple, fetch from
+                    // the leaf's AIA OCSP / CDP CRL URIs over
+                    // HTTP: a verified Revoked verdict kills the
+                    // handshake; fetch/verify failure is soft-fail
+                    // (logged) — see platform::revocation policy.
+                    {
+                        use crate::platform::revocation::{
+                            self, RevocationStatus,
+                        };
+                        // Direct issuer among the presented certs
+                        // (not blindly cert_der[1]).
+                        let issuer = cert_der[1..].iter().find_map(|der| {
+                            x509::parse_certificate(der)
+                                .ok()
+                                .filter(|c| c.subject == leaf.issuer)
+                        });
+                        let now = crate::drivers::timer::wall_clock_unix();
+                        match (&stapled_ocsp, &issuer) {
+                            (Some(ocsp_der), Some(issuer)) => {
+                                match revocation::verify_ocsp_response(
+                                    ocsp_der, &leaf, issuer, now,
+                                ) {
+                                    Ok(verdict) => {
+                                        println!("[tls] stapled OCSP: {:?}", verdict.status);
+                                        if verdict.status == RevocationStatus::Revoked {
+                                            println!("[tls] certificate REVOKED — aborting");
+                                            return Err(TlsError::HandshakeFailure);
+                                        }
+                                    }
+                                    Err(e) => {
+                                        println!("[tls] stapled OCSP invalid: {} — aborting", e);
+                                        return Err(TlsError::HandshakeFailure);
+                                    }
+                                }
+                            }
+                            (Some(_), None) => {
+                                println!("[tls] stapled OCSP present but no issuer cert to verify against");
+                            }
+                            (None, Some(issuer)) => {
+                                if leaf.ocsp_urls.is_empty() && leaf.crl_urls.is_empty() {
+                                    println!("[tls] no OCSP staple, no AIA/CDP URI (soft-fail)");
+                                } else {
+                                    match revocation::check_fetched(&leaf, issuer, now) {
+                                        RevocationStatus::Revoked => {
+                                            println!("[tls] certificate REVOKED (fetched) — aborting");
+                                            return Err(TlsError::HandshakeFailure);
+                                        }
+                                        RevocationStatus::Good => {
+                                            println!("[tls] revocation fetched: Good");
+                                        }
+                                        RevocationStatus::Unknown => {
+                                            println!("[tls] revocation fetch inconclusive (soft-fail)");
+                                        }
+                                    }
+                                }
+                            }
+                            (None, None) => {
+                                println!("[tls] no OCSP staple, no issuer cert (soft-fail)");
+                            }
+                        }
+                    }
                     self.conn.leaf_cert = Some(leaf);
                     cert_verify = Some((scheme, signature));
                     self.conn.transcript.extend_from_slice(&{
@@ -1016,7 +1088,9 @@ impl Drop for TlsStream {
 }
 
 /// Parse a Certificate handshake message body into DER blobs.
-fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
+/// Returns (certificates, stapled OCSP response if the leaf
+/// entry carried a status_request extension — Stage 75).
+fn parse_certificate_message(body: &[u8]) -> Result<(Vec<Vec<u8>>, Option<Vec<u8>>), TlsError> {
     let mut pos = 0usize;
     if body.is_empty() {
         return Err(TlsError::InvalidMessage);
@@ -1029,6 +1103,7 @@ fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
     }
     let list_end = pos + list_len;
     let mut certs = Vec::new();
+    let mut stapled_ocsp: Option<Vec<u8>> = None;
     while pos < list_end {
         let cert_len = read_u24(body, &mut pos)?;
         if pos + cert_len > list_end {
@@ -1041,15 +1116,40 @@ fn parse_certificate_message(body: &[u8]) -> Result<Vec<Vec<u8>>, TlsError> {
         } else {
             return Err(TlsError::InvalidMessage);
         };
-        pos += 2 + ext_len;
-        if pos > list_end {
+        let ext_start = pos + 2;
+        if ext_start + ext_len > list_end {
             return Err(TlsError::InvalidMessage);
         }
+        // Leaf entry extensions: status_request (5) carries
+        // CertificateStatus { status_type(1)=ocsp, OCSPResponse
+        // as a u24-length-prefixed opaque }.
+        if certs.len() == 1 {
+            let mut epos = ext_start;
+            let eend = ext_start + ext_len;
+            while epos + 4 <= eend {
+                let etype = u16::from_be_bytes([body[epos], body[epos + 1]]);
+                let elen = u16::from_be_bytes([body[epos + 2], body[epos + 3]]) as usize;
+                epos += 4;
+                if epos + elen > eend {
+                    return Err(TlsError::InvalidMessage);
+                }
+                if etype == 5 && elen >= 4 && body[epos] == 1 {
+                    let olen = ((body[epos + 1] as usize) << 16)
+                        | ((body[epos + 2] as usize) << 8)
+                        | body[epos + 3] as usize;
+                    if 4 + olen <= elen {
+                        stapled_ocsp = Some(body[epos + 4..epos + 4 + olen].to_vec());
+                    }
+                }
+                epos += elen;
+            }
+        }
+        pos = ext_start + ext_len;
     }
     if certs.is_empty() {
         return Err(TlsError::InvalidMessage);
     }
-    Ok(certs)
+    Ok((certs, stapled_ocsp))
 }
 
 /// Parse a CertificateVerify handshake message body.

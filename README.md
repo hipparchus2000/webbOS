@@ -57,7 +57,14 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   stereo, plus HDA capture with voice-activity detection (real-mic
   fidelity unproven in QEMU).
 - **Users** — multi-user support with SHA-256 authentication and sessions.
-  Default logins: `admin` / `admin`, `user` / `user`.
+  Default logins: `admin` / `admin`, `user` / `user` (dev images only —
+  an installed system runs first-boot setup and the defaults are removed).
+- **Install / setup / updates** — `install <device> confirm` partitions
+  (GPT ESP) and formats (FAT32) a target disk and copies the system onto
+  it; first boot runs a setup wizard (hostname, timezone, admin account);
+  signed OTA update packages (ECDSA P-256, in-tree verify) apply with a
+  backup slot and bootloader rollback if the new kernel fails to boot.
+  See [docs/INSTALL-OTA.md](docs/INSTALL-OTA.md).
 - **Fonts** — proportional (Arial-like) font for desktop UI and browser
   text, derived from the same bitmap glyphs; the terminal and the
   Task/User Manager aligned tables stay monospace, where fixed-width is
@@ -96,10 +103,36 @@ More screenshots from the December 2026 tyre-kicking passes (including Terminal,
   fallback), Qwen2.5-1.5B (RAM-cached or disk-streamed), the LLM tool
   loop, browser cookies (with SameSite enforcement), PNG/JPEG
   (including progressive), GIF and WebP-lossless images, and
-  gzip/deflate/Brotli content-encoding are done (lossy WebP still
-  falls back to alt text). No third-party apps by design — this is
-  an appliance OS; local HTML5/CSS/JS single-page apps in its own browser
-  are the only other thing it runs.
+  gzip/deflate/Brotli content-encoding are done.
+- Stage 75: x86 xHCI host with HID keyboard/mouse (hub included);
+  Pi 3 USB networking via CDC-ECM (DHCP verified in QEMU; SMSC
+  LAN9514 driver build-only) and USB audio playback; first-boot
+  setup, GPT installer and signed OTA updates with bootloader
+  rollback; clipboard, display-mode selection, accessibility and
+  localisation, PDF text extraction, encrypted vault volume, TLS
+  revocation (CRL/OCSP/stapling), ACPI power-off, IPP printing, and
+  Bluetooth protocol logic gated on a transport.
+- Stage 76: lossy WebP (VP8) decoding and GIF/WebP animation;
+  xHCI bulk + isochronous transfers, USB mass storage (BOT/SCSI,
+  registered block device on x86, direct API on Pi 3), UAC playback
+  over xHCI and UAC capture (USB microphone into the VAD/Whisper
+  chain) on both transports, and the Bluetooth USB HCI transport
+  on both stacks (docs/STAGE76-USB.md, incl. the ath9k assessment);
+  CRL/OCSP fetching over HTTP with EKU checks and RSASSA-PSS
+  verification; exFAT data-partition formatting in the installer;
+  streaming OTA apply (package never held in heap); graphical
+  first-boot setup; PDF vector rendering; browser text scaling and
+  a screen reader (formant speech of focused elements); vault v2
+  per-sector generations ending nonce reuse. Capture and Bluetooth
+  are gated on QEMU models that do not exist (usb-audio is
+  playback-only, no BT dongle model); ACPI S3 is parsed/reported,
+  not entered (wake trampoline gate, docs/STAGE76_PLATFORM.md).
+  Pi 4/5 remain build-only and real hardware is untested.
+  Integrated verify: x86_64/pi3/pi4/pi5 builds 0 errors, fresh
+  x86 boot to login with platformtest 59/59, raspi3b boot to
+  login with USB HID keyboard. No third-party apps by
+  design — this is an appliance OS; local HTML5/CSS/JS single-page
+  apps in its own browser are the only other thing it runs.
 
 See [TODO.md](TODO.md) and [STATUS.md](STATUS.md).
 

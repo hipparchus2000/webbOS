@@ -1393,6 +1393,75 @@ impl Fat32Fs {
         })
     }
 
+
+    /// Create a streaming writer for a file of known `size`
+    /// (Stage 76, for OTA): the new cluster chain is allocated and
+    /// linked up front, data is then fed in chunks of any size and
+    /// written cluster by cluster, and `finish` swaps the
+    /// directory entry onto the new chain before freeing the old
+    /// one (same crash ordering as `write_file`). Heap use is one
+    /// cluster buffer plus the chain list (4 bytes per cluster),
+    /// independent of file size. Dropping/aborting before
+    /// `finish` frees the new chain and leaves the old file
+    /// untouched.
+    pub fn create_stream_writer(
+        self: &Arc<Self>,
+        path: &str,
+        size: u64,
+    ) -> FsResult<StreamWriter> {
+        if size > 0xFFFF_FFFF {
+            return Err(FsError::InvalidArgument);
+        }
+        let (parent_cluster, name) = self.split_parent(path)?;
+        let disk_name = Self::to_83_name(&name)?;
+        // Refuse to stream over a directory before allocating.
+        if let Ok((_, _, old)) = self.find_entry_loc(parent_cluster, &name) {
+            if old.attrs & ATTR_DIRECTORY != 0 {
+                return Err(FsError::IsDirectory);
+            }
+        }
+        let bpc = self.bytes_per_cluster as usize;
+        let clusters_needed = (size as usize).div_ceil(bpc);
+        let mut chain: Vec<u32> = Vec::new();
+        for _ in 0..clusters_needed {
+            match self.alloc_cluster_cached() {
+                Ok(c) => chain.push(c),
+                Err(e) => {
+                    for &c in &chain {
+                        let _ = self.set_fat_entry_cached(c, FAT_ENTRY_FREE);
+                    }
+                    {
+                        let mut free = self.free_clusters.lock();
+                        *free = free.saturating_add(chain.len() as u32);
+                    }
+                    let _ = self.flush_fat();
+                    self.update_fsinfo();
+                    return Err(e);
+                }
+            }
+        }
+        for w in chain.windows(2) {
+            self.set_fat_entry_cached(w[0], w[1])?;
+        }
+        if let Some(&last) = chain.last() {
+            self.set_fat_entry_cached(last, FAT_ENTRY_EOF)?;
+        }
+        self.flush_fat()?;
+        Ok(StreamWriter {
+            fs: Arc::clone(self),
+            parent_cluster,
+            name,
+            disk_name,
+            size,
+            chain,
+            buf: vec![0u8; bpc],
+            buf_len: 0,
+            cluster_index: 0,
+            written: 0,
+            finished: false,
+        })
+    }
+
     /// Convert FAT attributes to FileType
     fn attrs_to_file_type(attrs: u8) -> FileType {
         if attrs & ATTR_DIRECTORY != 0 {
@@ -1529,6 +1598,144 @@ impl PagedFile {
         }
         self.seek(offset);
         self.read(buf)
+    }
+}
+
+
+/// Streaming file writer (Stage 76): see
+/// `Fat32Fs::create_stream_writer`. Feed exactly `size` bytes via
+/// `write_chunk`, then `finish`. `abort` (or drop) frees the new
+/// chain without touching any existing file.
+pub struct StreamWriter {
+    fs: Arc<Fat32Fs>,
+    parent_cluster: u32,
+    name: String,
+    disk_name: [u8; 11],
+    size: u64,
+    chain: Vec<u32>,
+    buf: Vec<u8>,
+    buf_len: usize,
+    cluster_index: usize,
+    written: u64,
+    finished: bool,
+}
+
+impl StreamWriter {
+    pub fn write_chunk(&mut self, mut data: &[u8]) -> FsResult<()> {
+        if self.written + data.len() as u64 > self.size {
+            return Err(FsError::InvalidArgument);
+        }
+        self.written += data.len() as u64;
+        while !data.is_empty() {
+            let n = (self.buf.len() - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + n].copy_from_slice(&data[..n]);
+            self.buf_len += n;
+            data = &data[n..];
+            if self.buf_len == self.buf.len() {
+                let cluster = *self
+                    .chain
+                    .get(self.cluster_index)
+                    .ok_or(FsError::IoError)?;
+                self.fs.write_cluster(cluster, &self.buf)?;
+                self.cluster_index += 1;
+                self.buf_len = 0;
+                for b in self.buf.iter_mut() {
+                    *b = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush the partial last cluster, swap the directory entry
+    /// onto the new chain, then free the old chain.
+    pub fn finish(mut self) -> FsResult<()> {
+        if self.written != self.size {
+            self.abort_inner();
+            return Err(FsError::InvalidArgument);
+        }
+        if self.buf_len > 0 {
+            let cluster = *self
+                .chain
+                .get(self.cluster_index)
+                .ok_or(FsError::IoError)?;
+            // buf tail is already zero from creation/last flush.
+            self.fs.write_cluster(cluster, &self.buf)?;
+            self.cluster_index += 1;
+            self.buf_len = 0;
+        }
+        let _ = self.fs.device.flush();
+        let start_cluster = self.chain.first().copied().unwrap_or(0);
+        let result = (|| -> FsResult<()> {
+            match self.fs.find_entry_loc(self.parent_cluster, &self.name) {
+                Ok((dir_cluster, index, old)) => {
+                    let old_start = Fat32Fs::entry_to_cluster(&old);
+                    let mut entry = old;
+                    entry.name = self.disk_name;
+                    entry.cluster_high = ((start_cluster >> 16) & 0xFFFF) as u16;
+                    entry.cluster_low = (start_cluster & 0xFFFF) as u16;
+                    entry.size = self.size as u32;
+                    entry.attrs = (entry.attrs & !ATTR_DIRECTORY) | ATTR_ARCHIVE;
+                    self.fs.write_dir_entry(dir_cluster, index, &entry)?;
+                    let _ = self.fs.device.flush();
+                    if old_start != 0 {
+                        self.fs.free_chain_cached(old_start)?;
+                        self.fs.flush_fat()?;
+                    }
+                }
+                Err(FsError::NotFound) => {
+                    let (dir_cluster, index) =
+                        self.fs.find_free_dir_slot(self.parent_cluster)?;
+                    let entry = DirEntry {
+                        name: self.disk_name,
+                        attrs: ATTR_ARCHIVE,
+                        reserved: 0,
+                        create_time_tenths: 0,
+                        create_time: 0,
+                        create_date: 0,
+                        access_date: 0,
+                        cluster_high: ((start_cluster >> 16) & 0xFFFF) as u16,
+                        modify_time: 0,
+                        modify_date: 0,
+                        cluster_low: (start_cluster & 0xFFFF) as u16,
+                        size: self.size as u32,
+                    };
+                    self.fs.write_dir_entry(dir_cluster, index, &entry)?;
+                }
+                Err(e) => return Err(e),
+            }
+            Ok(())
+        })();
+        self.fs.update_fsinfo();
+        let _ = self.fs.device.flush();
+        if result.is_ok() {
+            self.finished = true;
+        } else {
+            self.abort_inner();
+        }
+        result
+    }
+
+    fn abort_inner(&mut self) {
+        if self.finished || self.chain.is_empty() {
+            return;
+        }
+        if let Some(&first) = self.chain.first() {
+            let _ = self.fs.free_chain_cached(first);
+            let _ = self.fs.flush_fat();
+            self.fs.update_fsinfo();
+        }
+        self.chain.clear();
+    }
+
+    pub fn abort(mut self) {
+        self.abort_inner();
+    }
+}
+
+impl Drop for StreamWriter {
+    fn drop(&mut self) {
+        self.abort_inner();
     }
 }
 

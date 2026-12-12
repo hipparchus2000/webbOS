@@ -390,6 +390,30 @@ fn print_status(state: &AudioState) {
         None => println!("[audio] ac97: {}",
             state.ac97_err.unwrap_or("absent")),
     }
+    #[cfg(target_arch = "aarch64")]
+    if crate::usb::uac::is_present() || crate::usb::uac::capture_present() {
+        println!(
+            "[audio] usb: READY (UAC over DWC2 playback={} capture={})",
+            crate::usb::uac::is_present(),
+            crate::usb::uac::capture_present()
+        );
+        crate::usb::uac::print_info();
+    } else {
+        println!("[audio] usb: absent");
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    if crate::drivers::usb::xhci::uac_present(false)
+        || crate::drivers::usb::xhci::uac_present(true)
+    {
+        println!(
+            "[audio] usb: READY (UAC over xHCI playback={} capture={})",
+            crate::drivers::usb::xhci::uac_present(false),
+            crate::drivers::usb::xhci::uac_present(true)
+        );
+        crate::drivers::usb::xhci::uac_print_info();
+    } else {
+        println!("[audio] usb: absent");
+    }
     // Marker kept for the M5 test driver; the buffer itself is
     // gone (Stage 72 streaming heap rings).
     println!("[audio] tone buffer: streaming heap ring ({} pages x {} B)", RING_PAGES, PAGE_BYTES);
@@ -439,6 +463,10 @@ fn play_pcm_locked(state: &mut AudioState, mono: &[i16], rate: u32, backend: &st
     let frames = stereo.len() / 2;
     let try_hda = backend == "hda" || backend == "auto";
     let try_ac97 = backend == "ac97" || backend == "auto";
+    // Stage 75: USB Audio (UAC over DWC2) is the Pi's speaker
+    // path. Explicit "usb", or auto after HDA/AC97 are absent
+    // (the Pi case: no PCI audio at all).
+    let try_usb = backend == "usb" || backend == "auto";
     if try_hda {
         if let Some(h) = state.hda.as_mut() {
             match h.play_stream(&stereo) {
@@ -482,6 +510,47 @@ fn play_pcm_locked(state: &mut AudioState, mono: &[i16], rate: u32, backend: &st
             return Err("no AC97 device (probe failed or absent)");
         }
     }
+    if try_usb {
+        #[cfg(target_arch = "aarch64")]
+        {
+            if crate::usb::uac::is_present() {
+                match crate::usb::uac::play_pcm(mono, rate) {
+                    Ok(played) => {
+                        println!("[audio] {} usb OK frames={}", tag, played);
+                        return Ok("usb");
+                    }
+                    Err(e) => {
+                        println!("[audio] {} usb FAILED: {}", tag, e);
+                        if backend == "usb" {
+                            return Err(e);
+                        }
+                    }
+                }
+            } else if backend == "usb" {
+                return Err("no USB audio device");
+            }
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            // Stage 76: UAC playback over xHCI isochronous.
+            if crate::drivers::usb::xhci::uac_present(false) {
+                match crate::drivers::usb::xhci::uac_play_pcm(mono, rate) {
+                    Ok(played) => {
+                        println!("[audio] {} usb OK frames={}", tag, played);
+                        return Ok("usb");
+                    }
+                    Err(e) => {
+                        println!("[audio] {} usb FAILED: {}", tag, e);
+                        if backend == "usb" {
+                            return Err(e);
+                        }
+                    }
+                }
+            } else if backend == "usb" {
+                return Err("no USB audio device");
+            }
+        }
+    }
     let _ = frames;
     Err("no usable audio device")
 }
@@ -496,26 +565,102 @@ pub fn play_pcm(mono: &[i16], rate: u32) -> Result<&'static str, &'static str> {
     play_pcm_locked(&mut state, mono, rate, "auto", "PCM")
 }
 
-/// Capture one utterance (Stage 73, for Whisper): HDA capture for
-/// `ms`, decimate 48 kHz stereo -> 16 kHz mono, VAD-trim to the
-/// first utterance when one completes (else the whole buffer —
-/// speech running to the end, or silence, which the caller can
-/// judge from the RMS it prints). Returns 16 kHz mono samples.
-/// The mic->PCM fidelity of this path is a real-hardware gate:
-/// QEMU has no deterministic non-silent input source (design §6),
-/// so in QEMU this proves DMA + decimation + VAD plumbing on
-/// silence only.
-pub fn capture_utterance_ms(ms: u32) -> Result<alloc::vec::Vec<i16>, &'static str> {
-    let ms = ms.clamp(100, 30_000);
+/// USB capture (Stage 76): UAC isochronous IN over DWC2 (Pi)
+/// or xHCI (x86), returned as 16 kHz mono for VAD/Whisper.
+fn capture_usb_16k(ms: u32) -> Result<alloc::vec::Vec<i16>, &'static str> {
+    #[cfg(target_arch = "aarch64")]
+    let (samples, rate) = crate::usb::uac::capture_pcm(ms)?;
+    #[cfg(not(target_arch = "aarch64"))]
+    let (samples, rate) = crate::drivers::usb::xhci::uac_capture_pcm(ms)?;
+    println!(
+        "[audio] RECORD usb OK samples={} rate={} rms={} peak={}",
+        samples.len(),
+        rate,
+        pcm::rms(&samples) as u32,
+        pcm::peak(&samples)
+    );
+    Ok(pcm::resample_mono_to_16k(&samples, rate))
+}
+
+/// True when a USB capture stream is enumerated.
+pub fn usb_capture_present() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        crate::usb::uac::capture_present()
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        crate::drivers::usb::xhci::uac_present(true)
+    }
+}
+
+/// Speak text with the formant synth (Stage 76 screen reader):
+/// synthesise, log PCM stats (evidence where there is no audio
+/// device), and play through the auto backend. Returns a status
+/// line; synthesis always happens so the reader path is testable
+/// in QEMU with or without an HDA device.
+pub fn say_text(text: &str) -> alloc::string::String {
+    let (samples, phonemes) = tts::synthesise(text);
     let mut state = STATE.lock();
     if !state.probed {
         probe_locked(&mut state);
     }
-    let h = state.hda.as_mut().ok_or("no intel-hda device")?;
-    let rep = h.capture(ms)?;
-    println!("[audio] RECORD hda OK frames={} lpib={} raw_rms={} raw_peak={} adc={} pin={}",
-        rep.frames, rep.lpib, rep.raw_rms, rep.raw_peak, rep.adc, rep.pin);
-    let mono = pcm::decimate48_stereo_to_16k_mono(&rep.stereo);
+    let played = play_pcm_locked(&mut state, &samples, tts::SYNTH_RATE, "auto", "READER");
+    alloc::format!(
+        "{} samples, {} phonemes, played={}",
+        samples.len(),
+        phonemes.len(),
+        match played {
+            Ok(backend) => backend,
+            Err(e) => e,
+        }
+    )
+}
+
+/// Capture one utterance (Stage 73, for Whisper; Stage 76 USB
+/// microphone): HDA capture when present, else UAC capture;
+/// decimate/resample to 16 kHz mono, VAD-trim to the first
+/// utterance when one completes (else the whole buffer —
+/// speech running to the end, or silence, which the caller can
+/// judge from the RMS it prints). Returns 16 kHz mono samples.
+/// The mic->PCM fidelity of this path is a real-hardware gate:
+/// QEMU has no deterministic non-silent input source (design §6),
+/// so in QEMU this proves DMA/isoch + decimation + VAD plumbing
+/// on silence only, unless the host audiodev feeds real input.
+pub fn capture_utterance_ms(ms: u32) -> Result<alloc::vec::Vec<i16>, &'static str> {
+    capture_utterance_backend(ms, "auto")
+}
+
+/// `backend`: "hda", "usb" or "auto" (HDA first, then USB).
+pub fn capture_utterance_backend(
+    ms: u32,
+    backend: &str,
+) -> Result<alloc::vec::Vec<i16>, &'static str> {
+    let ms = ms.clamp(100, 30_000);
+    let mono = {
+        let mut state = STATE.lock();
+        if !state.probed {
+            probe_locked(&mut state);
+        }
+        if backend != "usb" {
+            if let Some(h) = state.hda.as_mut() {
+                let rep = h.capture(ms)?;
+                println!("[audio] RECORD hda OK frames={} lpib={} raw_rms={} raw_peak={} adc={} pin={}",
+                    rep.frames, rep.lpib, rep.raw_rms, rep.raw_peak, rep.adc, rep.pin);
+                Some(pcm::decimate48_stereo_to_16k_mono(&rep.stereo))
+            } else if backend == "hda" {
+                return Err("no intel-hda device");
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    };
+    let mono = match mono {
+        Some(m) => m,
+        None => capture_usb_16k(ms)?,
+    };
     println!("[audio] record 16k mono: {} samples rms {} peak {}",
         mono.len(), pcm::rms(&mono) as u32, pcm::peak(&mono));
     match pcm::vad_trim(&mono) {
@@ -573,9 +718,9 @@ pub fn handle_command(rest: &str) {
             let dur: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(500);
             let backend = parts.next().unwrap_or("auto");
             let backend = match backend {
-                "hda" | "ac97" | "auto" => backend,
+                "hda" | "ac97" | "usb" | "auto" => backend,
                 _ => {
-                    println!("[audio] unknown backend '{}' (hda|ac97|auto)", backend);
+                    println!("[audio] unknown backend '{}' (hda|ac97|usb|auto)", backend);
                     return;
                 }
             };
@@ -666,36 +811,33 @@ pub fn handle_command(rest: &str) {
             crate::ai::piper::speak(model, text);
         }
         "record" => {
-            // `audio record [ms]` — HDA capture (Stage 72 slice 3).
+            // `audio record [ms [hda|usb|auto]]` — capture
+            // (Stage 72 HDA; Stage 76 USB microphone), VAD-trim,
+            // save /REC.WAV. This is the same path `ai listen`
+            // feeds to Whisper.
             let ms: u32 = parts.next().and_then(|s| s.parse().ok()).unwrap_or(1000);
-            let ms = ms.clamp(100, 30_000);
-            let mut state = STATE.lock();
-            if !state.probed {
-                probe_locked(&mut state);
-            }
-            match state.hda.as_mut() {
-                Some(h) => match h.capture(ms) {
-                    Ok(rep) => {
-                        println!("[audio] RECORD hda OK frames={} lpib={} raw_rms={} raw_peak={} adc={} pin={}",
-                            rep.frames, rep.lpib, rep.raw_rms, rep.raw_peak, rep.adc, rep.pin);
-                        // Decimate to 16 kHz mono, report, save WAV.
-                        let mono = pcm::decimate48_stereo_to_16k_mono(&rep.stereo);
-                        println!("[audio] record 16k mono: {} samples rms {} peak {}",
-                            mono.len(), pcm::rms(&mono) as u32, pcm::peak(&mono));
-                        let wav = pcm::wav_encode_mono(&mono, pcm::CAPTURE_RATE);
-                        if crate::fs::boot_disk::write_file("/REC.WAV", &wav) {
-                            println!("[audio] record wrote /REC.WAV ({} bytes)", wav.len());
-                        } else {
-                            println!("[audio] record REC.WAV write FAILED");
-                        }
+            let backend = parts.next().unwrap_or("auto");
+            let backend = match backend {
+                "hda" | "usb" | "auto" => backend,
+                _ => {
+                    println!("[audio] unknown record backend '{}' (hda|usb|auto)", backend);
+                    return;
+                }
+            };
+            match capture_utterance_backend(ms, backend) {
+                Ok(mono) => {
+                    let wav = pcm::wav_encode_mono(&mono, pcm::CAPTURE_RATE);
+                    if crate::fs::boot_disk::write_file("/REC.WAV", &wav) {
+                        println!("[audio] record wrote /REC.WAV ({} bytes)", wav.len());
+                    } else {
+                        println!("[audio] record REC.WAV write FAILED");
                     }
-                    Err(e) => println!("[audio] RECORD FAILED: {}", e),
-                },
-                None => println!("[audio] RECORD FAILED: no intel-hda device"),
+                }
+                Err(e) => println!("[audio] RECORD FAILED: {}", e),
             }
         }
         _ => {
-            println!("Usage: audio [info|probe|tone [freq_hz [dur_ms [hda|ac97|auto]]]|say <text...>|saypiper [model.gguf] <text...>|phon <text...>|blip|vadtest|record [ms]]");
+            println!("Usage: audio [info|probe|tone [freq_hz [dur_ms [hda|ac97|usb|auto]]]|say <text...>|saypiper [model.gguf] <text...>|phon <text...>|blip|vadtest|record [ms [hda|usb|auto]]]");
             println!("  audio info   - Probe (once) and show audio devices");
             println!("  audio probe  - Re-probe audio devices");
             println!("  audio tone   - Play a sine tone (default 440 Hz, 500 ms, auto backend)");
@@ -704,7 +846,7 @@ pub fn handle_command(rest: &str) {
             println!("  audio phon   - Show phonemes for text");
             println!("  audio blip   - Thinking blip (520 Hz, 150 ms)");
             println!("  audio vadtest- VAD/resampler golden self-test (synthetic PCM)");
-            println!("  audio record - HDA capture [ms], RMS/peak + /REC.WAV");
+            println!("  audio record - Capture [ms [hda|usb|auto]], VAD + /REC.WAV");
             println!("  Example: audio tone 440 1000 hda");
         }
     }

@@ -90,6 +90,10 @@ pub struct Request {
     pub initiator: Option<String>,
     /// Stage 74: top-level navigation (vs subresource/fetch).
     pub top_level: bool,
+    /// Stage 76: revocation (CRL/OCSP) fetches must neither send
+    /// nor store cookies — they are not browsing, and a responder
+    /// has no business tracking the client.
+    pub no_cookies: bool,
 }
 
 impl Request {
@@ -103,6 +107,7 @@ impl Request {
             version: Version::Http11,
             initiator: None,
             top_level: true,
+            no_cookies: false,
         })
     }
 
@@ -116,6 +121,7 @@ impl Request {
             version: Version::Http11,
             initiator: None,
             top_level: true,
+            no_cookies: false,
         };
         req.header("Content-Type", "application/x-www-form-urlencoded");
         Ok(req)
@@ -586,8 +592,10 @@ impl Client {
             top_level: effective.top_level,
             method_safe: matches!(effective.method, Method::Get | Method::Head),
         };
-        if let Some(cookie) = cookies::header_for(&effective.url, &ctx) {
-            effective.headers.insert(String::from("Cookie"), cookie);
+        if !effective.no_cookies {
+            if let Some(cookie) = cookies::header_for(&effective.url, &ctx) {
+                effective.headers.insert(String::from("Cookie"), cookie);
+            }
         }
         if effective.url.is_https() {
             self.request_https(&effective, depth)
@@ -633,7 +641,7 @@ impl Client {
         let (response, _) = Response::parse(&response_data)?;
         // Stage 72: store cookies even on redirect responses,
         // before following the redirect.
-        cookies::store_from_response(&req.url, &response.set_cookies);
+        if !req.no_cookies { cookies::store_from_response(&req.url, &response.set_cookies); }
 
         // Handle redirects: resolve the Location against the
         // request URL (TK-08) — a relative Location is not a URL.
@@ -654,6 +662,7 @@ impl Client {
                     method,
                     initiator: redirect_initiator(req, &url),
                     top_level: req.top_level,
+                    no_cookies: req.no_cookies,
                     url,
                     headers: req.headers.clone(),
                     body,
@@ -709,7 +718,7 @@ impl Client {
         // request_depth — a redirect to an https: URL re-enters here,
         // a redirect to http: is server-directed, not a fallback).
         let (response, _) = Response::parse(&response_data)?;
-        cookies::store_from_response(&req.url, &response.set_cookies);
+        if !req.no_cookies { cookies::store_from_response(&req.url, &response.set_cookies); }
 
         if self.follow_redirects && is_redirect(response.status) {
             if let Some(location) = response.headers.get("location") {
@@ -726,6 +735,7 @@ impl Client {
                     method,
                     initiator: redirect_initiator(req, &url),
                     top_level: req.top_level,
+                    no_cookies: req.no_cookies,
                     url,
                     headers: req.headers.clone(),
                     body,

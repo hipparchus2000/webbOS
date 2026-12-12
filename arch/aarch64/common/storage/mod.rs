@@ -223,6 +223,17 @@ pub fn write(idx: usize, start: u64, count: usize, buf: &[u8]) -> Result<(), Sto
     }
 }
 
+/// Flush a device's write cache (Stage 71 API, mirrors the common
+/// storage registry; the SDHCI device flush is a no-op barrier).
+pub fn flush(idx: usize) -> Result<(), StorageError> {
+    let devices = BLOCK_DEVICES.lock();
+    if let Some(device) = devices.get(idx) {
+        device.flush()
+    } else {
+        Err(StorageError::NotFound)
+    }
+}
+
 /// Print storage device list.
 pub fn print_devices() {
     let devices = BLOCK_DEVICES.lock();

@@ -100,6 +100,10 @@ pub fn getchar() -> Option<u8> {
         }
     }
 
+    // Stage 75: pump xHCI so USB HID keys reach the shell/login
+    // (they inject into the same queue checked just below).
+    crate::drivers::usb::poll();
+
     // Check keyboard input via interrupt-driven input system
     if let Some(event) = crate::drivers::input::poll_event() {
         if event.event_type == crate::drivers::input::EventType::KeyPress {

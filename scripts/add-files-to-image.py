@@ -26,9 +26,42 @@ import struct
 import os
 
 
-def parse_fat32_bpb(f):
-    """Parse FAT32 BIOS Parameter Block."""
+ESP_TYPE_GUID = bytes([0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+                       0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B])
+
+
+def gpt_partition_offset(f):
+    """Stage 75: byte offset of the ESP on a GPT disk (installer
+    output), or 0 for a superfloppy FAT32 image."""
     f.seek(0)
+    mbr = f.read(512)
+    if len(mbr) < 512 or mbr[446 + 4] != 0xEE:
+        return 0
+    f.seek(512)
+    hdr = f.read(512)
+    if hdr[:8] != b'EFI PART':
+        return 0
+    entries_lba = struct.unpack('<Q', hdr[72:80])[0]
+    num_entries = struct.unpack('<I', hdr[80:84])[0]
+    entry_size = struct.unpack('<I', hdr[84:88])[0]
+    first = None
+    for i in range(num_entries):
+        f.seek(entries_lba * 512 + i * entry_size)
+        entry = f.read(entry_size)
+        if len(entry) < 56 or entry[:16] == b'\x00' * 16:
+            continue
+        first_lba = struct.unpack('<Q', entry[32:40])[0]
+        if entry[:16] == ESP_TYPE_GUID:
+            return first_lba * 512
+        if first is None:
+            first = first_lba * 512
+    return first or 0
+
+
+def parse_fat32_bpb(f):
+    """Parse FAT32 BIOS Parameter Block (GPT ESP or superfloppy)."""
+    partition_offset = gpt_partition_offset(f)
+    f.seek(partition_offset)
     boot_sector = f.read(512)
 
     if boot_sector[510:512] != b'\x55\xAA':
@@ -50,6 +83,7 @@ def parse_fat32_bpb(f):
         'total_sectors': total_sectors,
         'sectors_per_fat': sectors_per_fat,
         'root_cluster': root_cluster,
+        'partition_offset': partition_offset,
     }
 
 
@@ -57,7 +91,7 @@ def cluster_to_offset(cluster, bpb):
     """Convert cluster number to byte offset."""
     first_data_sector = bpb['reserved_sectors'] + (bpb['num_fats'] * bpb['sectors_per_fat'])
     sector = first_data_sector + ((cluster - 2) * bpb['sectors_per_cluster'])
-    return sector * bpb['bytes_per_sector']
+    return bpb.get('partition_offset', 0) + sector * bpb['bytes_per_sector']
 
 
 def read_cluster(f, cluster, bpb):
@@ -83,7 +117,7 @@ def write_cluster(f, cluster, bpb, data):
 def read_fat(f, bpb):
     """Read the FAT table."""
     fat_size = bpb['sectors_per_fat'] * bpb['bytes_per_sector']
-    f.seek(bpb['reserved_sectors'] * bpb['bytes_per_sector'])
+    f.seek(bpb.get('partition_offset', 0) + bpb['reserved_sectors'] * bpb['bytes_per_sector'])
     fat_data = bytearray(f.read(fat_size))
 
     # Bulk-unpack: the old per-entry struct.unpack loop took ~2 s per
@@ -99,7 +133,7 @@ def write_fat(f, bpb, fat_data):
     fat_size = bpb['sectors_per_fat'] * bpb['bytes_per_sector']
 
     for fat_num in range(bpb['num_fats']):
-        offset = (bpb['reserved_sectors'] + fat_num * bpb['sectors_per_fat']) * bpb['bytes_per_sector']
+        offset = bpb.get('partition_offset', 0) + (bpb['reserved_sectors'] + fat_num * bpb['sectors_per_fat']) * bpb['bytes_per_sector']
         f.seek(offset)
         f.write(fat_data)
 

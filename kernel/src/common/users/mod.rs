@@ -506,6 +506,31 @@ pub fn change_password(user_id: UserId, new_password: &str) -> Result<(), UserEr
     USER_MANAGER.lock().change_password(user_id, new_password)
 }
 
+/// First-boot setup (Stage 75): replace ALL accounts — including the
+/// built-in `admin`/`user` defaults — with a single admin account,
+/// and persist. This is what makes the well-known default passwords
+/// stop working on an installed system. Sessions are dropped too.
+pub fn replace_all_with_admin(username: &str, password: &str) -> Result<UserId, UserError> {
+    if username.is_empty() || username.len() > 32
+        || username.contains(':') || username.contains('\n')
+    {
+        return Err(UserError::InvalidUsername);
+    }
+    if password.len() < 4 {
+        return Err(UserError::WeakPassword);
+    }
+    let mut manager = USER_MANAGER.lock();
+    manager.users.clear();
+    manager.sessions.clear();
+    manager.current_user = None;
+    manager.next_user_id = 1000;
+    let home = format!("/home/{}", username);
+    let id = manager.create_user_internal(username, password, &home, "/bin/shell", true);
+    manager.save_to_disk();
+    println!("[users] First-boot admin '{}' created (ID {}); default accounts removed", username, id);
+    Ok(id)
+}
+
 /// Print user info
 pub fn print_users() {
     println!("\nUser Accounts:");

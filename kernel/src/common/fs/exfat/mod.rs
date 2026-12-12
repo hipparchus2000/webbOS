@@ -66,6 +66,7 @@ use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 use alloc::boxed::Box;
+use alloc::sync::Arc;
 use spin::Mutex;
 
 use crate::fs::{FileSystem, FileType, Metadata, Permissions, INode, FsResult, FsError};
@@ -404,11 +405,16 @@ impl ExFatFs {
                 break;
             }
             match t {
+                // Spec layout for both system entries:
+                // FirstCluster at +20, DataLength at +24.
+                // (Stage 76: corrected from +8/+12 and +12/+16,
+                // which only matched the old test-image builder,
+                // not Microsoft-formatted volumes.)
                 ENTRY_TYPE_BITMAP => {
-                    bitmap_loc = Some((le_u32(&root_bytes, off + 8), le_u64(&root_bytes, off + 12)));
+                    bitmap_loc = Some((le_u32(&root_bytes, off + 20), le_u64(&root_bytes, off + 24)));
                 }
                 ENTRY_TYPE_UPCASE => {
-                    upcase_loc = Some((le_u32(&root_bytes, off + 12), le_u64(&root_bytes, off + 16)));
+                    upcase_loc = Some((le_u32(&root_bytes, off + 20), le_u64(&root_bytes, off + 24)));
                 }
                 ENTRY_TYPE_LABEL => {
                     let count = root_bytes[off + 1] as usize;
@@ -1267,6 +1273,146 @@ impl ExFatFs {
         Ok(())
     }
 
+
+    /// Allocate a whole chain of `count` clusters with batched
+    /// metadata writes (Stage 76): bitmap and FAT are updated in
+    /// cache and flushed once, instead of per cluster. Returns
+    /// the chain in order; on NoSpace nothing is left allocated.
+    fn alloc_chain_batched(&self, count: usize) -> FsResult<Vec<u32>> {
+        let mut chain: Vec<u32> = Vec::new();
+        let mut hint = *self.alloc_hint.lock();
+        for _ in 0..count {
+            let mut c = if hint < 2 || hint > self.cluster_count + 1 { 2 } else { hint };
+            let mut scanned = 0u32;
+            loop {
+                if scanned > self.cluster_count {
+                    // Roll back: clear bits + FAT entries, flush.
+                    for &cc in &chain {
+                        let _ = self.set_fat_entry_cached(cc, FAT_ENTRY_FREE);
+                        let mut bitmap = self.bitmap.lock();
+                        if let Some(b) = bitmap.get_mut(((cc - 2) as usize) / 8) {
+                            *b &= !(1 << ((cc - 2) % 8));
+                        }
+                    }
+                    let _ = self.flush_fat_range(&chain);
+                    let _ = self.flush_bitmap();
+                    return Err(FsError::NoSpace);
+                }
+                scanned += 1;
+                let free = {
+                    let bitmap = self.bitmap.lock();
+                    let byte = bitmap.get(((c - 2) as usize) / 8).copied().unwrap_or(0xFF);
+                    byte & (1 << ((c - 2) % 8)) == 0
+                };
+                if free {
+                    break;
+                }
+                c += 1;
+                if c > self.cluster_count + 1 {
+                    c = 2;
+                }
+            }
+            {
+                let mut bitmap = self.bitmap.lock();
+                if let Some(b) = bitmap.get_mut(((c - 2) as usize) / 8) {
+                    *b |= 1 << ((c - 2) % 8);
+                }
+            }
+            self.set_fat_entry_cached(c, FAT_ENTRY_EOF)?;
+            if let Some(&prev) = chain.last() {
+                self.set_fat_entry_cached(prev, c)?;
+            }
+            chain.push(c);
+            hint = if c >= self.cluster_count + 1 { 2 } else { c + 1 };
+        }
+        *self.alloc_hint.lock() = hint;
+        self.flush_fat_range(&chain)?;
+        self.flush_bitmap()?;
+        Ok(chain)
+    }
+
+    /// FAT entry update in cache only (caller flushes).
+    fn set_fat_entry_cached(&self, cluster: u32, value: u32) -> FsResult<()> {
+        let mut fat = self.fat.lock();
+        let slot = fat.get_mut(cluster as usize).ok_or(FsError::IoError)?;
+        *slot = value;
+        Ok(())
+    }
+
+    /// Write back every FAT sector covering `chain`'s entries.
+    fn flush_fat_range(&self, chain: &[u32]) -> FsResult<()> {
+        if chain.is_empty() {
+            return Ok(());
+        }
+        let entries_per_sector = (self.bytes_per_sector as usize / 4) as u32;
+        let mut sectors: Vec<usize> = chain
+            .iter()
+            .map(|&c| (c / entries_per_sector) as usize)
+            .collect();
+        sectors.sort_unstable();
+        sectors.dedup();
+        for sector in sectors {
+            self.write_fat_sector(sector)?;
+        }
+        Ok(())
+    }
+
+    /// Open a file for paged/streaming reads (Stage 76; exFAT
+    /// previously had whole-file reads only). One cluster window,
+    /// chain-walking cursor, same contract as FAT32's PagedFile.
+    pub fn open_paged(self: &Arc<Self>, path: &str) -> FsResult<ExFatPagedFile> {
+        let (_parent, entry) = self.resolve(path)?;
+        let entry = entry.ok_or(FsError::IsDirectory)?;
+        if entry.is_dir {
+            return Err(FsError::IsDirectory);
+        }
+        Ok(ExFatPagedFile {
+            fs: Arc::clone(self),
+            start_cluster: entry.first_cluster,
+            size: entry.data_len,
+            no_fat_chain: entry.no_fat_chain,
+            pos: 0,
+            cur_cluster: entry.first_cluster,
+            cur_index: 0,
+            window: vec![0u8; self.bytes_per_cluster as usize],
+            window_index: None,
+        })
+    }
+
+    /// Create a streaming writer for a file of known `size`
+    /// (Stage 76, for OTA): chain allocated up front (batched),
+    /// data fed in chunks and written cluster by cluster,
+    /// `finish` swaps the entry set onto the new chain before
+    /// freeing the old one — same crash ordering as `write_file`.
+    pub fn create_stream_writer(
+        self: &Arc<Self>,
+        path: &str,
+        size: u64,
+    ) -> FsResult<ExFatStreamWriter> {
+        let (parent_cluster, name) = self.split_parent(path)?;
+        let units = Self::validate_name(&name)?;
+        if let Some(old) = self.find_in_dir(parent_cluster, &units)? {
+            if old.is_dir {
+                return Err(FsError::IsDirectory);
+            }
+        }
+        let bpc = self.bytes_per_cluster as u64;
+        let clusters_needed = size.div_ceil(bpc) as usize;
+        let chain = self.alloc_chain_batched(clusters_needed)?;
+        Ok(ExFatStreamWriter {
+            fs: Arc::clone(self),
+            parent_cluster,
+            units,
+            size,
+            chain,
+            buf: vec![0u8; self.bytes_per_cluster as usize],
+            buf_len: 0,
+            cluster_index: 0,
+            written: 0,
+            finished: false,
+        })
+    }
+
     /// Delete a file by path: free its cluster chain and mark the
     /// directory entry set deleted.
     pub fn delete_file(&self, path: &str) -> FsResult<()> {
@@ -1542,4 +1688,213 @@ impl FileSystem for ExFatFs {
 /// Initialize exFAT filesystem driver
 pub fn init() {
     println!("[exfat] exFAT filesystem driver initialized");
+}
+
+/// Paged/streaming reader for one exFAT file (Stage 76).
+pub struct ExFatPagedFile {
+    fs: Arc<ExFatFs>,
+    start_cluster: u32,
+    size: u64,
+    no_fat_chain: bool,
+    pos: u64,
+    cur_cluster: u32,
+    cur_index: u32,
+    window: Vec<u8>,
+    window_index: Option<u32>,
+}
+
+impl ExFatPagedFile {
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn seek(&mut self, offset: u64) {
+        self.pos = offset.min(self.size);
+    }
+
+    fn ensure_window(&mut self, index: u32) -> FsResult<bool> {
+        if self.window_index == Some(index) {
+            return Ok(true);
+        }
+        if self.no_fat_chain {
+            let cluster = self.start_cluster.checked_add(index).ok_or(FsError::IoError)?;
+            if cluster < 2 || cluster > self.fs.cluster_count + 1 {
+                return Ok(false);
+            }
+            self.cur_cluster = cluster;
+            self.cur_index = index;
+        } else {
+            if index < self.cur_index || self.window_index.is_none() && self.cur_index != 0 {
+                self.cur_cluster = self.start_cluster;
+                self.cur_index = 0;
+            }
+            while self.cur_index < index {
+                match self.fs.next_cluster(self.cur_cluster) {
+                    Some(next) => {
+                        self.cur_cluster = next;
+                        self.cur_index += 1;
+                    }
+                    None => return Ok(false),
+                }
+            }
+        }
+        if self.cur_cluster < 2 || self.cur_cluster > self.fs.cluster_count + 1 {
+            return Ok(false);
+        }
+        self.fs.read_cluster(self.cur_cluster, &mut self.window)?;
+        self.window_index = Some(index);
+        Ok(true)
+    }
+
+    pub fn read(&mut self, buf: &mut [u8]) -> FsResult<usize> {
+        let bpc = self.window.len() as u64;
+        if bpc == 0 || buf.is_empty() || self.pos >= self.size {
+            return Ok(0);
+        }
+        let mut out = 0usize;
+        while out < buf.len() && self.pos < self.size {
+            let index = (self.pos / bpc) as u32;
+            if !self.ensure_window(index)? {
+                break;
+            }
+            let off = (self.pos % bpc) as usize;
+            let avail = (self.window.len() - off)
+                .min(buf.len() - out)
+                .min((self.size - self.pos) as usize);
+            buf[out..out + avail].copy_from_slice(&self.window[off..off + avail]);
+            self.pos += avail as u64;
+            out += avail;
+        }
+        Ok(out)
+    }
+
+    pub fn read_exact(&mut self, buf: &mut [u8]) -> FsResult<()> {
+        let mut filled = 0usize;
+        while filled < buf.len() {
+            let n = self.read(&mut buf[filled..])?;
+            if n == 0 {
+                return Err(FsError::IoError);
+            }
+            filled += n;
+        }
+        Ok(())
+    }
+}
+
+/// Streaming file writer (Stage 76): see
+/// `ExFatFs::create_stream_writer`.
+pub struct ExFatStreamWriter {
+    fs: Arc<ExFatFs>,
+    parent_cluster: u32,
+    units: Vec<u16>,
+    size: u64,
+    chain: Vec<u32>,
+    buf: Vec<u8>,
+    buf_len: usize,
+    cluster_index: usize,
+    written: u64,
+    finished: bool,
+}
+
+impl ExFatStreamWriter {
+    pub fn write_chunk(&mut self, mut data: &[u8]) -> FsResult<()> {
+        if self.written + data.len() as u64 > self.size {
+            return Err(FsError::InvalidArgument);
+        }
+        self.written += data.len() as u64;
+        while !data.is_empty() {
+            let n = (self.buf.len() - self.buf_len).min(data.len());
+            self.buf[self.buf_len..self.buf_len + n].copy_from_slice(&data[..n]);
+            self.buf_len += n;
+            data = &data[n..];
+            if self.buf_len == self.buf.len() {
+                let cluster = *self.chain.get(self.cluster_index).ok_or(FsError::IoError)?;
+                self.fs.write_cluster(cluster, &self.buf)?;
+                self.cluster_index += 1;
+                self.buf_len = 0;
+                for b in self.buf.iter_mut() {
+                    *b = 0;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> FsResult<()> {
+        if self.written != self.size {
+            self.abort_inner();
+            return Err(FsError::InvalidArgument);
+        }
+        if self.buf_len > 0 {
+            let cluster = *self.chain.get(self.cluster_index).ok_or(FsError::IoError)?;
+            self.fs.write_cluster(cluster, &self.buf)?;
+            self.cluster_index += 1;
+            self.buf_len = 0;
+        }
+        let _ = self.fs.device.flush();
+        let start_cluster = self.chain.first().copied().unwrap_or(0);
+        let result = (|| -> FsResult<()> {
+            match self.fs.find_in_dir(self.parent_cluster, &self.units)? {
+                Some(old) => {
+                    if old.is_dir {
+                        return Err(FsError::IsDirectory);
+                    }
+                    let old_start = old.first_cluster;
+                    let set = self.fs.build_entry_set(
+                        &self.units,
+                        false,
+                        start_cluster,
+                        self.size,
+                        self.size,
+                    );
+                    if set.len() != old.set_entries * 32 {
+                        return Err(FsError::InvalidArgument);
+                    }
+                    self.fs.patch_dir_stream(self.parent_cluster, old.set_byte_offset, &set)?;
+                    let _ = self.fs.device.flush();
+                    if old_start != 0 && old_start != start_cluster {
+                        self.fs.free_chain(old_start)?;
+                    }
+                }
+                None => {
+                    self.fs.create_entry_in(
+                        self.parent_cluster,
+                        &self.units,
+                        false,
+                        start_cluster,
+                        self.size,
+                        self.size,
+                    )?;
+                }
+            }
+            Ok(())
+        })();
+        let _ = self.fs.device.flush();
+        if result.is_ok() {
+            self.finished = true;
+        } else {
+            self.abort_inner();
+        }
+        result
+    }
+
+    fn abort_inner(&mut self) {
+        if self.finished || self.chain.is_empty() {
+            return;
+        }
+        if let Some(&first) = self.chain.first() {
+            let _ = self.fs.free_chain(first);
+        }
+        self.chain.clear();
+    }
+
+    pub fn abort(mut self) {
+        self.abort_inner();
+    }
+}
+
+impl Drop for ExFatStreamWriter {
+    fn drop(&mut self) {
+        self.abort_inner();
+    }
 }

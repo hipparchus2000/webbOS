@@ -57,6 +57,23 @@ pub struct BootInfo {
     pub stack_size: u64,
     /// Physical address of page table (P4/top-level)
     pub page_table_addr: Option<PhysAddr>,
+    /// GOP display modes enumerated by the bootloader (Stage 75).
+    /// Zero-filled past `display_mode_count`; Pi leaves count 0.
+    pub display_modes: [DisplayMode; 32],
+    pub display_mode_count: u32,
+    /// Index into display_modes of the active mode (u32::MAX =
+    /// unknown / not GOP).
+    pub display_current: u32,
+}
+
+/// One GOP display mode (Stage 75).
+#[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+pub struct DisplayMode {
+    pub index: u32,
+    pub width: u32,
+    pub height: u32,
+    pub stride: u32,
 }
 
 impl BootInfo {
@@ -198,6 +215,9 @@ mod tests {
             stack_top: VirtAddr::new(0),
             stack_size: 0,
             page_table_addr: None,
+            display_modes: [DisplayMode::default(); 32],
+            display_mode_count: 0,
+            display_current: u32::MAX,
         };
 
         assert!(bootinfo.verify());

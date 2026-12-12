@@ -45,7 +45,7 @@ impl core::fmt::Debug for Image {
 const MAX_DIM: u32 = 4096;
 const MAX_PIXELS: usize = 1_048_576;
 
-fn check_dims(w: u32, h: u32) -> Result<(), &'static str> {
+pub(crate) fn check_dims(w: u32, h: u32) -> Result<(), &'static str> {
     if w == 0 || h == 0 || w > MAX_DIM || h > MAX_DIM {
         return Err("image dimensions out of range");
     }
@@ -53,6 +53,58 @@ fn check_dims(w: u32, h: u32) -> Result<(), &'static str> {
         return Err("image too large");
     }
     Ok(())
+}
+
+/// One composited animation frame (full canvas) and how
+/// long it shows.
+pub struct AnimFrame {
+    pub image: Image,
+    pub duration_ms: u32,
+}
+
+/// A decoded GIF/WebP animation: every frame composited
+/// onto the canvas, with per-frame durations and the loop
+/// count (0 = loop forever).
+pub struct Animation {
+    pub width: u32,
+    pub height: u32,
+    pub frames: Vec<AnimFrame>,
+    pub loop_count: u32,
+}
+
+/// Animation caps (heap): at most 128 frames and 4M
+/// composited pixels in total; longer animations are
+/// truncated to the frames that fit.
+const MAX_ANIM_FRAMES: usize = 128;
+const MAX_ANIM_PIXELS: usize = 4_194_304;
+
+/// Decode an animated GIF or WebP to all of its composited
+/// frames. Returns None for still images (including
+/// single-frame GIF/WebP) and undecodable data; the caller
+/// falls back to `decode` for the still/first frame.
+pub fn decode_animation(data: &[u8]) -> Option<Animation> {
+    if data.len() >= 6 && (&data[..6] == b"GIF87a" || &data[..6] == b"GIF89a") {
+        let (w, h, frames, loop_count) = parse_gif(data).ok()?;
+        if frames.len() < 2 {
+            return None;
+        }
+        Some(Animation {
+            width: w,
+            height: h,
+            frames: frames
+                .into_iter()
+                .map(|(pixels, duration_ms)| AnimFrame {
+                    image: Image { width: w, height: h, pixels },
+                    duration_ms,
+                })
+                .collect(),
+            loop_count,
+        })
+    } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        parse_webp(data).ok()?.1
+    } else {
+        None
+    }
 }
 
 /// Decode PNG, JPEG, GIF or WebP by magic bytes.
@@ -1824,21 +1876,22 @@ pub fn describe(img: &Image, data: &[u8]) -> String {
     )
 }
 
-// ================= GIF (Stage 74) =================
+// ================= GIF (Stage 74, animation Stage 76) =================
 //
-// GIF87a/89a, first frame only: the browser's image plumbing
-// is a single static `Image` (no animation timer re-render),
-// so an animated GIF shows its first frame composited on a
-// transparent logical-screen canvas — the same thing a
-// browser shows before the second frame's delay elapses.
-// LZW with variable code width and clear codes, interlaced
-// row order, global/local colour tables, graphic-control
-// transparency. Disposal methods and later frames are not
-// needed for frame 1 and are not parsed. Plain-text /
-// comment / application extensions are skipped as sub-block
-// chains.
+// GIF87a/89a: LZW with variable code width and clear codes,
+// interlaced row order, global/local colour tables,
+// graphic-control transparency, delay and disposal
+// (0/1 keep, 2 clear rect to transparent, 3 restore the
+// canvas from before the frame), NETSCAPE2.0 loop count.
+// Frames are composited onto the logical-screen canvas;
+// `decode_gif` returns the first, `decode_animation` all.
 
-pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
+/// Parse and composite every GIF frame. Returns (canvas
+/// width, height, [(pixels, duration_ms)], loop count with
+/// 0 = forever; no NETSCAPE block means play once).
+fn parse_gif(
+    data: &[u8],
+) -> Result<(u32, u32, Vec<(Vec<u32>, u32)>, u32), &'static str> {
     if data.len() < 13 || (&data[..6] != b"GIF87a" && &data[..6] != b"GIF89a") {
         return Err("gif: bad signature");
     }
@@ -1865,12 +1918,18 @@ pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
     };
     // Graphic control state for the next image.
     let mut trans_index: Option<u8> = None;
-    loop {
+    let mut delay_ms: u32 = 100;
+    let mut disposal: u8 = 0;
+    let mut loop_count: u32 = 1;
+    let mut canvas: Vec<u32> = Vec::new();
+    let mut canvas_dims: Option<(u32, u32)> = None;
+    let mut frames: Vec<(Vec<u32>, u32)> = Vec::new();
+    'outer: loop {
         if pos >= data.len() {
-            return Err("gif: no image block");
+            break;
         }
         match data[pos] {
-            0x3B => return Err("gif: trailer before any image"),
+            0x3B => break, // trailer
             0x21 => {
                 // Extension: label byte, then sub-blocks.
                 if pos + 1 >= data.len() {
@@ -1884,6 +1943,10 @@ pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
                         return Err("gif: bad graphic control block");
                     }
                     let gce_packed = data[pos + 1];
+                    disposal = (gce_packed >> 2) & 0x07;
+                    let delay_cs = data[pos + 2] as u32 | ((data[pos + 3] as u32) << 8);
+                    // Browsers clamp 0-1cs delays to 100 ms.
+                    delay_ms = if delay_cs <= 1 { 100 } else { delay_cs * 10 };
                     trans_index = if gce_packed & 0x01 != 0 {
                         Some(data[pos + 4])
                     } else {
@@ -1891,7 +1954,8 @@ pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
                     };
                     pos += 6; // size, 4 bytes, terminator
                 } else {
-                    // Skip sub-block chain.
+                    // Collect sub-block chain (for NETSCAPE2.0).
+                    let mut blocks: Vec<&[u8]> = Vec::new();
                     loop {
                         if pos >= data.len() {
                             return Err("gif: truncated extension data");
@@ -1904,7 +1968,17 @@ pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
                         if pos + n > data.len() {
                             return Err("gif: truncated extension data");
                         }
+                        blocks.push(&data[pos..pos + n]);
                         pos += n;
+                    }
+                    if label == 0xFF
+                        && blocks.len() >= 2
+                        && blocks[0] == b"NETSCAPE2.0"
+                        && blocks[1].len() == 3
+                        && blocks[1][0] == 1
+                    {
+                        loop_count =
+                            blocks[1][1] as u32 | ((blocks[1][2] as u32) << 8);
                     }
                 }
             }
@@ -1928,7 +2002,6 @@ pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
                 }
                 let min_code = data[pos];
                 pos += 1;
-                // Gather sub-block payload.
                 let mut compressed: Vec<u8> = Vec::new();
                 loop {
                     if pos >= data.len() {
@@ -1948,15 +2021,19 @@ pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
                 let indices = gif_lzw(&compressed, min_code, iw * ih)?;
                 // Canvas is the logical screen; a degenerate
                 // screen size falls back to the image size.
-                let (cw, ch) = if screen_w > 0 && screen_h > 0 {
-                    (screen_w, screen_h)
-                } else {
-                    (iw as u32, ih as u32)
-                };
+                let (cw, ch) = *canvas_dims.get_or_insert_with(|| {
+                    if screen_w > 0 && screen_h > 0 {
+                        (screen_w, screen_h)
+                    } else {
+                        (iw as u32, ih as u32)
+                    }
+                });
                 check_dims(cw, ch)?;
-                let mut pixels = vec![0u32; cw as usize * ch as usize];
-                // Interlaced row order: passes starting at
-                // rows 0, 4, 2, 1 with steps 8, 8, 4, 2.
+                if canvas.is_empty() {
+                    canvas = vec![0u32; cw as usize * ch as usize];
+                }
+                // Disposal 3 restores the pre-frame canvas.
+                let saved = if disposal == 3 { Some(canvas.clone()) } else { None };
                 let row_order: Vec<usize> = if ipacked & 0x40 != 0 {
                     let mut rows = Vec::with_capacity(ih);
                     for (start, step) in [(0usize, 8usize), (4, 8), (2, 4), (1, 2)] {
@@ -1974,25 +2051,60 @@ pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
                     for x in 0..iw {
                         let idx = indices[src_row * iw + x];
                         if Some(idx) == trans_index {
-                            continue; // transparent: leave canvas
+                            continue;
                         }
                         let rgb = table
                             .get(idx as usize)
                             .ok_or("gif: palette index out of range")?;
                         let (cx, cy) = (left + x, top + y);
                         if cx < cw as usize && cy < ch as usize {
-                            pixels[cy * cw as usize + cx] = 0xFF00_0000
+                            canvas[cy * cw as usize + cx] = 0xFF00_0000
                                 | ((rgb[0] as u32) << 16)
                                 | ((rgb[1] as u32) << 8)
                                 | rgb[2] as u32;
                         }
                     }
                 }
-                return Ok(Image { width: cw, height: ch, pixels });
+                frames.push((canvas.clone(), delay_ms));
+                if frames.len() >= MAX_ANIM_FRAMES
+                    || frames.len() * cw as usize * ch as usize >= MAX_ANIM_PIXELS
+                {
+                    break 'outer;
+                }
+                // Apply disposal before the next frame.
+                match disposal {
+                    2 => {
+                        for y in top..(top + ih).min(ch as usize) {
+                            for x in left..(left + iw).min(cw as usize) {
+                                canvas[y * cw as usize + x] = 0;
+                            }
+                        }
+                    }
+                    3 => {
+                        if let Some(saved) = saved {
+                            canvas = saved;
+                        }
+                    }
+                    _ => {}
+                }
+                trans_index = None;
+                disposal = 0;
+                delay_ms = 100;
             }
             _ => return Err("gif: unknown block type"),
         }
     }
+    if frames.is_empty() {
+        return Err("gif: no image block");
+    }
+    let (cw, ch) = canvas_dims.unwrap();
+    Ok((cw, ch, frames, loop_count))
+}
+
+pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
+    let (w, h, mut frames, _) = parse_gif(data)?;
+    let (pixels, _) = frames.remove(0);
+    Ok(Image { width: w, height: h, pixels })
 }
 
 /// GIF LZW decompression to exactly `expected` palette
@@ -2126,11 +2238,8 @@ fn gif_lzw(data: &[u8], min_code: u8, expected: usize) -> Result<Vec<u8>, &'stat
 // cache, LZ77 backward references with the 120-entry
 // neighbourhood distance map, simple + normal prefix codes.
 // Extended files (VP8X) with a VP8L image chunk work, as do
-// animated files (first frame only, like GIF: the image
-// plumbing is a single static Image). Lossy VP8 (with or
-// without ALPH alpha) is NOT decoded yet and returns a
-// distinct error so the caller falls back to alt text —
-// see STATUS.md.
+// animated files (all frames composited, Stage 76). Lossy
+// VP8 and ALPH alpha live in vp8.rs (Stage 76).
 
 struct Vp8lBits<'a> {
     data: &'a [u8],
@@ -2499,7 +2608,7 @@ fn div_round_up(n: usize, d: usize) -> usize {
 
 /// Decode a VP8L bitstream (the chunk payload, starting at
 /// the 0x2f signature) to ARGB pixels.
-fn decode_vp8l(data: &[u8]) -> Result<Image, &'static str> {
+pub(crate) fn decode_vp8l(data: &[u8]) -> Result<Image, &'static str> {
     let mut br = Vp8lBits::new(data);
     if br.read(8)? != 0x2f {
         return Err("webp: bad VP8L signature");
@@ -2511,7 +2620,20 @@ fn decode_vp8l(data: &[u8]) -> Result<Image, &'static str> {
         return Err("webp: unsupported VP8L version");
     }
     check_dims(width as u32, height as u32)?;
+    decode_vp8l_body(&mut br, width, height)
+}
 
+/// Decode a VP8L body with externally supplied dimensions:
+/// the ALPH chunk form, which omits the signature and the
+/// 14-bit width/height fields and starts at the transform
+/// flags.
+pub(crate) fn decode_vp8l_sized(data: &[u8], width: u32, height: u32) -> Result<Image, &'static str> {
+    check_dims(width, height)?;
+    let mut br = Vp8lBits::new(data);
+    decode_vp8l_body(&mut br, width as usize, height as usize)
+}
+
+fn decode_vp8l_body(br: &mut Vp8lBits, width: usize, height: usize) -> Result<Image, &'static str> {
     // Transforms, in stream order. `cur_w` is the coded width
     // at this stage (colour indexing narrows it).
     let mut transforms: Vec<Vp8lTransform> = Vec::new();
@@ -2528,7 +2650,7 @@ fn decode_vp8l(data: &[u8]) -> Result<Image, &'static str> {
                 let size_bits = br.read(3)? + 2;
                 let tile_w = div_round_up(cur_w, 1 << size_bits);
                 let tile_h = div_round_up(height, 1 << size_bits);
-                let tiles = vp8l_decode_entropy_image(&mut br, tile_w, tile_h)?;
+                let tiles = vp8l_decode_entropy_image(br, tile_w, tile_h)?;
                 if ttype == 0 {
                     transforms.push(Vp8lTransform::Predictor {
                         size_bits, tiles, tile_w, width: cur_w,
@@ -2542,7 +2664,7 @@ fn decode_vp8l(data: &[u8]) -> Result<Image, &'static str> {
             2 => transforms.push(Vp8lTransform::SubtractGreen { width: cur_w }),
             _ => {
                 let num_colors = br.read(8)? as usize + 1;
-                let mut palette = vp8l_decode_entropy_image(&mut br, num_colors, 1)?;
+                let mut palette = vp8l_decode_entropy_image(br, num_colors, 1)?;
                 // Palette is delta-coded per channel.
                 for i in 1..palette.len() {
                     palette[i] = add_argb(palette[i], palette[i - 1]);
@@ -2565,7 +2687,7 @@ fn decode_vp8l(data: &[u8]) -> Result<Image, &'static str> {
     }
 
     // Main image: colour-cache info, meta prefix, groups, pixels.
-    let (cache_bits, cache_size) = vp8l_read_cache_info(&mut br)?;
+    let (cache_bits, cache_size) = vp8l_read_cache_info(br)?;
     let mut entropy_img: Vec<u32> = Vec::new();
     let mut prefix_bits = 0u32;
     let mut entropy_w = 0usize;
@@ -2573,7 +2695,7 @@ fn decode_vp8l(data: &[u8]) -> Result<Image, &'static str> {
         prefix_bits = br.read(3)? + 2;
         entropy_w = div_round_up(cur_w, 1 << prefix_bits);
         let entropy_h = div_round_up(height, 1 << prefix_bits);
-        entropy_img = vp8l_decode_entropy_image(&mut br, entropy_w, entropy_h)?;
+        entropy_img = vp8l_decode_entropy_image(br, entropy_w, entropy_h)?;
         let max_meta = entropy_img
             .iter()
             .map(|p| ((p >> 8) & 0xFFFF) as usize)
@@ -2588,14 +2710,14 @@ fn decode_vp8l(data: &[u8]) -> Result<Image, &'static str> {
     };
     let mut groups: Vec<Vp8lGroup> = Vec::with_capacity(num_groups);
     for _ in 0..num_groups {
-        groups.push(vp8l_read_group(&mut br, cache_size)?);
+        groups.push(vp8l_read_group(br, cache_size)?);
     }
     let entropy = if entropy_img.is_empty() {
         None
     } else {
         Some((entropy_img.as_slice(), prefix_bits, entropy_w))
     };
-    let mut pixels = vp8l_decode_pixels(&mut br, cur_w, height, &groups, entropy, 0, cache_bits)?;
+    let mut pixels = vp8l_decode_pixels(br, cur_w, height, &groups, entropy, 0, cache_bits)?;
     let mut img_w = cur_w;
 
     // Inverse transforms, last-read first.
@@ -2776,14 +2898,74 @@ fn vp8l_inverse_cross_color(
     }
 }
 
-/// WebP container: simple VP8L, extended VP8X+VP8L, and
-/// animated (first ANMF frame, composited on the canvas).
-/// Lossy VP8 returns a distinct error.
-pub fn decode_webp(data: &[u8]) -> Result<Image, &'static str> {
+/// Apply an ALPH chunk's alpha to a decoded VP8 image.
+fn apply_alpha(mut img: Image, alph: &[u8]) -> Result<Image, &'static str> {
+    let alpha = super::vp8::decode_alpha(alph, img.width, img.height)?;
+    for (px, &a) in img.pixels.iter_mut().zip(alpha.iter()) {
+        *px = (*px & 0x00FF_FFFF) | ((a as u32) << 24);
+    }
+    Ok(img)
+}
+
+/// Decode one still image from its sub-chunks: VP8L alone,
+/// or ALPH + VP8 (lossy with alpha).
+fn decode_webp_still(
+    vp8l: Option<&[u8]>,
+    vp8: Option<&[u8]>,
+    alph: Option<&[u8]>,
+) -> Result<Image, &'static str> {
+    if let Some(chunk) = vp8l {
+        decode_vp8l(chunk)
+    } else if let Some(chunk) = vp8 {
+        let img = super::vp8::decode_vp8(chunk)?;
+        match alph {
+            Some(alph) => apply_alpha(img, alph),
+            None => Ok(img),
+        }
+    } else {
+        Err("webp: no image chunk")
+    }
+}
+
+/// Alpha-over composite of `src` onto `dst` (both
+/// 0xAARRGGBB), for animated WebP blending.
+fn blend_over(dst: u32, src: u32) -> u32 {
+    let sa = (src >> 24) & 0xFF;
+    if sa == 255 {
+        return src;
+    }
+    if sa == 0 {
+        return dst;
+    }
+    let da = (dst >> 24) & 0xFF;
+    let out_a = sa + da * (255 - sa) / 255;
+    if out_a == 0 {
+        return 0;
+    }
+    let chan = |shift: u32| -> u32 {
+        let s = (src >> shift) & 0xFF;
+        let d = (dst >> shift) & 0xFF;
+        (s * sa + d * da * (255 - sa) / 255) / out_a
+    };
+    (out_a << 24) | (chan(16) << 16) | (chan(8) << 8) | chan(0)
+}
+
+/// WebP container: simple VP8L / VP8, extended VP8X with
+/// ALPH + VP8 or VP8L, and animated (ANIM/ANMF, every frame
+/// composited with blend/disposal). Returns the still (or
+/// first composited) image plus the animation when the file
+/// has at least two frames.
+fn parse_webp(data: &[u8]) -> Result<(Image, Option<Animation>), &'static str> {
     if data.len() < 12 || &data[..4] != b"RIFF" || &data[8..12] != b"WEBP" {
         return Err("webp: bad RIFF header");
     }
     let mut canvas: Option<(u32, u32)> = None;
+    let mut bg: u32 = 0; // ANIM background, 0xAARRGGBB
+    let mut loop_count: u32 = 0;
+    let mut alph: Option<&[u8]> = None;
+    let mut still: Option<Image> = None;
+    let mut anim_canvas: Vec<u32> = Vec::new();
+    let mut frames: Vec<AnimFrame> = Vec::new();
     let mut pos = 12usize;
     while pos + 8 <= data.len() {
         let fourcc = &data[pos..pos + 4];
@@ -2795,10 +2977,15 @@ pub fn decode_webp(data: &[u8]) -> Result<Image, &'static str> {
         }
         let chunk = &data[start..start + size];
         match fourcc {
-            b"VP8L" => return decode_vp8l(chunk),
+            b"VP8L" => still = Some(decode_vp8l(chunk)?),
             b"VP8 " => {
-                return Err("webp: lossy VP8 not supported yet (lossless VP8L only)");
+                let img = super::vp8::decode_vp8(chunk)?;
+                still = Some(match alph {
+                    Some(alph) => apply_alpha(img, alph)?,
+                    None => img,
+                });
             }
+            b"ALPH" => alph = Some(chunk),
             b"VP8X" => {
                 if chunk.len() < 10 {
                     return Err("webp: short VP8X");
@@ -2807,16 +2994,32 @@ pub fn decode_webp(data: &[u8]) -> Result<Image, &'static str> {
                 let h = (chunk[7] as u32) | ((chunk[8] as u32) << 8) | ((chunk[9] as u32) << 16);
                 canvas = Some((w + 1, h + 1));
             }
-            b"ANIM" => {} // background colour + loop count: first frame only
+            b"ANIM" => {
+                if chunk.len() < 6 {
+                    return Err("webp: short ANIM");
+                }
+                // Background colour is stored BGRA.
+                bg = ((chunk[3] as u32) << 24)
+                    | ((chunk[2] as u32) << 16)
+                    | ((chunk[1] as u32) << 8)
+                    | chunk[0] as u32;
+                loop_count = chunk[4] as u32 | ((chunk[5] as u32) << 8);
+            }
             b"ANMF" => {
-                // Frame header 16 bytes, then sub-chunks.
                 if chunk.len() < 16 {
                     return Err("webp: short ANMF");
                 }
-                let fx = ((chunk[0] as usize) | ((chunk[1] as usize) << 8)
-                    | ((chunk[2] as usize) << 16)) * 2;
-                let fy = ((chunk[3] as usize) | ((chunk[4] as usize) << 8)
-                    | ((chunk[5] as usize) << 16)) * 2;
+                let le24 = |i: usize| -> usize {
+                    chunk[i] as usize
+                        | ((chunk[i + 1] as usize) << 8)
+                        | ((chunk[i + 2] as usize) << 16)
+                };
+                let (fx, fy) = (le24(0) * 2, le24(3) * 2);
+                let (fw, fh) = (le24(6) + 1, le24(9) + 1);
+                let duration_ms = le24(12) as u32;
+                let flags = chunk[15];
+                let (dispose, no_blend) = (flags & 1 != 0, flags & 2 != 0);
+                let (mut f_vp8l, mut f_vp8, mut f_alph) = (None, None, None);
                 let mut sub = 16usize;
                 while sub + 8 <= chunk.len() {
                     let scc = &chunk[sub..sub + 4];
@@ -2829,39 +3032,78 @@ pub fn decode_webp(data: &[u8]) -> Result<Image, &'static str> {
                     }
                     let schunk = &chunk[sstart..sstart + ssize];
                     match scc {
-                        b"VP8L" => {
-                            let frame = decode_vp8l(schunk)?;
-                            let (cw, ch) = canvas.unwrap_or((frame.width, frame.height));
-                            check_dims(cw, ch)?;
-                            if fx == 0 && fy == 0 && cw == frame.width && ch == frame.height {
-                                return Ok(frame);
-                            }
-                            let mut pixels = vec![0u32; cw as usize * ch as usize];
-                            for y in 0..frame.height as usize {
-                                for x in 0..frame.width as usize {
-                                    let (cx, cy) = (fx + x, fy + y);
-                                    if cx < cw as usize && cy < ch as usize {
-                                        pixels[cy * cw as usize + cx] =
-                                            frame.pixels[y * frame.width as usize + x];
-                                    }
-                                }
-                            }
-                            return Ok(Image { width: cw, height: ch, pixels });
-                        }
-                        b"VP8 " => {
-                            return Err(
-                                "webp: lossy VP8 not supported yet (lossless VP8L only)",
-                            );
-                        }
+                        b"VP8L" => f_vp8l = Some(schunk),
+                        b"VP8 " => f_vp8 = Some(schunk),
+                        b"ALPH" => f_alph = Some(schunk),
                         _ => {}
                     }
                     sub = sstart + ssize + (ssize & 1);
                 }
-                return Err("webp: ANMF without image data");
+                let frame = decode_webp_still(f_vp8l, f_vp8, f_alph)?;
+                let (cw, ch) = canvas.unwrap_or((frame.width, frame.height));
+                check_dims(cw, ch)?;
+                if anim_canvas.is_empty() {
+                    anim_canvas = vec![bg; cw as usize * ch as usize];
+                }
+                for y in 0..fh.min(frame.height as usize) {
+                    for x in 0..fw.min(frame.width as usize) {
+                        let (cx, cy) = (fx + x, fy + y);
+                        if cx < cw as usize && cy < ch as usize {
+                            let src = frame.pixels[y * frame.width as usize + x];
+                            let idx = cy * cw as usize + cx;
+                            anim_canvas[idx] = if no_blend {
+                                src
+                            } else {
+                                blend_over(anim_canvas[idx], src)
+                            };
+                        }
+                    }
+                }
+                frames.push(AnimFrame {
+                    image: Image {
+                        width: cw,
+                        height: ch,
+                        pixels: anim_canvas.clone(),
+                    },
+                    duration_ms: if duration_ms == 0 { 100 } else { duration_ms },
+                });
+                if frames.len() >= MAX_ANIM_FRAMES
+                    || frames.len() * cw as usize * ch as usize >= MAX_ANIM_PIXELS
+                {
+                    break;
+                }
+                if dispose {
+                    for y in fy..(fy + fh).min(ch as usize) {
+                        for x in fx..(fx + fw).min(cw as usize) {
+                            anim_canvas[y * cw as usize + x] = bg;
+                        }
+                    }
+                }
             }
-            _ => {} // ICCP / EXIF / XMP / ALPH (lossy alpha): skip
+            _ => {} // ICCP / EXIF / XMP: skip
         }
         pos = start + size + (size & 1);
     }
-    Err("webp: no image chunk")
+    if !frames.is_empty() {
+        let (cw, ch) = (frames[0].image.width, frames[0].image.height);
+        let first = Image {
+            width: cw,
+            height: ch,
+            pixels: frames[0].image.pixels.clone(),
+        };
+        let animation = if frames.len() >= 2 {
+            Some(Animation { width: cw, height: ch, frames, loop_count })
+        } else {
+            None
+        };
+        return Ok((first, animation));
+    }
+    match still {
+        Some(img) => Ok((img, None)),
+        None => Err("webp: no image chunk"),
+    }
+}
+
+pub fn decode_webp(data: &[u8]) -> Result<Image, &'static str> {
+    Ok(parse_webp(data)?.0)
 }

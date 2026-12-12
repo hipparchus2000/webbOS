@@ -259,8 +259,127 @@ pub fn virt_to_phys(addr: VirtAddr) -> Option<PhysAddr> {
     }
 }
 
+/// Map a device MMIO region and return its virtual address
+/// (Stage 75, for xHCI).
+///
+/// x86: the physical offset map only covers phys 0..4 GiB, and
+/// firmware happily places a 64-bit PCI BAR above 4 GiB (OVMF
+/// puts QEMU's qemu-xhci BAR0 at 0xC0_0000_0000). Regions below
+/// 4 GiB keep using the offset map, exactly as HDA does; regions
+/// above it are mapped page-by-page into a dedicated window at
+/// KERNEL_BASE + 16 GiB (above the heap window, which ends below
+/// KERNEL_BASE + 5.25 GiB), bump-allocated per call. New page
+/// tables come from heap pages (frames stay below 4 GiB, so the
+/// identity map reaches them for the walk). Mappings are never
+/// torn down — device BARs live for the whole boot.
+///
+/// aarch64: identity map; device windows are already mapped.
+pub fn map_mmio(phys: u64, size: u64) -> Option<u64> {
+    #[cfg(target_arch = "aarch64")]
+    {
+        let _ = size;
+        return Some(phys);
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if phys < 0x1_0000_0000 {
+            return Some(phys + PHYSICAL_MEMORY_OFFSET);
+        }
+        use core::sync::atomic::{AtomicU64, Ordering};
+        /// Next free virtual address in the MMIO window.
+        static MMIO_NEXT: AtomicU64 = AtomicU64::new(KERNEL_BASE + 0x4_0000_0000);
+        let pages = ((size + 0xFFF) / 0x1000).max(1);
+        let virt_base = MMIO_NEXT.fetch_add(pages * 0x1000, Ordering::SeqCst);
+        let phys_base = phys & !0xFFF;
+        for i in 0..pages {
+            let virt = virt_base + i * 0x1000;
+            let frame = phys_base + i * 0x1000;
+            if !unsafe { map_mmio_page(virt, frame) } {
+                println!(
+                    "[mm] map_mmio: failed mapping phys 0x{:x} at virt 0x{:x}",
+                    frame, virt
+                );
+                return None;
+            }
+        }
+        println!(
+            "[mm] map_mmio: phys 0x{:x} ({} KiB) -> virt 0x{:x}",
+            phys_base,
+            pages * 4,
+            virt_base
+        );
+        Some(virt_base + (phys & 0xFFF))
+    }
+}
+
+/// Map one 4 KiB MMIO page, creating intermediate tables from
+/// heap pages as needed. Walks via the identity map (all table
+/// frames are below 4 GiB).
+///
+/// # Safety
+/// `virt` must be in the MMIO window and currently unmapped.
+#[cfg(target_arch = "x86_64")]
+unsafe fn map_mmio_page(virt: u64, frame: u64) -> bool {
+    const PRESENT: u64 = 1 << 0;
+    const WRITABLE: u64 = 1 << 1;
+    const WRITE_THROUGH: u64 = 1 << 3;
+    const NO_CACHE: u64 = 1 << 4;
+    const HUGE: u64 = 1 << 7;
+    const NO_EXECUTE: u64 = 1 << 63;
+    const ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000;
+
+    let cr3: u64;
+    core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+    let mut table_phys = cr3 & ADDR_MASK;
+    let indexes = [
+        ((virt >> 39) & 0x1FF) as usize,
+        ((virt >> 30) & 0x1FF) as usize,
+        ((virt >> 21) & 0x1FF) as usize,
+        ((virt >> 12) & 0x1FF) as usize,
+    ];
+    for (level, &index) in indexes.iter().enumerate() {
+        // Identity map: table phys == virt.
+        let entry_ptr = (table_phys as usize + index * 8) as *mut u64;
+        let entry = core::ptr::read_volatile(entry_ptr);
+        if level == 3 {
+            if entry & PRESENT != 0 {
+                return false; // already mapped: window bug
+            }
+            core::ptr::write_volatile(
+                entry_ptr,
+                frame | PRESENT | WRITABLE | WRITE_THROUGH | NO_CACHE | NO_EXECUTE,
+            );
+            core::arch::asm!("invlpg [{}]", in(reg) virt, options(nostack, preserves_flags));
+            return true;
+        }
+        if entry & PRESENT != 0 {
+            if entry & HUGE != 0 {
+                return false;
+            }
+            table_phys = entry & ADDR_MASK;
+        } else {
+            // New table from a heap page.
+            let layout = match alloc::alloc::Layout::from_size_align(4096, 4096) {
+                Ok(l) => l,
+                Err(_) => return false,
+            };
+            let ptr = alloc::alloc::alloc_zeroed(layout);
+            if ptr.is_null() {
+                return false;
+            }
+            let new_phys = match virt_to_phys(VirtAddr::new(ptr as u64)) {
+                Some(p) => p.as_u64(),
+                None => return false,
+            };
+            core::ptr::write_volatile(entry_ptr, new_phys | PRESENT | WRITABLE);
+            table_phys = new_phys;
+        }
+    }
+    false
+}
+
 /// Convert virtual address (u64) to physical address (u64) for DMA
-/// 
+///
 /// # Safety
 /// This assumes the address is identity mapped with PHYSICAL_MEMORY_OFFSET
 pub fn virt_to_phys_u64(addr: u64) -> u64 {

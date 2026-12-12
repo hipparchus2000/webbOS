@@ -170,6 +170,14 @@ pub extern "C" fn bootloader_main(dtb_addr: usize) -> ! {
         // The kernel builds its own page tables in paging::init(), so
         // the kernel must treat a None here as "identity-mapped, MMU off".
         page_table_addr: None,
+        display_modes: [webbos_shared::bootinfo::DisplayMode {
+            index: 0,
+            width: 0,
+            height: 0,
+            stride: 0,
+        }; 32],
+        display_mode_count: 0,
+        display_current: u32::MAX,
     };
     
     let boot_info = unsafe {

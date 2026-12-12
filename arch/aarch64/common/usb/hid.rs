@@ -13,6 +13,14 @@
 //!   read `state.mouse.buttons` AFTER overwriting it with the new
 //!   report, so `changed_buttons` was always 0 and no button
 //!   press/release event was ever generated.
+//!
+//! Stage 75: report parsing (keycode tables, press/release
+//! diffing, mouse tracking) moved to the shared parser in
+//! `kernel/src/common/drivers/usb/hid_report.rs`, which the x86
+//! xHCI driver also uses. This file keeps the DWC2 transport:
+//! enumeration and interrupt-IN polling. The parser is included
+//! by path because this module is compiled into both the full
+//! kernel and kernel-pi, and kernel-pi has no `drivers::usb`.
 
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
@@ -21,7 +29,11 @@ use lazy_static::lazy_static;
 use crate::println;
 use super::dwc_otg::*;
 use super::UsbError;
-use crate::input::{EventType, InputEvent, MOD_SHIFT, MOD_CTRL, MOD_ALT};
+use crate::input::{EventType, InputEvent};
+
+#[path = "../../../../kernel/src/common/drivers/usb/hid_report.rs"]
+mod hid_report;
+use hid_report::{HidEvent, HidEventKind, HidParser};
 
 // =============================================================================
 // HID Constants
@@ -51,89 +63,6 @@ const HID_SUBCLASS_BOOT: u8 = 1;
 const HID_PROTOCOL_NONE: u8     = 0;
 const HID_PROTOCOL_KEYBOARD: u8 = 1;
 const HID_PROTOCOL_MOUSE: u8    = 2;
-
-/// Standard USB Keycodes to ASCII conversion table
-/// Maps USB HID keycodes (0x00-0x57) to ASCII characters
-const KEYCODE_TO_ASCII: [u8; 128] = [
-    // 0x00 - 0x07
-    0, 0, 0, 0, 'a' as u8, 'b' as u8, 'c' as u8, 'd' as u8,
-    // 0x08 - 0x0F
-    'e' as u8, 'f' as u8, 'g' as u8, 'h' as u8, 'i' as u8, 'j' as u8, 'k' as u8, 'l' as u8,
-    // 0x10 - 0x17
-    'm' as u8, 'n' as u8, 'o' as u8, 'p' as u8, 'q' as u8, 'r' as u8, 's' as u8, 't' as u8,
-    // 0x18 - 0x1F
-    'u' as u8, 'v' as u8, 'w' as u8, 'x' as u8, 'y' as u8, 'z' as u8, '1' as u8, '2' as u8,
-    // 0x20 - 0x27
-    '3' as u8, '4' as u8, '5' as u8, '6' as u8, '7' as u8, '8' as u8, '9' as u8, '0' as u8,
-    // 0x28 - 0x2F
-    10, 27, 8, 9, ' ' as u8, '-' as u8, '=' as u8, '[' as u8,
-    // 0x30 - 0x37
-    ']' as u8, '\\' as u8, 0, ';' as u8, '\'' as u8, '`' as u8, ',' as u8, '.' as u8,
-    // 0x38 - 0x3F
-    '/' as u8, 0, 0, 0, 0, 0, 0, 0,
-    // 0x40 - 0x47
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x48 - 0x4F
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x50 - 0x57 (arrows, etc)
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x58 - 0x5F
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x60 - 0x67
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x68 - 0x6F
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x70 - 0x77 (F1-F8)
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x78 - 0x7F (F9-F12, etc)
-    0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-/// Shifted keycodes to ASCII
-const KEYCODE_TO_ASCII_SHIFT: [u8; 128] = [
-    // 0x00 - 0x07
-    0, 0, 0, 0, 'A' as u8, 'B' as u8, 'C' as u8, 'D' as u8,
-    // 0x08 - 0x0F
-    'E' as u8, 'F' as u8, 'G' as u8, 'H' as u8, 'I' as u8, 'J' as u8, 'K' as u8, 'L' as u8,
-    // 0x10 - 0x17
-    'M' as u8, 'N' as u8, 'O' as u8, 'P' as u8, 'Q' as u8, 'R' as u8, 'S' as u8, 'T' as u8,
-    // 0x18 - 0x1F
-    'U' as u8, 'V' as u8, 'W' as u8, 'X' as u8, 'Y' as u8, 'Z' as u8, '!' as u8, '@' as u8,
-    // 0x20 - 0x27
-    '#' as u8, '$' as u8, '%' as u8, '^' as u8, '&' as u8, '*' as u8, '(' as u8, ')' as u8,
-    // 0x28 - 0x2F
-    10, 27, 8, 9, ' ' as u8, '_' as u8, '+' as u8, '{' as u8,
-    // 0x30 - 0x37
-    '}' as u8, '|' as u8, 0, ':' as u8, '"' as u8, '~' as u8, '<' as u8, '>' as u8,
-    // 0x38 - 0x3F
-    '?' as u8, 0, 0, 0, 0, 0, 0, 0,
-    // 0x40 - 0x47
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x48 - 0x4F
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x50 - 0x57
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x58 - 0x5F
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x60 - 0x67
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x68 - 0x6F
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x70 - 0x77
-    0, 0, 0, 0, 0, 0, 0, 0,
-    // 0x78 - 0x7F
-    0, 0, 0, 0, 0, 0, 0, 0,
-];
-
-/// Special keycodes
-const KEYCODE_LEFT_CTRL: u8   = 0xE0;
-const KEYCODE_LEFT_SHIFT: u8  = 0xE1;
-const KEYCODE_LEFT_ALT: u8    = 0xE2;
-const KEYCODE_LEFT_GUI: u8    = 0xE3;
-const KEYCODE_RIGHT_CTRL: u8  = 0xE4;
-const KEYCODE_RIGHT_SHIFT: u8 = 0xE5;
-const KEYCODE_RIGHT_ALT: u8   = 0xE6;
-const KEYCODE_RIGHT_GUI: u8   = 0xE7;
 
 // =============================================================================
 // HID Device State
@@ -175,58 +104,13 @@ impl HidDevice {
     }
 }
 
-/// Keyboard state
-struct KeyboardState {
-    modifier_keys: u8,
-    pressed_keys: [u8; 6],
-    last_pressed_keys: [u8; 6],
-    shift_pressed: bool,
-    ctrl_pressed: bool,
-    alt_pressed: bool,
-    caps_lock: bool,
-    num_lock: bool,
-}
-
-impl KeyboardState {
-    const fn new() -> Self {
-        Self {
-            modifier_keys: 0,
-            pressed_keys: [0; 6],
-            last_pressed_keys: [0; 6],
-            shift_pressed: false,
-            ctrl_pressed: false,
-            alt_pressed: false,
-            caps_lock: false,
-            num_lock: true,
-        }
-    }
-}
-
-/// Mouse state
-struct MouseState {
-    buttons: u8,
-    x: i32,
-    y: i32,
-    wheel: i8,
-}
-
-impl MouseState {
-    const fn new() -> Self {
-        Self {
-            buttons: 0,
-            x: 400,
-            y: 300,
-            wheel: 0,
-        }
-    }
-}
-
-/// HID Driver State
+/// HID Driver State. Report parsing state lives in the shared
+/// `HidParser` (Stage 75); this struct keeps the DWC2 device
+/// list and the event queue.
 struct HidDriverState {
     initialized: bool,
     devices: [Option<HidDevice>; 4],
-    keyboard: KeyboardState,
-    mouse: MouseState,
+    parser: HidParser,
     event_queue: [Option<InputEvent>; 32],
     queue_head: usize,
     queue_tail: usize,
@@ -237,8 +121,7 @@ impl HidDriverState {
         Self {
             initialized: false,
             devices: [None; 4],
-            keyboard: KeyboardState::new(),
-            mouse: MouseState::new(),
+            parser: HidParser::new(),
             event_queue: [None; 32],
             queue_head: 0,
             queue_tail: 0,
@@ -455,174 +338,60 @@ pub fn enumerate_device(device_addr: u8) -> Result<(), UsbError> {
 // Report Processing
 // =============================================================================
 
-/// Process a keyboard boot report (8 bytes)
+/// Convert a shared-parser event into this crate's InputEvent.
+fn convert(ev: HidEvent) -> InputEvent {
+    InputEvent {
+        event_type: match ev.kind {
+            HidEventKind::KeyPress => EventType::KeyPress,
+            HidEventKind::KeyRelease => EventType::KeyRelease,
+            HidEventKind::MouseMove => EventType::MouseMove,
+            HidEventKind::MouseButtonPress => EventType::MouseButtonPress,
+            HidEventKind::MouseButtonRelease => EventType::MouseButtonRelease,
+        },
+        keycode: ev.keycode,
+        ascii: ev.ascii,
+        x: ev.x,
+        y: ev.y,
+        button: ev.button,
+        scroll: ev.scroll,
+        modifiers: ev.modifiers,
+    }
+}
+
+/// Process a keyboard boot report (8 bytes) via the shared parser.
 fn process_keyboard_report(report: &[u8]) {
-    if report.len() < 8 {
-        return;
-    }
-    
-    let mut state = HID_STATE.lock();
-    
-    // Update modifier state
-    let modifiers = report[0];
-    state.keyboard.modifier_keys = modifiers;
-    state.keyboard.ctrl_pressed = (modifiers & 0x11) != 0; // Left or right ctrl
-    state.keyboard.shift_pressed = (modifiers & 0x22) != 0; // Left or right shift
-    state.keyboard.alt_pressed = (modifiers & 0x44) != 0; // Left or right alt
-    
-    // Save last pressed keys
-    state.keyboard.last_pressed_keys = state.keyboard.pressed_keys;
-    
-    // Get current pressed keys (bytes 2-7)
-    let mut new_keys = [0u8; 6];
-    for i in 0..6 {
-        new_keys[i] = report[2 + i];
-    }
-    state.keyboard.pressed_keys = new_keys;
-    
-    // Find released keys (in last but not in current)
-    for i in 0..6 {
-        let key = state.keyboard.last_pressed_keys[i];
-        if key != 0 && !new_keys.contains(&key) {
-            // Key released
-            let ascii = keycode_to_ascii(key, state.keyboard.shift_pressed, state.keyboard.caps_lock);
-            
-            let event = InputEvent {
-                event_type: EventType::KeyRelease,
-                keycode: key as u16,
-                ascii,
-                x: 0, y: 0, button: 0, scroll: 0,
-                modifiers: build_modifiers(&state.keyboard),
-            };
-            
-            queue_event(&mut state, event);
-        }
-    }
-    
-    // Find newly pressed keys
-    for i in 0..6 {
-        let key = new_keys[i];
-        if key != 0 && !state.keyboard.last_pressed_keys.contains(&key) {
-            // Key pressed
-            let ascii = keycode_to_ascii(key, state.keyboard.shift_pressed, state.keyboard.caps_lock);
-            
-            // Handle special keys
-            match key {
-                0x39 => { // Caps Lock
-                    state.keyboard.caps_lock = !state.keyboard.caps_lock;
-                }
-                0x53 => { // Num Lock
-                    state.keyboard.num_lock = !state.keyboard.num_lock;
-                }
-                _ => {}
+    let mut events: [Option<HidEvent>; 16] = [None; 16];
+    let mut count = 0;
+    {
+        let mut state = HID_STATE.lock();
+        state.parser.process_keyboard_report(report, &mut |ev| {
+            if count < events.len() {
+                events[count] = Some(ev);
+                count += 1;
             }
-            
-            let event = InputEvent {
-                event_type: EventType::KeyPress,
-                keycode: key as u16,
-                ascii,
-                x: 0, y: 0, button: 0, scroll: 0,
-                modifiers: build_modifiers(&state.keyboard),
-            };
-            
-            queue_event(&mut state, event);
+        });
+        for ev in events.iter().take(count).flatten() {
+            queue_event(&mut state, convert(*ev));
         }
     }
 }
 
-/// Process a mouse boot report (3 or 4 bytes)
+/// Process a mouse boot report (3 or 4 bytes) via the shared parser.
 fn process_mouse_report(report: &[u8]) {
-    if report.len() < 3 {
-        return;
-    }
-    
-    let mut state = HID_STATE.lock();
-    
-    let buttons = report[0];
-    let x_movement = report[1] as i8 as i32;
-    let y_movement = report[2] as i8 as i32;
-    let _wheel = if report.len() >= 4 { report[3] as i8 } else { 0 };
-    
-    // Update position (capture the old buttons BEFORE overwriting:
-    // the donor read them after, so no button event ever fired).
-    let last_buttons = state.mouse.buttons;
-    state.mouse.x += x_movement;
-    state.mouse.y += y_movement;
-    state.mouse.buttons = buttons;
-    
-    // Clamp to screen (use default if not set)
-    state.mouse.x = state.mouse.x.max(0).min(1279);
-    state.mouse.y = state.mouse.y.max(0).min(799);
-    
-    // Generate movement event if position changed
-    if x_movement != 0 || y_movement != 0 {
-        let event = InputEvent {
-            event_type: EventType::MouseMove,
-            keycode: 0,
-            ascii: 0,
-            x: state.mouse.x,
-            y: state.mouse.y,
-            button: buttons,
-            scroll: 0,
-            modifiers: 0,
-        };
-        
-        queue_event(&mut state, event);
-    }
-    
-    // Check for button changes
-    let changed_buttons = last_buttons ^ buttons;
-    
-    for i in 0..3 {
-        let mask = 1 << i;
-        if (changed_buttons & mask) != 0 {
-            let event = InputEvent {
-                event_type: if (buttons & mask) != 0 {
-                    EventType::MouseButtonPress
-                } else {
-                    EventType::MouseButtonRelease
-                },
-                keycode: 0,
-                ascii: 0,
-                x: state.mouse.x,
-                y: state.mouse.y,
-                button: i as u8,
-                scroll: 0,
-                modifiers: 0,
-            };
-            
-            queue_event(&mut state, event);
+    let mut events: [Option<HidEvent>; 8] = [None; 8];
+    let mut count = 0;
+    {
+        let mut state = HID_STATE.lock();
+        state.parser.process_mouse_report(report, &mut |ev| {
+            if count < events.len() {
+                events[count] = Some(ev);
+                count += 1;
+            }
+        });
+        for ev in events.iter().take(count).flatten() {
+            queue_event(&mut state, convert(*ev));
         }
     }
-    
-}
-
-/// Convert USB keycode to ASCII
-fn keycode_to_ascii(keycode: u8, shift: bool, caps: bool) -> u8 {
-    if keycode >= 0x80 {
-        return 0;
-    }
-    
-    // Handle letters with caps lock
-    let is_letter = (0x04..=0x1D).contains(&keycode);
-    let use_shift = if is_letter { shift ^ caps } else { shift };
-    
-    if use_shift {
-        KEYCODE_TO_ASCII_SHIFT[keycode as usize]
-    } else {
-        KEYCODE_TO_ASCII[keycode as usize]
-    }
-}
-
-/// Build modifier byte from keyboard state
-fn build_modifiers(kbd: &KeyboardState) -> u8 {
-    let mut mods = 0u8;
-    if kbd.shift_pressed { mods |= MOD_SHIFT; }
-    if kbd.ctrl_pressed { mods |= MOD_CTRL; }
-    if kbd.alt_pressed { mods |= MOD_ALT; }
-    if kbd.caps_lock { mods |= 0x08; }
-    if kbd.num_lock { mods |= 0x10; }
-    mods
 }
 
 /// Queue an input event
@@ -721,33 +490,22 @@ pub fn get_event() -> Option<InputEvent> {
 
 /// Get current mouse position
 pub fn get_mouse_position() -> (i32, i32) {
-    let state = HID_STATE.lock();
-    (state.mouse.x, state.mouse.y)
+    HID_STATE.lock().parser.mouse_position()
 }
 
 /// Set mouse position
 pub fn set_mouse_position(x: i32, y: i32) {
-    let mut state = HID_STATE.lock();
-    state.mouse.x = x.max(0).min(1279);
-    state.mouse.y = y.max(0).min(799);
+    HID_STATE.lock().parser.set_mouse_position(x, y);
 }
 
 /// Get current mouse buttons
 pub fn get_mouse_buttons() -> u8 {
-    let state = HID_STATE.lock();
-    state.mouse.buttons
+    HID_STATE.lock().parser.mouse_buttons()
 }
 
 /// Get keyboard state
 pub fn get_keyboard_state() -> (bool, bool, bool, bool, bool) {
-    let state = HID_STATE.lock();
-    (
-        state.keyboard.shift_pressed,
-        state.keyboard.ctrl_pressed,
-        state.keyboard.alt_pressed,
-        state.keyboard.caps_lock,
-        state.keyboard.num_lock,
-    )
+    HID_STATE.lock().parser.keyboard_state()
 }
 
 /// Print HID status information
@@ -758,8 +516,9 @@ pub fn print_info() {
     println!("  Initialized: {}", state.initialized);
     println!("  Keyboard connected: {}", is_keyboard_connected());
     println!("  Mouse connected: {}", is_mouse_connected());
-    println!("  Mouse position: ({}, {})", state.mouse.x, state.mouse.y);
-    println!("  Mouse buttons: {:03b}", state.mouse.buttons);
+    let (mx, my) = state.parser.mouse_position();
+    println!("  Mouse position: ({}, {})", mx, my);
+    println!("  Mouse buttons: {:03b}", state.parser.mouse_buttons());
     println!("  Event queue: head={}, tail={}", state.queue_head, state.queue_tail);
     
     for (i, device) in state.devices.iter().enumerate() {

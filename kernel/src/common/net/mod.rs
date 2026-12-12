@@ -393,6 +393,13 @@ pub fn default_mac() -> Option<MacAddress> {
 /// connect, HTTP receive) and the main event loop must call `poll()`
 /// while waiting. Returns the number of packets processed.
 pub fn poll() -> usize {
+    // Stage 75: claim the Pi 3 SMSC95xx USB-Ethernet once USB
+    // enumeration has discovered it (enumeration happens after
+    // net::init, in the shell/desktop poll loops).
+    #[cfg(target_arch = "aarch64")]
+    drivers::smsc95xx::try_register();
+    #[cfg(target_arch = "aarch64")]
+    drivers::cdc_ecm::try_register();
     dhcp::tick();
     let count = interface_count();
     let mut processed = 0;
