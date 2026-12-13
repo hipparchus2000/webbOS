@@ -1,4 +1,4 @@
-# Running WebbOS
+# Running LenaOS
 
 This guide explains how to build and run WebbOS on your system.
 

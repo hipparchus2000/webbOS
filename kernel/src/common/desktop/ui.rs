@@ -2062,6 +2062,41 @@ impl DesktopUI {
         }
     }
 
+    /// Stage 77: one typed character, Unicode included.
+    /// ASCII/control/navigation chars take the existing
+    /// handle_key path; non-ASCII text (£/€/accented from
+    /// the IME) inserts into the focused text field.
+    pub fn handle_char(&mut self, ch: char) -> bool {
+        if (ch as u32) < 0x80 {
+            return self.handle_key(ch as u8);
+        }
+        use crate::desktop::apps::AppKind;
+        if let Some(app) = &mut self.app_window {
+            match app.kind {
+                AppKind::Notepad => {
+                    if app.note_text.len() < 4000 {
+                        app.note_text.push(ch);
+                    }
+                    return true;
+                }
+                AppKind::Terminal => {
+                    if app.term_input.len() < 100 {
+                        app.term_input.push(ch);
+                    }
+                    return true;
+                }
+                _ => return false,
+            }
+        }
+        if self.browser_open && self.browser_url_focused {
+            if self.browser_url.len() < 512 {
+                self.browser_url.push(ch);
+            }
+            return true;
+        }
+        false
+    }
+
     /// Route a typed key to the browser URL bar when it has focus.
     /// Returns true if the key was consumed (redraw needed).
     pub fn handle_key(&mut self, ascii: u8) -> bool {
@@ -2117,7 +2152,7 @@ impl DesktopUI {
                                 if app.note_text.len() >= 4000 {
                                     break;
                                 }
-                                if ch == '\n' || (0x20..0x7F).contains(&(ch as u32)) {
+                                if ch == '\n' || ((ch as u32) >= 0x20 && ch as u32 != 0x7F) {
                                     app.note_text.push(ch);
                                 }
                             }
@@ -2128,7 +2163,7 @@ impl DesktopUI {
                                 if app.term_input.len() >= 100 {
                                     break;
                                 }
-                                if (0x20..0x7F).contains(&(ch as u32)) {
+                                if (ch as u32) >= 0x20 && ch as u32 != 0x7F {
                                     app.term_input.push(ch);
                                 }
                             }
@@ -2142,7 +2177,7 @@ impl DesktopUI {
                         if self.browser_url.len() >= 512 {
                             break;
                         }
-                        if (0x20..0x7F).contains(&(ch as u32)) {
+                        if (ch as u32) >= 0x20 && ch as u32 != 0x7F {
                             self.browser_url.push(ch);
                         }
                     }
@@ -2647,7 +2682,7 @@ pub fn handle_key(ascii: u8) {
 /// framebuffer), so applying one key per redraw caps typing at ~2
 /// chars/sec and lets the keyboard queue back up. Draining the queue
 /// and drawing once per tick keeps typing responsive.
-pub fn handle_keys(keys: &[u8]) {
+pub fn handle_keys(keys: &[char]) {
     // CRITICAL: Lock ordering must match show() - driver first, then desktop!
     let mut driver = vesa::driver().lock();
     if !driver.is_initialized() {
@@ -2656,8 +2691,8 @@ pub fn handle_keys(keys: &[u8]) {
 
     let mut desktop = DESKTOP_UI.lock();
     let mut consumed = false;
-    for &ascii in keys {
-        if desktop.handle_key(ascii) {
+    for &ch in keys {
+        if desktop.handle_char(ch) {
             consumed = true;
         }
     }

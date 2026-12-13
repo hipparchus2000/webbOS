@@ -610,11 +610,16 @@ fn draw_boot_triangle() {
 /// byte per call, ESC included; mouse events update the UI mouse
 /// directly. Returns None when the USB queue is empty.
 #[cfg(target_arch = "aarch64")]
-fn pi_poll_key() -> Option<u8> {
+fn pi_poll_key() -> Option<char> {
     usb::poll();
     while let Some(ev) = usb::get_event() {
         match ev.event_type {
-            input::EventType::KeyPress if ev.ascii != 0 => return Some(ev.ascii),
+            input::EventType::KeyPress if ev.unicode != 0 => {
+                return char::from_u32(ev.unicode)
+            }
+            input::EventType::KeyPress if ev.ascii != 0 => {
+                return Some(ev.ascii as char)
+            }
             input::EventType::MouseMove => desktop::ui::update_mouse(ev.x, ev.y),
             _ => {}
         }
@@ -684,7 +689,11 @@ fn desktop_event_loop() {
             // Pump the network RX queue so DHCP/DNS/TCP replies are
             // handled while the desktop is idle (not only inside wait
             // loops). Cheap: a no-op when no interface has packets.
-            net::poll();
+            if !platform::resumed_from_s3() {
+                if !platform::resumed_from_s3() {
+                    net::poll();
+                }
+            }
 
             // Stage 61: fire due JS timers on the current page.
             browser::poll_timers();
@@ -720,7 +729,7 @@ fn desktop_event_loop() {
             // the next tick, it is never dropped (the IRQ queue itself
             // is unbounded).
             {
-                let mut keys = [0u8; 1024];
+                let mut keys = ['\0'; 1024];
                 let mut nkeys = 0usize;
                 let mut nevents = 0u64;
                 while nkeys < keys.len() {
@@ -728,7 +737,7 @@ fn desktop_event_loop() {
                     #[cfg(target_arch = "aarch64")]
                     if let Some(ascii) = pi_poll_key() {
                         nevents += 1;
-                        if ascii == 27 {
+                        if ascii == '\u{1b}' {
                             println!("[desktop] ESC pressed (USB), exiting desktop mode");
                             let dropped = crate::console::flush_serial_input();
                             if dropped > 0 {
@@ -757,9 +766,19 @@ fn desktop_event_loop() {
                                     return;
                                 }
                                 // Anything else goes to the UI (e.g. typing in the
-                                // browser URL bar when it has focus)
-                                keys[nkeys] = event.ascii;
-                                nkeys += 1;
+                                // browser URL bar when it has focus).
+                                // Stage 77: unicode text (£ etc.)
+                                // travels as a char, not a byte.
+                                let ch = if event.unicode != 0 {
+                                    char::from_u32(event.unicode)
+                                        .unwrap_or('\0')
+                                } else {
+                                    event.ascii as char
+                                };
+                                if ch != '\0' {
+                                    keys[nkeys] = ch;
+                                    nkeys += 1;
+                                }
                             }
                         }
                         None => break,
@@ -910,7 +929,11 @@ fn kernel_main() -> ! {
                 // timers still pump every wake (1000 Hz tick).
                 platform::note_idle_halt();
                 cpu::halt();
-                net::poll();
+                if !platform::resumed_from_s3() {
+                if !platform::resumed_from_s3() {
+                    net::poll();
+                }
+            }
                 // Stage 61: fire due JS timers on the current page.
                 browser::poll_timers();
             }
@@ -1321,6 +1344,8 @@ fn process_platform_command(cmd_str: &str) -> bool {
                 }
                 "reader on" => platform::set_screen_reader(true),
                 "reader off" => platform::set_screen_reader(false),
+                "voice piper" => platform::set_reader_voice_piper(true),
+                "voice formant" => platform::set_reader_voice_piper(false),
                 "next" => match crate::browser::a11y_focus_next() {
                     Some(desc) => {
                         println!("a11y focus: {}", desc);
@@ -1356,15 +1381,16 @@ fn process_platform_command(cmd_str: &str) -> bool {
                         // state: synthesise + play, report status.
                         println!("[reader] {}", crate::drivers::audio::say_text(text));
                     } else {
-                        println!("Usage: a11y contrast on|off | a11y text 1|2 | a11y reader on|off | a11y next|activate|read | a11y speak <text>");
+                        println!("Usage: a11y contrast on|off | a11y text 1|2 | a11y reader on|off | a11y voice piper|formant | a11y next|activate|read | a11y speak <text>");
                     }
                 }
             }
             println!(
-                "a11y: high contrast {}, text scale {}, screen reader {} (Tab: dock/page stops, Enter: open/activate)",
+                "a11y: high contrast {}, text scale {}, screen reader {}, voice {} (Tab: dock/page stops, Enter: open/activate)",
                 if platform::high_contrast() { "on" } else { "off" },
                 platform::text_scale(),
-                if platform::screen_reader() { "on" } else { "off" }
+                if platform::screen_reader() { "on" } else { "off" },
+                if platform::reader_voice_piper() { "piper" } else { "formant" }
             );
             true
         }
@@ -1518,6 +1544,38 @@ fn process_platform_command(cmd_str: &str) -> bool {
             true
         }
         "power" => {
+            if rest == "suspend" {
+            // Stage 77 ACPI S3. On resume, interrupts are off
+            // and segments are the trampoline's: reload GDT,
+            // IDT/PIC, PIT, PS/2, serial, redraw, then sti.
+            // USB host, network and audio are NOT re-initialised
+            // (documented gate in docs/STAGE77.md).
+            match platform::acpi_suspend() {
+                platform::SuspendOutcome::Resumed => {
+                    #[cfg(target_arch = "x86_64")]
+                    {
+                        cpu::init();
+                        arch::gdt::init();
+                        interrupts::init();
+                        drivers::timer::init();
+                        drivers::input::init();
+                        console::init();
+                    }
+                    platform::mark_resumed_from_s3();
+                    println!("[power] resumed from ACPI S3; devices re-initialised (GDT/IDT/PIC/PIT/PS2/serial)");
+                    browser::relayout();
+                    interrupts::enable();
+                    println!("[power] resume complete, interrupts enabled");
+                }
+                platform::SuspendOutcome::Failed => {
+                    println!("[power] S3 request did not suspend (firmware ignored it); still running");
+                }
+                platform::SuspendOutcome::Unsupported => {
+                    println!("[power] S3 unsupported here (no _S3_/FACS/PM1 data; Pi has no ACPI S3)");
+                }
+            }
+                        return true;
+            }
             let acpi = platform::acpi_power();
             println!(
                 "power: ACPI FADT {} PM1a_CNT={:#x} PM1b_CNT={:#x} _S5_={:?} _S3_={:?}",
@@ -1539,7 +1597,7 @@ fn process_platform_command(cmd_str: &str) -> bool {
                 acpi.acpi_enable,
                 acpi.sci_en
             );
-            println!("power: S3 suspend parsed (above) but not entered: resume needs a real-mode wake trampoline below 1 MiB restoring long mode/page tables/stack plus device re-init; gate documented in docs/STAGE76_PLATFORM.md");
+            println!("power: S3 suspend via 'power suspend' (Stage 77 wake trampoline + device re-init; USB/net/audio not re-initialised on resume)");
             println!("power: thermal {}", platform::thermal_report());
             println!("power: idle HLT count {}", platform::idle_halts());
             true

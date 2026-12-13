@@ -504,9 +504,7 @@ impl Piper {
                     let src = &x[i * t + (t0 as isize + shift) as usize
                         ..i * t + (t1 as isize + shift) as usize];
                     let dst = &mut out[o * t + t0..o * t + t1];
-                    for (d, s) in dst.iter_mut().zip(src.iter()) {
-                        *d += wgt * s;
-                    }
+                    super::matmul::axpy(dst, wgt, src);
                 }
             }
         }
@@ -1113,8 +1111,39 @@ fn ticks() -> u64 {
 
 /// Synthesise text with the Piper model at `model_path`.
 /// Deterministic (mean path, see module docs).
+lazy_static::lazy_static! {
+    /// Stage 77: the opened model (parsed GGUF + RAM-cached
+    /// weights) kept across utterances. Reopening per
+    /// utterance re-read ~31 MB from disk and re-parsed 349
+    /// tensors — the latency that kept Piper out of the
+    /// screen reader. One model at a time; a different path
+    /// replaces it. `evict_cache` frees it under memory
+    /// pressure (the LLM ask path).
+    static ref MODEL_CACHE: spin::Mutex<Option<(String, Piper)>> =
+        spin::Mutex::new(None);
+}
+
+/// Drop the cached Piper model, freeing its RAM cache.
+pub fn evict_cache() {
+    if MODEL_CACHE.lock().take().is_some() {
+        crate::println!("[piper] model cache evicted");
+    }
+}
+
 pub fn synthesise(model_path: &str, text: &str) -> Result<SynthOut, String> {
-    let mut piper = Piper::open(model_path)?;
+    let mut guard = MODEL_CACHE.lock();
+    let hit = matches!(guard.as_ref(), Some((path, _)) if path == model_path);
+    if !hit {
+        let t0 = ticks();
+        *guard = Some((model_path.to_string(), Piper::open(model_path)?));
+        crate::println!(
+            "[piper] model loaded + cached in {} ms",
+            ticks().saturating_sub(t0)
+        );
+    } else {
+        crate::println!("[piper] model cache hit ({})", model_path);
+    }
+    let piper = &mut guard.as_mut().unwrap().1;
     let phoneme_map = piper
         .stream
         .parsed

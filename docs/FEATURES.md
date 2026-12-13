@@ -1,4 +1,4 @@
-# WebbOS Features
+# LenaOS Features
 
 > **Implementation Status:** See [STATUS.md](STATUS.md) for detailed completion information.
 

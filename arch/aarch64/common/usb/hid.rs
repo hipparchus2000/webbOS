@@ -350,6 +350,7 @@ fn convert(ev: HidEvent) -> InputEvent {
         },
         keycode: ev.keycode,
         ascii: ev.ascii,
+        unicode: ev.unicode,
         x: ev.x,
         y: ev.y,
         button: ev.button,

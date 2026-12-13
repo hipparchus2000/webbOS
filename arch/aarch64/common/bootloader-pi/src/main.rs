@@ -35,6 +35,31 @@ compile_error!("bootloader-pi needs exactly one board feature: board-pi3 | board
 #[path = "../../hal.rs"]
 pub mod hal;
 
+/// println! shim for included kernel drivers (sdhci.rs uses
+/// crate::println): format to the UART, no allocation.
+#[macro_export]
+macro_rules! println {
+    () => { $crate::uart_puts("\n") };
+    ($($arg:tt)*) => {{
+        use core::fmt::Write as _;
+        let _ = write!($crate::UartWriter, $($arg)*);
+        $crate::uart_puts("\n");
+    }};
+}
+
+/// core::fmt::Write over the PL011 (for the println shim).
+pub struct UartWriter;
+impl core::fmt::Write for UartWriter {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        uart_puts(s);
+        Ok(())
+    }
+}
+
+/// Stage 77: OTA boot-attempt counting + rollback parity
+/// with the x86 bootloader (SD + FAT32 root, fail-open).
+mod ota;
+
 // Include assembly stub
 global_asm!(include_str!("boot.S"));
 
@@ -118,6 +143,11 @@ pub extern "C" fn bootloader_main(dtb_addr: usize) -> ! {
         uart_puts("\n");
     }
     
+    // Stage 77: OTA attempt counting / rollback. On
+    // rollback this stages the backup kernel ELF at
+    // KERNEL_LOAD_ADDR, so load_kernel() below boots it.
+    ota::ota_boot_check();
+
     // Load kernel
     uart_puts("Loading kernel...\n");
     let kernel_entry = load_kernel();

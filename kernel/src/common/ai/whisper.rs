@@ -352,9 +352,7 @@ fn attn_core(
                 }
                 let vj = &v[j * d + off..j * d + off + hd];
                 let oi = &mut out[i * d + off..i * d + off + hd];
-                for c in 0..hd {
-                    oi[c] += w * vj[c];
-                }
+                super::matmul::axpy(oi, w, vj);
             }
         }
     }
@@ -582,6 +580,7 @@ fn encode(
 
 // ---------- decoder ----------
 
+#[derive(Clone)]
 struct Decoder {
     cross_k: Vec<Vec<f32>>,
     cross_v: Vec<Vec<f32>>,
@@ -699,9 +698,103 @@ pub struct Transcript {
     pub truncated: bool,
 }
 
-/// Transcribe 16 kHz mono PCM. The stream must have been opened
-/// with `open_with_arrays` (token list + suppress lists captured).
+/// Beam width for decode (Stage 77). 3 beams with
+/// length-normalised log-probability; greedy was width 1.
+/// Decoder steps dominate cost, so this roughly triples
+/// decode time for measurably fewer dropped/repeated words
+/// on noisy input — the encoder (the expensive part) runs
+/// once either way.
+const BEAM_WIDTH: usize = 3;
+const BEAM_ALPHA: f32 = 0.6;
+
+/// Transcribe 16 kHz mono PCM of any length (Stage 77
+/// long-form): audio past one 30 s window is segmented at
+/// the quietest 0.5 s point in the last 5 s of each window
+/// (so cuts land in pauses, not mid-word, when a pause
+/// exists), each segment transcribed independently, texts
+/// joined. Cap: 20 segments (~10 min) — bounded like
+/// everything else; longer input is truncated with the
+/// flag set, never silently.
 pub fn transcribe_pcm(stream: &mut GgufStream, samples: &[i16]) -> Result<Transcript, String> {
+    const WINDOW: usize = 29 * SAMPLE_RATE;
+    if samples.len() <= WINDOW {
+        return transcribe_segment(stream, samples);
+    }
+    let mut bounds: Vec<usize> = alloc::vec![0];
+    let mut start = 0usize;
+    while samples.len() - start > WINDOW && bounds.len() < 20 {
+        // Quietest 0.5 s frame in [start+24s, start+29s].
+        let lo = start + 24 * SAMPLE_RATE;
+        let hi = start + WINDOW;
+        let frame = SAMPLE_RATE / 2;
+        let mut best = hi;
+        let mut best_e = f64::INFINITY;
+        let mut pos = lo;
+        while pos + frame <= hi {
+            let e: f64 = samples[pos..pos + frame]
+                .iter()
+                .map(|&v| (v as f64) * (v as f64))
+                .sum();
+            if e < best_e {
+                best_e = e;
+                best = pos + frame / 2;
+            }
+            pos += frame / 2;
+        }
+        bounds.push(best);
+        start = best;
+    }
+    bounds.push(samples.len());
+    crate::println!(
+        "[whisper] long-form: {} samples -> {} segments",
+        samples.len(),
+        bounds.len() - 1
+    );
+    let mut text = String::new();
+    let mut ids: Vec<u32> = Vec::new();
+    let (mut mel_f, mut enc_f, mut mel_ms, mut enc_ms, mut dec_ms) = (0, 0, 0, 0, 0);
+    let mut truncated = bounds.len() - 1 >= 20 && samples.len() - start > WINDOW;
+    for w in bounds.windows(2) {
+        let seg = &samples[w[0]..w[1]];
+        if seg.len() < SAMPLE_RATE / 10 {
+            continue;
+        }
+        // Silence gate per segment (same threshold as the
+        // whole-utterance gate in run_transcribe).
+        if crate::drivers::audio::pcm::rms(seg)
+            < crate::drivers::audio::pcm::VAD_THRESHOLD
+        {
+            crate::println!("[whisper] long-form segment {}..{} silence, skipped", w[0], w[1]);
+            continue;
+        }
+        let tr = transcribe_segment(stream, seg)?;
+        if !text.is_empty() && !tr.text.trim().is_empty() {
+            text.push(' ');
+        }
+        text.push_str(tr.text.trim());
+        ids.extend_from_slice(&tr.ids);
+        mel_f += tr.mel_frames;
+        enc_f += tr.enc_frames;
+        mel_ms += tr.mel_ms;
+        enc_ms += tr.enc_ms;
+        dec_ms += tr.dec_ms;
+        truncated = truncated || tr.truncated;
+    }
+    Ok(Transcript {
+        text,
+        ids,
+        mel_frames: mel_f,
+        enc_frames: enc_f,
+        mel_ms,
+        enc_ms,
+        dec_ms,
+        truncated,
+    })
+}
+
+/// One <=30 s segment. The stream must have been opened
+/// with `open_with_arrays` (token list + suppress lists).
+fn transcribe_segment(stream: &mut GgufStream, samples: &[i16]) -> Result<Transcript, String> {
     let cfg = Config::from_stream(stream)?;
     if samples.len() < SAMPLE_RATE / 10 {
         return Err(format!("audio too short: {} samples", samples.len()));
@@ -764,38 +857,146 @@ pub fn transcribe_pcm(stream: &mut GgufStream, samples: &[i16]) -> Result<Transc
         }
     }
     let max_new = (16 + (n / SAMPLE_RATE) * 8).min(cfg.max_tgt - prompt.len());
-    let mut ids: Vec<u32> = Vec::new();
+    // Stage 77 beam search. Each beam owns a cloned decoder
+    // (cross-KV included — ~1-2 MB for tiny.en, cloned once
+    // per expansion step for the survivors only).
+    struct Beam {
+        dec: Decoder,
+        ids: Vec<u32>,
+        score: f32, // summed log-probability
+        logits: Vec<f32>,
+    }
+    let norm = |score: f32, len: usize| -> f32 {
+        // Length normalisation ((5+len)/6)^alpha, Whisper's.
+        let lp = exp_f32(BEAM_ALPHA * ln_f32((5.0 + len as f32) / 6.0));
+        score / lp
+    };
+    let mut beams: Vec<Beam> = alloc::vec![Beam {
+        dec,
+        ids: Vec::new(),
+        score: 0.0,
+        logits,
+    }];
+    let mut finished: Vec<(Vec<u32>, f32)> = Vec::new();
     let mut truncated = false;
     loop {
-        if ids.len() >= max_new {
+        if beams.is_empty() {
+            break;
+        }
+        if beams[0].ids.len() >= max_new {
             truncated = true;
             break;
         }
-        let banned = trigram_forbidden(&ids);
-        let mut best: Option<u32> = None;
-        let mut best_val = f32::NEG_INFINITY;
-        for (i, &val) in logits.iter().enumerate() {
-            let id = i as u32;
-            if suppressed[i] || id > cfg.eos || banned.contains(&id) {
-                continue;
+        // Expand: (normalised score, raw score, beam idx, token)
+        let mut cands: Vec<(f32, f32, usize, u32)> = Vec::new();
+        for (bi, beam) in beams.iter().enumerate() {
+            // log-sum-exp over the full vocab for true
+            // log-probabilities (suppression then removes
+            // candidates, as in stock Whisper).
+            let max = beam.logits.iter().fold(f32::NEG_INFINITY, |a, &v| a.max(v));
+            let lse = max
+                + ln_f32(
+                    beam.logits
+                        .iter()
+                        .map(|&v| exp_f32(v - max))
+                        .sum::<f32>(),
+                );
+            let banned = trigram_forbidden(&beam.ids);
+            // Top-8 allowed tokens from this beam.
+            let mut top: Vec<(f32, u32)> = Vec::new();
+            for (i, &val) in beam.logits.iter().enumerate() {
+                let id = i as u32;
+                if suppressed[i] || id > cfg.eos || banned.contains(&id) {
+                    continue;
+                }
+                if beam.ids.is_empty()
+                    && (id == cfg.eos || begin_suppress.contains(&(id as i64)))
+                {
+                    continue;
+                }
+                let lp = val - lse;
+                if top.len() < 8 {
+                    top.push((lp, id));
+                } else if let Some(min) = top
+                    .iter_mut()
+                    .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap())
+                {
+                    if lp > min.0 {
+                        *min = (lp, id);
+                    }
+                }
             }
-            if ids.is_empty()
-                && (id == cfg.eos || begin_suppress.contains(&(id as i64)))
-            {
-                continue;
-            }
-            if val > best_val {
-                best_val = val;
-                best = Some(id);
+            for (lp, id) in top {
+                let raw = beam.score + lp;
+                cands.push((norm(raw, beam.ids.len() + 1), raw, bi, id));
             }
         }
-        let next = best.ok_or("no candidate token (all suppressed)")?;
-        if next == cfg.eos {
-            break;
+        if cands.is_empty() {
+            return Err(String::from("no candidate token (all suppressed)"));
         }
-        ids.push(next);
-        logits = dec.step(stream, &cfg, next)?;
+        cands.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
+        let mut next_beams: Vec<Beam> = Vec::new();
+        for (_, raw, bi, id) in cands {
+            if next_beams.len() >= BEAM_WIDTH {
+                break;
+            }
+            if id == cfg.eos {
+                finished.push((beams[bi].ids.clone(), raw));
+                continue;
+            }
+            // Avoid duplicate token sequences from different
+            // parents crowding out diversity.
+            let mut ids = beams[bi].ids.clone();
+            ids.push(id);
+            if next_beams.iter().any(|b: &Beam| b.ids == ids) {
+                continue;
+            }
+            let mut dec = beams[bi].dec.clone();
+            let logits = dec.step(stream, &cfg, id)?;
+            next_beams.push(Beam { dec, ids, score: raw, logits });
+        }
+        beams = next_beams;
+        // Early stop: once the best finished hypothesis beats
+        // every live beam's normalised score, live beams can
+        // only accumulate more negative log-probability, so
+        // expanding them to max_new (the first Stage 77 cut:
+        // 83 s decode on QEMU for a 14-token transcript) buys
+        // nothing. Standard beam-search termination heuristic.
+        if !finished.is_empty() && !beams.is_empty() {
+            let best_fin = finished
+                .iter()
+                .map(|(ids, raw)| norm(*raw, ids.len()))
+                .fold(f32::NEG_INFINITY, f32::max);
+            let best_live = beams
+                .iter()
+                .map(|b| norm(b.score, b.ids.len()))
+                .fold(f32::NEG_INFINITY, f32::max);
+            if best_fin >= best_live {
+                break;
+            }
+        }
     }
+    let ids = if let Some((ids, _)) = finished.iter().max_by(|a, b| {
+        norm(a.1, a.0.len())
+            .partial_cmp(&norm(b.1, b.0.len()))
+            .unwrap_or(core::cmp::Ordering::Equal)
+    }) {
+        ids.clone()
+    } else if let Some(beam) = beams.iter().max_by(|a, b| {
+        norm(a.score, a.ids.len())
+            .partial_cmp(&norm(b.score, b.ids.len()))
+            .unwrap_or(core::cmp::Ordering::Equal)
+    }) {
+        beam.ids.clone()
+    } else {
+        Vec::new()
+    };
+    crate::println!(
+        "[whisper] beam width {} -> {} tokens ({} finished)",
+        BEAM_WIDTH,
+        ids.len(),
+        finished.len()
+    );
     let dec_ms = ticks().saturating_sub(t0);
     let text = match stream.parsed.get("tokenizer.ggml.tokens") {
         Some(MetaValue::StrArray(toks)) => detokenize(toks, &ids),
@@ -968,9 +1169,20 @@ fn load_source(arg: &str) -> Result<Vec<i16>, String> {
     Ok(samples)
 }
 
-/// Open + RAM-cache the model, transcribe, print, return the text.
-/// The stream (and its cache) is dropped on return so a following
-/// `ai ask` gets the heap back.
+lazy_static::lazy_static! {
+    static ref MODEL_CACHE: spin::Mutex<Option<(String, GgufStream)>> =
+        spin::Mutex::new(None);
+}
+
+/// Drop the cached Whisper model (voiceask calls this
+/// before the LLM loads, so the heap is free for it).
+pub fn evict_cache() {
+    if MODEL_CACHE.lock().take().is_some() {
+        crate::println!("[whisper] model cache evicted");
+    }
+}
+
+/// Transcribe with the cached model, print, return the text.
 fn run_transcribe(model_path: &str, source: &str) -> Option<String> {
     let samples = match load_source(source) {
         Ok(s) => s,
@@ -994,25 +1206,36 @@ fn run_transcribe(model_path: &str, source: &str) -> Option<String> {
         crate::println!("[whisper] done: 0 tokens (silence gate)");
         return Some(String::new());
     }
-    let mut stream = match GgufStream::open_with_arrays(model_path) {
-        Ok(s) => s,
-        Err(e) => {
-            crate::println!("[whisper] open {} failed: {}", model_path, e);
-            return None;
-        }
-    };
-    let free = super::stream::heap_free();
-    let budget = free.saturating_sub(16 * 1024 * 1024);
-    let t0 = ticks();
-    let cached = stream.load_cache(budget);
-    crate::println!(
-        "[whisper] model {} bytes, ram_cache={} ({} ms), heap free {}",
-        stream.file_size,
-        cached,
-        ticks().saturating_sub(t0),
-        free
-    );
-    match transcribe_pcm(&mut stream, &samples) {
+    // Stage 77: model cached across utterances (parsed
+    // GGUF + RAM-cached weights), like Piper. voiceask
+    // evicts before loading the LLM.
+    let mut guard = MODEL_CACHE.lock();
+    let hit = matches!(guard.as_ref(), Some((path, _)) if path == model_path);
+    if !hit {
+        let mut stream = match GgufStream::open_with_arrays(model_path) {
+            Ok(s) => s,
+            Err(e) => {
+                crate::println!("[whisper] open {} failed: {}", model_path, e);
+                return None;
+            }
+        };
+        let free = super::stream::heap_free();
+        let budget = free.saturating_sub(16 * 1024 * 1024);
+        let t0 = ticks();
+        let cached = stream.load_cache(budget);
+        crate::println!(
+            "[whisper] model {} bytes, ram_cache={} ({} ms), heap free {}",
+            stream.file_size,
+            cached,
+            ticks().saturating_sub(t0),
+            free
+        );
+        *guard = Some((model_path.into(), stream));
+    } else {
+        crate::println!("[whisper] model cache hit ({})", model_path);
+    }
+    let stream = &mut guard.as_mut().unwrap().1;
+    match transcribe_pcm(stream, &samples) {
         Ok(tr) => {
             let mut id_str = String::new();
             for (i, id) in tr.ids.iter().enumerate() {
@@ -1083,6 +1306,7 @@ pub fn cmd_voiceask(rest: &str) {
         crate::println!("[whisper] empty transcript, not asking");
         return;
     }
+    evict_cache();
     crate::println!("[whisper] asking: {}", text);
     super::ask::cmd_ask(&format!("ask {} {} {}", llm, table, text));
 }

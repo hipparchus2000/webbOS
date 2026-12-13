@@ -1,4 +1,4 @@
-# Testing WebbOS
+# Testing LenaOS
 
 ## Test Strategy
 

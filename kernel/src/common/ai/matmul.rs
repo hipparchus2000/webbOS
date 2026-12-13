@@ -224,6 +224,79 @@ unsafe fn sum_neon(a: &[f32]) -> f32 {
     total
 }
 
+/// `dst[i] += a * src[i]` (Stage 77): the Piper conv inner
+/// loop and Whisper's attention weighted-sum, SIMD where
+/// the target has it (SSE2 / NEON, 8-wide unrolled), scalar
+/// elsewhere. Bit-exact vs the scalar loop (same per-element
+/// multiply-add order; no FMA contraction in either path).
+pub fn axpy(dst: &mut [f32], a: f32, src: &[f32]) {
+    debug_assert_eq!(dst.len(), src.len());
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        axpy_sse2(dst, a, src)
+    }
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        axpy_neon(dst, a, src)
+    }
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+    {
+        for (d, s) in dst.iter_mut().zip(src.iter()) {
+            *d += a * s;
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sse2")]
+unsafe fn axpy_sse2(dst: &mut [f32], a: f32, src: &[f32]) {
+    use core::arch::x86_64::*;
+    let n = dst.len();
+    let va = _mm_set1_ps(a);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let d0 = _mm_loadu_ps(dst.as_ptr().add(i));
+        let s0 = _mm_loadu_ps(src.as_ptr().add(i));
+        _mm_storeu_ps(dst.as_mut_ptr().add(i), _mm_add_ps(d0, _mm_mul_ps(va, s0)));
+        let d1 = _mm_loadu_ps(dst.as_ptr().add(i + 4));
+        let s1 = _mm_loadu_ps(src.as_ptr().add(i + 4));
+        _mm_storeu_ps(
+            dst.as_mut_ptr().add(i + 4),
+            _mm_add_ps(d1, _mm_mul_ps(va, s1)),
+        );
+        i += 8;
+    }
+    while i < n {
+        dst[i] += a * src[i];
+        i += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn axpy_neon(dst: &mut [f32], a: f32, src: &[f32]) {
+    use core::arch::aarch64::*;
+    let n = dst.len();
+    let va = vdupq_n_f32(a);
+    let mut i = 0usize;
+    while i + 8 <= n {
+        let d0 = vld1q_f32(dst.as_ptr().add(i));
+        let s0 = vld1q_f32(src.as_ptr().add(i));
+        vst1q_f32(dst.as_mut_ptr().add(i), vaddq_f32(d0, vmulq_f32(va, s0)));
+        let d1 = vld1q_f32(dst.as_ptr().add(i + 4));
+        let s1 = vld1q_f32(src.as_ptr().add(i + 4));
+        vst1q_f32(
+            dst.as_mut_ptr().add(i + 4),
+            vaddq_f32(d1, vmulq_f32(va, s1)),
+        );
+        i += 8;
+    }
+    while i < n {
+        dst[i] += a * src[i];
+        i += 1;
+    }
+}
+
 /// Read row `row` of tensor `idx` and dequantise it into `out`
 /// (`out.len()` must equal the tensor's row length). `row_buf` is a
 /// reusable byte scratch buffer, grown to one row's bytes.

@@ -1,4 +1,4 @@
-# WebbOS Implementation Status
+# LenaOS Implementation Status
 
 > Last updated: 2026-01-29
 

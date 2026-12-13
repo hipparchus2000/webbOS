@@ -52,6 +52,8 @@ pub struct InputEvent {
     pub keycode: u16,
     /// Printable ASCII for the key (0 for non-printing keys).
     pub ascii: u8,
+    /// Stage 77: Unicode codepoint for text keys (0 = none).
+    pub unicode: u32,
     pub x: i32,
     pub y: i32,
     pub button: u8,
@@ -65,6 +67,11 @@ impl InputEvent {
             event_type: EventType::KeyPress,
             keycode: 0,
             ascii,
+            unicode: if ascii >= 0x20 && ascii != 127 {
+                ascii as u32
+            } else {
+                0
+            },
             x: 0,
             y: 0,
             button: 0,

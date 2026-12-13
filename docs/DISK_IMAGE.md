@@ -1,4 +1,4 @@
-# WebbOS Disk Image Management
+# LenaOS Disk Image Management
 
 This document describes how to create and manage the WebbOS disk image (`webbos.img`), which is a FAT32-formatted bootable disk image.
 

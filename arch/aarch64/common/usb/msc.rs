@@ -4,14 +4,18 @@
 //! READ(10) / WRITE(10) / SYNCHRONIZE CACHE, verified against
 //! QEMU `usb-storage` on raspi3b behind the hub.
 //!
-//! This module also compiles into kernel-pi, which has no
-//! block-device registry compatible with the full kernel's
-//! `crate::storage`, so DWC2 mass storage is exposed as a
-//! direct read/write API + shell self-test (`usb msc`) rather
-//! than a registered block device. That registration gap is
-//! documented in docs/STAGE76-USB.md; the transport and SCSI
-//! layer are identical in behaviour to the xHCI path, which
-//! does register.
+//! Stage 77: the probed device registers as a block device
+//! (`usb-msc-dwc2`) in `crate::storage`, closing the Stage 76
+//! gap. This module compiles into both the full kernel and
+//! kernel-pi; each has a `crate::storage` registry with the
+//! same `BlockDevice` trait shape, so the one registration
+//! code below resolves against whichever crate includes it.
+//! Storage init runs before USB init in both kernels, so the
+//! SD card keeps device 0 (the boot disk) and MSC appends.
+//! The direct read/write API + shell self-test (`usb msc`)
+//! remain as the transport-level evidence path. No removal
+//! path exists in either registry (same limit as xHCI MSC):
+//! a yanked device stays registered and its I/O fails loudly.
 //!
 //! Data phases are chunked through the 4 KiB DWC2 DMA bounce
 //! buffer; bulk OUT chunks suppress the terminating ZLP except
@@ -136,7 +140,10 @@ pub fn enumerate_device(addr: u8, config: &[u8]) -> Result<bool, UsbError> {
         tag: 1,
     });
     match probe() {
-        Ok(()) => println!("[usb/msc] dwc2 mass storage ready"),
+        Ok(()) => {
+            println!("[usb/msc] dwc2 mass storage ready");
+            register_block_device();
+        }
         Err(e) => println!("[usb/msc] dwc2 probe failed: {:?}", e),
     }
     Ok(true)
@@ -406,6 +413,88 @@ pub fn sync() -> Result<(), UsbError> {
         return Err(UsbError::TransferError);
     }
     Ok(())
+}
+
+/// Stage 77: registered-block-device wrapper. The geometry is
+/// snapshotted at probe time; I/O goes through the module's
+/// BOT functions (which re-read the live device state), so a
+/// re-enumeration cannot leave this wrapper pointing at stale
+/// endpoints — it can only fail, loudly, like the xHCI path.
+struct UsbMscBlock {
+    block_size: usize,
+    block_count: u64,
+}
+
+impl crate::storage::BlockDevice for UsbMscBlock {
+    fn name(&self) -> &str {
+        "usb-msc-dwc2"
+    }
+    fn block_size(&self) -> usize {
+        self.block_size
+    }
+    fn block_count(&self) -> u64 {
+        self.block_count
+    }
+    fn read_blocks(
+        &self,
+        start: u64,
+        count: usize,
+        buf: &mut [u8],
+    ) -> Result<(), crate::storage::StorageError> {
+        if buf.len() != count.saturating_mul(self.block_size)
+            || start.checked_add(count as u64).map_or(true, |e| e > self.block_count)
+        {
+            return Err(crate::storage::StorageError::InvalidArgument);
+        }
+        read_blocks(start, buf).map_err(|_| crate::storage::StorageError::IoError)
+    }
+    fn write_blocks(
+        &self,
+        start: u64,
+        count: usize,
+        buf: &[u8],
+    ) -> Result<(), crate::storage::StorageError> {
+        if buf.len() != count.saturating_mul(self.block_size)
+            || start.checked_add(count as u64).map_or(true, |e| e > self.block_count)
+        {
+            return Err(crate::storage::StorageError::InvalidArgument);
+        }
+        write_blocks(start, buf).map_err(|_| crate::storage::StorageError::IoError)
+    }
+    fn flush(&self) -> Result<(), crate::storage::StorageError> {
+        sync().map_err(|_| crate::storage::StorageError::IoError)
+    }
+}
+
+static REGISTERED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Register the probed device once. A second MSC device (or a
+/// re-enumeration) does not register again — the registry has
+/// no removal/replace path, so a duplicate entry would alias
+/// the same transport under two indices.
+fn register_block_device() {
+    use core::sync::atomic::Ordering;
+    if REGISTERED.swap(true, Ordering::Relaxed) {
+        println!("[usb/msc] dwc2 already registered; not registering again");
+        return;
+    }
+    let dev = match *MSC.lock() {
+        Some(d) if d.block_count > 0 && d.block_size > 0 => d,
+        _ => {
+            REGISTERED.store(false, Ordering::Relaxed);
+            println!("[usb/msc] dwc2 probe left no geometry; not registering");
+            return;
+        }
+    };
+    crate::storage::register_device(alloc::boxed::Box::new(UsbMscBlock {
+        block_size: dev.block_size as usize,
+        block_count: dev.block_count,
+    }));
+    println!(
+        "[usb/msc] dwc2 registered as block device ({} blocks x {}B)",
+        dev.block_count, dev.block_size
+    );
 }
 
 /// `usb msc` on Pi: non-destructive read evidence.

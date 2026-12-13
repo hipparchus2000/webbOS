@@ -84,7 +84,47 @@ impl MountedFs {
 }
 
 lazy_static! {
+    /// Root mount: the ESP (GPT) or the superfloppy volume.
     static ref MOUNTED_FS: Mutex<Option<MountedFs>> = Mutex::new(None);
+    /// Stage 77 multi-mount: the first non-ESP GPT partition
+    /// (the installer's exFAT data partition), mounted at
+    /// /data alongside the ESP. None on superfloppy images
+    /// and single-partition disks.
+    static ref DATA_FS: Mutex<Option<MountedFs>> = Mutex::new(None);
+}
+
+/// True when a /data partition is mounted (Stage 77).
+pub fn data_mounted() -> bool {
+    DATA_FS.lock().is_some()
+}
+
+/// Route a path to its mount: `/data` and `/data/...` go to
+/// the data partition with the prefix stripped, everything
+/// else to the root mount unchanged. Returns the filesystem
+/// and the path within it. A `/data` path with no data
+/// partition mounted routes to root (where it simply does
+/// not exist, unless the ESP really has a DATA directory —
+/// pre-Stage-77 behaviour, preserved).
+fn fs_for(path: &str) -> Option<(MountedFs, alloc::string::String)> {
+    use alloc::string::ToString;
+    let trimmed = path.trim_end_matches('/');
+    if trimmed == "/data" || path.starts_with("/data/") {
+        if let Some(fs) = DATA_FS.lock().clone() {
+            let rel = if trimmed == "/data" {
+                "/".to_string()
+            } else {
+                path[5..].to_string()
+            };
+            return Some((fs, rel));
+        }
+    }
+    MOUNTED_FS.lock().clone().map(|fs| (fs, path.to_string()))
+}
+
+/// Which mount a path belongs to (for cross-mount copy).
+fn is_data_path(path: &str) -> bool {
+    data_mounted()
+        && (path.trim_end_matches('/') == "/data" || path.starts_with("/data/"))
 }
 
 /// EFI System Partition type GUID, in on-disk (mixed-endian) byte
@@ -95,73 +135,110 @@ const ESP_TYPE_GUID: [u8; 16] = [
 ];
 
 /// If the disk is GPT-partitioned (Stage 75 installer output),
-/// return (first_lba, sector_count) of the EFI System Partition
-/// (or the first partition if none is typed ESP). A superfloppy
-/// FAT32/exFAT volume at sector 0 returns None and mounts as
-/// before — every pre-Stage-75 image is that shape.
-fn gpt_esp_partition(disk: &Arc<crate::storage::boot_disk::BootDisk>) -> Option<(u64, u64)> {
+/// return every partition as (first_lba, sector_count,
+/// is_esp). A superfloppy FAT32/exFAT volume at sector 0
+/// returns an empty vec and mounts as before — every
+/// pre-Stage-75 image is that shape.
+fn gpt_partitions(
+    disk: &Arc<crate::storage::boot_disk::BootDisk>,
+) -> Vec<(u64, u64, bool)> {
+    let mut out = Vec::new();
     let mut mbr = [0u8; 512];
-    disk.read_blocks(0, 1, &mut mbr).ok()?;
-    // Protective MBR: partition entry 0 has type 0xEE.
-    if mbr[446 + 4] != 0xEE {
-        return None;
+    if disk.read_blocks(0, 1, &mut mbr).is_err() || mbr[446 + 4] != 0xEE {
+        return out;
     }
     let mut hdr = [0u8; 512];
-    disk.read_blocks(1, 1, &mut hdr).ok()?;
-    if &hdr[..8] != b"EFI PART" {
+    if disk.read_blocks(1, 1, &mut hdr).is_err() || &hdr[..8] != b"EFI PART" {
         println!("[boot_disk] Protective MBR but no GPT header; not mounting via GPT");
-        return None;
+        return out;
     }
-    let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().ok()?);
-    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().ok()?) as usize;
-    let entry_size = u32::from_le_bytes(hdr[84..88].try_into().ok()?) as usize;
+    let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+    let num_entries = u32::from_le_bytes(hdr[80..84].try_into().unwrap()) as usize;
+    let entry_size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
     if entry_size < 56 || entry_size > 512 || num_entries == 0 || num_entries > 1024 {
         println!("[boot_disk] GPT geometry implausible (entries={} size={}); refusing", num_entries, entry_size);
-        return None;
+        return out;
     }
-    // Entries are read a sector at a time; entry_size divides 512
-    // in every sane GPT (128 in ours).
-    let mut first: Option<(u64, u64)> = None;
     let mut sector = [0u8; 512];
     let mut cur_sector = u64::MAX;
     for i in 0..num_entries {
         let byte_off = i * entry_size;
         let lba = entries_lba + (byte_off / 512) as u64;
         if lba != cur_sector {
-            disk.read_blocks(lba, 1, &mut sector).ok()?;
+            if disk.read_blocks(lba, 1, &mut sector).is_err() {
+                break;
+            }
             cur_sector = lba;
         }
         let e = &sector[byte_off % 512..byte_off % 512 + entry_size.min(512 - byte_off % 512)];
         if e.len() < 56 || e[..16].iter().all(|&b| b == 0) {
-            continue; // unused entry
+            continue;
         }
-        let first_lba = u64::from_le_bytes(e[32..40].try_into().ok()?);
-        let last_lba = u64::from_le_bytes(e[40..48].try_into().ok()?);
+        let first_lba = u64::from_le_bytes(e[32..40].try_into().unwrap());
+        let last_lba = u64::from_le_bytes(e[40..48].try_into().unwrap());
         if last_lba < first_lba {
             continue;
         }
-        let part = (first_lba, last_lba - first_lba + 1);
-        if e[..16] == ESP_TYPE_GUID {
-            println!("[boot_disk] GPT ESP at LBA {} ({} sectors)", part.0, part.1);
-            return Some(part);
-        }
-        if first.is_none() {
-            first = Some(part);
-        }
+        out.push((first_lba, last_lba - first_lba + 1, e[..16] == ESP_TYPE_GUID));
     }
-    if let Some(part) = first {
-        println!("[boot_disk] GPT: no ESP-typed partition; using first at LBA {} ({} sectors)", part.0, part.1);
-    }
-    first
+    out
 }
 
-/// Mount the boot disk, FAT32 or exFAT. Call once, after
-/// storage::init(). Returns true if the mount succeeded. Detection
-/// reads sector 0: an "EXFAT   " signature at offset 3 mounts as
-/// exFAT, anything else tries FAT32 (whose own mount validation
-/// refuses a non-FAT32 volume loudly). A GPT disk (Stage 75
-/// installer output) mounts its ESP partition instead, via an
-/// offset wrapper; superfloppy images are unaffected.
+/// Mount one partition/volume (FAT32 or exFAT by signature)
+/// and register it in the VFS at `mount_point`.
+fn mount_volume(
+    disk: &Arc<crate::storage::boot_disk::BootDisk>,
+    start_lba: u64,
+    sector_count: u64,
+    mount_point: &str,
+) -> Option<MountedFs> {
+    let wrapped = || {
+        Box::new(OffsetDiskWrapper {
+            disk: disk.clone(),
+            start_lba,
+            sector_count,
+        }) as Box<dyn BlockDevice>
+    };
+    let mut probe = [0u8; 512];
+    let is_exfat = disk.read_blocks(start_lba, 1, &mut probe).is_ok()
+        && &probe[3..11] == b"EXFAT   ";
+    if is_exfat {
+        return match ExFatFs::new(wrapped()) {
+            Ok(fs) => {
+                println!("[boot_disk] exFAT mounted at {}", mount_point);
+                let fs = Arc::new(fs);
+                let fs_dyn: Arc<dyn crate::fs::FileSystem> = fs.clone();
+                let _ = crate::fs::mount(mount_point, fs_dyn);
+                Some(MountedFs::ExFat(fs))
+            }
+            Err(e) => {
+                println!("[boot_disk] exFAT mount at {} failed: {:?}", mount_point, e);
+                None
+            }
+        };
+    }
+    match Fat32Fs::new(wrapped()) {
+        Ok(fs) => {
+            println!("[boot_disk] FAT32 mounted at {}", mount_point);
+            let fs = Arc::new(fs);
+            let _ = crate::fs::mount(mount_point, fs.clone());
+            Some(MountedFs::Fat32(fs))
+        }
+        Err(e) => {
+            println!("[boot_disk] FAT32 mount at {} failed: {:?}", mount_point, e);
+            None
+        }
+    }
+}
+
+/// Mount the boot disk. Call once, after storage::init().
+/// GPT disk (Stage 75 installer): the ESP mounts at / and
+/// the first other partition (Stage 76 exFAT data partition)
+/// mounts at /data alongside it (Stage 77 multi-mount).
+/// Superfloppy volume: mounts at / as before, no /data.
+/// Returns true if the root mount succeeded; a data
+/// partition that fails to mount logs and is skipped, never
+/// blocking the boot.
 pub fn mount_boot_disk() -> bool {
     let disk = match crate::storage::boot_disk::get_boot_disk() {
         Some(d) => d,
@@ -170,53 +247,42 @@ pub fn mount_boot_disk() -> bool {
             return false;
         }
     };
-    let (start_lba, sector_count) = gpt_esp_partition(&disk)
-        .unwrap_or((0, disk.block_count()));
-    let wrapped = || {
-        Box::new(OffsetDiskWrapper { disk: disk.clone(), start_lba, sector_count })
-            as Box<dyn BlockDevice>
-    };
-
-    // Probe the volume's sector 0 for the exFAT signature.
-    let mut probe = [0u8; 512];
-    let is_exfat = disk.read_blocks(start_lba, 1, &mut probe).is_ok()
-        && &probe[3..11] == b"EXFAT   ";
-    if is_exfat {
-        return match ExFatFs::new(wrapped()) {
-            Ok(fs) => {
-                println!("[boot_disk] exFAT mounted on boot disk");
-                let fs = Arc::new(fs);
-                let fs_dyn: Arc<dyn crate::fs::FileSystem> = fs.clone();
-                let _ = crate::fs::mount("/", fs_dyn);
-                *MOUNTED_FS.lock() = Some(MountedFs::ExFat(fs));
+    let parts = gpt_partitions(&disk);
+    if parts.is_empty() {
+        return match mount_volume(&disk, 0, disk.block_count(), "/") {
+            Some(fs) => {
+                *MOUNTED_FS.lock() = Some(fs);
                 true
             }
-            Err(e) => {
-                println!("[boot_disk] exFAT mount failed: {:?}", e);
-                false
-            }
+            None => false,
         };
     }
-
-    match Fat32Fs::new(wrapped()) {
-        Ok(fs) => {
-            println!("[boot_disk] FAT32 mounted on boot disk");
-            let fs = Arc::new(fs);
-            // TK2-37: the boot disk was mounted only in this
-            // module's own global, never registered with the VFS,
-            // so `vfs` reported "Mount points: 0" while the disk
-            // was mounted and usable. Register it at "/" (the VFS
-            // open path is a stub with no callers, so this only
-            // affects the mount table / `vfs` reporting).
-            let _ = crate::fs::mount("/", fs.clone());
-            *MOUNTED_FS.lock() = Some(MountedFs::Fat32(fs));
-            true
-        }
-        Err(e) => {
-            println!("[boot_disk] FAT32 mount failed: {:?}", e);
-            false
+    let esp = parts
+        .iter()
+        .find(|p| p.2)
+        .copied()
+        .unwrap_or_else(|| {
+            println!("[boot_disk] GPT: no ESP-typed partition; using first");
+            parts[0]
+        });
+    println!("[boot_disk] GPT ESP at LBA {} ({} sectors)", esp.0, esp.1);
+    let root = match mount_volume(&disk, esp.0, esp.1, "/") {
+        Some(fs) => fs,
+        None => return false,
+    };
+    *MOUNTED_FS.lock() = Some(root);
+    // Multi-mount: first non-ESP partition at /data.
+    if let Some(data) = parts.iter().find(|p| p.0 != esp.0).copied() {
+        println!(
+            "[boot_disk] GPT data partition at LBA {} ({} sectors); mounting at /data",
+            data.0, data.1
+        );
+        if let Some(fs) = mount_volume(&disk, data.0, data.1, "/data") {
+            *DATA_FS.lock() = Some(fs);
+            println!("[boot_disk] data partition mounted at /data");
         }
     }
+    true
 }
 
 /// Wrapper so Arc<storage::boot_disk::BootDisk> can be used as a
@@ -266,8 +332,8 @@ impl BlockDevice for OffsetDiskWrapper {
 /// Read a whole file from the boot disk, e.g. "/hello.html".
 /// Returns None if the disk is not mounted or the file is not found.
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
-    let fs = MOUNTED_FS.lock().clone()?;
-    match fs.read_file(path) {
+    let (fs, rel) = fs_for(path)?;
+    match fs.read_file(&rel) {
         Ok(data) => Some(data),
         Err(e) => {
             println!("[boot_disk] read_file {} failed: {:?}", path, e);
@@ -283,12 +349,12 @@ pub fn read_file(path: &str) -> Option<Vec<u8>> {
 /// this stage: exFAT has no PagedFile cursor yet, so it returns None
 /// there (callers fall back to `read_file`).
 pub fn open_paged(path: &str) -> Option<PagedFile> {
-    let fs = MOUNTED_FS.lock().clone()?;
+    let (fs, rel) = fs_for(path)?;
     let MountedFs::Fat32(fs) = fs else {
         println!("[boot_disk] open_paged {} failed: paged reads are FAT32-only in this stage", path);
         return None;
     };
-    match fs.open_paged(path) {
+    match fs.open_paged(&rel) {
         Ok(f) => Some(f),
         Err(e) => {
             println!("[boot_disk] open_paged {} failed: {:?}", path, e);
@@ -299,11 +365,11 @@ pub fn open_paged(path: &str) -> Option<PagedFile> {
 
 /// Create or overwrite a whole file on the boot disk.
 pub fn write_file(path: &str, data: &[u8]) -> bool {
-    let Some(fs) = MOUNTED_FS.lock().clone() else {
+    let Some((fs, rel)) = fs_for(path) else {
         println!("[boot_disk] write_file {} failed: disk not mounted", path);
         return false;
     };
-    match fs.write_file(path, data) {
+    match fs.write_file(&rel, data) {
         Ok(()) => true,
         Err(e) => {
             // TK-16: a rejected filename used to print only the debug
@@ -332,11 +398,11 @@ pub fn write_file(path: &str, data: &[u8]) -> bool {
 
 /// Delete a file on the boot disk.
 pub fn delete_file(path: &str) -> bool {
-    let Some(fs) = MOUNTED_FS.lock().clone() else {
+    let Some((fs, rel)) = fs_for(path) else {
         println!("[boot_disk] delete_file {} failed: disk not mounted", path);
         return false;
     };
-    match fs.delete_file(path) {
+    match fs.delete_file(&rel) {
         Ok(()) => true,
         Err(e) => {
             println!("[boot_disk] delete_file {} failed: {:?}", path, e);
@@ -345,13 +411,27 @@ pub fn delete_file(path: &str) -> bool {
     }
 }
 
-/// Rename or move a file or directory on the boot disk.
+/// Rename or move a file or directory. Cross-mount rename
+/// (/ <-> /data) is copy-then-delete for files; directories
+/// refuse cross-mount (no recursive copy — honest limit).
 pub fn rename_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
-    let Some(fs) = MOUNTED_FS.lock().clone() else {
+    if is_data_path(src) != is_data_path(dst) {
+        if is_dir(src) {
+            println!("[boot_disk] rename {} -> {} refused: cross-mount directory", src, dst);
+            return Err(crate::fs::FsError::InvalidArgument);
+        }
+        copy_file(src, dst)?;
+        if delete_file(src) {
+            return Ok(());
+        }
+        return Err(crate::fs::FsError::IoError);
+    }
+    let Some((fs, rel_src)) = fs_for(src) else {
         println!("[boot_disk] rename_file failed: disk not mounted");
         return Err(crate::fs::FsError::IoError);
     };
-    match fs.rename_file(src, dst) {
+    let (_, rel_dst) = fs_for(dst).ok_or(crate::fs::FsError::IoError)?;
+    match fs.rename_file(&rel_src, &rel_dst) {
         Ok(()) => Ok(()),
         Err(e) => {
             println!("[boot_disk] rename_file {} -> {} failed: {:?}", src, dst, e);
@@ -362,11 +442,11 @@ pub fn rename_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
 
 /// Create a directory on the boot disk.
 pub fn create_dir(path: &str) -> Result<(), crate::fs::FsError> {
-    let Some(fs) = MOUNTED_FS.lock().clone() else {
+    let Some((fs, rel)) = fs_for(path) else {
         println!("[boot_disk] create_dir failed: disk not mounted");
         return Err(crate::fs::FsError::IoError);
     };
-    match fs.create_dir(path) {
+    match fs.create_dir(&rel) {
         Ok(()) => Ok(()),
         Err(e) => {
             println!("[boot_disk] create_dir {} failed: {:?}", path, e);
@@ -375,13 +455,22 @@ pub fn create_dir(path: &str) -> Result<(), crate::fs::FsError> {
     }
 }
 
-/// Copy a file on the boot disk.
+/// Copy a file. Cross-mount copies stream through the
+/// reader/writer pair (Stage 77), so / <-> /data works for
+/// files of any size without holding them in heap.
 pub fn copy_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
-    let Some(fs) = MOUNTED_FS.lock().clone() else {
+    if is_data_path(src) != is_data_path(dst) {
+        return match copy_file_streaming(src, dst) {
+            Some(_) => Ok(()),
+            None => Err(crate::fs::FsError::IoError),
+        };
+    }
+    let Some((fs, rel_src)) = fs_for(src) else {
         println!("[boot_disk] copy_file failed: disk not mounted");
         return Err(crate::fs::FsError::IoError);
     };
-    match fs.copy_file(src, dst) {
+    let (_, rel_dst) = fs_for(dst).ok_or(crate::fs::FsError::IoError)?;
+    match fs.copy_file(&rel_src, &rel_dst) {
         Ok(()) => Ok(()),
         Err(e) => {
             println!("[boot_disk] copy_file {} -> {} failed: {:?}", src, dst, e);
@@ -396,9 +485,18 @@ pub fn copy_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
 /// the shell's own plain error. Callers that need the reason can use
 /// `is_dir` / `is_file` to tell a file from a missing path.
 pub fn list_dir(path: &str) -> Option<Vec<alloc::string::String>> {
-    let fs = MOUNTED_FS.lock().clone()?;
-    match fs.list_dir(path) {
-        Ok(names) => Some(names),
+    let (fs, rel) = fs_for(path)?;
+    match fs.list_dir(&rel) {
+        Ok(mut names) => {
+            // The /data mount point shows in the root listing.
+            if (path.is_empty() || path == "/")
+                && data_mounted()
+                && !names.iter().any(|n| n.eq_ignore_ascii_case("data"))
+            {
+                names.push(alloc::string::String::from("data"));
+            }
+            Some(names)
+        }
         Err(_) => None,
     }
 }
@@ -417,10 +515,13 @@ pub fn is_file(path: &str) -> bool {
 /// a directory" from "no such file" after a read/delete fails, without
 /// printing a second debug line of its own.
 pub fn is_dir(path: &str) -> bool {
-    let Some(fs) = MOUNTED_FS.lock().clone() else {
+    if path.trim_end_matches('/') == "/data" && data_mounted() {
+        return true;
+    }
+    let Some((fs, rel)) = fs_for(path) else {
         return false;
     };
-    fs.list_dir(path).is_ok()
+    fs.list_dir(&rel).is_ok()
 }
 
 /// Streaming reader over the boot disk (Stage 76): FAT32 or exFAT
@@ -501,19 +602,19 @@ pub fn open_reader(path: &str) -> Option<StreamReader> {
 
 /// Quiet variant for existence probes (`is_file`): no log line.
 pub fn open_reader_quiet(path: &str) -> Option<StreamReader> {
-    let fs = MOUNTED_FS.lock().clone()?;
+    let (fs, rel) = fs_for(path)?;
     match fs {
-        MountedFs::Fat32(fs) => fs.open_paged(path).ok().map(StreamReader::Fat),
-        MountedFs::ExFat(fs) => fs.open_paged(path).ok().map(StreamReader::ExFat),
+        MountedFs::Fat32(fs) => fs.open_paged(&rel).ok().map(StreamReader::Fat),
+        MountedFs::ExFat(fs) => fs.open_paged(&rel).ok().map(StreamReader::ExFat),
     }
 }
 
 /// Create a streaming writer for a known-size boot-disk file.
 pub fn create_writer(path: &str, size: u64) -> Option<StreamWriter> {
-    let fs = MOUNTED_FS.lock().clone()?;
+    let (fs, rel) = fs_for(path)?;
     let result = match fs {
-        MountedFs::Fat32(fs) => fs.create_stream_writer(path, size).map(StreamWriter::Fat),
-        MountedFs::ExFat(fs) => fs.create_stream_writer(path, size).map(StreamWriter::ExFat),
+        MountedFs::Fat32(fs) => fs.create_stream_writer(&rel, size).map(StreamWriter::Fat),
+        MountedFs::ExFat(fs) => fs.create_stream_writer(&rel, size).map(StreamWriter::ExFat),
     };
     match result {
         Ok(w) => Some(w),

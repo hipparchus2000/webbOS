@@ -103,6 +103,10 @@ impl KeyboardLayout {
 
 static HIGH_CONTRAST: AtomicBool = AtomicBool::new(false);
 static SCREEN_READER: AtomicBool = AtomicBool::new(false);
+/// Stage 77: reader voice — 0 formant (default, instant),
+/// 1 Piper (natural voice; model now cached across
+/// utterances, formant fallback if the model is absent).
+static READER_VOICE: AtomicU32 = AtomicU32::new(0);
 static TEXT_SCALE: AtomicU32 = AtomicU32::new(1); // 1 or 2
 static LOCALE: AtomicU32 = AtomicU32::new(0); // 0=GB 1=US 2=DE
 static LAYOUT: AtomicU32 = AtomicU32::new(0); // 0=UK 1=US
@@ -135,18 +139,34 @@ pub fn set_screen_reader(on: bool) {
     }
 }
 
+pub fn reader_voice_piper() -> bool {
+    READER_VOICE.load(Ordering::Relaxed) == 1
+}
+pub fn set_reader_voice_piper(on: bool) {
+    READER_VOICE.store(if on { 1 } else { 0 }, Ordering::Relaxed);
+    println!("[a11y] reader voice {}", if on { "piper" } else { "formant" });
+    save_settings();
+}
+
 /// Speak one short utterance if the reader is on. Always logs
-/// the text (the serial log is the testable record); synthesis
-/// + playback go through the formant path (Piper is a model
-/// load per utterance — wrong latency for focus feedback).
+/// the text (the serial log is the testable record). Voice:
+/// formant by default (instant focus feedback); Piper when
+/// selected (Stage 77 — the model is cached across
+/// utterances now, and piper::speak falls back to formant
+/// if the model file is absent).
 pub fn speak(text: &str) {
     if !screen_reader() {
         return;
     }
     let capped: String = text.chars().take(200).collect();
     println!("[reader] {}", capped);
-    let status = crate::drivers::audio::say_text(&capped);
-    println!("[reader] spoke ({})", status);
+    if reader_voice_piper() {
+        let which = crate::ai::piper::speak(crate::ai::piper::DEFAULT_MODEL, &capped);
+        println!("[reader] spoke (piper:{})", which);
+    } else {
+        let status = crate::drivers::audio::say_text(&capped);
+        println!("[reader] spoke ({})", status);
+    }
 }
 
 pub fn set_text_scale(scale: u32) {
@@ -202,12 +222,13 @@ fn save_settings() {
         return;
     }
     let text = format!(
-        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\n",
+        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\n",
         if high_contrast() { "on" } else { "off" },
         text_scale(),
         locale().name(),
         keyboard_layout().name(),
-        if screen_reader() { "on" } else { "off" }
+        if screen_reader() { "on" } else { "off" },
+        if reader_voice_piper() { "piper" } else { "formant" }
     );
     let _ = crate::fs::boot_disk::write_file("/settings.cfg", text.as_bytes());
 }
@@ -236,6 +257,9 @@ pub fn load_settings() {
                 }
                 Some(("layout", "US")) => LAYOUT.store(1, Ordering::Relaxed),
                 Some(("reader", "on")) => SCREEN_READER.store(true, Ordering::Relaxed),
+                Some(("reader_voice", "piper")) => {
+                    READER_VOICE.store(1, Ordering::Relaxed)
+                }
                 _ => {}
             }
         }
@@ -252,19 +276,21 @@ pub fn load_settings() {
 }
 
 /// Layout remap applied by the PS/2 input driver after the US
-/// base/shift tables. Only the printable-ASCII differences are
-/// mapped: the key path is u8 ASCII, so UK £ (shift-3) cannot be
-/// represented yet and stays '#' — documented, not faked.
-/// Scancodes (set 1): 0x03='2', 0x28='\'', 0x2B='\\'.
-pub fn layout_remap(scancode: u8, shift: bool, ascii: u8) -> u8 {
-    if keyboard_layout() != KeyboardLayout::Uk || !shift {
-        return ascii;
+/// base/shift tables (Stage 77: returns a char, so UK £ on
+/// shift-3 is representable — it travels as a unicode key
+/// event, ascii 0). Scancodes (set 1): 0x04='3', 0x03='2',
+/// 0x28='\'', 0x2B='\\' (the UK #~ key position).
+pub fn layout_char(scancode: u8, shift: bool, ascii: u8) -> char {
+    if keyboard_layout() != KeyboardLayout::Uk {
+        return ascii as char;
     }
-    match scancode {
-        0x03 => b'"',  // UK shift-2 is ", US is @
-        0x28 => b'@',  // UK shift-' is @, US is "
-        0x2B => b'~',  // UK shift-\ (ISO key) is ~| ; ~ is the ASCII half
-        _ => ascii,
+    match (scancode, shift) {
+        (0x04, true) => '\u{a3}', // £
+        (0x03, true) => '"',
+        (0x28, true) => '@',
+        (0x2B, true) => '~',
+        (0x2B, false) => '#',
+        _ => ascii as char,
     }
 }
 
@@ -422,6 +448,8 @@ pub struct AcpiPower {
     pub waking_vector: u32,
     /// FACS X firmware waking vector (protected/long-mode entry).
     pub x_waking_vector: u64,
+    /// FACS flags: bit0 S4BIOS_F, bit1 64BIT_WAKE_F.
+    pub facs_flags: u32,
     pub pm1a_evt: u32,
     pub pm1b_evt: u32,
     pub pm1_evt_len: u8,
@@ -441,6 +469,7 @@ static ACPI: Mutex<AcpiPower> = Mutex::new(AcpiPower {
     facs_addr: 0,
     waking_vector: 0,
     x_waking_vector: 0,
+    facs_flags: 0,
     pm1a_evt: 0,
     pm1b_evt: 0,
     pm1_evt_len: 0,
@@ -588,6 +617,7 @@ pub fn init_acpi(rsdp_addr: u64) {
                 facs_addr: u32_at(&fadt, 36) as u64,
                 waking_vector: 0,
                 x_waking_vector: 0,
+                facs_flags: 0,
                 pm1a_evt: u32_at(&fadt, 56),
                 pm1b_evt: u32_at(&fadt, 60),
                 pm1_evt_len: if fadt_len > 88 { fadt[88] } else { 0 },
@@ -608,6 +638,7 @@ pub fn init_acpi(rsdp_addr: u64) {
                     if &facs[0..4] == b"FACS" {
                         power.waking_vector = u32_at(&facs, 12);
                         power.x_waking_vector = u64_at(&facs, 24);
+                        power.facs_flags = u32_at(&facs, 8);
                     } else {
                         println!("[power] FACS signature mismatch at {:#x}", power.facs_addr);
                     }
@@ -1076,11 +1107,30 @@ pub fn selftest() {
 
     // Keyboard layout remap.
     set_keyboard_layout(KeyboardLayout::Uk);
-    check("layout UK shift-2", layout_remap(0x03, true, b'@') == b'"');
-    check("layout UK shift-quote", layout_remap(0x28, true, b'"') == b'@');
+    check("layout UK shift-2", layout_char(0x03, true, b'@') == '"');
+    check("layout UK shift-quote", layout_char(0x28, true, b'"') == '@');
+    check("layout UK shift-3 pound", layout_char(0x04, true, b'#') == '\u{a3}');
     set_keyboard_layout(KeyboardLayout::Us);
-    check("layout US shift-2", layout_remap(0x03, true, b'@') == b'@');
+    check("layout US shift-2", layout_char(0x03, true, b'@') == '@');
+    check("layout US shift-3 hash", layout_char(0x04, true, b'#') == '#');
     set_keyboard_layout(KeyboardLayout::Uk);
+
+    // Stage 77 IME: AltGr direct, dead keys, hex entry.
+    {
+        use crate::drivers::usb::hid_report::Ime;
+        let mut ime = Ime::new();
+        check("ime altgr euro", ime.feed('4', true) == Some('\u{20ac}'));
+        check("ime altgr e-acute", ime.feed('e', true) == Some('\u{e9}'));
+        check("ime dead acute absorb", ime.feed('\'', true).is_none());
+        check("ime dead acute combine", ime.feed('e', false) == Some('\u{e9}'));
+        check("ime dead grave absorb", ime.feed('`', true).is_none());
+        check("ime dead grave space", ime.feed(' ', false) == Some('`'));
+        ime.start_unicode();
+        check("ime hex absorb", ime.feed('a', false).is_none()
+            && ime.feed('3', false).is_none());
+        check("ime hex pound", ime.feed('\n', false) == Some('\u{a3}'));
+        check("ime plain", ime.feed('x', false) == Some('x'));
+    }
 
     // IPP request build + response parse (fixture response:
     // successful-ok, job-id 42).
@@ -1133,4 +1183,377 @@ pub fn selftest() {
     fail += f;
 
     println!("[platformtest] {} passed, {} failed", pass, fail);
+}
+
+// ---------- Stage 77: ACPI S3 suspend/resume (x86_64) ----------
+//
+// Enter: save callee-saved regs + rsp, install a real-mode wake
+// trampoline at physical 0x90000 (below 1 MiB, identity-mapped; 0x7000
+// collided with OVMF's own S3 resume copy in QEMU),
+// point the FACS firmware waking vector at it, clear PM1 status,
+// write _S3_ SLP_TYP | SLP_EN to PM1a/PM1b_CNT. On wake the
+// firmware jumps to the trampoline in real mode; it enables A20,
+// loads a small GDT, enters protected mode, restores PAE + the
+// saved CR3 + EFER.LME/NXE + paging, far-jumps to a 64-bit stub
+// that jumps to s3_resume_entry, which restores rsp/regs and
+// returns 1 from s3_suspend_asm. RAM (kernel, heap, page tables)
+// survives S3 by definition; CPU/device state does not — the
+// caller re-initialises GDT/IDT/PIC/PIT/PS2/serial and redraws.
+// Devices NOT re-initialised on resume (documented gate): USB
+// host controllers, network, audio, storage controllers (IDE
+// transfers re-issue commands per request and are expected to
+// work; QEMU evidence in tests/stage77_final.py). Suspend is
+// only ever entered from the explicit `power suspend` command.
+//
+// Trampoline bytes are hand-assembled; layout:
+//   0x90000 16-bit entry, 0x90040 GDT pointer, 0x90050 GDT
+//   (null, code32, data32, code64), then 32-bit + 64-bit stubs
+//   appended after the 16-bit code (offsets patched at install:
+//   CR3 imm32 and the 64-bit resume address imm64).
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".section .bss",
+    ".globl s3_saved_rsp",
+    "s3_saved_rsp: .quad 0",
+    ".section .text",
+    ".globl s3_suspend_asm",
+    "s3_suspend_asm:",
+    "push rbx",
+    "push rbp",
+    "push r12",
+    "push r13",
+    "push r14",
+    "push r15",
+    "mov [rip + s3_saved_rsp], rsp",
+    "call rdi",
+    ".globl s3_resume_continue",
+    "s3_resume_continue:",
+    "pop r15",
+    "pop r14",
+    "pop r13",
+    "pop r12",
+    "pop rbp",
+    "pop rbx",
+    "ret",
+    ".globl s3_resume_entry",
+    "s3_resume_entry:",
+    "mov dx, 0x3F8",
+    "mov al, 0x52", // 'R'
+    "out dx, al",
+    "mov rsp, [rip + s3_saved_rsp]",
+    "mov rax, 1",
+    "jmp s3_resume_continue",
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn s3_suspend_asm(enter: extern "C" fn() -> u64) -> u64;
+    fn s3_resume_entry();
+    fn s3_resume_continue();
+    static s3_saved_rsp: u64;
+}
+
+#[cfg(target_arch = "x86_64")]
+const TRAMPOLINE_PHYS: u64 = 0x90000; // below EBDA; 0x7000 collided with OVMF's own S3 resume copy in QEMU (#UD before our entry)
+#[cfg(target_arch = "x86_64")]
+static S3_ENTER: Mutex<Option<(u16, u16, u16)>> = Mutex::new(None);
+
+/// PM1 write + halt loop; runs with interrupts off on the
+/// suspend stack. Returns 0 if the machine did not suspend
+/// (firmware ignored the request) so the caller can recover.
+#[cfg(target_arch = "x86_64")]
+extern "C" fn s3_enter() -> u64 {
+    let (pm1a, pm1b, value) = S3_ENTER.lock().unwrap_or((0, 0, 0));
+    if pm1a == 0 {
+        return 0;
+    }
+    unsafe {
+        core::arch::asm!(
+            "out dx, ax",
+            in("dx") pm1a,
+            in("ax") value,
+            options(nomem, nostack, preserves_flags)
+        );
+        if pm1b != 0 {
+            core::arch::asm!(
+                "out dx, ax",
+                in("dx") pm1b,
+                in("ax") value,
+                options(nomem, nostack, preserves_flags)
+            );
+        }
+        // If S3 took effect the CPU stops here and resumes via
+        // the trampoline; reaching the loop means it did not.
+        for _ in 0..100 {
+            core::arch::asm!("hlt", options(nomem, nostack));
+        }
+    }
+    0
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SuspendOutcome {
+    /// Woke from S3; caller must re-init devices + sti.
+    Resumed,
+    /// S3 data present but the machine did not suspend.
+    Failed,
+    /// No _S3_/FACS/PM1 data — suspend unavailable.
+    Unsupported,
+}
+
+/// Attempt ACPI S3. On `Resumed` interrupts are still off and
+/// segment registers hold trampoline descriptors: the caller
+/// must reload GDT/IDT, re-init PIC/PIT/input/serial, redraw,
+/// then enable interrupts, before doing anything else.
+#[cfg(target_arch = "x86_64")]
+pub fn acpi_suspend() -> SuspendOutcome {
+    let power = acpi_power();
+    let (Some(slp_typ), true, true) = (
+        power.slp_typ_s3,
+        power.pm1a_cnt != 0 && power.pm1a_cnt <= 0xFFFF,
+        power.facs_addr != 0,
+    ) else {
+        return SuspendOutcome::Unsupported;
+    };
+    // Copy the current PML4 to 0x91000 and resume with that
+    // CR3: the existing tables carry the heap window
+    // (scattered frames at KERNEL_BASE+4GiB) and framebuffer
+    // mappings a fresh identity map cannot reproduce (Stage
+    // 77 evidence: identity resume tables reached the shell
+    // but the allocator then failed), while the copy keeps
+    // the top level out of firmware-resume scratch memory.
+    let cr3: u64 = 0x91000;
+    unsafe {
+        let cur: u64;
+        core::arch::asm!("mov {}, cr3", out(reg) cur, options(nomem, nostack));
+        let src = (cur + 0xFFFF_8000_0000_0000) as *const u64;
+        let dst = (cr3 + 0xFFFF_8000_0000_0000) as *mut u64;
+        for i in 0..512 {
+            core::ptr::write_volatile(dst.add(i), core::ptr::read_volatile(src.add(i)));
+        }
+    }
+    // 16-bit entry (offsets from TRAMPOLINE_PHYS).
+    let mut img: [u8; 0x300] = [0; 0x300];
+    let code16: &[u8] = &[
+        0xFA,                   // cli
+        0xBA, 0xF8, 0x03,       // mov dx,0x3F8 (serial debug)
+        0xB0, b'W',             // mov al,'W'
+        0xEE,                   // out dx,al
+        0xB8, 0x00, 0x90,       // mov ax,0x9000 (trampoline segment)
+        0x8E, 0xD8,             // mov ds,ax
+        0x31, 0xC0,             // xor ax,ax
+        0x8E, 0xC0,             // mov es,ax
+        0x8E, 0xD0,             // mov ss,ax
+        0xBC, 0xF0, 0xFF,       // mov sp,0xFFF0 (stack top phys 0xFFF0)
+        0x0F, 0x01, 0x16, 0x40, 0x00, // lgdt [0x0040] (DS=0x9000 -> phys 0x90040)
+        0xE4, 0x92,             // in al,0x92
+        0x0C, 0x02,             // or al,2 (A20)
+        0x24, 0xFE,             // and al,~1 (no reset)
+        0xE6, 0x92,             // out 0x92,al
+        0x0F, 0x20, 0xC0,       // mov eax,cr0
+        0x66, 0x83, 0xC8, 0x01, // or eax,1 (PE)
+        0x0F, 0x22, 0xC0,       // mov cr0,eax
+        0x66, 0xEA, 0x80, 0x00, 0x09, 0x00, 0x08, 0x00, // jmp far 0x08:0x90080 (ptr32:16)
+    ];
+    img[..code16.len()].copy_from_slice(code16);
+    // GDT pointer at 0x40: limit 31, base 0x90050.
+    img[0x40..0x42].copy_from_slice(&31u16.to_le_bytes());
+    img[0x42..0x46].copy_from_slice(&0x90050u32.to_le_bytes());
+    // GDT at 0x50: null, code32, data32, code64.
+    let gdt: [u64; 4] = [
+        0,
+        0x00CF_9A00_0000_FFFF,
+        0x00CF_9200_0000_FFFF,
+        0x00AF_9A00_0000_FFFF,
+    ];
+    for (i, e) in gdt.iter().enumerate() {
+        img[0x50 + i * 8..0x58 + i * 8].copy_from_slice(&e.to_le_bytes());
+    }
+    // 32-bit stub at 0x80.
+    let code32: &[u8] = &[
+        0x66, 0xB8, 0x10, 0x00, // mov ax,0x10
+        0x8E, 0xD8,             // mov ds,ax
+        0x8E, 0xC0,             // mov es,ax
+        0x8E, 0xD0,             // mov ss,ax
+        0x0F, 0x20, 0xC0,       // mov eax,cr0
+        0x83, 0xE0, 0xFB,       // and eax,~4 (clear EM)
+        0x83, 0xC8, 0x02,       // or eax,2 (MP)
+        0x0F, 0x22, 0xC0,       // mov cr0,eax
+        0x0F, 0x20, 0xE0,       // mov eax,cr4
+        0x0D, 0x20, 0x06, 0x00, 0x00, // or eax,0x620 PAE|OSFXSR|OSXMMEXCPT
+        0x0F, 0x22, 0xE0,       // mov cr4,eax
+        0xB8, 0, 0, 0, 0,       // mov eax,<cr3> (patched)
+        0x0F, 0x22, 0xD8,       // mov cr3,eax
+        0xB9, 0x80, 0x00, 0x00, 0xC0, // mov ecx,0xC0000080
+        0x0F, 0x32,             // rdmsr
+        0x0D, 0x00, 0x01, 0x00, 0x00, // or eax,0x100 LME
+        0x0D, 0x00, 0x08, 0x00, 0x00, // or eax,0x800 NXE
+        0x0F, 0x30,             // wrmsr
+        0x0F, 0x20, 0xC0,       // mov eax,cr0
+        0x0D, 0x00, 0x00, 0x00, 0x80, // or eax,0x80000000 PG
+        0x0F, 0x22, 0xC0,       // mov cr0,eax
+        0xEA, 0xE0, 0x00, 0x09, 0x00, 0x18, 0x00, // jmp far 0x18:0x900E0
+    ];
+    img[0x80..0x80 + code32.len()].copy_from_slice(code32);
+    // Patch CR3 imm32 (imm offset within code32 = 34; verified
+    // by objdump disassembly of the byte arrays).
+    img[0x80 + 34..0x80 + 38].copy_from_slice(&(cr3 as u32).to_le_bytes());
+    // 64-bit stub at 0xE0 (code32 at 0x80 must end before it):
+    // serial 'Z'; mov rax,<resume>; jmp rax.
+    img[0xE0..0xE7].copy_from_slice(&[0x66, 0xBA, 0xF8, 0x03, 0xB0, b'Z', 0xEE]);
+    img[0xE7] = 0x48;
+    img[0xE8] = 0xB8;
+    // Jump to the resume stub inside the trampoline page
+    // (+0x200), not into kernel text: the trampoline page
+    // demonstrably executes on wake, kernel text at 1 MiB
+    // triple-faulted there (Stage 77 evidence).
+    let resume = TRAMPOLINE_PHYS + 0x200;
+    img[0xE9..0xF1].copy_from_slice(&resume.to_le_bytes());
+    img[0xF1] = 0xFF;
+    img[0xF2] = 0xE0;
+    // Resume stub at +0x200 (64-bit): serial 'R';
+    // mov rax,<&s3_saved_rsp>; mov rsp,[rax];
+    // mov rax,1; mov rcx,<s3_resume_continue>; jmp rcx.
+    let rstub: &[u8] = &[
+        0x66, 0xBA, 0xF8, 0x03, 0xB0, b'R', 0xEE,
+        0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,
+        0x48, 0x8B, 0x20,
+        0xB0, b'S', 0xEE,
+        0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00,
+        0x48, 0xB9, 0, 0, 0, 0, 0, 0, 0, 0,
+        0xFF, 0xE1,
+    ];
+    img[0x200..0x200 + rstub.len()].copy_from_slice(rstub);
+    let saved_addr = unsafe { &s3_saved_rsp as *const u64 as u64 };
+    img[0x200 + 9..0x200 + 17].copy_from_slice(&saved_addr.to_le_bytes());
+    let cont = s3_resume_continue as usize as u64;
+    img[0x200 + 32..0x200 + 40].copy_from_slice(&cont.to_le_bytes());
+    // 64-bit wake stub at 0xE0 (X waking vector entry: long
+    // mode + firmware identity paging, interrupts off):
+    // mov eax,<cr3>; mov cr3,rax; mov rax,<resume>; jmp rax.
+    // X stub (64-bit wake entry): EDK2 enters in protected
+    // mode with paging and long mode OFF (QEMU -d int evidence:
+    // CR0=0x33, EFER=0 at the far jump), so this stub does the
+    // full PAE -> CR3 -> EFER.LME -> CR0.PG transition itself.
+    // so this stub is 32-bit code: serial 'X', load our GDT,
+    // enable SSE + PAE, load our CR3, serial 'Y', far-jump to
+    // the 64-bit stub at +0xD0. (Stage 77 evidence: a 64-bit
+    // stub here decoded as 32-bit garbage and rebooted.)
+    let xstub: &[u8] = &[
+        0xBA, 0xF8, 0x03, 0x00, 0x00,       // mov edx,0x3F8
+        0xB0, b'X', 0xEE,                   // mov al,'X'; out dx,al
+        0x0F, 0x01, 0x15, 0x40, 0x00, 0x09, 0x00, // lgdt [0x90040]
+        0x0F, 0x20, 0xC0,                   // mov eax,cr0
+        0x83, 0xE0, 0xFB,                   // and eax,~4 (EM)
+        0x83, 0xC8, 0x02,                   // or eax,2 (MP)
+        0x0F, 0x22, 0xC0,                   // mov cr0,eax
+        0x0F, 0x20, 0xE0,                   // mov eax,cr4
+        0x0D, 0x20, 0x06, 0x00, 0x00,       // or eax,0x620 PAE|OSFXSR|OSXMMEXCPT
+        0x0F, 0x22, 0xE0,                   // mov cr4,eax
+        0xB8, 0, 0, 0, 0,                   // mov eax,<cr3> patched
+        0x0F, 0x22, 0xD8,                   // mov cr3,eax
+        0x0F, 0x20, 0xD8,                   // mov eax,cr3 (readback)
+        0x3D, 0x00, 0x10, 0x09, 0x00,       // cmp eax,0x91000
+        0x74, 0x03,                         // je +3 (skip fail marker)
+        0xB0, b'!', 0xEE,                   // mov al,'!'; out dx,al
+        0xB9, 0x80, 0x00, 0x00, 0xC0,       // mov ecx,0xC0000080
+        0x0F, 0x32,                         // rdmsr
+        0x0D, 0x00, 0x01, 0x00, 0x00,       // or eax,0x100 LME
+        0x0D, 0x00, 0x08, 0x00, 0x00,       // or eax,0x800 NXE
+        0x0F, 0x30,                         // wrmsr
+        0x0F, 0x20, 0xC0,                   // mov eax,cr0
+        0x0D, 0x00, 0x00, 0x00, 0x80,       // or eax,0x80000000 PG
+        0x0F, 0x22, 0xC0,                   // mov cr0,eax
+        0x66, 0xB8, 0x10, 0x00,             // mov ax,0x10 (our data
+        0x8E, 0xD8,                         // segment; firmware
+        0x8E, 0xC0,                         // selectors are invalid
+        0x8E, 0xD0,                         // in our GDT) ds/es/ss
+        0xB0, b'Y', 0xEE,                   // mov al,'Y'; out dx,al
+        0xEA, 0xE0, 0x00, 0x09, 0x00, 0x18, 0x00, // jmp far 0x18:0x900E0
+    ];
+    img[0x100..0x100 + xstub.len()].copy_from_slice(xstub);
+    img[0x100 + 39..0x100 + 43].copy_from_slice(&(cr3 as u32).to_le_bytes());
+    let virt = (TRAMPOLINE_PHYS + 0xFFFF_8000_0000_0000) as *mut u8;
+    let facs = (power.facs_addr + 0xFFFF_8000_0000_0000) as *mut u8;
+    let (old_waking, old_x_waking, old_flags) = unsafe {
+        core::ptr::copy_nonoverlapping(img.as_ptr(), virt, img.len());
+        let old_waking = core::ptr::read_volatile(facs.add(12) as *const u32);
+        let old_x_waking = core::ptr::read_volatile(facs.add(24) as *const u64);
+        let old_flags = core::ptr::read_volatile(facs.add(8) as *const u32);
+        core::ptr::write_volatile(facs.add(12) as *mut u32, TRAMPOLINE_PHYS as u32);
+        // Also offer the 64-bit wake entry (X vector -> stub at
+        // +0xE0) and set 64BIT_WAKE_F: OVMF in QEMU crashed in
+        // its own resume code before reaching the real-mode
+        // vector with only that set (Stage 77 evidence).
+        core::ptr::write_volatile(facs.add(24) as *mut u64, TRAMPOLINE_PHYS + 0x100);
+        let flags = core::ptr::read_volatile(facs.add(8) as *const u32);
+        core::ptr::write_volatile(facs.add(8) as *mut u32, flags | 2);
+        (old_waking, old_x_waking, old_flags)
+    };
+    // Clear PM1 status + enable wake events (PM1_EN at EVT+2
+    // for the usual 4-byte EVT block: status 2, enable 2).
+    unsafe {
+        for evt in [power.pm1a_evt, power.pm1b_evt] {
+            if evt != 0 && evt <= 0xFFFF {
+                core::arch::asm!(
+                    "out dx, ax",
+                    in("dx") evt as u16,
+                    in("ax") 0xFFFFu16,
+                    options(nomem, nostack, preserves_flags)
+                );
+                core::arch::asm!(
+                    "out dx, ax",
+                    in("dx") (evt + 2) as u16,
+                    in("ax") 0xFFFFu16,
+                    options(nomem, nostack, preserves_flags)
+                );
+            }
+        }
+    }
+    let value: u16 = ((slp_typ as u16) << 10) | (1 << 13);
+    *S3_ENTER.lock() = Some((
+        power.pm1a_cnt as u16,
+        if power.pm1b_cnt <= 0xFFFF { power.pm1b_cnt as u16 } else { 0 },
+        value,
+    ));
+    println!(
+        "[power] ACPI S3: waking vector {:#x} x-vector {:#x} cr3 {:#x} facs_flags {:#x}, writing {:#06x} to PM1a_CNT {:#x} — suspending",
+        TRAMPOLINE_PHYS, TRAMPOLINE_PHYS + 0x100, cr3, power.facs_flags, value, power.pm1a_cnt
+    );
+    let result = unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+        s3_suspend_asm(s3_enter)
+    };
+    // Restore the firmware waking vectors either way.
+    unsafe {
+        core::ptr::write_volatile(facs.add(12) as *mut u32, old_waking);
+        core::ptr::write_volatile(facs.add(24) as *mut u64, old_x_waking);
+        core::ptr::write_volatile(facs.add(8) as *mut u32, old_flags);
+    }
+    if result == 1 {
+        SuspendOutcome::Resumed
+    } else {
+        unsafe {
+            core::arch::asm!("sti", options(nomem, nostack));
+        }
+        SuspendOutcome::Failed
+    }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub fn acpi_suspend() -> SuspendOutcome {
+    SuspendOutcome::Unsupported
+}
+
+/// Set after an S3 resume: network/USB/audio devices were
+/// reset by the sleep and are NOT re-initialised, so callers
+/// must not poll them (Stage 77 evidence: net::poll on the
+/// reset virtio device after resume jumped into data).
+static RESUMED_FROM_S3: AtomicBool = AtomicBool::new(false);
+pub fn resumed_from_s3() -> bool {
+    RESUMED_FROM_S3.load(Ordering::Relaxed)
+}
+pub fn mark_resumed_from_s3() {
+    RESUMED_FROM_S3.store(true, Ordering::Relaxed);
 }

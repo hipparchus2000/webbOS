@@ -200,6 +200,9 @@ pub struct InputEvent {
     pub event_type: EventType,
     pub keycode: u16,
     pub ascii: u8,
+    /// Stage 77: Unicode codepoint for text keys (0 = none;
+    /// £/€/accented have ascii 0 and the codepoint here).
+    pub unicode: u32,
     pub x: i32,
     pub y: i32,
     pub button: u8,
@@ -213,6 +216,7 @@ pub const MOD_CTRL: u8 = 0x02;
 pub const MOD_ALT: u8 = 0x04;
 pub const MOD_CAPS: u8 = 0x08;
 pub const MOD_NUM: u8 = 0x10;
+pub const MOD_ALTGR: u8 = 0x20;
 
 /// TK2-06: `ascii` codes for extended (E0-prefixed) keys, which have
 /// no printable ASCII. The desktop matches on these (e.g. to scroll
@@ -232,8 +236,10 @@ pub struct KeyboardDriver {
     shift_pressed: bool,
     ctrl_pressed: bool,
     alt_pressed: bool,
+    altgr_pressed: bool,
     caps_lock: bool,
     num_lock: bool,
+    ime: crate::drivers::usb::hid_report::Ime,
     /// TK2-06: the previous scancode was the 0xE0 extended prefix,
     /// so this byte is an arrow / navigation key, not a normal key.
     /// Cleared on the next byte; a stray 0xE0 costs at most one
@@ -247,8 +253,10 @@ impl KeyboardDriver {
             shift_pressed: false,
             ctrl_pressed: false,
             alt_pressed: false,
+            altgr_pressed: false,
             caps_lock: false,
             num_lock: true,
+            ime: crate::drivers::usb::hid_report::Ime::new(),
             e0_prefix: false,
         }
     }
@@ -301,6 +309,11 @@ impl KeyboardDriver {
 
         if self.e0_prefix {
             self.e0_prefix = false;
+            if keycode == 0x38 {
+                // Right Alt = AltGr (Stage 77).
+                self.altgr_pressed = !is_release;
+                return None;
+            }
             // Releases carry no text; the desktop ignores them.
             let ascii = if is_release {
                 0
@@ -321,6 +334,7 @@ impl KeyboardDriver {
                 event_type: if is_release { EventType::KeyRelease } else { EventType::KeyPress },
                 keycode: keycode as u16,
                 ascii,
+                unicode: 0,
                 x: 0, y: 0, button: 0, scroll: 0, modifiers: 0,
             });
         }
@@ -333,39 +347,59 @@ impl KeyboardDriver {
             0x45 => if is_release { self.num_lock = !self.num_lock; }
             _ => {}
         }
-        
+
         let mut modifiers = 0u8;
         if self.shift_pressed { modifiers |= MOD_SHIFT; }
         if self.ctrl_pressed { modifiers |= MOD_CTRL; }
         if self.alt_pressed { modifiers |= MOD_ALT; }
         if self.caps_lock { modifiers |= MOD_CAPS; }
         if self.num_lock { modifiers |= MOD_NUM; }
-        
-        let ascii = if is_release {
-            0
-        } else if self.ctrl_pressed {
-            // Stage 75 clipboard: Ctrl+letter as control codes
-            // 1..=26 (Ctrl+C=3, Ctrl+V=22, Ctrl+X=24, Ctrl+A=1)
-            // so the desktop key path (u8) can see them; modifiers
-            // were previously dropped before the UI.
+        if self.altgr_pressed { modifiers |= MOD_ALTGR; }
+
+        // Stage 77 unicode/IME path (mirrors the HID parser).
+        if !is_release && self.ctrl_pressed && self.shift_pressed && keycode == 0x16 {
+            self.ime.start_unicode();
+            return None;
+        }
+        let base_ascii = scancode_to_ascii(keycode, self.shift_pressed, self.caps_lock);
+        if !is_release && base_ascii == 27 {
+            self.ime.cancel();
+        }
+        let (ascii, unicode) = if is_release {
+            (0, 0)
+        } else if self.ctrl_pressed && !self.ime.pending() {
             let base = scancode_to_ascii(keycode, false, false);
             if base.is_ascii_lowercase() {
-                base - b'a' + 1
+                (base - b'a' + 1, 0)
             } else {
-                0
+                (0, 0)
+            }
+        } else if base_ascii >= 0x20 && base_ascii != 127 {
+            let ch = crate::platform::layout_char(keycode, self.shift_pressed, base_ascii);
+            match self.ime.feed(ch, self.altgr_pressed) {
+                Some(out) => (
+                    if (out as u32) < 0x80 { out as u8 } else { 0 },
+                    out as u32,
+                ),
+                None => return None, // absorbed by IME
+            }
+        } else if self.ime.pending() && (base_ascii == 10 || base_ascii == 13) {
+            match self.ime.feed('\n', false) {
+                Some(out) => (
+                    if (out as u32) < 0x80 { out as u8 } else { 0 },
+                    out as u32,
+                ),
+                None => return None,
             }
         } else {
-            crate::platform::layout_remap(
-                keycode,
-                self.shift_pressed,
-                scancode_to_ascii(keycode, self.shift_pressed, self.caps_lock),
-            )
+            (base_ascii, 0)
         };
-        
+
         Some(InputEvent {
             event_type: if is_release { EventType::KeyRelease } else { EventType::KeyPress },
             keycode: keycode as u16,
             ascii,
+            unicode,
             x: 0, y: 0, button: 0, scroll: 0, modifiers,
         })
     }
@@ -880,6 +914,7 @@ pub fn poll_mouse_from_timer() -> Option<InputEvent> {
             event_type: EventType::MouseMove,
             keycode: 0,
             ascii: 0,
+            unicode: 0,
             x: current_x,
             y: current_y,
             button: buttons,

@@ -41,6 +41,13 @@ pub struct Element {
     /// Stage 72: decoded <img> image, filled by the browser
     /// after scripts run (None = not loaded / failed / not img).
     pub image: Option<alloc::sync::Arc<crate::browser::image::Image>>,
+    /// Stage 77: the `src` value `image` was loaded from (or
+    /// last attempted — failures are recorded too, so the
+    /// post-load sweep does not refetch a broken URL on every
+    /// timer tick). None = never attempted. JS changing `src`
+    /// makes this stale, which is exactly what the sweep keys
+    /// on for timer/click-added images.
+    pub image_src: Option<String>,
 }
 
 impl Element {
@@ -52,6 +59,7 @@ impl Element {
             children: Vec::new(),
             computed_styles: Vec::new(),
             image: None,
+            image_src: None,
         }
     }
 

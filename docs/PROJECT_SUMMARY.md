@@ -1,4 +1,4 @@
-# WebbOS Project Summary
+# LenaOS Project Summary
 
 **Project:** WebbOS - A Web Browser Operating System  
 **Date:** January 2026  

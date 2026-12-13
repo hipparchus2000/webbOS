@@ -7306,6 +7306,13 @@ impl JsContext {
                 self.with_element(path, |e| e.get_attr("value").unwrap_or("").to_string())
                     .unwrap_or_default(),
             ))),
+            // Stage 77: src/href reflect the attribute, so the
+            // canonical JS image pattern (createElement('img'),
+            // i.src = ..., appendChild) reaches load_new_images.
+            "src" | "href" | "alt" | "title" => Ok(Some(Value::String(
+                self.with_element(path, |e| e.get_attr(prop).unwrap_or("").to_string())
+                    .unwrap_or_default(),
+            ))),
             "textContent" | "innerText" => Ok(Some(Value::String(
                 self.with_element(path, |e| html::text_content(e)).unwrap_or_default(),
             ))),
@@ -7357,7 +7364,7 @@ impl JsContext {
     /// assignment was handled (not stored as a plain property).
     fn dom_element_set(&mut self, path: &str, prop: &str, value: Value) -> Result<bool, JsErr> {
         match prop {
-            "id" | "className" | "value" => {
+            "id" | "className" | "value" | "src" | "href" | "alt" | "title" => {
                 let attr = if prop == "className" { "class" } else { prop };
                 let v = value.to_string();
                 self.with_element_mut(path, |e| html::set_attr(e, attr, &v));

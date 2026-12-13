@@ -41,9 +41,9 @@ Microsoft Basic Data partition formatted exFAT from scratch
 compressed up-case table, root directory; single FAT) and verified
 by mounting it through the kernel exFAT driver and writing/reading
 back `/README.TXT`. The manifest notes the data partition. The
-running system still mounts only the ESP at boot (no multi-mount
-yet), so the data partition is for interchange/future use — its
-README says so. Formatting also corrected the exFAT mount parser's
+running system mounts the data partition at `/data` alongside
+the ESP at boot (Stage 77 multi-mount; cross-mount copy
+streams, cross-mount directory rename is refused). Formatting also corrected the exFAT mount parser's
 bitmap/up-case entry offsets to the spec (+20/+24); images from
 the old test builder need rebuilding.
 
@@ -130,8 +130,14 @@ directory swap, then free old). The apply log prints free heap
 before/after as streaming evidence.
 
 Limits: bootloader rollback covers `kernel.elf`, other files roll
-back via `ota rollback` once a kernel is running; the Pi
-bootloader does not count attempts yet.
+back via `ota rollback` once a kernel is running. Stage 77: the
+Pi bootloader counts attempts and rolls back with the same
+contract (max 2 attempts; backup `KERNEL8.BAK`, state
+`/OTASTATE.TXT`, restore-over only when the backup fits the
+existing cluster chain — the bootloader never allocates).
+Real Pi 3 gate: its SD card is on SDHOST, not SDHCI, so the
+check finds no card there and fails open until an SDHOST
+driver exists; Pi 4/5 card slot is SDHCI (build-only here).
 
 ## Soak harness
 
@@ -148,7 +154,10 @@ a setup-pending image is refused with a message.
 
 ## Verification
 
-`tests/stage76_platform2.py` covers the Stage 76 additions
+`tests/stage77_final.py` covers the Stage 77 sweep (S3
+suspend/resume, JS-added images, reader/Piper/Whisper,
+multi-mount install, Pi MSC registration, Pi OTA counting +
+rollback). `tests/stage76_platform2.py` covers the Stage 76 additions
 (graphical setup, exFAT install + host-side GPT/exFAT parse,
 48 MiB streaming OTA with heap-delta check, revocation fetching,
 reader/scaling/PDF/vault/power legs).

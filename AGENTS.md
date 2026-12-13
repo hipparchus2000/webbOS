@@ -1,4 +1,4 @@
-# WebbOS — Agent Documentation
+# LenaOS — Agent Documentation
 
 **For:** Future AI agents working on this project
 **Date:** 10 Dec 2026

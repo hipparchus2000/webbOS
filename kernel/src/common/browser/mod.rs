@@ -99,6 +99,12 @@ pub struct Browser {
     pub render_context: render::RenderContext,
     /// Stage 76: animated images on the current page.
     pub animations: Vec<AnimState>,
+    /// Stage 77: decoded-image budget spent on this page
+    /// (count + pixels), shared by the initial load and the
+    /// post-load sweep for JS-added images so a timer cannot
+    /// grow the page past the caps one img at a time.
+    img_count: usize,
+    img_pixels: usize,
     /// Stage 76 screen-reader focus index into a11y_items().
     pub a11y_focus: Option<usize>,
 }
@@ -140,6 +146,8 @@ impl Browser {
             scroll_y: 0.0,
             render_context,
             animations: Vec::new(),
+            img_count: 0,
+            img_pixels: 0,
             a11y_focus: None,
         }
     }
@@ -188,6 +196,8 @@ impl Browser {
                 self.render_context.layout_tree = None;
                 self.js = None;
                 self.animations.clear();
+                self.img_count = 0;
+                self.img_pixels = 0;
                 let document = html::parse(&content)?;
                 println!("[browser] navigate: parsed OK");
                 let document = Arc::new(Mutex::new(document));
@@ -214,12 +224,14 @@ impl Browser {
                     println!("[browser] navigate: scripts OK");
                 }
                 
-                // Stage 72: fetch + decode <img> images (after
-                // scripts, so script-added imgs are included;
-                // imgs added later by timers/clicks are not
-                // loaded — documented limit).
+                // Stage 72/77: fetch + decode <img> images
+                // (after scripts, so script-added imgs are
+                // included; imgs added later by timers/clicks
+                // or with a JS-changed src are swept up by
+                // load_new_images from poll_timers / click
+                // dispatch, animation registration included).
                 if self.config.images_enabled {
-                    self.load_images();
+                    self.load_new_images();
                 }
 
                 // Layout and render
@@ -460,21 +472,33 @@ impl Browser {
         Ok(())
     }
 
-    /// Stage 72: fetch and decode every <img src> in the
-    /// document (PNG/JPEG; http/https/file/data: URLs), storing
-    /// the decoded image on the element for layout/render.
-    /// Failures log and leave the alt-text fallback. Caps: 32
-    /// images per page, 2M decoded pixels total.
-    fn load_images(&mut self) {
+    /// Stage 72/77: fetch and decode every <img src> that has
+    /// not been attempted at its current src (PNG/JPEG/GIF/
+    /// WebP; http/https/file/data: URLs), storing the decoded
+    /// image on the element for layout/render and registering
+    /// animations. Called once after scripts on navigate, then
+    /// again after timer callbacks and click dispatch, so
+    /// imgs JS adds later (or whose src JS changes) load too.
+    /// Failures log, leave the alt-text fallback, and are
+    /// recorded in `image_src` so they are not refetched on
+    /// every sweep. Caps, shared across all sweeps of a page:
+    /// 32 images, 2M decoded pixels. Returns whether any
+    /// element's image changed (caller re-layouts/renders).
+    fn load_new_images(&mut self) -> bool {
+        if !self.config.images_enabled {
+            return false;
+        }
         let Some(doc_rc) = self.document.clone() else {
-            return;
+            return false;
         };
-        // Collect (dom_path, src) first: fetching needs &self
-        // and must not hold the document lock.
+        // Collect (dom_path, src) for stale imgs first:
+        // fetching needs &self and must not hold the lock.
         fn collect(elem: &html::Element, path: &str, out: &mut Vec<(String, String)>) {
             if elem.tag == "img" {
                 if let Some(src) = elem.get_attr("src") {
-                    if !src.is_empty() {
+                    if !src.is_empty()
+                        && elem.image_src.as_deref() != Some(src)
+                    {
                         out.push((String::from(path), String::from(src)));
                     }
                 }
@@ -492,13 +516,22 @@ impl Browser {
         }
         let mut imgs: Vec<(String, String)> = Vec::new();
         collect(&doc_rc.lock().root, "", &mut imgs);
-        if imgs.is_empty() {
-            return;
-        }
-        let mut total_pixels: usize = 0;
-        for (path, src) in imgs.iter().take(32) {
+        let mut changed = false;
+        for (path, src) in imgs.iter() {
+            if self.img_count >= 32 {
+                println!("[browser] img skipped (page image cap): {}", src);
+                // Record the attempt so the cap does not make
+                // every later sweep re-log the same skip.
+                let mut doc = doc_rc.lock();
+                if let Some(elem) = html::element_at_mut(&mut doc, path) {
+                    elem.image_src = Some(src.clone());
+                }
+                continue;
+            }
+            // A src change retires any animation registered
+            // for the old image at this path.
+            self.animations.retain(|a| a.path != *path);
             let bytes: Option<Vec<u8>> = if let Some(rest) = src.strip_prefix("data:") {
-                // data:image/png;base64,.... (base64 only)
                 match rest.split_once(',') {
                     Some((meta, payload)) if meta.contains("base64") => {
                         Some(base64_decode(payload))
@@ -515,16 +548,30 @@ impl Browser {
                     }
                 }
             };
+            // Record the attempt whatever happens next.
+            {
+                let mut doc = doc_rc.lock();
+                if let Some(elem) = html::element_at_mut(&mut doc, path) {
+                    elem.image_src = Some(src.clone());
+                    if bytes.is_none() && elem.image.is_some() {
+                        elem.image = None;
+                        changed = true;
+                    }
+                }
+            }
             let Some(bytes) = bytes else { continue };
             // Stage 76: animated GIF/WebP first; stills fall
             // through to the single-image decode below.
             if let Some(anim) = image::decode_animation(&bytes) {
-                let frame_pixels = (anim.width as usize) * (anim.height as usize);
-                total_pixels += frame_pixels * anim.frames.len();
-                if total_pixels > 2_097_152 {
+                let pixels = (anim.width as usize)
+                    * (anim.height as usize)
+                    * anim.frames.len();
+                if self.img_pixels + pixels > 2_097_152 {
                     println!("[browser] img skipped (page pixel cap): {}", src);
                     continue;
                 }
+                self.img_pixels += pixels;
+                self.img_count += 1;
                 println!(
                     "[browser] img animated {} {}x{} frames={} loop={} src={}",
                     image::format_name(&bytes),
@@ -542,6 +589,7 @@ impl Browser {
                     let mut doc = doc_rc.lock();
                     if let Some(elem) = html::element_at_mut(&mut doc, path) {
                         elem.image = Some(frames[0].clone());
+                        changed = true;
                     }
                 }
                 self.animations.push(AnimState {
@@ -562,11 +610,13 @@ impl Browser {
             }
             match image::decode(&bytes) {
                 Ok(img) => {
-                    total_pixels += (img.width as usize) * (img.height as usize);
-                    if total_pixels > 2_097_152 {
+                    let pixels = (img.width as usize) * (img.height as usize);
+                    if self.img_pixels + pixels > 2_097_152 {
                         println!("[browser] img skipped (page pixel cap): {}", src);
                         continue;
                     }
+                    self.img_pixels += pixels;
+                    self.img_count += 1;
                     println!(
                         "[browser] img decoded {} {}x{} px0={:08x} src={}",
                         image::format_name(&bytes),
@@ -578,6 +628,7 @@ impl Browser {
                     let mut doc = doc_rc.lock();
                     if let Some(elem) = html::element_at_mut(&mut doc, path) {
                         elem.image = Some(Arc::new(img));
+                        changed = true;
                     }
                 }
                 Err(e) => {
@@ -585,6 +636,7 @@ impl Browser {
                 }
             }
         }
+        changed
     }
 
     /// Stage 76: swap in the next frame of every animated
@@ -831,6 +883,8 @@ impl Browser {
             Some(ctx) => ctx.dispatch_click(&path),
             None => false,
         };
+        // Stage 77: click handlers may add/change imgs.
+        self.load_new_images();
         let _ = self.layout();
         let _ = self.render();
         handled
@@ -853,6 +907,8 @@ impl Browser {
             Some(ctx) => ctx.dispatch_click(&path),
             None => false,
         };
+        // Stage 77: click handlers may add/change imgs.
+        self.load_new_images();
         let _ = self.layout();
         let _ = self.render();
         handled
@@ -1193,6 +1249,12 @@ pub fn poll_timers() {
             if ctx.pump_timers() {
                 dirty = true;
             }
+        }
+        // Stage 77: timer callbacks may add/change imgs;
+        // sweep before advancing animations so a just-added
+        // animated img registers in the same tick.
+        if dirty && browser.load_new_images() {
+            dirty = true;
         }
         // Stage 76: advance animated images whose frame is due.
         if browser.poll_animations() {

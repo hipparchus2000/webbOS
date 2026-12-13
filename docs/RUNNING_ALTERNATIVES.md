@@ -1,4 +1,4 @@
-# Alternative Ways to Run WebbOS
+# Alternative Ways to Run LenaOS
 
 This document describes alternative methods to build and run WebbOS on different platforms.
 

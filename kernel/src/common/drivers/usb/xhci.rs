@@ -905,6 +905,10 @@ impl Xhci {
                     let mut events: [Option<super::hid_report::HidEvent>; 16] =
                         [None; 16];
                     let mut count = 0;
+                    self.parser.set_layout_uk(
+                        crate::platform::keyboard_layout()
+                            == crate::platform::KeyboardLayout::Uk,
+                    );
                     self.parser
                         .process_keyboard_report(&report[..n.max(8).min(64)], &mut |ev| {
                             if count < events.len() {
@@ -933,6 +937,7 @@ impl Xhci {
                             },
                             keycode: ev.keycode,
                             ascii: ev.ascii,
+                            unicode: ev.unicode,
                             x: 0,
                             y: 0,
                             button: 0,

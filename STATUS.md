@@ -1,4 +1,4 @@
-# WebbOS Project Status
+# LenaOS Project Status
 
 **Date:** 10 Dec 2026
 

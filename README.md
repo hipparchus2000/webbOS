@@ -1,7 +1,8 @@
-# WebbOS
+# LenaOS
 
-A lightweight operating system built on bare metal. Written from scratch in
-Rust by LLMs — originally Kimi and Claude, more recently Muse. It boots
+Complete operating system (x86_64 and ARM64) with its own browser, desktop and local inference engine to facilitate airgapped local intelligence, written in Rust by LLMs — originally Kimi and Claude, more recently Muse.
+
+A lean OS and desktop written in Rust with built-in inference engines — a low attack surface for local embedded intelligence. (Formerly WebbOS; renamed LenaOS at the top level only, 13 Dec 2026 — code identifiers and stage history keep the old name.) It boots
 from UEFI on x86_64, and the full kernel also boots on ARM64 (Raspberry
 Pi 3 in QEMU; Pi 4/5 build-only so far, real hardware untested). It has
 its own browser with a JavaScript engine and in-tree TLS 1.3, a desktop with apps, FAT32
@@ -16,16 +17,18 @@ filesystems, networking, audio, desktop and LLM inference; no V8, no
 rustls, no libc — which keeps that attack surface tiny. Screenshots are
 from the real thing running in QEMU.
 
-Code: https://github.com/hipparchus2000/webbOS
+Code: https://github.com/hipparchus2000/webbOS (GitHub repository rename to LenaOS pending; GitHub redirects old repository URLs after a rename)
 
-> **Status (12 Dec 2026):** booting, desktop, browser and local LLM working
-> in QEMU (x86_64; full kernel also on Pi 3). See
+> **Status (13 Dec 2026):** Stage 77 integrated and renamed LenaOS at the
+> top level; booting, desktop, browser and local LLM working in QEMU
+> (x86_64; full kernel also on Pi 3; builds x86_64/pi3/pi4/pi5, 0 errors).
+> Real hardware testing is next. See
 > [Current status](#current-status-12-dec-2026) below and
 > [STATUS.md](STATUS.md) for detail.
 
 ## What it is
 
-WebbOS boots straight into a graphical desktop with a browser, apps and user
+LenaOS boots straight into a graphical desktop with a browser, apps and user
 management — no host operating system underneath. The kernel, bootloader,
 browser engine, desktop and drivers are all written in Rust, from scratch.
 
@@ -125,12 +128,20 @@ More screenshots from the December 2026 tyre-kicking passes (including Terminal,
   a screen reader (formant speech of focused elements); vault v2
   per-sector generations ending nonce reuse. Capture and Bluetooth
   are gated on QEMU models that do not exist (usb-audio is
-  playback-only, no BT dongle model); ACPI S3 is parsed/reported,
-  not entered (wake trampoline gate, docs/STAGE76_PLATFORM.md).
-  Pi 4/5 remain build-only and real hardware is untested.
-  Integrated verify: x86_64/pi3/pi4/pi5 builds 0 errors, fresh
-  x86 boot to login with platformtest 59/59, raspi3b boot to
-  login with USB HID keyboard. No third-party apps by
+  playback-only, no BT dongle model).
+- Stage 77 (final completable-code sweep, docs/STAGE77.md):
+  ACPI S3 suspend/resume with a real-mode wake trampoline and
+  device re-init (USB/net/audio not re-initialised); Pi MSC
+  registered as a block device; JS-added images fetched after
+  load (timers/clicks) with animation registration; SIMD axpy
+  in Piper/Whisper, model caching across utterances, Whisper
+  beam search and long-form segmentation; exFAT data
+  partition multi-mounted at /data alongside the ESP; Pi
+  bootloader OTA attempt counting/rollback parity (real Pi 3
+  SDHOST gate documented); IME basics (AltGr, dead keys,
+  Ctrl+Shift+U) and the £ key path via Unicode key events;
+  screen reader via Piper as an option. Pi 4/5 remain
+  build-only and real hardware is untested. No third-party apps by
   design — this is an appliance OS; local HTML5/CSS/JS single-page
   apps in its own browser are the only other thing it runs.
 
@@ -287,7 +298,7 @@ From the original specification (`urs.md`):
 - [Status](STATUS.md) — current implementation status, 12 Dec 2026
 - [TODO](TODO.md) — programme of work, in order
 - [Build Instructions](docs/BUILD.md) — detailed build process
-- [Running Guide](docs/RUNNING.md) — how to run WebbOS
+- [Running Guide](docs/RUNNING.md) — how to run LenaOS
 - [Architecture](docs/ARCHITECTURE.md) — system design and components
 - [Features](docs/FEATURES.md) — complete feature list
 - [Agent notes](AGENTS.md) — quick reference for AI agents working on this repo
@@ -300,7 +311,7 @@ Contributions are welcome! Please read our contributing guidelines for details.
 
 ## License
 
-This project is licensed under the MIT License — see the [LICENSE](LICENSE) file for details.
+LenaOS is licensed under the MIT License — see the [LICENSE](LICENSE) file for details. (MIT chosen as easier for hardware extensions.) Model weights fetched separately from Hugging Face keep their own licences — see [Models](#models) above.
 
 ## Acknowledgments
 
@@ -310,6 +321,6 @@ This project is licensed under the MIT License — see the [LICENSE](LICENSE) fi
 
 ---
 
-**WebbOS** — a lightweight operating system built on bare metal, written
+**LenaOS** — a lean operating system built on bare metal, written
 from scratch in Rust by LLMs (originally Kimi and Claude, more recently
 Muse).

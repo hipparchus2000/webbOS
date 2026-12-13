@@ -1,4 +1,4 @@
-# WebbOS Architecture
+# LenaOS Architecture
 
 This document describes the architecture of WebbOS, a web browser operating system written in Rust for x86_64 platforms.
 

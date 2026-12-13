@@ -31,6 +31,10 @@ pub const MOD_CTRL: u8 = 0x02;
 pub const MOD_ALT: u8 = 0x04;
 pub const MOD_CAPS: u8 = 0x08;
 pub const MOD_NUM: u8 = 0x10;
+/// Stage 77: AltGr (right Alt) — distinct from left Alt so
+/// UK AltGr combos (€, é, dead keys) can be told apart from
+/// Alt shortcuts.
+pub const MOD_ALTGR: u8 = 0x20;
 
 /// Extended-key ASCII codes (same values as the PS/2 driver).
 pub const KEY_UP: u8 = 0x81;
@@ -60,6 +64,11 @@ pub struct HidEvent {
     pub keycode: u16,
     /// Printable/extended ASCII for key events, else 0.
     pub ascii: u8,
+    /// Stage 77: Unicode codepoint for text keys (0 = none).
+    /// Equals `ascii` for ASCII text; £/€/accented chars have
+    /// ascii 0 and their codepoint here. Control/navigation
+    /// keys keep unicode 0 and use `ascii`.
+    pub unicode: u32,
     /// Absolute mouse position for mouse events.
     pub x: i32,
     pub y: i32,
@@ -75,6 +84,7 @@ impl HidEvent {
             kind,
             keycode: keycode as u16,
             ascii,
+            unicode: 0,
             x: 0,
             y: 0,
             button: 0,
@@ -141,6 +151,143 @@ fn keycode_to_ascii(keycode: u8, shift: bool, caps: bool) -> u8 {
     }
 }
 
+/// Stage 77 IME basics, shared by the HID parser and the
+/// PS/2 driver: AltGr direct combos, dead keys, and
+/// Ctrl+Shift+U hex entry. Bounded state (one pending dead
+/// key, up to 6 hex digits); no candidate window / CJK
+/// composition — that needs a dictionary and UI this
+/// appliance does not carry, stated honestly in the docs.
+/// `feed` returns the character to emit, or None when the
+/// key was absorbed (dead key / hex digit / trigger).
+#[derive(Clone, Copy)]
+pub struct Ime {
+    dead: Option<char>,
+    hex: Option<(u32, u8)>, // (value, digits) in Ctrl+Shift+U entry
+}
+
+impl Ime {
+    pub const fn new() -> Self {
+        Self { dead: None, hex: None }
+    }
+
+    pub fn pending(&self) -> bool {
+        self.dead.is_some() || self.hex.is_some()
+    }
+
+    /// Begin Ctrl+Shift+U hex entry.
+    pub fn start_unicode(&mut self) {
+        self.dead = None;
+        self.hex = Some((0, 0));
+    }
+
+    /// Feed one text character. `altgr` is the AltGr state
+    /// for this key. Control/navigation chars (Enter, Esc,
+    /// Backspace, Tab, extended codes) should not be fed
+    /// except Enter/Space to finish hex entry and Esc to
+    /// cancel — the drivers handle that split.
+    pub fn feed(&mut self, ch: char, altgr: bool) -> Option<char> {
+        if let Some((value, digits)) = self.hex {
+            if let Some(d) = ch.to_digit(16) {
+                if digits < 6 {
+                    self.hex = Some((value * 16 + d, digits + 1));
+                }
+                return None;
+            }
+            // Enter/space finish; anything else cancels and
+            // is then processed normally below.
+            self.hex = None;
+            if ch == '\n' || ch == '\r' || ch == ' ' {
+                if digits > 0 {
+                    return char::from_u32(value).filter(|c| !c.is_control());
+                }
+                return None;
+            }
+        }
+        if let Some(dead) = self.dead.take() {
+            if ch == ' ' {
+                return Some(dead);
+            }
+            if let Some(combined) = combine_dead(dead, ch) {
+                return Some(combined);
+            }
+            // No combination: emit the dead char itself; the
+            // current char is dropped (one-char return). This
+            // matches dead-key behaviour closely enough and
+            // never silently swallows both.
+            return Some(dead);
+        }
+        if altgr {
+            // Dead keys: AltGr+` ' ^ " ~ , then a letter.
+            if matches!(ch, '`' | '\'' | '^' | '"' | '~' | ',') {
+                self.dead = Some(ch);
+                return None;
+            }
+            if let Some(c) = altgr_char(ch) {
+                return Some(c);
+            }
+            return Some(ch);
+        }
+        Some(ch)
+    }
+
+    /// Cancel any pending composition (Esc).
+    pub fn cancel(&mut self) {
+        self.dead = None;
+        self.hex = None;
+    }
+}
+
+/// UK AltGr direct combos (the common ones).
+fn altgr_char(ch: char) -> Option<char> {
+    Some(match ch {
+        '4' => '\u{20ac}', // €
+        'a' => '\u{e1}', 'e' => '\u{e9}', 'i' => '\u{ed}',
+        'o' => '\u{f3}', 'u' => '\u{fa}', 'y' => '\u{fd}',
+        'A' => '\u{c1}', 'E' => '\u{c9}', 'I' => '\u{cd}',
+        'O' => '\u{d3}', 'U' => '\u{da}', 'Y' => '\u{dd}',
+        's' => '\u{df}', // ß
+        'c' => '\u{a9}', // ©
+        'r' => '\u{ae}', // ®
+        '1' => '\u{a1}', '?' => '\u{bf}',
+        _ => return None,
+    })
+}
+
+/// Dead-key combination table: grave/acute/circumflex/
+/// diaeresis/tilde over vowels (+ n/y), cedilla over c.
+fn combine_dead(dead: char, ch: char) -> Option<char> {
+    let table: &str = match (dead, ch) {
+        ('`', 'a') => "\u{e0}", ('`', 'e') => "\u{e8}",
+        ('`', 'i') => "\u{ec}", ('`', 'o') => "\u{f2}",
+        ('`', 'u') => "\u{f9}", ('`', 'A') => "\u{c0}",
+        ('`', 'E') => "\u{c8}", ('`', 'I') => "\u{cc}",
+        ('`', 'O') => "\u{d2}", ('`', 'U') => "\u{d9}",
+        ('\'', 'a') => "\u{e1}", ('\'', 'e') => "\u{e9}",
+        ('\'', 'i') => "\u{ed}", ('\'', 'o') => "\u{f3}",
+        ('\'', 'u') => "\u{fa}", ('\'', 'y') => "\u{fd}",
+        ('\'', 'A') => "\u{c1}", ('\'', 'E') => "\u{c9}",
+        ('\'', 'I') => "\u{cd}", ('\'', 'O') => "\u{d3}",
+        ('\'', 'U') => "\u{da}", ('\'', 'Y') => "\u{dd}",
+        ('^', 'a') => "\u{e2}", ('^', 'e') => "\u{ea}",
+        ('^', 'i') => "\u{ee}", ('^', 'o') => "\u{f4}",
+        ('^', 'u') => "\u{fb}", ('^', 'A') => "\u{c2}",
+        ('^', 'E') => "\u{ca}", ('^', 'I') => "\u{ce}",
+        ('^', 'O') => "\u{d4}", ('^', 'U') => "\u{db}",
+        ('"', 'a') => "\u{e4}", ('"', 'e') => "\u{eb}",
+        ('"', 'i') => "\u{ef}", ('"', 'o') => "\u{f6}",
+        ('"', 'u') => "\u{fc}", ('"', 'y') => "\u{ff}",
+        ('"', 'A') => "\u{c4}", ('"', 'E') => "\u{cb}",
+        ('"', 'I') => "\u{cf}", ('"', 'O') => "\u{d6}",
+        ('"', 'U') => "\u{dc}",
+        ('~', 'a') => "\u{e3}", ('~', 'n') => "\u{f1}",
+        ('~', 'o') => "\u{f5}", ('~', 'A') => "\u{c3}",
+        ('~', 'N') => "\u{d1}", ('~', 'O') => "\u{d5}",
+        (',', 'c') => "\u{e7}", (',', 'C') => "\u{c7}",
+        _ => return None,
+    };
+    table.chars().next()
+}
+
 /// Stateful boot-report parser (one per HID function set; the
 /// transports keep a single instance, as the Pi driver always
 /// did — two keyboards would share modifier/caps state).
@@ -151,8 +298,14 @@ pub struct HidParser {
     shift_pressed: bool,
     ctrl_pressed: bool,
     alt_pressed: bool,
+    altgr_pressed: bool,
     caps_lock: bool,
     num_lock: bool,
+    /// Stage 77: UK layout (default, matching the platform
+    /// default en-GB) vs US. The full kernel syncs this from
+    /// platform settings; kernel-pi keeps the UK default.
+    layout_uk: bool,
+    ime: Ime,
     // Mouse state.
     mouse_buttons: u8,
     mouse_x: i32,
@@ -169,14 +322,21 @@ impl HidParser {
             shift_pressed: false,
             ctrl_pressed: false,
             alt_pressed: false,
+            altgr_pressed: false,
             caps_lock: false,
             num_lock: true,
+            layout_uk: true,
+            ime: Ime::new(),
             mouse_buttons: 0,
             mouse_x: 400,
             mouse_y: 300,
             screen_w: 1280,
             screen_h: 800,
         }
+    }
+
+    pub fn set_layout_uk(&mut self, uk: bool) {
+        self.layout_uk = uk;
     }
 
     pub fn set_screen_dimensions(&mut self, width: i32, height: i32) {
@@ -229,7 +389,30 @@ impl HidParser {
         if self.num_lock {
             mods |= MOD_NUM;
         }
+        if self.altgr_pressed {
+            mods |= MOD_ALTGR;
+        }
         mods
+    }
+
+    /// UK layout remap by HID usage (Stage 77): shift-3 is
+    /// £ (the unicode path — ascii stays 0), shift-2 is ",
+    /// shift-' is @, and the non-US #~ key (usage 0x32) is
+    /// # / ~. US layout leaves the base tables alone.
+    fn layout_char(&self, usage: u8, ascii: u8) -> char {
+        if self.layout_uk && self.shift_pressed {
+            match usage {
+                0x20 => return '\u{a3}', // £
+                0x1F => return '"',
+                0x34 => return '@',
+                0x32 => return '~',
+                _ => {}
+            }
+        }
+        if self.layout_uk && usage == 0x32 {
+            return '#';
+        }
+        ascii as char
     }
 
     /// Parse one 8-byte boot keyboard report, emitting
@@ -246,7 +429,8 @@ impl HidParser {
         self.modifier_keys = modifiers;
         self.ctrl_pressed = (modifiers & 0x11) != 0;
         self.shift_pressed = (modifiers & 0x22) != 0;
-        self.alt_pressed = (modifiers & 0x44) != 0;
+        self.alt_pressed = (modifiers & 0x04) != 0;
+        self.altgr_pressed = (modifiers & 0x40) != 0;
 
         let last = self.pressed_keys;
         let mut new_keys = [0u8; 6];
@@ -279,12 +463,59 @@ impl HidParser {
                 }
                 let ascii =
                     keycode_to_ascii(key, self.shift_pressed, self.caps_lock);
-                emit(HidEvent::key(
+                // Stage 77 unicode/IME path. Ctrl+Shift+U
+                // starts hex entry; Ctrl+letter stays a
+                // control code in ascii (clipboard etc.);
+                // text chars go through layout + IME.
+                if self.ctrl_pressed && self.shift_pressed && key == 0x18 {
+                    self.ime.start_unicode();
+                    continue;
+                }
+                if ascii == 27 {
+                    self.ime.cancel();
+                }
+                let mut ev = HidEvent::key(
                     HidEventKind::KeyPress,
                     key,
                     ascii,
                     self.modifiers(),
-                ));
+                );
+                if self.ctrl_pressed && !self.ime.pending() {
+                    // Ctrl+letter as control code 1..=26.
+                    let base = keycode_to_ascii(key, false, false);
+                    ev.ascii = if base.is_ascii_lowercase() {
+                        base - b'a' + 1
+                    } else {
+                        ascii
+                    };
+                } else if ascii >= 0x20 && ascii != 127 {
+                    let ch = self.layout_char(key, ascii);
+                    match self.ime.feed(ch, self.altgr_pressed) {
+                        Some(out) => {
+                            ev.unicode = out as u32;
+                            ev.ascii = if (out as u32) < 0x80 {
+                                out as u8
+                            } else {
+                                0
+                            };
+                        }
+                        None => continue, // absorbed by IME
+                    }
+                } else if self.ime.pending() && (ascii == 10 || ascii == 13) {
+                    // Enter finishes Ctrl+Shift+U entry.
+                    match self.ime.feed('\n', false) {
+                        Some(out) => {
+                            ev.unicode = out as u32;
+                            ev.ascii = if (out as u32) < 0x80 {
+                                out as u8
+                            } else {
+                                0
+                            };
+                        }
+                        None => continue,
+                    }
+                }
+                emit(ev);
             }
         }
     }
@@ -321,6 +552,7 @@ impl HidParser {
                 kind: HidEventKind::MouseMove,
                 keycode: 0,
                 ascii: 0,
+                unicode: 0,
                 x: self.mouse_x,
                 y: self.mouse_y,
                 button: buttons,
@@ -340,6 +572,7 @@ impl HidParser {
                     },
                     keycode: 0,
                     ascii: 0,
+                    unicode: 0,
                     x: self.mouse_x,
                     y: self.mouse_y,
                     button: i,
