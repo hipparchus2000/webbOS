@@ -17,14 +17,19 @@ filesystems, networking, audio, desktop and LLM inference; no V8, no
 rustls, no libc — which keeps that attack surface tiny. Screenshots are
 from the real thing running in QEMU.
 
-Code: https://github.com/hipparchus2000/webbOS (GitHub repository rename to LenaOS pending; GitHub redirects old repository URLs after a rename)
+Code: https://github.com/hipparchus2000/LenaOS (renamed from webbOS 14 Dec 2026; the old URL redirects)
 
 > **Status (14 Dec 2026):** Stage 77 integrated and renamed LenaOS at the
 > top level; booting, desktop, browser and local LLM working in QEMU
 > (x86_64; full kernel also on Pi 3; builds x86_64/pi3/pi4/pi5, 0 errors).
-> Jeff's single-file HTML office suite and games now run in LenaOS's own
-> browser and ship on the disk image (see
-> [Office apps and games](#office-apps-and-games) below).
+> Jeff's single-file HTML office suite, daily apps and games (28 in
+> all) now run in LenaOS's own browser and ship on the disk image (see
+> [Office apps and games](#office-apps-and-games) below). The local
+> model checks its own uncertainty: high-entropy answers trigger a
+> local knowledge lookup (RAG), then online Wikipedia, then an honest
+> "I don't know". A Settings pane runs timed inference jobs
+> (hourly/daily/weekly/once), and the native Paint/Notepad/Terminal/
+> Task Manager/User Manager apps were substantially improved.
 > Real hardware testing is next. See
 > [Current status](#current-status-12-dec-2026) below and
 > [STATUS.md](STATUS.md) for detail.
@@ -48,7 +53,15 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   the local model every hour, daily, weekdays, weekly, on chosen
   weekdays, or once — persisted in `/JOBS.TXT`, results logged to
   `/JOBS.LOG`, allowlisted todo tools only. See
-  [docs/SETTINGS.md](docs/SETTINGS.md). The App Store dock icon
+  [docs/SETTINGS.md](docs/SETTINGS.md). **Paint** is a real raster
+  app: canvas up to 744×484, brush/eraser/fill bucket, line/rectangle/
+  ellipse with preview, eyedropper, text stamping, undo/redo, PPM
+  save/load (old 200×140 paintings still load) and PNG export via an
+  in-tree encoder. Notepad has Open/Save As/Find/Replace and counts;
+  Terminal has history, Tab completion and file commands; Task
+  Manager sorts and shows parent/child counts; User Manager toggles
+  admin (never demoting the last admin) and confirms deletes.
+  The App Store dock icon
   is a stub ("coming soon") — beyond the native windows, the appliance
   ships Jeff's own single-file HTML office suite and games in
   `system/apps/` and `system/games/`, running in LenaOS's own browser
@@ -165,7 +178,10 @@ import/export.
   and the earlier games: **Solitaire**
   (Klondike with proven auto-complete), **Mahjongg** (3D-stacked
   tiles), Backgammon, Space Invaders, Platform, Chicken Darts and
-  Decision Fatigue and Swans (Three.js stadium FPS; needs WebGL,
+  Decision Fatigue and Swans — a Swansea-vs-Cardiff football-throwing
+  derby game (Three.js; eight switchable derbies: South Wales,
+  Merseyside, Manchester, Old Firm, Tyne–Wear, North London,
+  West London, Second City, with swap-sides; needs WebGL,
   so in LenaOS it loads and shows a clear "needs WebGL" message
   rather than failing). All 28 apps/games pass the pipeline test
   clean, no exceptions.
@@ -179,8 +195,22 @@ import/export.
 ![Mahjongg in LenaOS](screenshots/lenaos-2026-12-14-mahjongg.png)
 *Mahjongg, 144 tiles stacked, in LenaOS*
 
+![Settings in LenaOS](screenshots/lenaos-2026-12-14-settings.png)
+*Settings pane with scheduled inference jobs (hourly/daily/weekdays/weekly/once)*
+
+![Paint in LenaOS](screenshots/lenaos-2026-12-14-paint.png)
+*Native Paint: fill bucket, shapes, undo, PNG export*
+
+![Chess in LenaOS](screenshots/lenaos-2026-12-14-chess.png)
+*Chess with alpha-beta engine, in LenaOS's own browser*
+
+![Calendar in LenaOS](screenshots/lenaos-2026-12-14-calendar.png)
+*Calendar daily app in LenaOS*
+
 Writer, Slides and Base screenshots from the same run are in
-`screenshots/` (`lenaos-2026-12-14-*.png`).
+`screenshots/` (`lenaos-2026-12-14-*.png`). Note: snapshot pushes
+are text-only, so new PNGs are committed locally and uploaded via
+the GitHub web UI; image links resolve once uploaded.
 
 ## Current status (12 Dec 2026)
 
@@ -313,8 +343,8 @@ shutdown      - Shutdown system
 
 ```
 ┌─────────────────────────────────────────────────────────┐
-│  Desktop Environment (7 native Rust apps)               │
-│  ├── File Manager, Notepad, Paint                      │
+│  Desktop Environment (8 native Rust apps)               │
+│  ├── File Manager, Notepad, Paint, Settings             │
 │  ├── Task Manager, User Manager                        │
 │  ├── Terminal, Browser                                 │
 ├─────────────────────────────────────────────────────────┤
