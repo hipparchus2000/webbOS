@@ -1,4 +1,4 @@
-const CACHE_NAME = 'solitaire-v1';
+const CACHE_NAME = 'solitaire-v2';
 const urlsToCache = [
   './solitaire.html',
   './solitaire.manifest.json'

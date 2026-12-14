@@ -1,0 +1,1493 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Single-file database app: tables, SQL queries, forms, reports, CSV import/export">
+<meta name="theme-color" content="#5b2c6f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Database">
+<link rel="manifest" href="./base.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='12' fill='%235b2c6f'/%3E%3Cellipse cx='50' cy='26' rx='30' ry='11' fill='white'/%3E%3Cpath d='M20 26v48c0 6 13 11 30 11s30-5 30-11V26c0 6-13 11-30 11S20 32 20 26z' fill='white' opacity='.85'/%3E%3Cpath d='M20 50c0 6 13 11 30 11s30-5 30-11' fill='none' stroke='%235b2c6f' stroke-width='4'/%3E%3C/svg%3E">
+<title>Database App</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#f5f5f5; height:100vh; display:flex; flex-direction:column; }
+.toolbar { background:#5b2c6f; color:#fff; padding:8px 10px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+.toolbar button { background:#8e44ad; color:#fff; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-size:13px; }
+.toolbar button:hover { background:#7d3c98; }
+.toolbar button:disabled { background:#7f8c8d; cursor:default; }
+.toolbar .title { font-weight:700; margin-right:8px; }
+.toolbar .sep { width:1px; align-self:stretch; background:#7d5a8f; margin:2px 2px; }
+.main { flex:1; display:flex; min-height:0; }
+.sidebar { width:230px; background:#efe6f3; border-right:1px solid #c9b3d6; padding:10px; overflow:auto; }
+.sidebar h3 { font-size:13px; text-transform:uppercase; color:#5b2c6f; margin:12px 0 6px; }
+.sidebar h3:first-child { margin-top:0; }
+.sidebar .item { display:block; width:100%; text-align:left; background:#fff; border:1px solid #c9b3d6; border-radius:4px; padding:7px 9px; margin-bottom:5px; cursor:pointer; font-size:14px; }
+.sidebar .item.active { background:#5b2c6f; color:#fff; font-weight:600; }
+.sidebar .item .sub { font-size:11px; opacity:.75; display:block; }
+.sidebar button.small, .panel button { background:#8e44ad; color:#fff; border:none; padding:6px 10px; border-radius:4px; cursor:pointer; font-size:13px; }
+.sidebar button.small:hover, .panel button:hover { background:#7d3c98; }
+.panel button.secondary { background:#95a5a6; }
+.panel button.danger { background:#c0392b; }
+.content { flex:1; overflow:auto; padding:14px; background:#fff; min-width:0; }
+.panel { display:none; }
+.panel.open { display:block; }
+.panel h2 { color:#5b2c6f; margin-bottom:10px; font-size:20px; }
+.panel .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+.panel input[type=text], .panel input[type=number], .panel input[type=date], .panel select, .panel textarea {
+  padding:7px 8px; border:1px solid #bdc3c7; border-radius:4px; font-size:14px; font-family:inherit; }
+.panel textarea.sql { width:100%; min-height:110px; font-family:'Courier New',monospace; font-size:14px; }
+table.grid { border-collapse:collapse; width:100%; margin-bottom:12px; }
+table.grid th { background:#efe6f3; border:1px solid #c9b3d6; padding:7px 8px; text-align:left; font-size:13px; cursor:pointer; white-space:nowrap; }
+table.grid td { border:1px solid #d5d8dc; padding:4px 6px; font-size:14px; vertical-align:top; }
+table.grid td input[type=text], table.grid td input[type=number], table.grid td input[type=date] { width:100%; border:none; padding:4px; font-size:14px; background:transparent; }
+table.grid td input:focus { outline:2px solid #8e44ad; background:#fbf7fd; }
+table.grid .null { color:#aaa; font-style:italic; }
+.badge { font-size:10px; background:#5b2c6f; color:#fff; border-radius:3px; padding:1px 4px; margin-left:4px; vertical-align:middle; }
+.badge.req { background:#c0392b; }
+.msg { padding:9px 12px; border-radius:4px; margin-bottom:10px; font-size:14px; display:none; white-space:pre-wrap; }
+.msg.error { display:block; background:#fdedec; border:1px solid #e6b0aa; color:#922b21; }
+.msg.ok { display:block; background:#eaFAf1; border:1px solid #a9dfbf; color:#1e8449; }
+.msg.warn { display:block; background:#fef9e7; border:1px solid #f5cba7; color:#7e5109; }
+.status-bar { background:#5b2c6f; color:#e8daef; padding:5px 12px; font-size:13px; display:flex; gap:22px; flex-wrap:wrap; }
+.form-fields { max-width:560px; }
+.form-fields label { display:block; font-size:13px; font-weight:600; color:#5b2c6f; margin:10px 0 3px; }
+.form-fields input[type=text], .form-fields input[type=number], .form-fields input[type=date] { width:100%; }
+.note { font-size:13px; color:#555; line-height:1.5; max-width:760px; }
+.note p { margin-bottom:8px; }
+.builder-cols label { display:inline-block; margin:0 10px 6px 0; font-size:14px; }
+@media (max-width:700px) { .sidebar { width:150px; } }
+@media print {
+  .toolbar, .sidebar, .status-bar, .no-print { display:none !important; }
+  .main, .content { overflow:visible; padding:0; }
+  body { height:auto; background:#fff; }
+  table.grid th { cursor:default; }
+}
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <span class="title">Database</span>
+  <button id="btn-new">New</button>
+  <button id="btn-open">Open .jbase</button>
+  <button id="btn-save">Save .jbase</button>
+  <span class="sep"></span>
+  <button id="btn-undo">Undo</button>
+  <button id="btn-redo">Redo</button>
+  <span class="sep"></span>
+  <button id="btn-csv-new">CSV import → new table</button>
+  <button id="btn-csv-append">CSV import → current table</button>
+  <input type="file" id="file-open" accept=".jbase,.json,application/json" hidden>
+  <input type="file" id="file-csv-new" accept=".csv,text/csv" hidden>
+  <input type="file" id="file-csv-append" accept=".csv,text/csv" hidden>
+</div>
+<div class="main">
+  <div class="sidebar">
+    <h3>Views</h3>
+    <button class="item" data-view="data">Table data</button>
+    <button class="item" data-view="design">Table design</button>
+    <button class="item" data-view="query">Queries (SQL)</button>
+    <button class="item" data-view="form">Record form</button>
+    <button class="item" data-view="report">Report</button>
+    <button class="item" data-view="help">Help &amp; formats</button>
+    <h3>Tables</h3>
+    <div id="table-list"></div>
+    <button class="small" id="btn-add-table">+ New table</button>
+    <h3>Saved queries</h3>
+    <div id="query-list"></div>
+  </div>
+  <div class="content">
+    <div class="msg" id="msg"></div>
+
+    <section class="panel" id="panel-data">
+      <h2 id="data-title">Table</h2>
+      <div class="row no-print">
+        <input type="text" id="filter" placeholder="Filter rows (search all columns)…" size="34">
+        <button id="btn-add-row">+ Add row</button>
+        <button id="btn-export-csv" class="secondary">Export CSV</button>
+        <button id="btn-export-json" class="secondary">Export JSON</button>
+        <span id="data-count" class="note"></span>
+      </div>
+      <div id="data-grid"></div>
+      <p class="note no-print">Edit a cell and press Enter or tab away to save it. Empty cell = NULL (unless the column is required or a primary key). Click a column heading to sort.</p>
+    </section>
+
+    <section class="panel" id="panel-design">
+      <h2>Table design</h2>
+      <div class="row">
+        <label>Table name <input type="text" id="design-name"></label>
+        <button id="btn-rename-table">Rename</button>
+        <button id="btn-delete-table" class="danger">Delete table</button>
+      </div>
+      <div id="design-grid"></div>
+      <div class="row">
+        <input type="text" id="new-col-name" placeholder="New column name">
+        <select id="new-col-type">
+          <option>text</option><option>integer</option><option>real</option><option>boolean</option><option>date</option>
+        </select>
+        <label><input type="checkbox" id="new-col-pk"> primary key</label>
+        <label><input type="checkbox" id="new-col-req"> required</label>
+        <button id="btn-add-col">+ Add column</button>
+      </div>
+      <p class="note">Changing a column's type converts existing values; anything that cannot be converted becomes NULL and is reported. You will be asked to confirm first.</p>
+    </section>
+
+    <section class="panel" id="panel-query">
+      <h2>Query</h2>
+      <textarea class="sql" id="sql" spellcheck="false"></textarea>
+      <div class="row">
+        <button id="btn-run">Run</button>
+        <input type="text" id="query-name" placeholder="Query name">
+        <button id="btn-save-query" class="secondary">Save query</button>
+        <button id="btn-delete-query" class="danger">Delete saved query</button>
+        <button id="btn-query-csv" class="secondary">Export result CSV</button>
+        <button id="btn-query-report" class="secondary">Report of result</button>
+        <span id="query-count" class="note"></span>
+      </div>
+      <div id="query-result"></div>
+      <h2 style="font-size:16px;margin-top:18px">Query builder</h2>
+      <div class="row">
+        <label>Table <select id="builder-table"></select></label>
+        <button id="btn-builder-gen" class="secondary">Generate SQL</button>
+      </div>
+      <div class="builder-cols" id="builder-cols"></div>
+      <div class="row">
+        <label>Condition column <select id="builder-cond-col"></select></label>
+        <select id="builder-cond-op"><option>=</option><option>&lt;&gt;</option><option>&lt;</option><option>&lt;=</option><option>&gt;</option><option>&gt;=</option><option>LIKE</option></select>
+        <input type="text" id="builder-cond-val" placeholder="value (blank = no condition)">
+        <label>Order by <select id="builder-order"></select></label>
+      </div>
+      <p class="note">SQL supported: SELECT (DISTINCT, aliases, arithmetic, COUNT/SUM/AVG/MIN/MAX), FROM, JOIN / LEFT JOIN … ON, WHERE (= &lt;&gt; &lt; &lt;= &gt; &gt;=, AND/OR/NOT, LIKE, IN, BETWEEN, IS NULL), GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET. Read-only: no INSERT/UPDATE/DELETE — edit data in the grid or form.</p>
+    </section>
+
+    <section class="panel" id="panel-form">
+      <h2 id="form-title">Record form</h2>
+      <div class="row no-print">
+        <button id="btn-form-prev" class="secondary">← Prev</button>
+        <span id="form-pos" class="note"></span>
+        <button id="btn-form-next" class="secondary">Next →</button>
+        <button id="btn-form-add">+ New record</button>
+        <button id="btn-form-save">Save record</button>
+        <button id="btn-form-delete" class="danger">Delete record</button>
+      </div>
+      <div class="form-fields" id="form-fields"></div>
+    </section>
+
+    <section class="panel" id="panel-report">
+      <div class="row no-print">
+        <label>Report of
+          <select id="report-source"><option value="table">Current table</option><option value="query">Last query result</option></select>
+        </label>
+        <button id="btn-report-refresh" class="secondary">Refresh</button>
+        <button id="btn-print">Print</button>
+      </div>
+      <div id="report-body"></div>
+    </section>
+
+    <section class="panel" id="panel-help">
+      <h2>Help &amp; formats</h2>
+      <div class="note">
+        <p><b>Native format:</b> <code>.jbase</code> — plain JSON (<code>{format:'jbase', version:1, tables:[…], queries:[…]}</code>). Save/Open in the toolbar. That file is the real copy of your database.</p>
+        <p><b>Autosave:</b> the database is also autosaved to this browser's localStorage after every change, so reopening the page picks up where you left off. Honest limit: localStorage is typically capped around 5&nbsp;MB per site (it varies by browser), it is tied to this browser on this device, and clearing site data deletes it. The status bar shows the current autosave size. For anything you care about, Save a <code>.jbase</code> file.</p>
+        <p><b>CSV:</b> import into a new table (column types are inferred: integer, real, boolean, date, else text; first row is the header) or append into the current table (columns matched by header name). Export any table or query result as CSV. A table can also be exported as JSON.</p>
+        <p><b>LibreOffice Base (.odb): not supported.</b> An .odb file embeds a real database engine (HSQLDB in older files, Firebird in current LibreOffice) inside the zip; the table data is not in the XML part, so writing a valid .odb from a single web page would mean reimplementing that engine's on-disk format. Rather than ship a file LibreOffice might reject or silently misread, this app does not pretend: use CSV to move tables between this app and LibreOffice Base/Calc (Base can import CSV via copy/paste or the text-file connection), and <code>.jbase</code> as the native format.</p>
+        <p><b>Types:</b> text, integer, real, boolean, date (YYYY-MM-DD). Primary-key columns must be unique and non-empty; required columns must be non-empty. There is no foreign-key enforcement — joins are by value, as in the sample Books/AuthorId → Authors/id.</p>
+        <p><b>Undo</b> keeps the last 50 states in memory (not saved in the file).</p>
+      </div>
+    </section>
+  </div>
+</div>
+<div class="status-bar"><span id="status-db"></span><span id="status-autosave"></span></div>
+
+<script>
+/*CORE-BEGIN*/
+'use strict';
+const JBASE_TYPES = ['text','integer','real','boolean','date'];
+
+function clone(o){ return JSON.parse(JSON.stringify(o)); }
+function isValidDateStr(s){
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(s)) return false;
+  const d = new Date(s+'T00:00:00Z');
+  return !isNaN(d) && d.toISOString().slice(0,10) === s;
+}
+// Coerce a raw value (usually a string from the UI/CSV, or an already-typed
+// value) to a column type. Returns {ok, value} or {ok:false, error}.
+// Empty string / null / undefined -> null (required/pk checked elsewhere).
+function coerceValue(type, raw){
+  if(raw === null || raw === undefined || raw === '') return {ok:true, value:null};
+  switch(type){
+    case 'text': return {ok:true, value:String(raw)};
+    case 'integer': {
+      if(typeof raw === 'number') return Number.isInteger(raw) ? {ok:true,value:raw} : {ok:false,error:'"'+raw+'" is not an integer'};
+      const s = String(raw).trim();
+      if(!/^[+-]?\d+$/.test(s)) return {ok:false, error:'"'+raw+'" is not an integer'};
+      return {ok:true, value:parseInt(s,10)};
+    }
+    case 'real': {
+      if(typeof raw === 'number') return isFinite(raw) ? {ok:true,value:raw} : {ok:false,error:'"'+raw+'" is not a number'};
+      const s = String(raw).trim();
+      if(!/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(s)) return {ok:false, error:'"'+raw+'" is not a number'};
+      return {ok:true, value:parseFloat(s)};
+    }
+    case 'boolean': {
+      if(typeof raw === 'boolean') return {ok:true, value:raw};
+      const s = String(raw).trim().toLowerCase();
+      if(['true','yes','1'].includes(s)) return {ok:true, value:true};
+      if(['false','no','0'].includes(s)) return {ok:true, value:false};
+      return {ok:false, error:'"'+raw+'" is not a boolean (use true/false)'};
+    }
+    case 'date': {
+      const s = String(raw).trim();
+      if(!isValidDateStr(s)) return {ok:false, error:'"'+raw+'" is not a valid date (YYYY-MM-DD)'};
+      return {ok:true, value:s};
+    }
+    default: return {ok:false, error:'Unknown type "'+type+'"'};
+  }
+}
+function emptyDB(name){
+  return {format:'jbase', version:1, name:name||'Untitled database', tables:[], queries:[]};
+}
+function sampleDB(){
+  return {format:'jbase', version:1, name:'Library (sample)', tables:[
+    {name:'Authors', columns:[
+      {name:'id',type:'integer',pk:true,required:true},
+      {name:'name',type:'text',pk:false,required:true},
+      {name:'born',type:'date',pk:false,required:false},
+      {name:'country',type:'text',pk:false,required:false}],
+     rows:[
+      {id:1,name:'Ada Lovelace',born:'1815-12-10',country:'UK'},
+      {id:2,name:'Charles Babbage',born:'1791-12-26',country:'UK'},
+      {id:3,name:'Grace Hopper',born:'1906-12-09',country:'USA'},
+      {id:4,name:'Alan Turing',born:'1912-06-23',country:'UK'},
+      {id:5,name:'Edsger Dijkstra',born:'1930-05-11',country:'Netherlands'}]},
+    {name:'Books', columns:[
+      {name:'id',type:'integer',pk:true,required:true},
+      {name:'title',type:'text',pk:false,required:true},
+      {name:'authorId',type:'integer',pk:false,required:false},
+      {name:'year',type:'integer',pk:false,required:false},
+      {name:'price',type:'real',pk:false,required:false},
+      {name:'inPrint',type:'boolean',pk:false,required:false}],
+     rows:[
+      {id:1,title:'Notes on the Analytical Engine',authorId:1,year:1843,price:25.0,inPrint:true},
+      {id:2,title:'Passages from the Life of a Philosopher',authorId:2,year:1864,price:18.5,inPrint:false},
+      {id:3,title:'The Education of a Computer',authorId:3,year:1952,price:12.99,inPrint:true},
+      {id:4,title:'Computing Machinery and Intelligence',authorId:4,year:1950,price:9.99,inPrint:true},
+      {id:5,title:'A Discipline of Programming',authorId:5,year:1976,price:42.0,inPrint:true},
+      {id:6,title:'Anonymous Tract',authorId:null,year:1701,price:null,inPrint:false}]}
+  ], queries:[
+    {name:'Books with authors', sql:'SELECT Books.title, Authors.name AS author, Books.year\nFROM Books\nLEFT JOIN Authors ON Books.authorId = Authors.id\nORDER BY Books.year'},
+    {name:'Books per country', sql:'SELECT Authors.country, COUNT(*) AS books, AVG(Books.price) AS avgPrice\nFROM Books JOIN Authors ON Books.authorId = Authors.id\nGROUP BY Authors.country\nORDER BY books DESC'}
+  ]};
+}
+function findTable(db,name){
+  const t = db.tables.find(t=>t.name.toLowerCase()===String(name).toLowerCase());
+  if(!t) throw new Error('No table named "'+name+'"');
+  return t;
+}
+function checkName(name, what){
+  if(!name || !String(name).trim()) throw new Error(what+' name must not be empty');
+  return String(name).trim();
+}
+function addTable(db,name){
+  name = checkName(name,'Table');
+  if(db.tables.some(t=>t.name.toLowerCase()===name.toLowerCase())) throw new Error('A table named "'+name+'" already exists');
+  const t = {name, columns:[{name:'id',type:'integer',pk:true,required:true}], rows:[]};
+  db.tables.push(t); return t;
+}
+function renameTable(db,oldName,newName){
+  newName = checkName(newName,'Table');
+  const t = findTable(db,oldName);
+  if(db.tables.some(x=>x!==t && x.name.toLowerCase()===newName.toLowerCase())) throw new Error('A table named "'+newName+'" already exists');
+  t.name = newName; return t;
+}
+function deleteTable(db,name){
+  const t = findTable(db,name);
+  db.tables = db.tables.filter(x=>x!==t);
+}
+function findColumn(table,name){
+  const c = table.columns.find(c=>c.name.toLowerCase()===String(name).toLowerCase());
+  if(!c) throw new Error('Table "'+table.name+'" has no column "'+name+'"');
+  return c;
+}
+function addColumn(db,tableName,col){
+  const t = findTable(db,tableName);
+  const name = checkName(col.name,'Column');
+  if(t.columns.some(c=>c.name.toLowerCase()===name.toLowerCase())) throw new Error('Column "'+name+'" already exists in "'+t.name+'"');
+  if(!JBASE_TYPES.includes(col.type)) throw new Error('Unknown type "'+col.type+'"');
+  const c = {name, type:col.type, pk:!!col.pk, required:!!col.required||!!col.pk};
+  t.columns.push(c);
+  for(const r of t.rows) r[name] = null;
+  return c;
+}
+function renameColumn(db,tableName,oldName,newName){
+  const t = findTable(db,tableName);
+  newName = checkName(newName,'Column');
+  const c = findColumn(t,oldName);
+  if(t.columns.some(x=>x!==c && x.name.toLowerCase()===newName.toLowerCase())) throw new Error('Column "'+newName+'" already exists in "'+t.name+'"');
+  for(const r of t.rows){ r[newName] = (c.name in r) ? r[c.name] : null; delete r[c.name]; }
+  c.name = newName; return c;
+}
+function deleteColumn(db,tableName,colName){
+  const t = findTable(db,tableName);
+  const c = findColumn(t,colName);
+  if(t.columns.length === 1) throw new Error('A table must keep at least one column');
+  t.columns = t.columns.filter(x=>x!==c);
+  for(const r of t.rows) delete r[c.name];
+}
+// Retype: converts values; unconvertible -> null, reported in warnings.
+function retypeColumn(db,tableName,colName,newType){
+  const t = findTable(db,tableName);
+  const c = findColumn(t,colName);
+  if(!JBASE_TYPES.includes(newType)) throw new Error('Unknown type "'+newType+'"');
+  const warnings = [];
+  t.rows.forEach((r,i)=>{
+    const v = r[c.name];
+    if(v === null || v === undefined) { r[c.name]=null; return; }
+    const res = coerceValue(newType, typeof v==='boolean' ? String(v) : v);
+    if(res.ok) r[c.name] = res.value;
+    else { warnings.push('Row '+(i+1)+': '+res.error+' — set to NULL'); r[c.name]=null; }
+  });
+  c.type = newType;
+  return warnings;
+}
+function setColumnFlags(db,tableName,colName,flags){
+  const t = findTable(db,tableName);
+  const c = findColumn(t,colName);
+  const old = {pk:c.pk, required:c.required};
+  if(flags.pk !== undefined) c.pk = !!flags.pk;
+  if(flags.required !== undefined) c.required = !!flags.required;
+  if(c.pk) c.required = true;
+  // Validate existing data against the new flags; roll back on failure.
+  const errs = validateTable(t);
+  if(errs.length){ c.pk = old.pk; c.required = old.required; throw new Error(errs[0]); }
+  return c;
+}
+// Validate one row object (raw values allowed) against table def + pk
+// uniqueness vs other rows. Returns coerced row or throws with clear message.
+function validateRow(table, raw, excludeIndex){
+  const out = {};
+  for(const c of table.columns){
+    const res = coerceValue(c.type, raw ? raw[c.name] : null);
+    if(!res.ok) throw new Error('Column "'+c.name+'": '+res.error);
+    if(res.value === null && (c.required || c.pk))
+      throw new Error('Column "'+c.name+'" is '+(c.pk?'a primary key':'required')+' and must not be empty');
+    out[c.name] = res.value;
+  }
+  const pkCols = table.columns.filter(c=>c.pk);
+  if(pkCols.length){
+    table.rows.forEach((r,i)=>{
+      if(i === excludeIndex) return;
+      if(pkCols.every(c=>r[c.name] === out[c.name]))
+        throw new Error('Duplicate primary key ('+pkCols.map(c=>c.name+'='+out[c.name]).join(', ')+')');
+    });
+  }
+  return out;
+}
+function validateTable(table){
+  const errs = [];
+  table.rows.forEach((r,i)=>{
+    try { validateRow(table, r, i); } catch(e){ errs.push('Row '+(i+1)+': '+e.message); }
+  });
+  return errs;
+}
+function addRow(db,tableName,raw){
+  const t = findTable(db,tableName);
+  const row = validateRow(t, raw, -1);
+  t.rows.push(row); return row;
+}
+function updateRow(db,tableName,index,raw){
+  const t = findTable(db,tableName);
+  if(index<0||index>=t.rows.length) throw new Error('No row '+(index+1)+' in "'+t.name+'"');
+  const row = validateRow(t, raw, index);
+  t.rows[index] = row; return row;
+}
+function deleteRow(db,tableName,index){
+  const t = findTable(db,tableName);
+  if(index<0||index>=t.rows.length) throw new Error('No row '+(index+1)+' in "'+t.name+'"');
+  t.rows.splice(index,1);
+}
+function compareValues(a,b){
+  if(a===null||a===undefined) return (b===null||b===undefined)?0:-1;
+  if(b===null||b===undefined) return 1;
+  if(typeof a==='number' && typeof b==='number') return a-b;
+  if(typeof a==='boolean' && typeof b==='boolean') return (a?1:0)-(b?1:0);
+  const sa=String(a), sb=String(b);
+  return sa<sb?-1:sa>sb?1:0;
+}
+function filterRows(table, text){
+  const q = String(text||'').trim().toLowerCase();
+  const idx = table.rows.map((r,i)=>i);
+  if(!q) return idx;
+  return idx.filter(i=>table.columns.some(c=>{
+    const v = table.rows[i][c.name];
+    return v!==null && v!==undefined && String(v).toLowerCase().includes(q);
+  }));
+}
+function serializeDB(db){ return JSON.stringify(db, null, 2); }
+function deserializeDB(text){
+  let o;
+  try { o = JSON.parse(text); } catch(e){ throw new Error('Not valid JSON: '+e.message); }
+  if(!o || o.format!=='jbase') throw new Error('Not a .jbase file (missing format:"jbase")');
+  if(o.version!==1) throw new Error('Unsupported .jbase version: '+o.version);
+  if(!Array.isArray(o.tables)) throw new Error('.jbase file has no tables array');
+  const db = emptyDB(o.name||'Untitled database');
+  for(const t of o.tables){
+    if(!t.name || !Array.isArray(t.columns) || !Array.isArray(t.rows)) throw new Error('Malformed table in .jbase file');
+    const table = {name:String(t.name), columns:[], rows:[]};
+    for(const c of t.columns){
+      if(!c.name || !JBASE_TYPES.includes(c.type)) throw new Error('Malformed column in table "'+t.name+'"');
+      table.columns.push({name:String(c.name), type:c.type, pk:!!c.pk, required:!!c.required||!!c.pk});
+    }
+    db.tables.push(table);
+    t.rows.forEach((r,i)=>{
+      try { table.rows.push(validateRow(table, r, -1)); }
+      catch(e){ throw new Error('Table "'+t.name+'" row '+(i+1)+': '+e.message); }
+    });
+  }
+  if(Array.isArray(o.queries))
+    db.queries = o.queries.filter(q=>q&&q.name&&typeof q.sql==='string').map(q=>({name:String(q.name),sql:q.sql}));
+  return db;
+}
+
+/* ---- CSV ---- */
+function parseCSV(text){
+  const rows = []; let row = [], field = '', inQ = false;
+  const s = String(text).replace(/^\uFEFF/,'');
+  for(let i=0;i<s.length;i++){
+    const ch = s[i];
+    if(inQ){
+      if(ch==='"'){ if(s[i+1]==='"'){ field+='"'; i++; } else inQ=false; }
+      else field += ch;
+    } else if(ch==='"' && field===''){ inQ = true; }
+    else if(ch===','){ row.push(field); field=''; }
+    else if(ch==='\n' || ch==='\r'){
+      if(ch==='\r' && s[i+1]==='\n') i++;
+      row.push(field); field='';
+      if(row.length>1 || row[0]!=='') rows.push(row);
+      row = [];
+    } else field += ch;
+  }
+  if(inQ) throw new Error('CSV: unterminated quoted field');
+  if(field!=='' || row.length){ row.push(field); if(row.length>1||row[0]!=='') rows.push(row); }
+  return rows;
+}
+function csvEscape(v){
+  if(v===null||v===undefined) return '';
+  const s = String(v);
+  return /[",\n\r]/.test(s) ? '"'+s.replace(/"/g,'""')+'"' : s;
+}
+function rowsToCSV(columns, rows){
+  const lines = [columns.map(csvEscape).join(',')];
+  for(const r of rows) lines.push(columns.map(c=>csvEscape(r[c])).join(','));
+  return lines.join('\r\n')+'\r\n';
+}
+function tableToCSV(table){ return rowsToCSV(table.columns.map(c=>c.name), table.rows); }
+function inferType(values){
+  const vals = values.filter(v=>v!=='' && v!==null && v!==undefined);
+  if(!vals.length) return 'text';
+  if(vals.every(v=>/^[+-]?\d+$/.test(String(v).trim()))) return 'integer';
+  if(vals.every(v=>/^[+-]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/.test(String(v).trim()))) return 'real';
+  if(vals.every(v=>['true','false'].includes(String(v).trim().toLowerCase()))) return 'boolean';
+  if(vals.every(v=>isValidDateStr(String(v).trim()))) return 'date';
+  return 'text';
+}
+// CSV text -> new table object (not yet added to a db). Header row required.
+function csvToTable(text, tableName){
+  const rows = parseCSV(text);
+  if(!rows.length) throw new Error('CSV file is empty');
+  const header = rows[0].map((h,i)=>String(h).trim()||('col'+(i+1)));
+  const seen = {};
+  const names = header.map(h=>{
+    let n=h, k=2;
+    while(seen[n.toLowerCase()]) n = h+'_'+(k++);
+    seen[n.toLowerCase()] = true; return n;
+  });
+  const data = rows.slice(1);
+  const columns = names.map((n,i)=>({name:n, type:inferType(data.map(r=>r[i])), pk:false, required:false}));
+  const table = {name:tableName||'Imported', columns, rows:[]};
+  data.forEach((r,i)=>{
+    const raw = {};
+    names.forEach((n,j)=>{ raw[n] = (r[j]===undefined||r[j]==='') ? null : r[j]; });
+    try { table.rows.push(validateRow(table, raw, -1)); }
+    catch(e){ throw new Error('CSV row '+(i+2)+': '+e.message); }
+  });
+  return table;
+}
+// Append CSV rows into existing table, matching headers case-insensitively.
+function csvAppend(db, tableName, text){
+  const t = findTable(db, tableName);
+  const rows = parseCSV(text);
+  if(!rows.length) throw new Error('CSV file is empty');
+  const header = rows[0].map(h=>String(h).trim());
+  const map = header.map(h=>{
+    const c = t.columns.find(c=>c.name.toLowerCase()===h.toLowerCase());
+    return c ? c.name : null;
+  });
+  if(map.every(m=>m===null)) throw new Error('No CSV header matches a column of "'+t.name+'" ('+t.columns.map(c=>c.name).join(', ')+')');
+  let added = 0;
+  rows.slice(1).forEach((r,i)=>{
+    const raw = {};
+    map.forEach((col,j)=>{ if(col) raw[col] = (r[j]===undefined||r[j]==='') ? null : r[j]; });
+    try { addRow(db, t.name, raw); added++; }
+    catch(e){ throw new Error('CSV row '+(i+2)+': '+e.message+' ('+added+' row(s) added before this error)'); }
+  });
+  return added;
+}
+function tableToJSON(table){
+  return JSON.stringify({name:table.name, columns:table.columns, rows:table.rows}, null, 2);
+}
+
+/* ---- SQL subset: tokenizer, parser, executor (no eval) ---- */
+class SqlError extends Error {
+  constructor(msg, pos){ super(pos!==undefined ? msg+' (at character '+(pos+1)+')' : msg); this.pos = pos; }
+}
+const SQL_KEYWORDS = new Set(['SELECT','FROM','WHERE','JOIN','LEFT','INNER','ON','GROUP','BY','HAVING','ORDER','ASC','DESC','LIMIT','OFFSET','AS','AND','OR','NOT','LIKE','IN','IS','NULL','BETWEEN','DISTINCT','TRUE','FALSE']);
+const SQL_AGGS = new Set(['COUNT','SUM','AVG','MIN','MAX']);
+function tokenizeSQL(sql){
+  const toks = []; let i = 0;
+  while(i < sql.length){
+    const ch = sql[i];
+    if(/\s/.test(ch)){ i++; continue; }
+    if(ch==='-' && sql[i+1]==='-'){ while(i<sql.length && sql[i]!=='\n') i++; continue; }
+    const pos = i;
+    if(ch==="'"){
+      let s=''; i++;
+      for(;;){
+        if(i>=sql.length) throw new SqlError('Unterminated string literal', pos);
+        if(sql[i]==="'"){ if(sql[i+1]==="'"){ s+="'"; i+=2; } else { i++; break; } }
+        else s += sql[i++];
+      }
+      toks.push({kind:'string', value:s, pos}); continue;
+    }
+    if(ch==='"' || ch==='`' || ch==='['){
+      const close = ch==='[' ? ']' : ch;
+      const end = sql.indexOf(close, i+1);
+      if(end<0) throw new SqlError('Unterminated quoted identifier', pos);
+      toks.push({kind:'ident', value:sql.slice(i+1,end), quoted:true, pos}); i = end+1; continue;
+    }
+    if(/[0-9]/.test(ch) || (ch==='.' && /[0-9]/.test(sql[i+1]||''))){
+      let s='';
+      while(i<sql.length && /[0-9.]/.test(sql[i])) s += sql[i++];
+      if(sql[i]==='e'||sql[i]==='E'){ s+=sql[i++]; if(sql[i]==='+'||sql[i]==='-') s+=sql[i++]; while(/[0-9]/.test(sql[i]||'')) s+=sql[i++]; }
+      const v = Number(s);
+      if(!isFinite(v)) throw new SqlError('Bad number "'+s+'"', pos);
+      toks.push({kind:'number', value:v, pos}); continue;
+    }
+    if(/[A-Za-z_]/.test(ch)){
+      let s='';
+      while(i<sql.length && /[A-Za-z0-9_]/.test(sql[i])) s += sql[i++];
+      const up = s.toUpperCase();
+      if(SQL_KEYWORDS.has(up)) toks.push({kind:'kw', value:up, pos});
+      else toks.push({kind:'ident', value:s, pos});
+      continue;
+    }
+    const two = sql.slice(i,i+2);
+    if(['<=','>=','<>','!='].includes(two)){ toks.push({kind:'op', value:two, pos}); i+=2; continue; }
+    if('=<>+-*/(),.;'.includes(ch)){ toks.push({kind:'op', value:ch, pos}); i++; continue; }
+    throw new SqlError('Unexpected character "'+ch+'"', pos);
+  }
+  toks.push({kind:'eof', value:'<end>', pos:sql.length});
+  return toks;
+}
+function parseSQL(sql){
+  const toks = tokenizeSQL(sql);
+  let p = 0;
+  const peek = ()=>toks[p];
+  const next = ()=>toks[p++];
+  const isKw = (t,k)=>t.kind==='kw' && t.value===k;
+  const isOp = (t,o)=>t.kind==='op' && t.value===o;
+  function expectKw(k){ const t=next(); if(!isKw(t,k)) throw new SqlError('Expected '+k+' but found "'+t.value+'"', t.pos); return t; }
+  function expectOp(o){ const t=next(); if(!isOp(t,o)) throw new SqlError('Expected "'+o+'" but found "'+t.value+'"', t.pos); return t; }
+  function acceptKw(k){ if(isKw(peek(),k)){ p++; return true; } return false; }
+  function acceptOp(o){ if(isOp(peek(),o)){ p++; return true; } return false; }
+  function parseIdent(what){
+    const t = next();
+    if(t.kind!=='ident') throw new SqlError('Expected '+(what||'a name')+' but found "'+t.value+'"', t.pos);
+    return t;
+  }
+  // Expression grammar, lowest precedence first.
+  function parseExpr(){ return parseOr(); }
+  function parseOr(){
+    let l = parseAnd();
+    while(isKw(peek(),'OR')){ const t=next(); l = {node:'bin', op:'OR', l, r:parseAnd(), pos:t.pos}; }
+    return l;
+  }
+  function parseAnd(){
+    let l = parseNot();
+    while(isKw(peek(),'AND')){ const t=next(); l = {node:'bin', op:'AND', l, r:parseNot(), pos:t.pos}; }
+    return l;
+  }
+  function parseNot(){
+    if(isKw(peek(),'NOT')){ const t=next(); return {node:'not', e:parseNot(), pos:t.pos}; }
+    return parseComparison();
+  }
+  function parseComparison(){
+    const l = parseAdditive();
+    const t = peek();
+    if(t.kind==='op' && ['=','<>','!=','<','<=','>','>='].includes(t.value)){
+      next(); return {node:'bin', op:t.value, l, r:parseAdditive(), pos:t.pos};
+    }
+    if(isKw(t,'LIKE')){ next(); return {node:'bin', op:'LIKE', l, r:parseAdditive(), pos:t.pos}; }
+    if(isKw(t,'IN')){
+      next(); expectOp('(');
+      const items = [parseExpr()];
+      while(acceptOp(',')) items.push(parseExpr());
+      expectOp(')');
+      return {node:'in', l, items, pos:t.pos};
+    }
+    if(isKw(t,'BETWEEN')){
+      next(); const lo = parseAdditive(); expectKw('AND'); const hi = parseAdditive();
+      return {node:'between', l, lo, hi, pos:t.pos};
+    }
+    if(isKw(t,'IS')){
+      next(); const neg = acceptKw('NOT'); expectKw('NULL');
+      return {node:'isnull', l, neg, pos:t.pos};
+    }
+    return l;
+  }
+  function parseAdditive(){
+    let l = parseTerm();
+    while(isOp(peek(),'+')||isOp(peek(),'-')){ const t=next(); l={node:'bin',op:t.value,l,r:parseTerm(),pos:t.pos}; }
+    return l;
+  }
+  function parseTerm(){
+    let l = parseUnary();
+    while(isOp(peek(),'*')||isOp(peek(),'/')){ const t=next(); l={node:'bin',op:t.value,l,r:parseUnary(),pos:t.pos}; }
+    return l;
+  }
+  function parseUnary(){
+    if(isOp(peek(),'-')){ const t=next(); return {node:'neg', e:parseUnary(), pos:t.pos}; }
+    if(isOp(peek(),'+')){ next(); return parseUnary(); }
+    return parsePrimary();
+  }
+  function parsePrimary(){
+    const t = next();
+    if(t.kind==='number' || t.kind==='string') return {node:'lit', value:t.value, pos:t.pos};
+    if(isKw(t,'TRUE')) return {node:'lit', value:true, pos:t.pos};
+    if(isKw(t,'FALSE')) return {node:'lit', value:false, pos:t.pos};
+    if(isKw(t,'NULL')) return {node:'lit', value:null, pos:t.pos};
+    if(isOp(t,'(')){ const e = parseExpr(); expectOp(')'); return e; }
+    if(t.kind==='ident'){
+      const up = t.value.toUpperCase();
+      if(SQL_AGGS.has(up) && isOp(peek(),'(')){
+        next();
+        let arg = null;
+        if(acceptOp('*')){
+          if(up!=='COUNT') throw new SqlError(up+'(*) is not supported; only COUNT(*)', t.pos);
+        } else arg = parseExpr();
+        expectOp(')');
+        return {node:'agg', fn:up, arg, pos:t.pos};
+      }
+      if(isOp(peek(),'(')) throw new SqlError('Unknown function "'+t.value+'" (supported: COUNT, SUM, AVG, MIN, MAX)', t.pos);
+      if(acceptOp('.')){
+        const c = parseIdent('a column name after "."');
+        return {node:'col', table:t.value, name:c.value, pos:t.pos};
+      }
+      return {node:'col', table:null, name:t.value, pos:t.pos};
+    }
+    throw new SqlError('Expected a value or column but found "'+t.value+'"', t.pos);
+  }
+  function parseTableRef(){
+    const t = parseIdent('a table name');
+    let alias = t.value;
+    if(acceptKw('AS')) alias = parseIdent('a table alias').value;
+    else if(peek().kind==='ident') alias = next().value;
+    return {table:t.value, alias, pos:t.pos};
+  }
+  // ---- statement ----
+  if(!isKw(peek(),'SELECT')){
+    const t = peek();
+    throw new SqlError('Only SELECT queries are supported (found "'+t.value+'"); edit data in the grid or form', t.pos);
+  }
+  expectKw('SELECT');
+  const distinct = acceptKw('DISTINCT');
+  const select = [];
+  for(;;){
+    if(acceptOp('*')){ select.push({star:true, table:null}); }
+    else if(peek().kind==='ident' && isOp(toks[p+1],'.') && isOp(toks[p+2],'*')){
+      const t = next(); next(); next();
+      select.push({star:true, table:t.value, pos:t.pos});
+    } else {
+      const e = parseExpr();
+      let alias = null;
+      if(acceptKw('AS')) alias = parseIdent('a column alias').value;
+      else if(peek().kind==='ident') alias = next().value;
+      select.push({expr:e, alias});
+    }
+    if(!acceptOp(',')) break;
+  }
+  expectKw('FROM');
+  const from = parseTableRef();
+  const joins = [];
+  for(;;){
+    let left = false;
+    if(acceptKw('LEFT')){ left = true; acceptKw('INNER'); expectKw('JOIN'); }
+    else if(acceptKw('INNER')) expectKw('JOIN');
+    else if(!acceptKw('JOIN')) break;
+    const ref = parseTableRef();
+    expectKw('ON');
+    const on = parseExpr();
+    joins.push({ref, left, on});
+  }
+  let where = null;
+  if(acceptKw('WHERE')) where = parseExpr();
+  const groupBy = [];
+  if(acceptKw('GROUP')){ expectKw('BY'); groupBy.push(parseExpr()); while(acceptOp(',')) groupBy.push(parseExpr()); }
+  let having = null;
+  if(acceptKw('HAVING')) having = parseExpr();
+  const orderBy = [];
+  if(acceptKw('ORDER')){
+    expectKw('BY');
+    for(;;){
+      const e = parseExpr();
+      let desc = false;
+      if(acceptKw('DESC')) desc = true; else acceptKw('ASC');
+      orderBy.push({expr:e, desc});
+      if(!acceptOp(',')) break;
+    }
+  }
+  let limit = null, offset = 0;
+  if(acceptKw('LIMIT')){
+    const t = next();
+    if(t.kind!=='number' || !Number.isInteger(t.value) || t.value<0) throw new SqlError('LIMIT needs a non-negative integer', t.pos);
+    limit = t.value;
+    if(acceptKw('OFFSET')){
+      const o = next();
+      if(o.kind!=='number' || !Number.isInteger(o.value) || o.value<0) throw new SqlError('OFFSET needs a non-negative integer', o.pos);
+      offset = o.value;
+    }
+  }
+  acceptOp(';');
+  if(peek().kind!=='eof') throw new SqlError('Unexpected "'+peek().value+'" after end of query', peek().pos);
+  return {distinct, select, from, joins, where, groupBy, having, orderBy, limit, offset};
+}
+function exprHasAgg(e){
+  if(!e || typeof e!=='object') return false;
+  if(e.node==='agg') return true;
+  return ['l','r','e','lo','hi'].some(k=>exprHasAgg(e[k])) || (e.items||[]).some(exprHasAgg);
+}
+function exprText(e){
+  switch(e.node){
+    case 'lit': return e.value===null?'NULL':String(e.value);
+    case 'col': return e.name;
+    case 'agg': return e.fn+'('+(e.arg?exprText(e.arg):'*')+')';
+    case 'bin': return exprText(e.l)+' '+e.op+' '+exprText(e.r);
+    case 'not': return 'NOT '+exprText(e.e);
+    case 'neg': return '-'+exprText(e.e);
+    default: return 'expr';
+  }
+}
+function runQuery(db, sql){
+  const q = parseSQL(sql);
+  // Resolve tables/aliases.
+  const sources = []; // {alias, table}
+  function addSource(ref){
+    const t = db.tables.find(x=>x.name.toLowerCase()===ref.table.toLowerCase());
+    if(!t) throw new SqlError('No table named "'+ref.table+'"', ref.pos);
+    if(sources.some(s=>s.alias.toLowerCase()===ref.alias.toLowerCase()))
+      throw new SqlError('Duplicate table alias "'+ref.alias+'"', ref.pos);
+    sources.push({alias:ref.alias, table:t});
+    return t;
+  }
+  addSource(q.from);
+  q.joins.forEach(j=>addSource(j.ref));
+  function resolveCol(e){
+    if(e.table){
+      const s = sources.find(s=>s.alias.toLowerCase()===e.table.toLowerCase() || s.table.name.toLowerCase()===e.table.toLowerCase());
+      if(!s) throw new SqlError('Unknown table or alias "'+e.table+'"', e.pos);
+      const c = s.table.columns.find(c=>c.name.toLowerCase()===e.name.toLowerCase());
+      if(!c) throw new SqlError('Table "'+s.table.name+'" has no column "'+e.name+'"', e.pos);
+      return {alias:s.alias, col:c.name};
+    }
+    const hits = [];
+    for(const s of sources){
+      const c = s.table.columns.find(c=>c.name.toLowerCase()===e.name.toLowerCase());
+      if(c) hits.push({alias:s.alias, col:c.name});
+    }
+    if(!hits.length) throw new SqlError('Unknown column "'+e.name+'"', e.pos);
+    if(hits.length>1) throw new SqlError('Column "'+e.name+'" is ambiguous — qualify it with a table name', e.pos);
+    return hits[0];
+  }
+  // Validate/resolve every column ref up front (clear errors even on empty tables).
+  function resolveExpr(e){
+    if(!e || typeof e!=='object') return;
+    if(e.node==='col') e.resolved = resolveCol(e);
+    ['l','r','e','lo','hi','arg'].forEach(k=>{ if(e[k]) resolveExpr(e[k]); });
+    (e.items||[]).forEach(resolveExpr);
+  }
+  q.select.forEach(s=>{ if(s.expr) resolveExpr(s.expr); });
+  q.joins.forEach(j=>resolveExpr(j.on));
+  if(q.where) resolveExpr(q.where);
+  q.groupBy.forEach(resolveExpr);
+  if(q.having) resolveExpr(q.having);
+  // ORDER BY may name an output alias; resolve those later, others now.
+  const outNames = [];
+  for(const s of q.select){
+    if(s.star){
+      const srcs = s.table ? sources.filter(x=>x.alias.toLowerCase()===s.table.toLowerCase()||x.table.name.toLowerCase()===s.table.toLowerCase()) : sources;
+      if(s.table && !srcs.length) throw new SqlError('Unknown table or alias "'+s.table+'"', s.pos);
+      for(const src of srcs) for(const c of src.table.columns) outNames.push(c.name);
+    } else outNames.push(s.alias || exprText(s.expr));
+  }
+  q.orderBy.forEach(o=>{
+    if(o.expr.node==='col' && !o.expr.table && outNames.some(n=>n.toLowerCase()===o.expr.name.toLowerCase()))
+      o.outputAlias = outNames.find(n=>n.toLowerCase()===o.expr.name.toLowerCase());
+    else resolveExpr(o.expr);
+  });
+  if(q.where && exprHasAgg(q.where)) throw new SqlError('Aggregates (COUNT/SUM/…) are not allowed in WHERE — use HAVING');
+  // Build joined rows: {alias: rowObject}
+  const nullRow = t=>{ const o={}; t.columns.forEach(c=>o[c.name]=null); return o; };
+  let joined = sources[0].table.rows.map(r=>({[sources[0].alias]:r}));
+  q.joins.forEach((j,ji)=>{
+    const src = sources[ji+1];
+    const out = [];
+    for(const left of joined){
+      let matched = false;
+      for(const r of src.table.rows){
+        const cand = Object.assign({}, left, {[src.alias]:r});
+        if(evalExpr(j.on, cand, null) === true){ out.push(cand); matched = true; }
+      }
+      if(!matched && j.left) out.push(Object.assign({}, left, {[src.alias]:nullRow(src.table)}));
+    }
+    joined = out;
+  });
+  if(q.where) joined = joined.filter(r=>evalExpr(q.where, r, null) === true);
+  const grouped = q.groupBy.length>0 || q.select.some(s=>s.expr&&exprHasAgg(s.expr)) || (q.having&&exprHasAgg(q.having));
+  // Expand select list into concrete items.
+  const items = [];
+  for(const s of q.select){
+    if(s.star){
+      const srcs = s.table ? sources.filter(x=>x.alias.toLowerCase()===s.table.toLowerCase()||x.table.name.toLowerCase()===s.table.toLowerCase()) : sources;
+      for(const src of srcs) for(const c of src.table.columns)
+        items.push({expr:{node:'col',table:src.alias,name:c.name,resolved:{alias:src.alias,col:c.name}}, alias:c.name});
+    } else items.push({expr:s.expr, alias:s.alias||exprText(s.expr)});
+  }
+  // Dedupe output names (e.g. SELECT * over a join with two id columns).
+  const seenNames = {};
+  for(const it of items){
+    let n = it.alias, k = 2;
+    while(seenNames[n.toLowerCase()]) n = it.alias+'_'+(k++);
+    seenNames[n.toLowerCase()] = true; it.alias = n;
+  }
+  let records = []; // {out, sortKeys}
+  function project(rowCtx, groupRows){
+    const out = {};
+    for(const it of items) out[it.alias] = evalExpr(it.expr, rowCtx, groupRows);
+    const sortKeys = q.orderBy.map(o=> o.outputAlias ? out[o.outputAlias] : evalExpr(o.expr, rowCtx, groupRows));
+    return {out, sortKeys};
+  }
+  if(grouped){
+    // Non-aggregate selected columns must be in GROUP BY (when grouping).
+    if(q.groupBy.length){
+      const groupCols = new Set(q.groupBy.filter(e=>e.node==='col').map(e=>e.resolved.alias+'.'+e.resolved.col));
+      const check = e=>{
+        if(!e||typeof e!=='object'||e.node==='agg') return;
+        if(e.node==='col' && !groupCols.has(e.resolved.alias+'.'+e.resolved.col))
+          throw new SqlError('Column "'+e.name+'" must appear in GROUP BY or be inside an aggregate', e.pos);
+        ['l','r','e','lo','hi'].forEach(k=>{ if(e[k]) check(e[k]); });
+        (e.items||[]).forEach(check);
+      };
+      items.forEach(it=>check(it.expr));
+      if(q.having) check(q.having);
+    }
+    const groups = new Map();
+    if(q.groupBy.length){
+      for(const r of joined){
+        const key = JSON.stringify(q.groupBy.map(e=>evalExpr(e, r, null)));
+        if(!groups.has(key)) groups.set(key, []);
+        groups.get(key).push(r);
+      }
+    } else groups.set('[]', joined.slice()); // whole-table aggregate: one group even if empty
+    for(const rows of groups.values()){
+      const ctx = rows[0] || Object.fromEntries(sources.map(s=>[s.alias, nullRow(s.table)]));
+      if(q.having && evalExpr(q.having, ctx, rows) !== true) continue;
+      records.push(project(ctx, rows));
+    }
+  } else {
+    if(q.having) throw new SqlError('HAVING needs GROUP BY or an aggregate');
+    records = joined.map(r=>project(r, null));
+  }
+  if(q.distinct){
+    const seen = new Set();
+    records = records.filter(rec=>{
+      const k = JSON.stringify(items.map(it=>rec.out[it.alias]));
+      if(seen.has(k)) return false;
+      seen.add(k); return true;
+    });
+  }
+  if(q.orderBy.length){
+    records.sort((a,b)=>{
+      for(let i=0;i<q.orderBy.length;i++){
+        const c = compareValues(a.sortKeys[i], b.sortKeys[i]);
+        if(c) return q.orderBy[i].desc ? -c : c;
+      }
+      return 0;
+    });
+  }
+  if(q.offset) records = records.slice(q.offset);
+  if(q.limit!==null) records = records.slice(0, q.limit);
+  return {columns:items.map(it=>it.alias), rows:records.map(r=>r.out)};
+  function evalExpr(e, ctx, groupRows){
+    switch(e.node){
+      case 'lit': return e.value;
+      case 'col': {
+        const row = ctx[e.resolved.alias];
+        return row ? row[e.resolved.col] : null;
+      }
+      case 'agg': {
+        const rows = groupRows || [];
+        if(e.fn==='COUNT' && !e.arg) return rows.length;
+        const vals = rows.map(r=>evalExpr(e.arg, r, null)).filter(v=>v!==null&&v!==undefined);
+        if(e.fn==='COUNT') return vals.length;
+        if(!vals.length) return null;
+        if(e.fn==='SUM' || e.fn==='AVG'){
+          for(const v of vals) if(typeof v!=='number') throw new SqlError(e.fn+' needs numbers, found "'+v+'"', e.pos);
+          const sum = vals.reduce((a,b)=>a+b,0);
+          return e.fn==='SUM' ? sum : sum/vals.length;
+        }
+        if(e.fn==='MIN') return vals.reduce((a,b)=>compareValues(a,b)<=0?a:b);
+        if(e.fn==='MAX') return vals.reduce((a,b)=>compareValues(a,b)>=0?a:b);
+        throw new SqlError('Unknown aggregate '+e.fn, e.pos);
+      }
+      case 'not': { const v = evalExpr(e.e, ctx, groupRows); return v===null?null:!truthy(v); }
+      case 'neg': { const v = evalExpr(e.e, ctx, groupRows); return v===null?null:-num(v,e); }
+      case 'isnull': { const v = evalExpr(e.l, ctx, groupRows); const is = (v===null||v===undefined); return e.neg?!is:is; }
+      case 'in': {
+        const v = evalExpr(e.l, ctx, groupRows);
+        if(v===null||v===undefined) return null;
+        return e.items.some(it=>valuesEqual(v, evalExpr(it, ctx, groupRows)));
+      }
+      case 'between': {
+        const v = evalExpr(e.l, ctx, groupRows), lo = evalExpr(e.lo, ctx, groupRows), hi = evalExpr(e.hi, ctx, groupRows);
+        if(v===null||lo===null||hi===null) return null;
+        return compareValues(v,lo)>=0 && compareValues(v,hi)<=0;
+      }
+      case 'bin': {
+        if(e.op==='AND'){
+          const a = evalExpr(e.l, ctx, groupRows), b = evalExpr(e.r, ctx, groupRows);
+          if(a===false||b===false) return false;
+          if(a===null||b===null) return null;
+          return truthy(a) && truthy(b);
+        }
+        if(e.op==='OR'){
+          const a = evalExpr(e.l, ctx, groupRows), b = evalExpr(e.r, ctx, groupRows);
+          if(truthy(a)||truthy(b)) return true;
+          if(a===null||b===null) return null;
+          return false;
+        }
+        const a = evalExpr(e.l, ctx, groupRows), b = evalExpr(e.r, ctx, groupRows);
+        if(a===null||a===undefined||b===null||b===undefined) return null;
+        switch(e.op){
+          case '=': return valuesEqual(a,b);
+          case '<>': case '!=': return !valuesEqual(a,b);
+          case '<': return compareValues(a,b)<0;
+          case '<=': return compareValues(a,b)<=0;
+          case '>': return compareValues(a,b)>0;
+          case '>=': return compareValues(a,b)>=0;
+          case 'LIKE': return likeMatch(String(a), String(b));
+          case '+': return (typeof a==='string'||typeof b==='string') ? String(a)+String(b) : num(a,e)+num(b,e);
+          case '-': return num(a,e)-num(b,e);
+          case '*': return num(a,e)*num(b,e);
+          case '/': return num(b,e)===0 ? null : num(a,e)/num(b,e);
+        }
+        throw new SqlError('Unknown operator '+e.op, e.pos);
+      }
+    }
+    throw new SqlError('Bad expression', e.pos);
+  }
+  function truthy(v){ return v===true || (typeof v==='number' && v!==0); }
+  function num(v,e){ if(typeof v!=='number') throw new SqlError('Expected a number, found "'+v+'"', e.pos); return v; }
+  function valuesEqual(a,b){
+    if(typeof a==='number' && typeof b==='number') return a===b;
+    return String(a)===String(b) && typeof a===typeof b ? true : String(a)===String(b);
+  }
+  function likeMatch(value, pattern){
+    let re = '^';
+    for(const ch of pattern){
+      if(ch==='%') re += '.*';
+      else if(ch==='_') re += '.';
+      else re += ch.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+    }
+    return new RegExp(re+'$','i').test(value);
+  }
+}
+/*CORE-END*/
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = {JBASE_TYPES, coerceValue, emptyDB, sampleDB, findTable, addTable, renameTable, deleteTable,
+    addColumn, renameColumn, deleteColumn, retypeColumn, setColumnFlags, validateRow, validateTable,
+    addRow, updateRow, deleteRow, compareValues, filterRows, serializeDB, deserializeDB,
+    parseCSV, rowsToCSV, tableToCSV, inferType, csvToTable, csvAppend, tableToJSON,
+    tokenizeSQL, parseSQL, runQuery, SqlError, clone};
+}
+</script>
+<script>
+(function(){
+'use strict';
+const $ = id=>document.getElementById(id);
+const esc = s=>String(s===null||s===undefined?'':s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const AUTOSAVE_KEY = 'jbase-autosave-v1';
+let db, view='data', currentTable=null, sortCol=null, sortDesc=false;
+let undoStack=[], redoStack=[], lastResult=null, formIndex=0, formIsNew=false;
+
+function showMsg(text, kind){
+  const m = $('msg');
+  m.textContent = text||'';
+  m.className = 'msg' + (text ? ' '+(kind||'ok') : '');
+}
+function snapshot(){ return serializeDB(db); }
+function pushUndo(){
+  undoStack.push(snapshot());
+  if(undoStack.length>50) undoStack.shift();
+  redoStack = [];
+  updateUndoButtons();
+}
+function updateUndoButtons(){
+  $('btn-undo').disabled = !undoStack.length;
+  $('btn-redo').disabled = !redoStack.length;
+}
+// Run a mutation with undo + autosave + rerender; errors shown, state kept.
+function mutate(fn, okMsg){
+  const before = snapshot();
+  try {
+    const r = fn();
+    undoStack.push(before);
+    if(undoStack.length>50) undoStack.shift();
+    redoStack = [];
+    autosave(); renderAll();
+    if(okMsg) showMsg(typeof okMsg==='function'?okMsg(r):okMsg,'ok');
+    return r;
+  } catch(e){
+    try { db = deserializeDB(before); } catch(_){}
+    renderAll();
+    showMsg(e.message,'error');
+    return undefined;
+  } finally { updateUndoButtons(); }
+}
+function autosave(){
+  const text = snapshot();
+  try {
+    localStorage.setItem(AUTOSAVE_KEY, text);
+    $('status-autosave').textContent = 'Autosaved to localStorage ('+Math.max(1,Math.round(text.length/102.4)/10)+' KB; browser cap is typically ~5 MB — Save a .jbase file for a durable copy)';
+  } catch(e){
+    $('status-autosave').textContent = 'Autosave FAILED ('+e.message+') — database too large for localStorage? Save a .jbase file now.';
+  }
+}
+function download(filename, text, type){
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(new Blob([text],{type:type||'text/plain'}));
+  a.download = filename;
+  document.body.appendChild(a); a.click(); a.remove();
+  setTimeout(()=>URL.revokeObjectURL(a.href), 2000);
+}
+function curTable(){
+  if(!db.tables.length) return null;
+  let t = db.tables.find(t=>t.name===currentTable);
+  if(!t){ t = db.tables[0]; currentTable = t.name; }
+  return t;
+}
+function fmtVal(v){
+  if(v===null||v===undefined) return '<span class="null">NULL</span>';
+  if(typeof v==='boolean') return v?'true':'false';
+  return esc(v);
+}
+function resultGridHTML(columns, rows){
+  if(!columns.length) return '<p class="note">No columns.</p>';
+  let h = '<table class="grid"><thead><tr>'+columns.map(c=>'<th>'+esc(c)+'</th>').join('')+'</tr></thead><tbody>';
+  for(const r of rows) h += '<tr>'+columns.map(c=>'<td>'+fmtVal(r[c])+'</td>').join('')+'</tr>';
+  h += '</tbody></table>';
+  if(!rows.length) h += '<p class="note">No rows.</p>';
+  return h;
+}
+function renderSidebar(){
+  $('table-list').innerHTML = db.tables.map(t=>
+    '<button class="item'+(t.name===currentTable?' active':'')+'" data-table="'+esc(t.name)+'">'+esc(t.name)+
+    '<span class="sub">'+t.columns.length+' columns · '+t.rows.length+' rows</span></button>').join('')
+    || '<p class="note">No tables yet.</p>';
+  $('query-list').innerHTML = db.queries.map(q=>
+    '<button class="item" data-query="'+esc(q.name)+'">'+esc(q.name)+'</button>').join('')
+    || '<p class="note">No saved queries.</p>';
+  document.querySelectorAll('[data-view]').forEach(b=>b.classList.toggle('active', b.dataset.view===view));
+  document.querySelectorAll('#table-list [data-table]').forEach(b=>b.onclick=()=>{
+    currentTable = b.dataset.table; sortCol=null; formIndex=0; formIsNew=false;
+    if(view==='query'||view==='help') view='data';
+    renderAll();
+  });
+  document.querySelectorAll('#query-list [data-query]').forEach(b=>b.onclick=()=>{
+    const q = db.queries.find(x=>x.name===b.dataset.query);
+    if(q){ $('sql').value = q.sql; $('query-name').value = q.name; view='query'; renderAll(); runCurrentQuery(); }
+  });
+  $('status-db').textContent = db.name+' — '+db.tables.length+' table(s), '+db.queries.length+' saved query(ies)';
+}
+function cellInput(col, value, rowIdx){
+  const attrs = 'data-row="'+rowIdx+'" data-col="'+esc(col.name)+'"';
+  if(col.type==='boolean')
+    return '<input type="checkbox" '+attrs+(value?' checked':'')+' title="boolean">';
+  if(col.type==='date')
+    return '<input type="date" '+attrs+' value="'+esc(value||'')+'">';
+  if(col.type==='integer'||col.type==='real')
+    return '<input type="number" step="'+(col.type==='integer'?'1':'any')+'" '+attrs+' value="'+esc(value===null||value===undefined?'':value)+'">';
+  return '<input type="text" '+attrs+' value="'+esc(value===null||value===undefined?'':value)+'">';
+}
+function renderData(){
+  const t = curTable();
+  $('data-title').textContent = t ? 'Table: '+t.name : 'No table';
+  if(!t){ $('data-grid').innerHTML='<p class="note">Create a table to get started.</p>'; $('data-count').textContent=''; return; }
+  let idx = filterRows(t, $('filter').value);
+  if(sortCol && t.columns.some(c=>c.name===sortCol)){
+    idx = idx.slice().sort((a,b)=>{
+      const c = compareValues(t.rows[a][sortCol], t.rows[b][sortCol]);
+      return sortDesc ? -c : c;
+    });
+  }
+  $('data-count').textContent = idx.length+' of '+t.rows.length+' row(s)';
+  let h = '<table class="grid"><thead><tr><th></th>';
+  for(const c of t.columns)
+    h += '<th data-sort="'+esc(c.name)+'" title="Click to sort">'+esc(c.name)+' <span class="note">('+c.type+')</span>'+
+      (c.pk?'<span class="badge">PK</span>':'')+(c.required&&!c.pk?'<span class="badge req">req</span>':'')+
+      (sortCol===c.name?(sortDesc?' ▼':' ▲'):'')+'</th>';
+  h += '<th class="no-print"></th></tr></thead><tbody>';
+  for(const i of idx){
+    h += '<tr><td class="note">'+(i+1)+'</td>';
+    for(const c of t.columns) h += '<td>'+cellInput(c, t.rows[i][c.name], i)+'</td>';
+    h += '<td class="no-print"><button class="danger" data-del-row="'+i+'">Delete</button></td></tr>';
+  }
+  h += '</tbody></table>';
+  if(!idx.length) h += '<p class="note">No rows match.</p>';
+  $('data-grid').innerHTML = h;
+  $('data-grid').querySelectorAll('[data-sort]').forEach(th=>th.onclick=()=>{
+    if(sortCol===th.dataset.sort) sortDesc=!sortDesc; else { sortCol=th.dataset.sort; sortDesc=false; }
+    renderData();
+  });
+  $('data-grid').querySelectorAll('input[data-row]').forEach(inp=>{
+    inp.onchange = ()=>{
+      const i = +inp.dataset.row, colName = inp.dataset.col;
+      const col = t.columns.find(c=>c.name===colName);
+      const raw = Object.assign({}, t.rows[i]);
+      raw[colName] = col.type==='boolean' ? inp.checked : inp.value;
+      mutate(()=>updateRow(db, t.name, i, raw));
+    };
+  });
+  $('data-grid').querySelectorAll('[data-del-row]').forEach(b=>b.onclick=()=>{
+    if(confirm('Delete row '+(+b.dataset.delRow+1)+' from '+t.name+'?'))
+      mutate(()=>deleteRow(db, t.name, +b.dataset.delRow), 'Row deleted.');
+  });
+}
+function renderDesign(){
+  const t = curTable();
+  $('design-name').value = t ? t.name : '';
+  if(!t){ $('design-grid').innerHTML='<p class="note">No table selected.</p>'; return; }
+  let h = '<table class="grid"><thead><tr><th>Column</th><th>Type</th><th>Primary key</th><th>Required</th><th></th><th></th></tr></thead><tbody>';
+  for(const c of t.columns){
+    h += '<tr><td><input type="text" data-colname="'+esc(c.name)+'" value="'+esc(c.name)+'"></td>'+
+      '<td><select data-coltype="'+esc(c.name)+'">'+JBASE_TYPES.map(ty=>'<option'+(ty===c.type?' selected':'')+'>'+ty+'</option>').join('')+'</select></td>'+
+      '<td><input type="checkbox" data-colpk="'+esc(c.name)+'"'+(c.pk?' checked':'')+'></td>'+
+      '<td><input type="checkbox" data-colreq="'+esc(c.name)+'"'+(c.required?' checked':'')+(c.pk?' disabled':'')+'></td>'+
+      '<td><button class="secondary" data-rename-col="'+esc(c.name)+'">Rename</button></td>'+
+      '<td><button class="danger" data-del-col="'+esc(c.name)+'">Delete</button></td></tr>';
+  }
+  h += '</tbody></table>';
+  $('design-grid').innerHTML = h;
+  const g = $('design-grid');
+  g.querySelectorAll('[data-rename-col]').forEach(b=>b.onclick=()=>{
+    const old = b.dataset.renameCol;
+    const inp = g.querySelector('[data-colname="'+CSS.escape(old)+'"]');
+    mutate(()=>renameColumn(db, t.name, old, inp.value), 'Column renamed. Note: saved queries mentioning "'+old+'" are not rewritten.');
+  });
+  g.querySelectorAll('[data-del-col]').forEach(b=>b.onclick=()=>{
+    if(confirm('Delete column "'+b.dataset.delCol+'" and all its data?'))
+      mutate(()=>deleteColumn(db, t.name, b.dataset.delCol), 'Column deleted.');
+  });
+  g.querySelectorAll('[data-coltype]').forEach(sel=>sel.onchange=()=>{
+    const col = sel.dataset.coltype, newType = sel.value;
+    const oldType = t.columns.find(c=>c.name===col).type;
+    if(newType===oldType) return;
+    if(!confirm('Convert column "'+col+'" from '+oldType+' to '+newType+'? Values that cannot be converted become NULL (and will be listed).')){
+      sel.value = oldType; return;
+    }
+    mutate(()=>{
+      const warnings = retypeColumn(db, t.name, col, newType);
+      if(warnings.length) setTimeout(()=>showMsg('Converted with warnings:\n'+warnings.join('\n'),'warn'),0);
+      return warnings;
+    }, 'Column "'+col+'" is now '+newType+'.');
+  });
+  g.querySelectorAll('[data-colpk]').forEach(cb=>cb.onchange=()=>{
+    mutate(()=>setColumnFlags(db, t.name, cb.dataset.colpk, {pk:cb.checked}));
+  });
+  g.querySelectorAll('[data-colreq]').forEach(cb=>cb.onchange=()=>{
+    mutate(()=>setColumnFlags(db, t.name, cb.dataset.colreq, {required:cb.checked}));
+  });
+}
+function renderBuilder(){
+  const bt = $('builder-table');
+  const prev = bt.value;
+  bt.innerHTML = db.tables.map(t=>'<option'+(t.name===prev?' selected':'')+'>'+esc(t.name)+'</option>').join('');
+  const t = db.tables.find(x=>x.name===bt.value) || db.tables[0];
+  if(t && bt.value!==t.name) bt.value = t.name;
+  $('builder-cols').innerHTML = t ? t.columns.map(c=>
+    '<label><input type="checkbox" class="builder-col" value="'+esc(c.name)+'" checked> '+esc(c.name)+'</label>').join('') : '';
+  const colOpts = t ? t.columns.map(c=>'<option>'+esc(c.name)+'</option>').join('') : '';
+  $('builder-cond-col').innerHTML = colOpts;
+  $('builder-order').innerHTML = '<option value="">(none)</option>'+colOpts;
+}
+function runCurrentQuery(){
+  try {
+    lastResult = runQuery(db, $('sql').value);
+    $('query-result').innerHTML = resultGridHTML(lastResult.columns, lastResult.rows);
+    $('query-count').textContent = lastResult.rows.length+' row(s)';
+    showMsg('','ok');
+  } catch(e){
+    lastResult = null;
+    $('query-result').innerHTML = '';
+    $('query-count').textContent = '';
+    showMsg('Query error: '+e.message,'error');
+  }
+}
+function renderForm(){
+  const t = curTable();
+  $('form-title').textContent = t ? 'Record form: '+t.name : 'Record form';
+  if(!t){ $('form-fields').innerHTML='<p class="note">No table selected.</p>'; $('form-pos').textContent=''; return; }
+  if(formIndex >= t.rows.length) formIndex = Math.max(0, t.rows.length-1);
+  const row = formIsNew ? {} : (t.rows[formIndex] || {});
+  $('form-pos').textContent = formIsNew ? 'New record' :
+    (t.rows.length ? 'Record '+(formIndex+1)+' of '+t.rows.length : 'No records');
+  $('form-fields').innerHTML = t.columns.map(c=>{
+    const v = row[c.name];
+    let input;
+    if(c.type==='boolean') input = '<input type="checkbox" id="form-'+esc(c.name)+'"'+(v?' checked':'')+'>';
+    else if(c.type==='date') input = '<input type="date" id="form-'+esc(c.name)+'" value="'+esc(v||'')+'">';
+    else if(c.type==='integer'||c.type==='real') input = '<input type="number" step="'+(c.type==='integer'?'1':'any')+'" id="form-'+esc(c.name)+'" value="'+esc(v===null||v===undefined?'':v)+'">';
+    else input = '<input type="text" id="form-'+esc(c.name)+'" value="'+esc(v===null||v===undefined?'':v)+'">';
+    return '<label for="form-'+esc(c.name)+'">'+esc(c.name)+' ('+c.type+')'+(c.pk?' — primary key':c.required?' — required':'')+'</label>'+input;
+  }).join('');
+}
+function renderReport(){
+  const src = $('report-source').value;
+  const today = new Date().toISOString().slice(0,10);
+  if(src==='query'){
+    $('report-body').innerHTML = '<h2>Query result</h2><p class="note">'+esc(db.name)+' · '+today+'</p>'+
+      (lastResult ? resultGridHTML(lastResult.columns, lastResult.rows)
+                  : '<p class="note">No query result yet — run a query first.</p>');
+  } else {
+    const t = curTable();
+    $('report-body').innerHTML = t
+      ? '<h2>'+esc(t.name)+'</h2><p class="note">'+esc(db.name)+' · '+today+' · '+t.rows.length+' row(s)</p>'+
+        resultGridHTML(t.columns.map(c=>c.name), t.rows)
+      : '<p class="note">No table selected.</p>';
+  }
+}
+function renderAll(){
+  document.querySelectorAll('.panel').forEach(p=>p.classList.toggle('open', p.id==='panel-'+view));
+  renderSidebar();
+  if(view==='data') renderData();
+  if(view==='design') renderDesign();
+  if(view==='query') renderBuilder();
+  if(view==='form') renderForm();
+  if(view==='report') renderReport();
+  updateUndoButtons();
+}
+// ---- wiring ----
+document.querySelectorAll('[data-view]').forEach(b=>b.onclick=()=>{ view=b.dataset.view; showMsg('','ok'); renderAll(); });
+$('filter').oninput = renderData;
+$('btn-add-row').onclick = ()=>{
+  const t = curTable(); if(!t) return;
+  // Prefill pk with next integer / blank required text so the row can be created then edited.
+  const raw = {};
+  for(const c of t.columns){
+    if(c.pk && c.type==='integer'){
+      const vals = t.rows.map(r=>r[c.name]).filter(v=>typeof v==='number');
+      raw[c.name] = vals.length ? Math.max.apply(null,vals)+1 : 1;
+    } else if(c.required && c.type==='text') raw[c.name] = '(new)';
+    else if(c.required && (c.type==='integer'||c.type==='real')) raw[c.name] = 0;
+    else if(c.required && c.type==='date') raw[c.name] = new Date().toISOString().slice(0,10);
+    else if(c.required && c.type==='boolean') raw[c.name] = false;
+    else raw[c.name] = null;
+  }
+  mutate(()=>addRow(db, t.name, raw), 'Row added — edit it in the grid.');
+};
+$('btn-export-csv').onclick = ()=>{ const t=curTable(); if(t) download(t.name+'.csv', tableToCSV(t), 'text/csv'); };
+$('btn-export-json').onclick = ()=>{ const t=curTable(); if(t) download(t.name+'.json', tableToJSON(t), 'application/json'); };
+$('btn-add-table').onclick = ()=>{
+  const name = prompt('New table name:');
+  if(!name) return;
+  mutate(()=>{ addTable(db, name); currentTable = name.trim(); view='design'; }, 'Table "'+name.trim()+'" created with an id primary key — add columns in Table design.');
+};
+$('btn-rename-table').onclick = ()=>{
+  const t = curTable(); if(!t) return;
+  const newName = $('design-name').value;
+  mutate(()=>{ renameTable(db, t.name, newName); currentTable = newName.trim(); },
+    'Table renamed. Note: saved queries mentioning the old name are not rewritten.');
+};
+$('btn-delete-table').onclick = ()=>{
+  const t = curTable(); if(!t) return;
+  if(confirm('Delete table "'+t.name+'" and all '+t.rows.length+' row(s)?'))
+    mutate(()=>{ deleteTable(db, t.name); currentTable = db.tables.length?db.tables[0].name:null; view='data'; }, 'Table deleted.');
+};
+$('btn-add-col').onclick = ()=>{
+  const t = curTable(); if(!t) return;
+  mutate(()=>addColumn(db, t.name, {name:$('new-col-name').value, type:$('new-col-type').value,
+    pk:$('new-col-pk').checked, required:$('new-col-req').checked}), 'Column added.');
+  $('new-col-name').value='';
+};
+$('btn-run').onclick = runCurrentQuery;
+$('btn-save-query').onclick = ()=>{
+  const name = $('query-name').value.trim();
+  if(!name){ showMsg('Give the query a name first.','error'); return; }
+  mutate(()=>{
+    const existing = db.queries.find(q=>q.name.toLowerCase()===name.toLowerCase());
+    if(existing) existing.sql = $('sql').value;
+    else db.queries.push({name, sql:$('sql').value});
+  }, 'Query "'+name+'" saved.');
+};
+$('btn-delete-query').onclick = ()=>{
+  const name = $('query-name').value.trim();
+  if(!db.queries.some(q=>q.name.toLowerCase()===name.toLowerCase())){ showMsg('No saved query named "'+name+'".','error'); return; }
+  if(confirm('Delete saved query "'+name+'"?'))
+    mutate(()=>{ db.queries = db.queries.filter(q=>q.name.toLowerCase()!==name.toLowerCase()); }, 'Query deleted.');
+};
+$('btn-query-csv').onclick = ()=>{
+  if(!lastResult){ showMsg('Run a query first.','error'); return; }
+  download('query-result.csv', rowsToCSV(lastResult.columns, lastResult.rows), 'text/csv');
+};
+$('btn-query-report').onclick = ()=>{ $('report-source').value='query'; view='report'; renderAll(); };
+$('builder-table').onchange = renderBuilder;
+$('btn-builder-gen').onclick = ()=>{
+  const t = db.tables.find(x=>x.name===$('builder-table').value);
+  if(!t){ showMsg('No table to build a query from.','error'); return; }
+  const cols = Array.from(document.querySelectorAll('.builder-col:checked')).map(c=>c.value);
+  let sql = 'SELECT '+(cols.length&&cols.length<t.columns.length ? cols.join(', ') : '*')+'\nFROM '+t.name;
+  const condVal = $('builder-cond-val').value.trim();
+  if(condVal){
+    const col = t.columns.find(c=>c.name===$('builder-cond-col').value);
+    const op = $('builder-cond-op').value;
+    const lit = (col && (col.type==='integer'||col.type==='real') && op!=='LIKE') ? condVal
+      : "'"+condVal.replace(/'/g,"''")+"'";
+    sql += '\nWHERE '+$('builder-cond-col').value+' '+op+' '+lit;
+  }
+  if($('builder-order').value) sql += '\nORDER BY '+$('builder-order').value;
+  $('sql').value = sql;
+  runCurrentQuery();
+};
+$('btn-form-prev').onclick = ()=>{ formIsNew=false; if(formIndex>0) formIndex--; renderForm(); };
+$('btn-form-next').onclick = ()=>{
+  const t=curTable(); formIsNew=false;
+  if(t && formIndex<t.rows.length-1) formIndex++;
+  renderForm();
+};
+$('btn-form-add').onclick = ()=>{ formIsNew=true; renderForm(); };
+$('btn-form-save').onclick = ()=>{
+  const t = curTable(); if(!t) return;
+  const raw = {};
+  for(const c of t.columns){
+    const el = $('form-'+c.name);
+    raw[c.name] = c.type==='boolean' ? el.checked : el.value;
+  }
+  if(formIsNew){
+    mutate(()=>{ addRow(db, t.name, raw); formIndex = t.rows.length-1; formIsNew=false; }, 'Record added.');
+  } else if(t.rows.length){
+    mutate(()=>updateRow(db, t.name, formIndex, raw), 'Record saved.');
+  } else showMsg('No record to save — use "+ New record".','error');
+};
+$('btn-form-delete').onclick = ()=>{
+  const t = curTable(); if(!t || formIsNew || !t.rows.length) return;
+  if(confirm('Delete record '+(formIndex+1)+' from '+t.name+'?'))
+    mutate(()=>deleteRow(db, t.name, formIndex), 'Record deleted.');
+};
+$('btn-report-refresh').onclick = renderReport;
+$('report-source').onchange = renderReport;
+$('btn-print').onclick = ()=>window.print();
+$('btn-new').onclick = ()=>{
+  if(!confirm('Start a new empty database? Unsaved changes to the current one will be lost (autosave will be replaced).')) return;
+  pushUndo();
+  db = emptyDB('Untitled database');
+  const t = addTable(db,'Table1'); currentTable = t.name; view='design'; lastResult=null;
+  autosave(); renderAll(); showMsg('New empty database.','ok');
+};
+$('btn-save').onclick = ()=>{
+  download((db.name||'database').replace(/[^\w-]+/g,'_')+'.jbase', serializeDB(db), 'application/json');
+  showMsg('Saved .jbase file.','ok');
+};
+$('btn-open').onclick = ()=>$('file-open').click();
+$('file-open').onchange = e=>{
+  const f = e.target.files[0]; e.target.value='';
+  if(!f) return;
+  f.text().then(text=>{
+    try {
+      const loaded = deserializeDB(text);
+      pushUndo();
+      db = loaded;
+      currentTable = db.tables.length?db.tables[0].name:null;
+      view='data'; lastResult=null; formIndex=0; formIsNew=false;
+      autosave(); renderAll();
+      showMsg('Opened "'+f.name+'" ('+db.tables.length+' table(s)).','ok');
+    } catch(err){ showMsg('Could not open "'+f.name+'": '+err.message,'error'); }
+  });
+};
+$('btn-csv-new').onclick = ()=>$('file-csv-new').click();
+$('file-csv-new').onchange = e=>{
+  const f = e.target.files[0]; e.target.value='';
+  if(!f) return;
+  f.text().then(text=>{
+    const base = f.name.replace(/\.csv$/i,'').replace(/[^\w ]+/g,' ').trim()||'Imported';
+    mutate(()=>{
+      let name = base, k=2;
+      while(db.tables.some(t=>t.name.toLowerCase()===name.toLowerCase())) name = base+' '+(k++);
+      const table = csvToTable(text, name);
+      db.tables.push(table); currentTable = name; view='data';
+      return table;
+    }, t=>'Imported "'+f.name+'" as table "'+t.name+'" ('+t.rows.length+' rows; types: '+
+        t.columns.map(c=>c.name+' '+c.type).join(', ')+'). No primary key was set — add one in Table design if needed.');
+  });
+};
+$('btn-csv-append').onclick = ()=>{
+  if(!curTable()){ showMsg('No current table to append into.','error'); return; }
+  $('file-csv-append').click();
+};
+$('file-csv-append').onchange = e=>{
+  const f = e.target.files[0]; e.target.value='';
+  const t = curTable();
+  if(!f || !t) return;
+  f.text().then(text=>{
+    mutate(()=>csvAppend(db, t.name, text), n=>'Appended '+n+' row(s) from "'+f.name+'" into "'+t.name+'".');
+  });
+};
+$('btn-undo').onclick = ()=>{
+  if(!undoStack.length) return;
+  redoStack.push(snapshot());
+  db = deserializeDB(undoStack.pop());
+  if(!db.tables.some(t=>t.name===currentTable)) currentTable = db.tables.length?db.tables[0].name:null;
+  autosave(); renderAll(); showMsg('Undone.','ok');
+};
+$('btn-redo').onclick = ()=>{
+  if(!redoStack.length) return;
+  undoStack.push(snapshot());
+  db = deserializeDB(redoStack.pop());
+  if(!db.tables.some(t=>t.name===currentTable)) currentTable = db.tables.length?db.tables[0].name:null;
+  autosave(); renderAll(); showMsg('Redone.','ok');
+};
+document.addEventListener('keydown', e=>{
+  if((e.ctrlKey||e.metaKey) && e.key.toLowerCase()==='z' && !e.shiftKey){ e.preventDefault(); $('btn-undo').click(); }
+  if((e.ctrlKey||e.metaKey) && (e.key.toLowerCase()==='y' || (e.key.toLowerCase()==='z' && e.shiftKey))){ e.preventDefault(); $('btn-redo').click(); }
+});
+// ---- init: autosave if present, else sample ----
+(function init(){
+  let restored = false;
+  try {
+    const saved = localStorage.getItem(AUTOSAVE_KEY);
+    if(saved){ db = deserializeDB(saved); restored = true; }
+  } catch(e){ /* fall through to sample */ }
+  if(!db) db = sampleDB();
+  currentTable = db.tables.length ? db.tables[0].name : null;
+  $('sql').value = db.queries.length ? db.queries[0].sql :
+    'SELECT * FROM '+(currentTable||'Table1');
+  if(db.queries.length) $('query-name').value = db.queries[0].name;
+  autosave(); renderAll();
+  showMsg(restored ? 'Restored autosaved database from this browser.' :
+    'Sample library database loaded — try the saved queries, or New/Open in the toolbar.','ok');
+  if('serviceWorker' in navigator)
+    navigator.serviceWorker.register('./base-sw.js').catch(()=>{});
+})();
+})();
+</script>
+</body>
+</html>

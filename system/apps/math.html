@@ -1,0 +1,1965 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <meta name="description" content="Math formula editor: TeX-like input, live MathML preview, ODF formula import/export">
+    <meta name="theme-color" content="#2c3e50">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <meta name="apple-mobile-web-app-title" content="Math">
+    <link rel="manifest" href="./math.manifest.json">
+    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='12' fill='%232c3e50'/%3E%3Ctext x='50' y='72' font-size='62' font-family='serif' font-style='italic' fill='white' text-anchor='middle'%3E%CF%80%3C/text%3E%3C/svg%3E">
+    <title>Math Formula Editor</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body {
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+            background: #f5f5f5; min-height: 100vh; display: flex; flex-direction: column;
+        }
+        .toolbar {
+            background: #2c3e50; color: white; padding: 8px 10px;
+            display: flex; gap: 6px; flex-wrap: wrap; align-items: center;
+        }
+        .toolbar button {
+            background: #3498db; color: white; border: none; padding: 7px 11px;
+            border-radius: 4px; cursor: pointer; font-size: 13px;
+        }
+        .toolbar button:hover { background: #2980b9; }
+        .toolbar button:disabled { background: #7f8c8d; cursor: default; }
+        .toolbar .sep { width: 1px; align-self: stretch; background: #5d6d7e; margin: 2px 2px; }
+        .toolbar .title { font-weight: 600; font-size: 15px; margin-right: 6px; }
+        .toolbar label { font-size: 13px; }
+        main { flex: 1; display: flex; flex-direction: column; gap: 10px; padding: 12px; max-width: 1100px; width: 100%; margin: 0 auto; }
+        .panel { background: white; border: 1px solid #bdc3c7; border-radius: 6px; padding: 12px; }
+        .panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: #5d6d7e; margin-bottom: 8px; }
+        #source {
+            width: 100%; min-height: 84px; padding: 10px; border: 1px solid #bdc3c7; border-radius: 4px;
+            font-family: 'Courier New', monospace; font-size: 16px; line-height: 1.45; resize: vertical;
+        }
+        #source:focus { outline: 2px solid #3498db; border-color: transparent; }
+        #preview {
+            min-height: 110px; display: flex; align-items: center; justify-content: center;
+            overflow-x: auto; padding: 18px 10px; font-size: 28px; color: #1a1a1a;
+        }
+        #preview math { max-width: 100%; }
+        .error {
+            display: none; background: #fdedec; border: 1px solid #e74c3c; color: #922b21;
+            border-radius: 4px; padding: 9px 11px; font-size: 14px; margin-top: 8px;
+        }
+        .error.open { display: block; }
+        .error pre { font-family: 'Courier New', monospace; font-size: 13px; margin-top: 5px; white-space: pre-wrap; word-break: break-all; }
+        .palette-group { margin-bottom: 8px; }
+        .palette-group .group-label { font-size: 12px; color: #5d6d7e; margin-bottom: 4px; }
+        .palette { display: flex; flex-wrap: wrap; gap: 4px; }
+        .palette button {
+            background: #ecf0f1; border: 1px solid #bdc3c7; border-radius: 4px; cursor: pointer;
+            min-width: 38px; padding: 6px 8px; font-size: 16px; font-family: Georgia, 'Times New Roman', serif;
+        }
+        .palette button:hover { background: #d6eaf8; border-color: #3498db; }
+        .examples { display: flex; flex-wrap: wrap; gap: 6px; }
+        .examples button {
+            background: #eaf2f8; border: 1px solid #aed6f1; color: #1a5276; border-radius: 20px;
+            padding: 6px 13px; cursor: pointer; font-size: 13px;
+        }
+        .examples button:hover { background: #d6eaf8; }
+        #mathmlOut {
+            width: 100%; min-height: 90px; padding: 9px; border: 1px solid #d5dbdb; border-radius: 4px;
+            font-family: 'Courier New', monospace; font-size: 12px; background: #fafafa; resize: vertical;
+        }
+        .preview-controls { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; font-size: 13px; color: #555; }
+        .status-bar {
+            background: #2c3e50; color: #ecf0f1; padding: 5px 12px; font-size: 13px;
+            display: flex; gap: 22px; flex-wrap: wrap; min-height: 28px; align-items: center;
+        }
+        .status-bar .status-msg { color: #aed6f1; }
+        .print-source { display: none; }
+        details summary { cursor: pointer; font-size: 13px; color: #5d6d7e; margin-bottom: 8px; }
+        @media print {
+            .toolbar, .status-bar, .no-print { display: none !important; }
+            body { background: white; min-height: auto; }
+            main { padding: 0; max-width: none; }
+            .panel { border: none; padding: 0; }
+            .panel h2 { display: none; }
+            #preview { font-size: 32px; padding: 30px 10px; overflow: visible; }
+            .print-source {
+                display: block; text-align: center; font-family: 'Courier New', monospace;
+                font-size: 12px; color: #555; margin-top: 14px; white-space: pre-wrap;
+            }
+            @page { margin: 15mm; }
+        }
+    </style>
+</head>
+<body>
+    <div class="toolbar">
+        <span class="title">∑ Math</span>
+        <button onclick="saveJMath()" title="Save .jmath (Ctrl+S)">💾 Save</button>
+        <button onclick="loadFile()" title="Load .jmath, .odf formula, .mml, or .tex/.txt (Ctrl+O)">📂 Load</button>
+        <button onclick="exportODF()" title="Export as ODF formula (.odf, LibreOffice Math)">⬇ ODF</button>
+        <button onclick="importODF()" title="Import an ODF formula (.odf) or MathML (.mml) file">⬆ ODF</button>
+        <button onclick="downloadMML()" title="Download MathML (.mml)">⬇ .mml</button>
+        <button onclick="copyMathML()" title="Copy MathML to clipboard">📋 MathML</button>
+        <button onclick="copyHTML()" title="Copy HTML (MathML wrapped in a div) to clipboard">📋 HTML</button>
+        <button onclick="window.print()" title="Print formula">🖨 Print</button>
+        <span class="sep"></span>
+        <button id="btnUndo" onclick="undo()" title="Undo (Ctrl+Z)">↩ Undo</button>
+        <button id="btnRedo" onclick="redo()" title="Redo (Ctrl+Shift+Z / Ctrl+Y)">↪ Redo</button>
+        <button onclick="clearFormula()" title="Clear the formula">Clear</button>
+    </div>
+
+    <main>
+        <section class="panel no-print">
+            <h2>Formula (TeX-like)</h2>
+            <textarea id="source" spellcheck="false" aria-label="Formula source in TeX-like syntax"
+                placeholder="\frac{-b \pm \sqrt{b^2 - 4ac}}{2a}"></textarea>
+            <div class="error" id="errorBox" role="alert"></div>
+        </section>
+
+        <section class="panel">
+            <h2 class="no-print">Preview</h2>
+            <div id="preview" aria-label="Rendered formula"></div>
+            <div class="print-source" id="printSource"></div>
+            <div class="preview-controls no-print">
+                <label><input type="checkbox" id="displayToggle" checked onchange="render()"> Display style</label>
+                <label>Size <input type="range" id="sizeRange" min="16" max="56" value="28" oninput="render()"></label>
+            </div>
+        </section>
+
+        <section class="panel no-print">
+            <h2>Symbols — click to insert</h2>
+            <div id="palette"></div>
+        </section>
+
+        <section class="panel no-print">
+            <h2>Examples</h2>
+            <div class="examples" id="examples"></div>
+        </section>
+
+        <section class="panel no-print">
+            <details>
+                <summary>Generated MathML</summary>
+                <textarea id="mathmlOut" readonly aria-label="Generated MathML"></textarea>
+            </details>
+        </section>
+    </main>
+
+    <div class="status-bar">
+        <span id="statusFile">formula.jmath</span>
+        <span class="status-msg" id="statusMsg"></span>
+    </div>
+
+    <script>
+'use strict';
+/* ============================================================
+   Math formula editor. Single file, no libraries.
+   TeX-like source -> hand-written parser -> AST -> MathML
+   (native browser rendering). Native format .jmath (JSON).
+   ODF formula (.odf) export/import: hand-rolled zip + XML,
+   MathML in content.xml, TeX-like source in an annotation.
+   Import converts MathML back to TeX-like source for the
+   supported subset and reports unsupported elements.
+   No eval anywhere; all text is escaped on output.
+   ============================================================ */
+const TEST_MODE = typeof location !== 'undefined' && /[?&]test\b/.test(location.search || '');
+const AUTOSAVE_KEY = 'jmath-autosave-v1';
+const ODF_MIMETYPE = 'application/vnd.oasis.opendocument.formula';
+const DEFAULT_SOURCE = 'x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}';
+
+/* ---------------- symbol tables ---------------- */
+const GREEK = {
+    alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε',
+    varepsilon: 'ϵ', zeta: 'ζ', eta: 'η', theta: 'θ', vartheta: 'ϑ',
+    iota: 'ι', kappa: 'κ', lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ',
+    pi: 'π', varpi: 'ϖ', rho: 'ρ', varrho: 'ϱ', sigma: 'σ',
+    varsigma: 'ς', tau: 'τ', upsilon: 'υ', phi: 'φ', varphi: 'ϕ',
+    chi: 'χ', psi: 'ψ', omega: 'ω',
+    Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ', Lambda: 'Λ', Xi: 'Ξ',
+    Pi: 'Π', Sigma: 'Σ', Upsilon: 'Υ', Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω'
+};
+/* command -> [character, isIdentifier] (identifier -> <mi>, else <mo>) */
+const SYMBOLS = {
+    times: '×', div: '÷', pm: '±', mp: '∓', cdot: '·', cdots: '⋯',
+    ldots: '…', dots: '…', vdots: '⋮', ddots: '⋱', ast: '∗', star: '⋆',
+    leq: '≤', le: '≤', geq: '≥', ge: '≥', neq: '≠', ne: '≠',
+    approx: '≈', equiv: '≡', sim: '∼', simeq: '≃', cong: '≅',
+    propto: '∝', ll: '≪', gg: '≫', prec: '≺', succ: '≻',
+    preceq: '⪯', succeq: '⪰', asymp: '≍', doteq: '≐',
+    infty: '∞', partial: '∂', nabla: '∇', forall: '∀', exists: '∃',
+    nexists: '∄', in: '∈', notin: '∉', ni: '∋',
+    subset: '⊂', supset: '⊃', subseteq: '⊆', supseteq: '⊇',
+    nsubseteq: '⊈', cup: '∪', cap: '∩', emptyset: '∅', varnothing: '∅',
+    setminus: '∖', oplus: '⊕', ominus: '⊖', otimes: '⊗', odot: '⊙',
+    circ: '∘', bullet: '•', perp: '⊥', parallel: '∥', nmid: '∤',
+    mid: '∣', angle: '∠', triangle: '△', square: '□', diamond: '◇',
+    prime: '′', neg: '¬', land: '∧', lor: '∨', wedge: '∧', vee: '∨',
+    models: '⊨', vdash: '⊢', dashv: '⊣', bot: '⊥', top: '⊤',
+    to: '→', rightarrow: '→', leftarrow: '←', leftrightarrow: '↔',
+    Rightarrow: '⇒', Leftarrow: '⇐', Leftrightarrow: '⇔',
+    mapsto: '↦', uparrow: '↑', downarrow: '↓', updownarrow: '↕',
+    nearrow: '↗', searrow: '↘', swarrow: '↙', nwarrow: '↖',
+    hookrightarrow: '↪', longrightarrow: '⟶', longleftarrow: '⟵',
+    Longrightarrow: '⟹', iff: '⟺', implies: '⟹',
+    dagger: '†', ddagger: '‡', flat: '♭', natural: '♮', sharp: '♯',
+    surd: '√', therefore: '∴', because: '∵', degree: '°',
+    langle: '⟨', rangle: '⟩', lfloor: '⌊', rfloor: '⌋',
+    lceil: '⌈', rceil: '⌉', lbrace: '{', rbrace: '}',
+    lbrack: '[', rbrack: ']', vert: '|', Vert: '‖',
+    lvert: '|', rvert: '|', lVert: '‖', rVert: '‖',
+    lgroup: '⟮', rgroup: '⟯'
+};
+const IDENT_SYMBOLS = {
+    ell: 'ℓ', hbar: 'ℏ', Re: 'ℜ', Im: 'ℑ', aleph: 'ℵ', wp: '℘',
+    imath: 'ı', jmath: 'ȷ',
+    partial: '∂', nabla: '∇', infty: '∞'
+};
+const BIGOPS = {
+    sum: '∑', prod: '∏', coprod: '∐', int: '∫', iint: '∬', iiint: '∭',
+    oint: '∮', bigcup: '⋃', bigcap: '⋂', bigvee: '⋁', bigwedge: '⋀',
+    bigoplus: '⨁', bigotimes: '⨂', bigodot: '⨀', biguplus: '⨄'
+};
+const FUNCTIONS = ['sin', 'cos', 'tan', 'sec', 'csc', 'cot', 'arcsin',
+    'arccos', 'arctan', 'sinh', 'cosh', 'tanh', 'coth', 'log', 'ln',
+    'exp', 'lim', 'limsup', 'liminf', 'max', 'min', 'sup', 'inf',
+    'det', 'gcd', 'deg', 'arg', 'ker', 'dim', 'hom', 'Pr'];
+const FONT_COMMANDS = {
+    mathbf: 'bold', mathit: 'italic', mathrm: 'normal',
+    mathcal: 'script', mathbb: 'double-struck', mathfrak: 'fraktur',
+    mathsf: 'sans-serif', mathtt: 'monospace',
+    mathbfit: 'bold-italic', boldsymbol: 'bold-italic'
+};
+const VARIANT_TO_COMMAND = {};
+for (const k in FONT_COMMANDS) {
+    if (!VARIANT_TO_COMMAND[FONT_COMMANDS[k]]) VARIANT_TO_COMMAND[FONT_COMMANDS[k]] = k;
+}
+/* accent command -> [accent char, position] */
+const ACCENTS = {
+    hat: ['^', 'over'], widehat: ['^', 'over'], check: ['ˇ', 'over'],
+    tilde: ['~', 'over'], widetilde: ['~', 'over'], acute: ['´', 'over'],
+    grave: ['`', 'over'], dot: ['˙', 'over'], ddot: ['¨', 'over'],
+    breve: ['˘', 'over'], bar: ['¯', 'over'], vec: ['→', 'over'],
+    overline: ['‾', 'over'], overbrace: ['⏞', 'over'],
+    overrightarrow: ['⟶', 'over'], overleftarrow: ['⟵', 'over'],
+    underline: ['_', 'under'], underbrace: ['⏟', 'under'],
+    underrightarrow: ['⟶', 'under'], underleftarrow: ['⟵', 'under']
+};
+const SPACING = {
+    ',': '0.167em', ':': '0.222em', ';': '0.278em', '!': '-0.167em',
+    ' ': '0.25em', quad: '1em', qquad: '2em', enspace: '0.5em',
+    thinspace: '0.167em', medspace: '0.222em', thickspace: '0.278em',
+    negthinspace: '-0.167em'
+};
+const MATRIX_ENVS = {
+    matrix: ['', ''], pmatrix: ['(', ')'], bmatrix: ['[', ']'],
+    Bmatrix: ['{', '}'], vmatrix: ['|', '|'], Vmatrix: ['‖', '‖'],
+    smallmatrix: ['', ''], cases: ['{', ''], dcases: ['{', ''],
+    aligned: ['', ''], align: ['', ''], gathered: ['', ''],
+    array: ['', ''], eqnarray: ['', '']
+};
+/* reverse maps: character -> command (first command wins) */
+function reverseMap(obj, extra) {
+    const m = {};
+    for (const k in obj) {
+        const v = typeof obj[k] === 'string' ? obj[k] : obj[k][0];
+        if (!(v in m)) m[v] = k;
+    }
+    if (extra) for (const k in extra) m[k] = extra[k];
+    return m;
+}
+const CHAR_TO_GREEK = reverseMap(GREEK);
+const CHAR_TO_SYMBOL = reverseMap(SYMBOLS, {
+    '−': '-', '–': '-', '≤': 'leq', '≥': 'geq', '≠': 'neq',
+    '∈': 'in', '∉': 'notin', '→': 'to', '·': 'cdot', '∗': 'ast',
+    '′': 'prime', '∣': 'mid', '∥': 'parallel', '⟨': 'langle',
+    '⟩': 'rangle', '∂': 'partial', '∞': 'infty', '∇': 'nabla',
+    'ℓ': 'ell', 'ℏ': 'hbar', 'ℜ': 'Re', 'ℑ': 'Im', 'ℵ': 'aleph',
+    '∅': 'emptyset', '⟺': 'iff', '⟹': 'implies', '⟶': 'longrightarrow'
+});
+const CHAR_TO_BIGOP = reverseMap(BIGOPS);
+const ACCENT_CHAR_TO_COMMAND = {};
+for (const k in ACCENTS) {
+    const key = ACCENTS[k][1] + ':' + ACCENTS[k][0];
+    if (!(key in ACCENT_CHAR_TO_COMMAND)) ACCENT_CHAR_TO_COMMAND[key] = k;
+}
+ACCENT_CHAR_TO_COMMAND['over:ˆ'] = 'hat';
+ACCENT_CHAR_TO_COMMAND['over:˜'] = 'tilde';
+ACCENT_CHAR_TO_COMMAND['over:¯'] = 'bar';
+ACCENT_CHAR_TO_COMMAND['over:→'] = 'vec';
+ACCENT_CHAR_TO_COMMAND['over:‾'] = 'overline';
+ACCENT_CHAR_TO_COMMAND['under:_'] = 'underline';
+
+/* ---------------- escaping ---------------- */
+function xmlEscape(s) {
+    return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;');
+}
+function xmlAttr(s) { return xmlEscape(s).replace(/"/g, '&quot;'); }
+
+/* ============================================================
+   Parser: TeX-like source -> AST.
+   Node types: row, mi, mn, mo, mtext, frac, binom, sqrt, root,
+   sup, sub, subsup, under, over, underover, table, fence,
+   styled, colored, accent, space, func, bigop, phantom, empty.
+   Errors carry a character position.
+   ============================================================ */
+class ParseError extends Error {
+    constructor(message, pos) {
+        super(message);
+        this.name = 'ParseError';
+        this.pos = pos;
+    }
+}
+
+class Parser {
+    constructor(src) { this.src = String(src); this.i = 0; }
+    eof() { return this.i >= this.src.length; }
+    peek() { return this.src[this.i]; }
+    error(message, pos) {
+        throw new ParseError(message, pos === undefined ? this.i : pos);
+    }
+    skipSpaces() { while (!this.eof() && /\s/.test(this.peek())) this.i++; }
+    /* Name of the command at the cursor (without consuming), or null. */
+    peekCommand() {
+        if (this.peek() !== '\\') return null;
+        const m = /^\\([a-zA-Z]+)/.exec(this.src.slice(this.i));
+        if (m) return m[1];
+        return this.src[this.i + 1] || '';
+    }
+    /* Consume a command; returns its name (letters, or one symbol). */
+    readCommand() {
+        const start = this.i;
+        this.i++; // backslash
+        if (this.eof()) this.error('Trailing backslash', start);
+        const m = /^[a-zA-Z]+/.exec(this.src.slice(this.i));
+        if (m) { this.i += m[0].length; return m[0]; }
+        return this.src[this.i++];
+    }
+    parse() {
+        const row = this.parseRow({});
+        this.skipSpaces();
+        if (!this.eof()) {
+            const c = this.peek();
+            if (c === '}') this.error('Unmatched }');
+            if (c === '&') this.error('Unexpected & (only inside a matrix)');
+            this.error('Unexpected ' + JSON.stringify(c));
+        }
+        return row;
+    }
+    /* Parse a sequence until EOF / a stop condition (not consumed).
+       opts: {stopChars:'&', rowBreak:true, stopCommands:['right','end']} */
+    parseRow(opts) {
+        const children = [];
+        for (;;) {
+            this.skipSpaces();
+            if (this.eof()) break;
+            const c = this.peek();
+            if (c === '}') break;
+            if (opts.stopChars && opts.stopChars.indexOf(c) !== -1) break;
+            if (c === '\\' && this.src[this.i + 1] === '\\') {
+                if (opts.rowBreak) break;
+                this.i += 2;
+                children.push({ t: 'space', linebreak: true });
+                continue;
+            }
+            if (c === '\\' && opts.stopCommands) {
+                const name = this.peekCommand();
+                if (opts.stopCommands.indexOf(name) !== -1) break;
+            }
+            if (c === '&') this.error('Unexpected & (only inside a matrix)');
+            if (c === '$') { this.i++; continue; } // tolerate $...$
+            const node = this.parseScripted();
+            if (node) children.push(node);
+        }
+        return { t: 'row', children };
+    }
+    /* One argument: {group}, a single command, or a single character. */
+    parseArg(what) {
+        this.skipSpaces();
+        if (this.eof()) this.error('Missing argument for ' + what);
+        if (this.peek() === '{') {
+            const start = this.i;
+            this.i++;
+            const row = this.parseRow({});
+            if (this.peek() !== '}') this.error('Unclosed { for ' + what, start);
+            this.i++;
+            return row;
+        }
+        if (this.peek() === '}') this.error('Missing argument for ' + what);
+        if (/[0-9a-zA-Z]/.test(this.peek())) {
+            const c = this.src[this.i++];
+            return /[0-9]/.test(c) ? { t: 'mn', text: c }
+                                   : { t: 'mi', text: c };
+        }
+        return this.parseAtom();
+    }
+    /* Raw braced text, verbatim (for \text, \begin, \color...). */
+    parseRawBraced(what) {
+        this.skipSpaces();
+        if (this.peek() !== '{')
+            this.error(what + ' needs a {..} argument');
+        const start = this.i;
+        this.i++;
+        let depth = 1, out = '';
+        while (!this.eof()) {
+            const c = this.src[this.i++];
+            if (c === '\\' && (this.peek() === '{' || this.peek() === '}' ||
+                               this.peek() === '\\' || this.peek() === '%')) {
+                out += this.src[this.i++];
+            } else if (c === '{') { depth++; out += c; }
+            else if (c === '}') {
+                depth--;
+                if (depth === 0) return out;
+                out += c;
+            } else out += c;
+        }
+        this.error('Unclosed { for ' + what, start);
+    }
+    parseScripted() {
+        let base = this.parseAtom();
+        if (!base) return null;
+        let sup = null, sub = null;
+        for (;;) {
+            const save = this.i;
+            this.skipSpaces();
+            const cmd = this.peek() === '\\' ? this.peekCommand() : null;
+            if (cmd === 'limits' || cmd === 'nolimits' ||
+                cmd === 'displaystyle' || cmd === 'textstyle') {
+                this.readCommand();
+                continue;
+            }
+            const c = this.peek();
+            if (c === '^' || c === '_') {
+                const pos = this.i;
+                this.i++;
+                const arg = this.parseArg(c === '^' ? 'superscript' : 'subscript');
+                if (c === '^') {
+                    if (sup) this.error('Double superscript', pos);
+                    sup = arg;
+                } else {
+                    if (sub) this.error('Double subscript', pos);
+                    sub = arg;
+                }
+            } else if (c === "'") {
+                let primes = '';
+                while (this.peek() === "'") { primes += '′'; this.i++; }
+                const p = { t: 'mo', text: primes };
+                if (sup) this.error('Double superscript (prime after ^)');
+                sup = p;
+            } else {
+                this.i = save;
+                break;
+            }
+        }
+        if (!sup && !sub) return base;
+        const big = base.t === 'bigop' ||
+            (base.t === 'func' && (base.name === 'lim' || base.name === 'limsup' ||
+                                   base.name === 'liminf'));
+        if (big) {
+            if (sup && sub) return { t: 'underover', base, under: sub, over: sup };
+            if (sub) return { t: 'under', base, under: sub };
+            return { t: 'over', base, over: sup };
+        }
+        if (sup && sub) return { t: 'subsup', base, sub, sup };
+        if (sup) return { t: 'sup', base, sup };
+        return { t: 'sub', base, sub };
+    }
+    parseAtom() {
+        this.skipSpaces();
+        if (this.eof()) this.error('Unexpected end of formula');
+        const start = this.i;
+        const c = this.peek();
+        if (c === '{') {
+            this.i++;
+            const row = this.parseRow({});
+            if (this.peek() !== '}') this.error('Unclosed {', start);
+            this.i++;
+            return row;
+        }
+        if (/[0-9]/.test(c) || (c === '.' && /[0-9]/.test(this.src[this.i + 1] || ''))) {
+            const m = /^\d+(?:\.\d+)?|^\.\d+/.exec(this.src.slice(this.i));
+            this.i += m[0].length;
+            return { t: 'mn', text: m[0] };
+        }
+        if (/[a-zA-Z]/.test(c)) { this.i++; return { t: 'mi', text: c }; }
+        if (c === '\\') return this.parseCommandAtom();
+        if (c === '^' || c === '_')
+            this.error('Missing base before ' + c, start);
+        if (c === "'" ) { this.i++; return { t: 'mo', text: '′' }; }
+        if (c === '~') { this.i++; return { t: 'space', width: '0.25em' }; }
+        if ('+-=<>/!?:;,.*|()[]'.indexOf(c) !== -1) {
+            this.i++;
+            return { t: 'mo', text: c === '-' ? '−' : c === '*' ? '∗' : c };
+        }
+        this.error('Unexpected character ' + JSON.stringify(c), start);
+    }
+    /* A delimiter after \left / \right: char, command, or '.' (invisible). */
+    parseDelimiter(what) {
+        this.skipSpaces();
+        if (this.eof()) this.error('Missing delimiter after ' + what);
+        const c = this.peek();
+        if ('()[]|/.'.indexOf(c) !== -1) { this.i++; return c; }
+        if (c === '\\') {
+            const name = this.readCommand();
+            if (name === '{' || name === '}') return name;
+            if (SYMBOLS[name] !== undefined) return SYMBOLS[name];
+            this.error('Unknown delimiter \\' + name + ' after ' + what);
+        }
+        this.error('Expected a delimiter after ' + what +
+                   ', found ' + JSON.stringify(c));
+    }
+    parseCommandAtom() {
+        const start = this.i;
+        const name = this.readCommand();
+        if (GREEK[name]) return { t: 'mi', text: GREEK[name] };
+        if (IDENT_SYMBOLS[name]) return { t: 'mi', text: IDENT_SYMBOLS[name] };
+        if (SYMBOLS[name] !== undefined) return { t: 'mo', text: SYMBOLS[name] };
+        if (BIGOPS[name]) return { t: 'bigop', text: BIGOPS[name], cmd: name };
+        if (FUNCTIONS.indexOf(name) !== -1) return { t: 'func', name };
+        if (SPACING[name] !== undefined) return { t: 'space', width: SPACING[name] };
+        if (FONT_COMMANDS[name])
+            return { t: 'styled', variant: FONT_COMMANDS[name],
+                     child: this.parseArg('\\' + name) };
+        if (ACCENTS[name]) {
+            return { t: 'accent', accent: ACCENTS[name][0],
+                     pos: ACCENTS[name][1], cmd: name,
+                     child: this.parseArg('\\' + name) };
+        }
+        switch (name) {
+            case 'frac': case 'dfrac': case 'tfrac': case 'cfrac': {
+                const num = this.parseArg('\\' + name);
+                const den = this.parseArg('\\' + name);
+                return { t: 'frac', num, den };
+            }
+            case 'binom': {
+                const num = this.parseArg('\\binom');
+                const den = this.parseArg('\\binom');
+                return { t: 'binom', num, den };
+            }
+            case 'sqrt': {
+                this.skipSpaces();
+                let index = null;
+                if (this.peek() === '[') {
+                    this.i++;
+                    index = this.parseRow({ stopChars: ']' });
+                    if (this.peek() !== ']') this.error('Unclosed [ in \\sqrt[..]', start);
+                    this.i++;
+                }
+                const child = this.parseArg('\\sqrt');
+                return index ? { t: 'root', child, index }
+                             : { t: 'sqrt', child };
+            }
+            case 'text': case 'mbox': case 'textrm': case 'textbf':
+            case 'textit': case 'textsf': case 'texttt': {
+                const text = this.parseRawBraced('\\' + name);
+                const variant = name === 'textbf' ? 'bold' :
+                    name === 'textit' ? 'italic' :
+                    name === 'textsf' ? 'sans-serif' :
+                    name === 'texttt' ? 'monospace' : null;
+                return { t: 'mtext', text, variant };
+            }
+            case 'operatorname': {
+                const text = this.parseRawBraced('\\operatorname');
+                return { t: 'func', name: text };
+            }
+            case 'left': {
+                const left = this.parseDelimiter('\\left');
+                const child = this.parseRow({ stopCommands: ['right'] });
+                if (this.peekCommand() !== 'right')
+                    this.error('Missing \\right for \\left', start);
+                this.readCommand();
+                const right = this.parseDelimiter('\\right');
+                return { t: 'fence', left, right, child };
+            }
+            case 'right':
+                this.error('Unexpected \\right (no matching \\left)', start);
+                break;
+            case 'begin': {
+                const env = this.parseRawBraced('\\begin').trim();
+                return this.parseEnvironment(env, start);
+            }
+            case 'end':
+                this.error('Unexpected \\end (no matching \\begin)', start);
+                break;
+            case 'overset': case 'stackrel': {
+                const over = this.parseArg('\\' + name);
+                const base = this.parseArg('\\' + name);
+                return { t: 'over', base, over };
+            }
+            case 'underset': {
+                const under = this.parseArg('\\underset');
+                const base = this.parseArg('\\underset');
+                return { t: 'under', base, under };
+            }
+            case 'phantom': case 'hphantom': case 'vphantom':
+                return { t: 'phantom', child: this.parseArg('\\' + name) };
+            case 'hspace': {
+                const w = this.parseRawBraced('\\hspace').trim();
+                if (!/^-?[\d.]+(em|ex|pt|mm|cm|in|px|%)$/.test(w))
+                    this.error('Bad \\hspace width ' + JSON.stringify(w), start);
+                return { t: 'space', width: w };
+            }
+            case 'color': {
+                const color = this.parseRawBraced('\\color').trim();
+                if (!/^[a-zA-Z]+$|^#[0-9a-fA-F]{3,8}$/.test(color))
+                    this.error('Bad \\color ' + JSON.stringify(color), start);
+                return { t: 'colored', color, child: this.parseArg('\\color') };
+            }
+            case 'pmod': {
+                const child = this.parseArg('\\pmod');
+                return { t: 'row', children: [
+                    { t: 'space', width: '0.5em' },
+                    { t: 'mo', text: '(' }, { t: 'func', name: 'mod' },
+                    { t: 'space', width: '0.25em' }, child,
+                    { t: 'mo', text: ')' }] };
+            }
+            case 'bmod':
+                return { t: 'row', children: [
+                    { t: 'space', width: '0.25em' },
+                    { t: 'func', name: 'mod' },
+                    { t: 'space', width: '0.25em' }] };
+            case 'mod':
+                return { t: 'row', children: [
+                    { t: 'space', width: '1em' },
+                    { t: 'func', name: 'mod' },
+                    { t: 'space', width: '0.25em' }] };
+            case 'displaystyle': case 'textstyle': case 'scriptstyle':
+            case 'limits': case 'nolimits':
+                return { t: 'empty' };
+            case 'bigl': case 'bigr': case 'bigm': case 'big':
+            case 'Bigl': case 'Bigr': case 'Bigm': case 'Big':
+            case 'biggl': case 'biggr': case 'biggm': case 'bigg':
+            case 'Biggl': case 'Biggr': case 'Biggm': case 'Bigg': {
+                const d = this.parseDelimiter('\\' + name);
+                return d === '.' ? { t: 'empty' } : { t: 'mo', text: d, fence: true };
+            }
+            case '{': return { t: 'mo', text: '{', fence: true };
+            case '}': return { t: 'mo', text: '}', fence: true };
+            case '%': return { t: 'mo', text: '%' };
+            case '#': return { t: 'mo', text: '#' };
+            case '&': return { t: 'mo', text: '&' };
+            case '$': return { t: 'mo', text: '$' };
+            case '_': return { t: 'mo', text: '_' };
+            case '|': return { t: 'mo', text: '‖' };
+            case '/': return { t: 'empty' }; // italic correction
+            default:
+                this.error('Unknown command \\' + name, start);
+        }
+    }
+    parseEnvironment(env, start) {
+        if (!(env in MATRIX_ENVS))
+            this.error('Unknown environment \\begin{' + env + '}', start);
+        let columnalign = null;
+        if (env === 'array') {
+            const spec = this.parseRawBraced('\\begin{array}');
+            const aligns = { l: 'left', c: 'center', r: 'right' };
+            const cols = [];
+            for (const ch of spec) if (aligns[ch]) cols.push(aligns[ch]);
+            if (cols.length) columnalign = cols.join(' ');
+        }
+        if (env === 'cases' || env === 'dcases') columnalign = 'left left';
+        if (env === 'aligned' || env === 'align' || env === 'eqnarray')
+            columnalign = 'right left';
+        const rows = [];
+        let row = [];
+        for (;;) {
+            const cell = this.parseRow(
+                { stopChars: '&', rowBreak: true, stopCommands: ['end'] });
+            row.push(cell);
+            this.skipSpaces();
+            if (this.peek() === '&') { this.i++; continue; }
+            if (this.peek() === '\\' && this.src[this.i + 1] === '\\') {
+                this.i += 2;
+                this.skipSpaces();
+                if (this.peek() === '[') { // \\[6pt] row spacing: skip
+                    while (!this.eof() && this.peek() !== ']') this.i++;
+                    if (this.peek() === ']') this.i++;
+                }
+                rows.push(row);
+                row = [];
+                continue;
+            }
+            if (this.peekCommand() === 'end') {
+                this.readCommand();
+                const endEnv = this.parseRawBraced('\\end').trim();
+                if (endEnv !== env)
+                    this.error('\\begin{' + env + '} closed by \\end{' +
+                               endEnv + '}', start);
+                rows.push(row);
+                break;
+            }
+            if (this.eof())
+                this.error('Missing \\end{' + env + '}', start);
+            this.error('Unexpected ' + JSON.stringify(this.peek()) +
+                       ' in \\begin{' + env + '}');
+        }
+        // Drop a trailing empty row left by a final \\
+        const last = rows[rows.length - 1];
+        if (rows.length > 1 && last.length === 1 &&
+            last[0].children.length === 0) rows.pop();
+        return { t: 'table', env, rows, columnalign };
+    }
+}
+function parseFormula(src) { return new Parser(src).parse(); }
+
+/* ============================================================
+   AST -> MathML. prefix '' for HTML/.mml, 'math:' for ODF.
+   variant (mathvariant) is inherited down to token elements.
+   ============================================================ */
+function nodeToMathML(node, prefix, variant) {
+    const p = prefix || '';
+    const el = (name, attrs, inner) =>
+        '<' + p + name + (attrs || '') + '>' + inner + '</' + p + name + '>';
+    const arg = (n) => {
+        if (n.t !== 'row') return nodeToMathML(n, p, variant);
+        if (n.children.length === 1)
+            return nodeToMathML(n.children[0], p, variant);
+        return el('mrow', '',
+            n.children.map(c => nodeToMathML(c, p, variant)).join(''));
+    };
+    const variantAttr = (own) => {
+        const v = own || variant;
+        return v ? ' mathvariant="' + xmlAttr(v) + '"' : '';
+    };
+    switch (node.t) {
+        case 'row':
+            return el('mrow', '',
+                node.children.map(c => nodeToMathML(c, p, variant)).join(''));
+        case 'empty':
+            return el('mrow', '', '');
+        case 'mi':
+            return el('mi', variantAttr(node.variant), xmlEscape(node.text));
+        case 'mn':
+            return el('mn', variantAttr(node.variant), xmlEscape(node.text));
+        case 'mo':
+            return el('mo', (node.fence ? ' fence="true" stretchy="true"' : '') +
+                      variantAttr(node.variant), xmlEscape(node.text));
+        case 'mtext':
+            return el('mtext', variantAttr(node.variant), xmlEscape(node.text));
+        case 'func':
+            return el('mi', ' mathvariant="normal"', xmlEscape(node.name));
+        case 'bigop':
+            return el('mo', '', xmlEscape(node.text));
+        case 'space':
+            return node.linebreak
+                ? '<' + p + 'mspace linebreak="newline"></' + p + 'mspace>'
+                : '<' + p + 'mspace width="' + xmlAttr(node.width) +
+                  '"></' + p + 'mspace>';
+        case 'frac':
+            return el('mfrac', '', arg(node.num) + arg(node.den));
+        case 'binom':
+            return el('mrow', '',
+                el('mo', ' fence="true" stretchy="true"', '(') +
+                el('mfrac', ' linethickness="0"', arg(node.num) + arg(node.den)) +
+                el('mo', ' fence="true" stretchy="true"', ')'));
+        case 'sqrt': {
+            const inner = node.child.t === 'row'
+                ? node.child.children.map(c => nodeToMathML(c, p, variant)).join('')
+                : nodeToMathML(node.child, p, variant);
+            return el('msqrt', '', inner);
+        }
+        case 'root':
+            return el('mroot', '', arg(node.child) + arg(node.index));
+        case 'sup':
+            return el('msup', '', arg(node.base) + arg(node.sup));
+        case 'sub':
+            return el('msub', '', arg(node.base) + arg(node.sub));
+        case 'subsup':
+            return el('msubsup', '', arg(node.base) + arg(node.sub) + arg(node.sup));
+        case 'under':
+            return el('munder', '', arg(node.base) + arg(node.under));
+        case 'over':
+            return el('mover', '', arg(node.base) + arg(node.over));
+        case 'underover':
+            return el('munderover', '',
+                arg(node.base) + arg(node.under) + arg(node.over));
+        case 'accent': {
+            const name = node.pos === 'under' ? 'munder' : 'mover';
+            const attr = node.pos === 'under' ? ' accentunder="true"'
+                                              : ' accent="true"';
+            return el(name, attr, arg(node.child) +
+                      el('mo', '', xmlEscape(node.accent)));
+        }
+        case 'styled':
+            return nodeToMathML(node.child, p, node.variant);
+        case 'colored':
+            return el('mrow', ' mathcolor="' + xmlAttr(node.color) + '"',
+                      nodeToMathML(node.child, p, variant));
+        case 'phantom':
+            return el('mphantom', '', arg(node.child));
+        case 'fence': {
+            const delim = (d) => d === '.' || d === '' ? ''
+                : el('mo', ' fence="true" stretchy="true"', xmlEscape(d));
+            const inner = node.child.t === 'row'
+                ? node.child.children.map(c => nodeToMathML(c, p, variant)).join('')
+                : nodeToMathML(node.child, p, variant);
+            return el('mrow', '', delim(node.left) + inner + delim(node.right));
+        }
+        case 'table': {
+            const fence = MATRIX_ENVS[node.env] || ['', ''];
+            const table = el('mtable',
+                node.columnalign
+                    ? ' columnalign="' + xmlAttr(node.columnalign) + '"' : '',
+                node.rows.map(r => el('mtr', '', r.map(cell =>
+                    el('mtd', '', cell.children.map(c =>
+                        nodeToMathML(c, p, variant)).join(''))
+                ).join(''))).join(''));
+            if (!fence[0] && !fence[1]) return table;
+            const delim = (d) => d === '' ? ''
+                : el('mo', ' fence="true" stretchy="true"', xmlEscape(d));
+            return el('mrow', '', delim(fence[0]) + table + delim(fence[1]));
+        }
+        default:
+            throw new Error('Cannot render node type ' + node.t);
+    }
+}
+/* TeX-like source -> <math> MathML string.
+   opts: {prefix, display (default true), annotation (default true)} */
+function sourceToMathML(src, opts) {
+    opts = opts || {};
+    const p = opts.prefix || '';
+    const ast = parseFormula(src);
+    const inner = nodeToMathML(ast, p);
+    const body = opts.annotation === false ? inner
+        : '<' + p + 'semantics>' + inner +
+          '<' + p + 'annotation encoding="application/x-tex">' +
+          xmlEscape(src) + '</' + p + 'annotation></' + p + 'semantics>';
+    const display = opts.display === false ? 'inline' : 'block';
+    const xmlns = p ? ' xmlns:math="http://www.w3.org/1998/Math/MathML"'
+                    : ' xmlns="http://www.w3.org/1998/Math/MathML"';
+    return '<' + p + 'math' + xmlns + ' display="' + display + '">' +
+           body + '</' + p + 'math>';
+}
+function mathMLDocument(src) {
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' +
+           sourceToMathML(src) + '\n';
+}
+
+/* ============================================================
+   Minimal XML parser (for MathML / ODF import; works the same
+   in the browser and in Node tests). Elements:
+   {name, local, attrs:{}, children:[element | {text}]}
+   ============================================================ */
+const XML_ENTITIES = {
+    amp: '&', lt: '<', gt: '>', quot: '"', apos: "'",
+    alpha: 'α', beta: 'β', gamma: 'γ', delta: 'δ', epsilon: 'ε',
+    zeta: 'ζ', eta: 'η', theta: 'θ', iota: 'ι', kappa: 'κ',
+    lambda: 'λ', mu: 'μ', nu: 'ν', xi: 'ξ', pi: 'π', rho: 'ρ',
+    sigma: 'σ', tau: 'τ', upsilon: 'υ', phi: 'φ', chi: 'χ',
+    psi: 'ψ', omega: 'ω', Gamma: 'Γ', Delta: 'Δ', Theta: 'Θ',
+    Lambda: 'Λ', Xi: 'Ξ', Pi: 'Π', Sigma: 'Σ', Upsilon: 'Υ',
+    Phi: 'Φ', Psi: 'Ψ', Omega: 'Ω',
+    infin: '∞', sum: '∑', prod: '∏', int: '∫', part: '∂',
+    nabla: '∇', forall: '∀', exist: '∃', isin: '∈', notin: '∉',
+    ni: '∋', sub: '⊂', sup: '⊃', sube: '⊆', supe: '⊇',
+    cup: '∪', cap: '∩', empty: '∅', perp: '⊥', sdot: '⋅',
+    times: '×', divide: '÷', plusmn: '±', minus: '−', le: '≤',
+    ge: '≥', ne: '≠', equiv: '≡', asymp: '≈', sim: '∼',
+    cong: '≅', prop: '∝', rarr: '→', larr: '←', harr: '↔',
+    rArr: '⇒', lArr: '⇐', hArr: '⇔', hellip: '…', prime: '′',
+    Prime: '″', lang: '⟨', rang: '⟩', lfloor: '⌊', rfloor: '⌋',
+    lceil: '⌈', rceil: '⌉', minus2: '−', lowast: '∗', radic: '√',
+    ApplyFunction: '⁡', InvisibleTimes: '⁢',
+    InvisibleComma: '⁣', nbsp: ' ', thinsp: ' ', ensp: ' ',
+    emsp: ' ', ndash: '–', mdash: '—', deg: '°', middot: '·',
+    bull: '•', dagger: '†', Dagger: '‡', alefsym: 'ℵ',
+    weierp: '℘', real: 'ℜ', image: 'ℑ', ell: 'ℓ', hbar: 'ℏ',
+    oplus: '⊕', otimes: '⊗', or: '∨', and: '∧', not: '¬',
+    there4: '∴', because: '∵', angle: '∠', sim2: '∼'
+};
+function decodeEntities(s) {
+    return String(s).replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z][a-zA-Z0-9]*);/g,
+        (whole, body) => {
+            if (body[0] === '#') {
+                const code = body[1] === 'x' || body[1] === 'X'
+                    ? parseInt(body.slice(2), 16)
+                    : parseInt(body.slice(1), 10);
+                return isNaN(code) ? whole : String.fromCodePoint(code);
+            }
+            return XML_ENTITIES[body] !== undefined ? XML_ENTITIES[body] : whole;
+        });
+}
+function parseXML(str) {
+    const s = String(str);
+    let i = 0;
+    const fail = (msg) => { throw new Error('XML error at ' + i + ': ' + msg); };
+    function parseNodes(endName) {
+        const nodes = [];
+        for (;;) {
+            if (i >= s.length) {
+                if (endName) fail('unclosed <' + endName + '>');
+                return nodes;
+            }
+            if (s.startsWith('<!--', i)) {
+                const end = s.indexOf('-->', i + 4);
+                if (end === -1) fail('unclosed comment');
+                i = end + 3;
+            } else if (s.startsWith('<![CDATA[', i)) {
+                const end = s.indexOf(']]>', i + 9);
+                if (end === -1) fail('unclosed CDATA');
+                nodes.push({ text: s.slice(i + 9, end) });
+                i = end + 3;
+            } else if (s.startsWith('<?', i)) {
+                const end = s.indexOf('?>', i + 2);
+                if (end === -1) fail('unclosed processing instruction');
+                i = end + 2;
+            } else if (s.startsWith('<!', i)) { // DOCTYPE etc.
+                let depth = 0;
+                while (i < s.length) {
+                    if (s[i] === '[') depth++;
+                    else if (s[i] === ']') depth--;
+                    else if (s[i] === '>' && depth === 0) { i++; break; }
+                    i++;
+                }
+            } else if (s.startsWith('</', i)) {
+                const end = s.indexOf('>', i + 2);
+                if (end === -1) fail('unclosed closing tag');
+                const name = s.slice(i + 2, end).trim();
+                if (!endName) fail('unexpected </' + name + '>');
+                if (name !== endName)
+                    fail('</' + name + '> closes <' + endName + '>');
+                i = end + 1;
+                return nodes;
+            } else if (s[i] === '<') {
+                nodes.push(parseElement());
+            } else {
+                const next = s.indexOf('<', i);
+                const text = s.slice(i, next === -1 ? s.length : next);
+                i = next === -1 ? s.length : next;
+                if (text) nodes.push({ text: decodeEntities(text) });
+            }
+        }
+    }
+    function parseElement() {
+        i++; // <
+        const nameMatch = /^[^\s/>]+/.exec(s.slice(i));
+        if (!nameMatch) fail('bad element name');
+        const name = nameMatch[0];
+        i += name.length;
+        const attrs = {};
+        for (;;) {
+            while (i < s.length && /\s/.test(s[i])) i++;
+            if (s.startsWith('/>', i)) {
+                i += 2;
+                return makeElement(name, attrs, []);
+            }
+            if (s[i] === '>') { i++; break; }
+            if (i >= s.length) fail('unclosed <' + name + '>');
+            const am = /^[^\s=/>]+/.exec(s.slice(i));
+            if (!am) fail('bad attribute in <' + name + '>');
+            const attrName = am[0];
+            i += attrName.length;
+            while (i < s.length && /\s/.test(s[i])) i++;
+            let value = '';
+            if (s[i] === '=') {
+                i++;
+                while (i < s.length && /\s/.test(s[i])) i++;
+                const quote = s[i];
+                if (quote !== '"' && quote !== "'")
+                    fail('unquoted attribute ' + attrName);
+                const end = s.indexOf(quote, i + 1);
+                if (end === -1) fail('unclosed attribute ' + attrName);
+                value = decodeEntities(s.slice(i + 1, end));
+                i = end + 1;
+            }
+            attrs[attrName] = value;
+            attrs[attrName.split(':').pop()] = value;
+        }
+        return makeElement(name, attrs, parseNodes(name));
+    }
+    function makeElement(name, attrs, children) {
+        return { name, local: name.split(':').pop(), attrs, children };
+    }
+    const nodes = parseNodes(null).filter(n => n.local);
+    if (!nodes.length) throw new Error('XML error: no root element');
+    return nodes[0];
+}
+function xmlText(el) {
+    return (el.children || []).map(c =>
+        c.text !== undefined ? c.text : xmlText(c)).join('');
+}
+function xmlChildEls(el) {
+    return (el.children || []).filter(c => c.local);
+}
+function findElement(el, local) {
+    if (!el || !el.local) return null;
+    if (el.local === local) return el;
+    for (const c of xmlChildEls(el)) {
+        const found = findElement(c, local);
+        if (found) return found;
+    }
+    return null;
+}
+
+/* ============================================================
+   MathML -> TeX-like source (supported subset).
+   Returns {source, unsupported: [element names]}.
+   ============================================================ */
+function escapeTexText(s) {
+    return String(s).replace(/\\/g, '\\\\').replace(/([{}%#&_$])/g, '\\$1');
+}
+function joinSources(parts) {
+    let out = '';
+    for (const part of parts) {
+        if (!part) continue;
+        if (out && (/\\[a-zA-Z]+$/.test(out) ||
+                    (/[A-Za-z0-9}]$/.test(out) && /^[A-Za-z0-9\\]/.test(part))))
+            out += ' ';
+        out += part;
+    }
+    return out;
+}
+function mathMLToSource(root) {
+    const unsupported = new Set();
+    const math = root.local === 'math' ? root : findElement(root, 'math');
+    if (!math) throw new Error('No <math> element found');
+
+    function convertChildren(el) {
+        return joinSources(xmlChildEls(el).map(convert));
+    }
+    /* Convert an element used as an argument: always braced. */
+    function arg(el) { return '{' + convert(el) + '}'; }
+    /* Convert a base for scripts: brace only when it is not a
+       single token / fraction / fenced group. */
+    function base(el) {
+        const s = convert(el);
+        if (['mi', 'mn', 'mo', 'mtext', 'mfrac', 'msqrt', 'mroot',
+             'mfenced', 'mphantom'].indexOf(el.local) !== -1) return s;
+        if (el.local === 'mrow' && isFencedTable(el)) return s;
+        if (/^\\[a-zA-Z]+$/.test(s) || /^[A-Za-z0-9]$/.test(s) ||
+            s.startsWith('\\left') || s.startsWith('\\begin')) return s;
+        return '{' + s + '}';
+    }
+    function isFencedTable(el) {
+        const kids = xmlChildEls(el);
+        return kids.length >= 2 && kids.some(k => k.local === 'mtable') &&
+            kids.every(k => k.local === 'mtable' || k.local === 'mo');
+    }
+    function tableSource(tableEl, env) {
+        const rows = xmlChildEls(tableEl)
+            .filter(r => r.local === 'mtr' || r.local === 'mlabeledtr')
+            .map(r => xmlChildEls(r)
+                .filter(c => c.local === 'mtd')
+                .map(c => convertChildren(c)).join(' & '));
+        return '\\begin{' + env + '} ' + rows.join(' \\\\ ') +
+               ' \\end{' + env + '}';
+    }
+    function fenceEnv(open, close) {
+        if (open === '(' && close === ')') return 'pmatrix';
+        if (open === '[' && close === ']') return 'bmatrix';
+        if (open === '{' && close === '}') return 'Bmatrix';
+        if (open === '{' && (close === '' || close === '.')) return 'cases';
+        if (open === '|' && close === '|') return 'vmatrix';
+        if (open === '‖' && close === '‖') return 'Vmatrix';
+        return null;
+    }
+    function styledWrap(variant, inner) {
+        const cmd = VARIANT_TO_COMMAND[variant];
+        return cmd ? '\\' + cmd + '{' + inner + '}' : inner;
+    }
+    function convert(el) {
+        const kids = xmlChildEls(el);
+        switch (el.local) {
+            case 'math': case 'semantics': case 'mrow': {
+                if (el.local === 'mrow' && isFencedTable(el)) {
+                    const table = kids.find(k => k.local === 'mtable');
+                    const mos = kids.filter(k => k.local === 'mo')
+                        .map(k => xmlText(k).trim());
+                    const env = fenceEnv(mos[0] || '', mos[1] || '');
+                    if (env) return tableSource(table, env);
+                }
+                if (el.local === 'mrow' && kids.length === 3 &&
+                    kids[0].local === 'mo' && kids[2].local === 'mo' &&
+                    kids[1].local === 'mfrac' &&
+                    (kids[1].attrs.linethickness === '0' ||
+                     kids[1].attrs.linethickness === '0pt') &&
+                    xmlText(kids[0]).trim() === '(' &&
+                    xmlText(kids[2]).trim() === ')')
+                    return convert(kids[1]); // \binom{..}{..}
+                if (el.local === 'mrow' && kids.length >= 2 &&
+                    kids[0].local === 'mo' && kids[0].attrs.fence === 'true' &&
+                    kids[kids.length - 1].local === 'mo' &&
+                    kids[kids.length - 1].attrs.fence === 'true') {
+                    const delim = (d) => d === '{' || d === '}' ? '\\' + d :
+                        '()[]|'.indexOf(d) !== -1 ? d :
+                        CHAR_TO_SYMBOL[d] ? '\\' + CHAR_TO_SYMBOL[d] : d;
+                    return '\\left' + delim(xmlText(kids[0]).trim()) + ' ' +
+                        joinSources(kids.slice(1, -1).map(convert)) +
+                        ' \\right' +
+                        delim(xmlText(kids[kids.length - 1]).trim());
+                }
+                let inner = convertChildren(el);
+                if (el.attrs.mathvariant)
+                    inner = styledWrap(el.attrs.mathvariant, inner);
+                if (el.attrs.mathcolor &&
+                    /^[a-zA-Z]+$|^#[0-9a-fA-F]{3,8}$/.test(el.attrs.mathcolor))
+                    inner = '\\color{' + el.attrs.mathcolor + '}{' + inner + '}';
+                return inner;
+            }
+            case 'mstyle': {
+                let inner = convertChildren(el);
+                if (el.attrs.mathvariant)
+                    inner = styledWrap(el.attrs.mathvariant, inner);
+                return inner;
+            }
+            case 'mi': {
+                const text = xmlText(el).trim();
+                const variant = el.attrs.mathvariant;
+                if (variant && variant !== 'normal' && variant !== 'italic')
+                    return styledWrap(variant,
+                        [...text].map(ch => CHAR_TO_GREEK[ch]
+                            ? '\\' + CHAR_TO_GREEK[ch] : ch).join(' '));
+                if (FUNCTIONS.indexOf(text) !== -1) return '\\' + text;
+                if (variant === 'normal' && text.length > 1)
+                    return '\\mathrm{' + escapeTexText(text) + '}';
+                return [...text].map(ch => {
+                    if (CHAR_TO_GREEK[ch]) return '\\' + CHAR_TO_GREEK[ch];
+                    if (CHAR_TO_SYMBOL[ch]) return '\\' + CHAR_TO_SYMBOL[ch];
+                    return ch;
+                }).reduce((a, b) => joinSources([a, b]), '');
+            }
+            case 'mn':
+                return xmlText(el).trim();
+            case 'mo': {
+                const text = xmlText(el).trim();
+                if (!text || text === '⁡' || text === '⁢' ||
+                    text === '⁣' || text === '⁠') return '';
+                if (text === '−' || text === '–') return '-';
+                if ('()[]|'.indexOf(text) !== -1) return text;
+                if (CHAR_TO_BIGOP[text]) return '\\' + CHAR_TO_BIGOP[text];
+                if (CHAR_TO_SYMBOL[text]) return '\\' + CHAR_TO_SYMBOL[text];
+                if (text === '{' || text === '}') return '\\' + text;
+                return text;
+            }
+            case 'mtext': case 'ms': {
+                const text = xmlText(el);
+                if (el.attrs.mathvariant === 'bold')
+                    return '\\textbf{' + escapeTexText(text) + '}';
+                if (el.attrs.mathvariant === 'italic')
+                    return '\\textit{' + escapeTexText(text) + '}';
+                return '\\text{' + escapeTexText(text) + '}';
+            }
+            case 'mfrac': {
+                if (kids.length !== 2) break;
+                const cmd = (el.attrs.linethickness === '0' ||
+                             el.attrs.linethickness === '0pt')
+                    ? 'binom' : 'frac';
+                return '\\' + cmd + arg(kids[0]) + arg(kids[1]);
+            }
+            case 'msqrt':
+                return '\\sqrt{' + convertChildren(el) + '}';
+            case 'mroot':
+                if (kids.length !== 2) break;
+                return '\\sqrt' + '[' + convert(kids[1]) + ']' + arg(kids[0]);
+            case 'msup':
+                if (kids.length !== 2) break;
+                return base(kids[0]) + '^' + arg(kids[1]);
+            case 'msub':
+                if (kids.length !== 2) break;
+                return base(kids[0]) + '_' + arg(kids[1]);
+            case 'msubsup':
+                if (kids.length !== 3) break;
+                return base(kids[0]) + '_' + arg(kids[1]) + '^' + arg(kids[2]);
+            case 'munder': case 'mover': {
+                if (kids.length !== 2) break;
+                const pos = el.local === 'munder' ? 'under' : 'over';
+                const mark = kids[1].local === 'mo'
+                    ? xmlText(kids[1]).trim() : '';
+                const accentCmd = ACCENT_CHAR_TO_COMMAND[pos + ':' + mark];
+                if (accentCmd && kids[1].local === 'mo')
+                    return '\\' + accentCmd + arg(kids[0]);
+                return (pos === 'under' ? '\\underset' : '\\overset') +
+                       arg(kids[1]) + arg(kids[0]);
+            }
+            case 'munderover':
+                if (kids.length !== 3) break;
+                return base(kids[0]) + '_' + arg(kids[1]) + '^' + arg(kids[2]);
+            case 'mtable':
+                return tableSource(el, 'matrix');
+            case 'mtr': case 'mlabeledtr': case 'mtd':
+                return convertChildren(el);
+            case 'mfenced': {
+                const open = el.attrs.open === undefined ? '(' : el.attrs.open;
+                const close = el.attrs.close === undefined ? ')' : el.attrs.close;
+                if (kids.length === 1 && kids[0].local === 'mtable') {
+                    const env = fenceEnv(open, close);
+                    if (env) return tableSource(kids[0], env);
+                }
+                const seps = (el.attrs.separators || ',').replace(/\s+/g, '');
+                const parts = kids.map(convert);
+                let inner = parts[0] || '';
+                for (let k = 1; k < parts.length; k++)
+                    inner += (seps[Math.min(k - 1, seps.length - 1)] || ',') +
+                             ' ' + parts[k];
+                const delim = (d) => d === '' ? '.' :
+                    '()[]|'.indexOf(d) !== -1 ? d :
+                    d === '{' || d === '}' ? '\\' + d :
+                    CHAR_TO_SYMBOL[d] ? '\\' + CHAR_TO_SYMBOL[d] : d;
+                return '\\left' + delim(open) + ' ' + inner +
+                       ' \\right' + delim(close);
+            }
+            case 'mspace': {
+                if (el.attrs.linebreak === 'newline') return '\\\\';
+                const w = el.attrs.width || '';
+                for (const k in SPACING) if (SPACING[k] === w) return '\\' + k;
+                return w ? '\\hspace{' + w + '}' : '';
+            }
+            case 'mphantom':
+                return '\\phantom{' + convertChildren(el) + '}';
+            case 'annotation': case 'annotation-xml':
+                return '';
+            case 'merror':
+                unsupported.add('merror');
+                return '\\text{' + escapeTexText(xmlText(el)) + '}';
+            default:
+                break;
+        }
+        unsupported.add(el.local);
+        return convertChildren(el);
+    }
+    const source = convert(math).trim();
+    return { source, unsupported: [...unsupported].sort() };
+}
+function parseMathMLText(text) {
+    return mathMLToSource(parseXML(text));
+}
+
+/* ============================================================
+   Zip: hand-rolled writer (deflate via CompressionStream,
+   mimetype stored first, stored fallback) and reader (central
+   directory + DecompressionStream inflate). Same pattern as
+   sheet.html.
+   ============================================================ */
+const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+        t[n] = c >>> 0;
+    }
+    return t;
+})();
+function crc32(bytes) {
+    let c = 0xFFFFFFFF;
+    for (let i = 0; i < bytes.length; i++)
+        c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+    return (c ^ 0xFFFFFFFF) >>> 0;
+}
+function zipEntries(entries) {
+    const enc = new TextEncoder();
+    const chunks = [], central = [];
+    let offset = 0;
+    const now = new Date();
+    const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) |
+        Math.floor(now.getSeconds() / 2);
+    const dosDate = ((Math.max(0, now.getFullYear() - 1980)) << 9) |
+        ((now.getMonth() + 1) << 5) | now.getDate();
+    for (const entry of entries) {
+        const name = enc.encode(entry.name);
+        const data = typeof entry.data === 'string'
+            ? enc.encode(entry.data) : entry.data;
+        const method = entry.method || 0;
+        const compData = method === 8 ? entry.compData : data;
+        const crc = crc32(data);
+        const local = new DataView(new ArrayBuffer(30));
+        local.setUint32(0, 0x04034b50, true);
+        local.setUint16(4, 20, true);
+        local.setUint16(6, 0x0800, true);
+        local.setUint16(8, method, true);
+        local.setUint16(10, dosTime, true);
+        local.setUint16(12, dosDate, true);
+        local.setUint32(14, crc, true);
+        local.setUint32(18, compData.length, true);
+        local.setUint32(22, data.length, true);
+        local.setUint16(26, name.length, true);
+        chunks.push(new Uint8Array(local.buffer), name, compData);
+        central.push({ name, crc, method, compSize: compData.length,
+                       size: data.length, offset });
+        offset += 30 + name.length + compData.length;
+    }
+    const centralStart = offset;
+    for (const c of central) {
+        const head = new DataView(new ArrayBuffer(46));
+        head.setUint32(0, 0x02014b50, true);
+        head.setUint16(4, 20, true);
+        head.setUint16(6, 20, true);
+        head.setUint16(8, 0x0800, true);
+        head.setUint16(10, c.method, true);
+        head.setUint16(12, dosTime, true);
+        head.setUint16(14, dosDate, true);
+        head.setUint32(16, c.crc, true);
+        head.setUint32(20, c.compSize, true);
+        head.setUint32(24, c.size, true);
+        head.setUint16(28, c.name.length, true);
+        head.setUint32(42, c.offset, true);
+        chunks.push(new Uint8Array(head.buffer), c.name);
+        offset += 46 + c.name.length;
+    }
+    const end = new DataView(new ArrayBuffer(22));
+    end.setUint32(0, 0x06054b50, true);
+    end.setUint16(8, central.length, true);
+    end.setUint16(10, central.length, true);
+    end.setUint32(12, offset - centralStart, true);
+    end.setUint32(16, centralStart, true);
+    chunks.push(new Uint8Array(end.buffer));
+    const out = new Uint8Array(offset + 22);
+    let pos = 0;
+    for (const chunk of chunks) { out.set(chunk, pos); pos += chunk.length; }
+    return out;
+}
+function zipStore(entries) {
+    return zipEntries(entries.map(e => ({ name: e.name, data: e.data, method: 0 })));
+}
+async function deflateRaw(bytes) {
+    if (typeof CompressionStream === 'undefined')
+        throw new Error('CompressionStream is not available');
+    const stream = new Blob([bytes]).stream()
+        .pipeThrough(new CompressionStream('deflate-raw'));
+    return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+async function zipDeflate(entries) {
+    const enc = new TextEncoder();
+    const prepared = [];
+    for (const entry of entries) {
+        const data = typeof entry.data === 'string'
+            ? enc.encode(entry.data) : entry.data;
+        if (entry.name === 'mimetype') {
+            prepared.push({ name: entry.name, data, method: 0 });
+            continue;
+        }
+        try {
+            const compData = await deflateRaw(data);
+            prepared.push({ name: entry.name, data, method: 8, compData });
+        } catch (e) {
+            prepared.push({ name: entry.name, data, method: 0 });
+        }
+    }
+    return zipEntries(prepared);
+}
+function readZipDirectory(bytes) {
+    if (bytes.length < 22) throw new Error('Not a zip/ODF file (too small)');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    let eocd = -1;
+    const min = Math.max(0, bytes.length - 22 - 65536);
+    for (let i = bytes.length - 22; i >= min; i--) {
+        if (view.getUint32(i, true) === 0x06054b50) {
+            if (i + 22 + view.getUint16(i + 20, true) === bytes.length) {
+                eocd = i; break;
+            }
+            if (eocd === -1) eocd = i;
+        }
+    }
+    if (eocd < 0)
+        throw new Error('Not a zip/ODF file (no end-of-central-directory record)');
+    const count = view.getUint16(eocd + 10, true);
+    let off = view.getUint32(eocd + 16, true);
+    if (count === 0xFFFF || off === 0xFFFFFFFF)
+        throw new Error('ZIP64 ODF files are not supported');
+    const dec = new TextDecoder();
+    const entries = new Map();
+    for (let n = 0; n < count; n++) {
+        if (off + 46 > bytes.length || view.getUint32(off, true) !== 0x02014b50)
+            throw new Error('Corrupt zip central directory');
+        const entry = {
+            flags: view.getUint16(off + 8, true),
+            method: view.getUint16(off + 10, true),
+            crc: view.getUint32(off + 16, true),
+            compSize: view.getUint32(off + 20, true),
+            uncompSize: view.getUint32(off + 24, true),
+            localOffset: view.getUint32(off + 42, true)
+        };
+        const nameLen = view.getUint16(off + 28, true);
+        const extraLen = view.getUint16(off + 30, true);
+        const commentLen = view.getUint16(off + 32, true);
+        if (entry.compSize === 0xFFFFFFFF ||
+            entry.uncompSize === 0xFFFFFFFF ||
+            entry.localOffset === 0xFFFFFFFF)
+            throw new Error('ZIP64 ODF files are not supported');
+        entry.name = dec.decode(bytes.subarray(off + 46, off + 46 + nameLen));
+        entries.set(entry.name, entry);
+        off += 46 + nameLen + extraLen + commentLen;
+    }
+    return entries;
+}
+async function extractZipEntry(bytes, entry) {
+    if (entry.flags & 1) throw new Error('Encrypted ODF entries are not supported');
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const off = entry.localOffset;
+    if (off + 30 > bytes.length || view.getUint32(off, true) !== 0x04034b50)
+        throw new Error('Corrupt zip local header for ' + entry.name);
+    const nameLen = view.getUint16(off + 26, true);
+    const extraLen = view.getUint16(off + 28, true);
+    const start = off + 30 + nameLen + extraLen;
+    const comp = bytes.subarray(start, start + entry.compSize);
+    if (comp.length !== entry.compSize)
+        throw new Error('Truncated zip entry ' + entry.name);
+    let data;
+    if (entry.method === 0) {
+        data = new Uint8Array(comp);
+    } else if (entry.method === 8) {
+        if (typeof DecompressionStream === 'undefined')
+            throw new Error('This browser cannot inflate compressed ODF entries ' +
+                '(no DecompressionStream) — try a current Chrome, Edge, ' +
+                'Firefox or Safari');
+        try {
+            const stream = new Blob([comp]).stream()
+                .pipeThrough(new DecompressionStream('deflate-raw'));
+            data = new Uint8Array(await new Response(stream).arrayBuffer());
+        } catch (e) {
+            throw new Error('Could not inflate ODF entry ' + entry.name +
+                            ': ' + ((e && e.message) || e));
+        }
+    } else {
+        throw new Error('Unsupported zip compression method ' +
+                        entry.method + ' in ODF file');
+    }
+    if (data.length !== entry.uncompSize)
+        throw new Error('Zip entry ' + entry.name +
+                        ' has the wrong uncompressed size');
+    if (crc32(data) !== entry.crc)
+        throw new Error('Zip entry ' + entry.name + ' failed its CRC check');
+    return data;
+}
+
+/* ============================================================
+   ODF formula (.odf) export / import.
+   Per the ODF spec, a formula document's content.xml root
+   element is <math:math> itself (no office:document-content
+   wrapper). The TeX-like source is preserved in a MathML
+   annotation (encoding="application/x-tex").
+   ============================================================ */
+function buildODFEntries(src) {
+    const contentXml =
+        '<?xml version="1.0" encoding="UTF-8"?>\n' +
+        sourceToMathML(src, { prefix: 'math:' }) + '\n';
+    const metaXml =
+        '<?xml version="1.0" encoding="UTF-8"?>\n' +
+        '<office:document-meta' +
+        ' xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"' +
+        ' xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0"' +
+        ' xmlns:dc="http://purl.org/dc/elements/1.1/"' +
+        ' office:version="1.2"><office:meta>' +
+        '<meta:generator>Math formula editor (single-file HTML app)</meta:generator>' +
+        '<dc:title>Formula</dc:title>' +
+        '</office:meta></office:document-meta>';
+    const stylesXml =
+        '<?xml version="1.0" encoding="UTF-8"?>\n' +
+        '<office:document-styles' +
+        ' xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"' +
+        ' office:version="1.2"><office:styles/></office:document-styles>';
+    const settingsXml =
+        '<?xml version="1.0" encoding="UTF-8"?>\n' +
+        '<office:document-settings' +
+        ' xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0"' +
+        ' xmlns:config="urn:oasis:names:tc:opendocument:xmlns:config:1.0"' +
+        ' office:version="1.2"><office:settings/>' +
+        '</office:document-settings>';
+    const manifestXml =
+        '<?xml version="1.0" encoding="UTF-8"?>\n' +
+        '<manifest:manifest' +
+        ' xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0"' +
+        ' manifest:version="1.2">' +
+        '<manifest:file-entry manifest:full-path="/"' +
+        ' manifest:media-type="' + ODF_MIMETYPE + '"/>' +
+        '<manifest:file-entry manifest:full-path="content.xml"' +
+        ' manifest:media-type="text/xml"/>' +
+        '<manifest:file-entry manifest:full-path="meta.xml"' +
+        ' manifest:media-type="text/xml"/>' +
+        '<manifest:file-entry manifest:full-path="styles.xml"' +
+        ' manifest:media-type="text/xml"/>' +
+        '<manifest:file-entry manifest:full-path="settings.xml"' +
+        ' manifest:media-type="text/xml"/>' +
+        '</manifest:manifest>';
+    return [
+        { name: 'mimetype', data: ODF_MIMETYPE },
+        { name: 'content.xml', data: contentXml },
+        { name: 'meta.xml', data: metaXml },
+        { name: 'styles.xml', data: stylesXml },
+        { name: 'settings.xml', data: settingsXml },
+        { name: 'META-INF/manifest.xml', data: manifestXml }
+    ];
+}
+/* .odf bytes, stored entries (synchronous; kept for tests). */
+function buildODF(src) { return zipStore(buildODFEntries(src)); }
+/* .odf bytes, deflated entries (mimetype stored first). */
+async function buildODFCompressed(src) {
+    return zipDeflate(buildODFEntries(src));
+}
+/* ODF bytes -> {source, unsupported, warnings}. The MathML in
+   content.xml is converted back to TeX-like source; the x-tex
+   annotation, if present, is not used for the conversion (it is
+   reported in warnings when it differs), so what you get is what
+   the MathML actually says. */
+async function parseODFBuffer(bytes) {
+    const entries = readZipDirectory(bytes);
+    const warnings = [];
+    if (entries.has('mimetype')) {
+        const mt = new TextDecoder().decode(
+            await extractZipEntry(bytes, entries.get('mimetype'))).trim();
+        if (mt !== ODF_MIMETYPE)
+            warnings.push('mimetype is "' + mt + '", not a formula document');
+    } else {
+        warnings.push('no mimetype entry (not a strict ODF package)');
+    }
+    if (!entries.has('content.xml'))
+        throw new Error('ODF file has no content.xml');
+    const content = new TextDecoder().decode(
+        await extractZipEntry(bytes, entries.get('content.xml')));
+    const root = parseXML(content);
+    const result = mathMLToSource(root);
+    const math = findElement(root, 'math');
+    const annotation = math && xmlChildEls(math).length &&
+        findElement(math, 'annotation');
+    if (annotation && annotation.attrs.encoding === 'application/x-tex') {
+        const tex = xmlText(annotation).trim();
+        if (tex && tex !== result.source)
+            warnings.push('embedded TeX source differs from the MathML ' +
+                          'conversion; the MathML conversion was used');
+    }
+    result.warnings = warnings;
+    return result;
+}
+
+/* ---------------- native .jmath format ---------------- */
+function serializeState(src) {
+    return { format: 'jmath', version: 1, source: String(src) };
+}
+function validateJMath(data) {
+    if (!data || typeof data !== 'object')
+        throw new Error('Not a .jmath file (expected a JSON object)');
+    if (data.format !== 'jmath')
+        throw new Error('Not a .jmath file (format is ' +
+                        JSON.stringify(data.format) + ')');
+    if (typeof data.source !== 'string')
+        throw new Error('.jmath file has no source string');
+    if (data.version !== undefined && data.version !== 1)
+        throw new Error('Unsupported .jmath version ' + data.version);
+    return data.source;
+}
+
+/* ============================================================
+   UI (browser only; core above is environment-independent)
+   ============================================================ */
+const EXAMPLES = [
+    ['Quadratic formula', 'x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}'],
+    ['Euler identity', 'e^{i\\pi} + 1 = 0'],
+    ['Sum of squares', '\\sum_{k=1}^{n} k^2 = \\frac{n(n+1)(2n+1)}{6}'],
+    ['Gaussian integral', '\\int_{-\\infty}^{\\infty} e^{-x^2} \\, dx = \\sqrt{\\pi}'],
+    ['Limit', '\\lim_{x \\to 0} \\frac{\\sin x}{x} = 1'],
+    ['Matrix', 'A = \\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}, \\quad \\det A = ad - bc'],
+    ['Cases', 'f(x) = \\begin{cases} x^2 & x \\geq 0 \\\\ -x & x < 0 \\end{cases}'],
+    ['Binomial', '\\binom{n}{k} = \\frac{n!}{k!(n-k)!}'],
+    ['Nth root', '\\sqrt[3]{x^3 + y^3} \\leq \\sqrt{x^2 + y^2}'],
+    ['Vectors', '\\vec{v} = \\hat{\\imath} v_x + \\hat{\\jmath} v_y, \\quad \\|\\vec{v}\\| = \\sqrt{v_x^2 + v_y^2}'],
+    ['Greek & sets', '\\alpha + \\beta \\in \\mathbb{R}, \\quad \\forall \\epsilon > 0 \\; \\exists \\delta > 0'],
+    ['Derivative', '\\frac{d}{dx} \\left( \\int_{a}^{x} f(t) \\, dt \\right) = f(x)'],
+    ['Aligned', '\\begin{aligned} (a+b)^2 &= a^2 + 2ab + b^2 \\\\ (a-b)^2 &= a^2 - 2ab + b^2 \\end{aligned}'],
+    ['Text & fonts', '\\mathbf{F} = m\\mathbf{a} \\quad \\text{(Newton, } \\approx 1687\\text{)}']
+];
+const PALETTE = [
+    ['Structures', [
+        ['a⁄b', '\\frac{a}{b}', 'Fraction'], ['√', '\\sqrt{x}', 'Square root'],
+        ['∛', '\\sqrt[n]{x}', 'Nth root'], ['xⁿ', 'x^{n}', 'Superscript'],
+        ['xₙ', 'x_{n}', 'Subscript'], ['xₙⁿ', 'x_{n}^{m}', 'Sub + superscript'],
+        ['( )', '\\left( x \\right)', 'Brackets'], ['[ ]', '\\left[ x \\right]', 'Square brackets'],
+        ['{ }', '\\left\\{ x \\right\\}', 'Braces'], ['| |', '\\left| x \\right|', 'Absolute value'],
+        ['⟨⟩', '\\left\\langle x \\right\\rangle', 'Angle brackets'],
+        ['binom', '\\binom{n}{k}', 'Binomial coefficient'],
+        ['matrix', '\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}', 'Matrix'],
+        ['cases', '\\begin{cases} a & x > 0 \\\\ b & x < 0 \\end{cases}', 'Cases'],
+        ['text', '\\text{text}', 'Text'], ['𝐱', '\\mathbf{x}', 'Bold'],
+        ['ℝ', '\\mathbb{R}', 'Blackboard bold'], ['𝒜', '\\mathcal{A}', 'Calligraphic']
+    ]],
+    ['Greek', Object.keys(GREEK).map(k => [GREEK[k], '\\' + k, '\\' + k])],
+    ['Operators', [
+        ['+', '+'], ['−', '-'], ['×', '\\times '], ['÷', '\\div '],
+        ['±', '\\pm '], ['·', '\\cdot '], ['=', '='], ['≠', '\\neq '],
+        ['≤', '\\leq '], ['≥', '\\geq '], ['≈', '\\approx '], ['≡', '\\equiv '],
+        ['∝', '\\propto '], ['∞', '\\infty '], ['∂', '\\partial '],
+        ['∇', '\\nabla '], ['→', '\\to '], ['⇒', '\\Rightarrow '],
+        ['↦', '\\mapsto '], ['∈', '\\in '], ['∉', '\\notin '],
+        ['⊂', '\\subset '], ['⊆', '\\subseteq '], ['∪', '\\cup '],
+        ['∩', '\\cap '], ['∅', '\\emptyset '], ['∀', '\\forall '],
+        ['∃', '\\exists '], ['⊥', '\\perp '], ['∥', '\\parallel '],
+        ['∠', '\\angle '], ['′', "'"], ['…', '\\ldots '], ['⋯', '\\cdots ']
+    ].map(([label, snippet]) => [label, snippet, snippet.trim()])],
+    ['Big operators & functions', [
+        ['∑', '\\sum_{i=1}^{n} ', 'Sum with limits'],
+        ['∏', '\\prod_{i=1}^{n} ', 'Product with limits'],
+        ['∫', '\\int_{a}^{b} ', 'Integral with limits'],
+        ['∮', '\\oint ', 'Contour integral'],
+        ['⋃', '\\bigcup_{i} ', 'Big union'],
+        ['lim', '\\lim_{x \\to 0} ', 'Limit'],
+        ['sin', '\\sin ', 'sin'], ['cos', '\\cos ', 'cos'],
+        ['tan', '\\tan ', 'tan'], ['log', '\\log ', 'log'],
+        ['ln', '\\ln ', 'ln'], ['exp', '\\exp ', 'exp'],
+        ['max', '\\max ', 'max'], ['min', '\\min ', 'min'],
+        ['det', '\\det ', 'det']
+    ]],
+    ['Accents & spacing', [
+        ['x̂', '\\hat{x}', 'Hat'], ['x̄', '\\bar{x}', 'Bar'],
+        ['x⃗', '\\vec{x}', 'Vector'], ['x̃', '\\tilde{x}', 'Tilde'],
+        ['ẋ', '\\dot{x}', 'Dot'], ['ẍ', '\\ddot{x}', 'Double dot'],
+        ['x‾', '\\overline{x}', 'Overline'], ['x̲', '\\underline{x}', 'Underline'],
+        ['␣', '\\,', 'Thin space'], ['␣␣', '\\quad ', 'Quad space']
+    ]]
+];
+
+let currentFileName = 'formula.jmath';
+let undoStack = [], redoStack = [];
+let lastCommitted = '';
+let commitTimer = null, autosaveTimer = null;
+
+function el(id) { return document.getElementById(id); }
+function getSource() { return el('source').value; }
+function setStatus(msg) { el('statusMsg').textContent = msg || ''; }
+function updateFileLabel() { el('statusFile').textContent = currentFileName; }
+function updateUndoButtons() {
+    el('btnUndo').disabled = !undoStack.length;
+    el('btnRedo').disabled = !redoStack.length;
+}
+function pushUndoSnapshot() {
+    undoStack.push(lastCommitted);
+    if (undoStack.length > 100) undoStack.shift();
+    redoStack = [];
+    updateUndoButtons();
+}
+/* Coalesce typing into undo steps (~0.8s of quiet). */
+function scheduleCommit() {
+    clearTimeout(commitTimer);
+    commitTimer = setTimeout(commitNow, 800);
+}
+function commitNow() {
+    clearTimeout(commitTimer);
+    const src = getSource();
+    if (src !== lastCommitted) {
+        pushUndoSnapshot();
+        lastCommitted = src;
+    }
+}
+function setSource(src, statusMsg) {
+    commitNow();
+    pushUndoSnapshot();
+    el('source').value = src;
+    lastCommitted = src;
+    render();
+    scheduleAutosave();
+    if (statusMsg) setStatus(statusMsg);
+    updateUndoButtons();
+}
+function undo() {
+    commitNow();
+    if (!undoStack.length) return;
+    redoStack.push(getSource());
+    const src = undoStack.pop();
+    el('source').value = src;
+    lastCommitted = src;
+    render(); scheduleAutosave(); updateUndoButtons();
+    setStatus('Undo');
+}
+function redo() {
+    if (!redoStack.length) return;
+    undoStack.push(getSource());
+    const src = redoStack.pop();
+    el('source').value = src;
+    lastCommitted = src;
+    render(); scheduleAutosave(); updateUndoButtons();
+    setStatus('Redo');
+}
+function scheduleAutosave() {
+    if (TEST_MODE) return;
+    clearTimeout(autosaveTimer);
+    autosaveTimer = setTimeout(() => {
+        try {
+            localStorage.setItem(AUTOSAVE_KEY,
+                JSON.stringify(serializeState(getSource())));
+        } catch (e) { /* storage full/blocked: editing still works */ }
+    }, 400);
+}
+function restoreAutosave() {
+    if (TEST_MODE) return null;
+    try {
+        const raw = localStorage.getItem(AUTOSAVE_KEY);
+        if (!raw) return null;
+        return validateJMath(JSON.parse(raw));
+    } catch (e) { return null; }
+}
+function errorLocation(src, pos) {
+    const before = src.slice(0, pos);
+    const line = before.split('\n').length;
+    const col = pos - before.lastIndexOf('\n');
+    return { line, col };
+}
+function render() {
+    const src = getSource();
+    const preview = el('preview');
+    const errorBox = el('errorBox');
+    preview.style.fontSize = el('sizeRange').value + 'px';
+    el('printSource').textContent = src;
+    if (!src.trim()) {
+        preview.innerHTML = '';
+        el('mathmlOut').value = '';
+        errorBox.className = 'error';
+        return;
+    }
+    try {
+        const mathml = sourceToMathML(src,
+            { display: el('displayToggle').checked });
+        preview.innerHTML = mathml;
+        el('mathmlOut').value = mathml;
+        errorBox.className = 'error';
+        errorBox.textContent = '';
+    } catch (e) {
+        preview.innerHTML = '';
+        el('mathmlOut').value = '';
+        errorBox.className = 'error open';
+        errorBox.textContent = '';
+        const msg = document.createElement('div');
+        if (e instanceof ParseError) {
+            const loc = errorLocation(src, e.pos);
+            msg.textContent = 'Parse error at line ' + loc.line +
+                ', column ' + loc.col + ' (character ' + (e.pos + 1) +
+                '): ' + e.message;
+            const pre = document.createElement('pre');
+            const lineText = src.split('\n')[loc.line - 1] || '';
+            pre.textContent = lineText + '\n' +
+                ' '.repeat(Math.max(0, loc.col - 1)) + '^';
+            errorBox.append(msg, pre);
+        } else {
+            msg.textContent = 'Error: ' + ((e && e.message) || e);
+            errorBox.append(msg);
+        }
+    }
+}
+function insertSnippet(snippet) {
+    const ta = el('source');
+    commitNow();
+    const start = ta.selectionStart, end = ta.selectionEnd;
+    ta.value = ta.value.slice(0, start) + snippet + ta.value.slice(end);
+    /* Select the first {..} placeholder content, else put the
+       cursor after the snippet. */
+    const m = /\{([^{}]*)\}/.exec(snippet);
+    ta.focus();
+    if (m && m[1]) {
+        const s = start + m.index + 1;
+        ta.setSelectionRange(s, s + m[1].length);
+    } else {
+        ta.setSelectionRange(start + snippet.length,
+                             start + snippet.length);
+    }
+    pushUndoSnapshot();
+    lastCommitted = ta.value;
+    render(); scheduleAutosave(); updateUndoButtons();
+}
+function downloadFile(filename, content, type) {
+    const blob = content instanceof Blob
+        ? content : new Blob([content], { type });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+}
+function baseName() {
+    return currentFileName.replace(/\.(jmath|json|odf|mml|xml|tex|txt)$/i, '')
+        || 'formula';
+}
+function saveJMath() {
+    const name = baseName() + '.jmath';
+    downloadFile(name, JSON.stringify(serializeState(getSource()), null, 2),
+                 'application/json');
+    currentFileName = name;
+    updateFileLabel();
+    setStatus('Saved ' + name);
+}
+async function exportODF() {
+    try {
+        const name = baseName() + '.odf';
+        downloadFile(name, await buildODFCompressed(getSource()), ODF_MIMETYPE);
+        setStatus('Exported ' + name);
+    } catch (e) {
+        setStatus('ODF export failed: ' + ((e && e.message) || e));
+    }
+}
+function downloadMML() {
+    try {
+        const name = baseName() + '.mml';
+        downloadFile(name, mathMLDocument(getSource()),
+                     'application/mathml+xml');
+        setStatus('Downloaded ' + name);
+    } catch (e) {
+        setStatus('MathML export failed: ' + ((e && e.message) || e));
+    }
+}
+async function copyText(text, what) {
+    try {
+        await navigator.clipboard.writeText(text);
+        setStatus('Copied ' + what + ' to clipboard');
+    } catch (e) {
+        const ta = document.createElement('textarea');
+        ta.value = text;
+        document.body.appendChild(ta);
+        ta.select();
+        let ok = false;
+        try { ok = document.execCommand('copy'); } catch (err) { ok = false; }
+        ta.remove();
+        setStatus(ok ? 'Copied ' + what + ' to clipboard'
+                     : 'Copy failed — use the MathML box below');
+    }
+}
+function copyMathML() {
+    try {
+        copyText(sourceToMathML(getSource(),
+            { display: el('displayToggle').checked }), 'MathML');
+    } catch (e) { setStatus('Copy failed: ' + ((e && e.message) || e)); }
+}
+function copyHTML() {
+    try {
+        const mathml = sourceToMathML(getSource(),
+            { display: el('displayToggle').checked });
+        copyText('<div class="math-formula">\n' + mathml + '\n</div>', 'HTML');
+    } catch (e) { setStatus('Copy failed: ' + ((e && e.message) || e)); }
+}
+function clearFormula() { setSource('', 'Cleared'); el('source').focus(); }
+
+function pickFile(accept, handler) {
+    const input = document.createElement('input');
+    input.type = 'file';
+    input.accept = accept;
+    input.addEventListener('change', () => {
+        if (input.files && input.files[0]) handler(input.files[0]);
+    });
+    input.click();
+}
+async function handleLoadedFile(file) {
+    const name = file.name;
+    try {
+        const bytes = new Uint8Array(await file.arrayBuffer());
+        const isZip = bytes.length > 4 && bytes[0] === 0x50 &&
+                      bytes[1] === 0x4B; // PK
+        if (isZip || /\.odf$/i.test(name)) {
+            const result = await parseODFBuffer(bytes);
+            currentFileName = name.replace(/\.odf$/i, '.jmath');
+            setSource(result.source, importReport(name, result));
+        } else {
+            const text = new TextDecoder().decode(bytes);
+            const trimmed = text.trim();
+            if (/\.mml$|\.xml$/i.test(name) || trimmed.startsWith('<')) {
+                const result = parseMathMLText(text);
+                currentFileName = name.replace(/\.(mml|xml)$/i, '.jmath');
+                setSource(result.source, importReport(name, result));
+            } else if (trimmed.startsWith('{')) {
+                const src = validateJMath(JSON.parse(text));
+                currentFileName = name.replace(/\.json$/i, '.jmath');
+                setSource(src, 'Loaded ' + name);
+            } else {
+                currentFileName = name.replace(/\.(tex|txt)$/i, '.jmath');
+                setSource(text.replace(/\s+$/, ''), 'Loaded ' + name);
+            }
+        }
+        updateFileLabel();
+    } catch (e) {
+        setStatus('Could not load ' + name + ': ' + ((e && e.message) || e));
+    }
+}
+function importReport(name, result) {
+    let msg = 'Imported ' + name;
+    if (result.unsupported && result.unsupported.length)
+        msg += ' — unsupported MathML elements skipped: ' +
+               result.unsupported.join(', ');
+    if (result.warnings && result.warnings.length)
+        msg += ' (' + result.warnings.join('; ') + ')';
+    return msg;
+}
+function loadFile() {
+    pickFile('.jmath,.json,.odf,.mml,.xml,.tex,.txt', handleLoadedFile);
+}
+function importODF() { pickFile('.odf,.mml,.xml', handleLoadedFile); }
+
+function buildPalette() {
+    const host = el('palette');
+    for (const [groupLabel, items] of PALETTE) {
+        const group = document.createElement('div');
+        group.className = 'palette-group';
+        const label = document.createElement('div');
+        label.className = 'group-label';
+        label.textContent = groupLabel;
+        const row = document.createElement('div');
+        row.className = 'palette';
+        for (const [text, snippet, title] of items) {
+            const b = document.createElement('button');
+            b.type = 'button';
+            b.textContent = text;
+            b.title = title + '  →  ' + snippet.trim();
+            b.addEventListener('click', () => insertSnippet(snippet));
+            row.appendChild(b);
+        }
+        group.append(label, row);
+        host.appendChild(group);
+    }
+}
+function buildExamples() {
+    const host = el('examples');
+    for (const [label, src] of EXAMPLES) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.textContent = label;
+        b.title = src;
+        b.addEventListener('click', () => {
+            setSource(src, 'Loaded example: ' + label);
+            el('source').focus();
+        });
+        host.appendChild(b);
+    }
+}
+function init() {
+    buildPalette();
+    buildExamples();
+    const restored = restoreAutosave();
+    el('source').value = restored !== null && restored !== ''
+        ? restored : DEFAULT_SOURCE;
+    lastCommitted = el('source').value;
+    render();
+    updateUndoButtons();
+    updateFileLabel();
+    if (restored) setStatus('Restored autosaved formula');
+    el('source').addEventListener('input', () => {
+        render();
+        scheduleCommit();
+        scheduleAutosave();
+    });
+    el('source').addEventListener('blur', commitNow);
+    document.addEventListener('keydown', (e) => {
+        if (!(e.ctrlKey || e.metaKey)) return;
+        const k = e.key.toLowerCase();
+        if (k === 's') { e.preventDefault(); saveJMath(); }
+        else if (k === 'o') { e.preventDefault(); loadFile(); }
+        else if (k === 'z' && !e.shiftKey) { e.preventDefault(); undo(); }
+        else if ((k === 'z' && e.shiftKey) || k === 'y') {
+            e.preventDefault(); redo();
+        }
+    });
+}
+
+const MathApp = {
+    parseFormula, ParseError, sourceToMathML, mathMLDocument,
+    nodeToMathML, parseXML, mathMLToSource, parseMathMLText,
+    buildODF, buildODFEntries, buildODFCompressed, parseODFBuffer,
+    serializeState, validateJMath, crc32, readZipDirectory,
+    extractZipEntry, EXAMPLES, PALETTE, DEFAULT_SOURCE, ODF_MIMETYPE
+};
+if (typeof window !== 'undefined') window.MathApp = MathApp;
+if (typeof globalThis !== 'undefined') globalThis.MathApp = MathApp;
+if (typeof document !== 'undefined') {
+    window.addEventListener('load', init);
+    if ('serviceWorker' in navigator && !TEST_MODE) {
+        window.addEventListener('load', () => {
+            navigator.serviceWorker.register('./math-sw.js')
+                .catch((error) =>
+                    console.log('ServiceWorker registration failed:', error));
+        });
+    }
+}
+    </script>
+</body>
+</html>

@@ -19,9 +19,12 @@ from the real thing running in QEMU.
 
 Code: https://github.com/hipparchus2000/webbOS (GitHub repository rename to LenaOS pending; GitHub redirects old repository URLs after a rename)
 
-> **Status (13 Dec 2026):** Stage 77 integrated and renamed LenaOS at the
+> **Status (14 Dec 2026):** Stage 77 integrated and renamed LenaOS at the
 > top level; booting, desktop, browser and local LLM working in QEMU
 > (x86_64; full kernel also on Pi 3; builds x86_64/pi3/pi4/pi5, 0 errors).
+> Jeff's single-file HTML office suite and games now run in LenaOS's own
+> browser and ship on the disk image (see
+> [Office apps and games](#office-apps-and-games) below).
 > Real hardware testing is next. See
 > [Current status](#current-status-12-dec-2026) below and
 > [STATUS.md](STATUS.md) for detail.
@@ -41,8 +44,10 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   (a parser exists).
 - **Apps** — seven native Rust windows: Browser, Notepad, Paint, File
   Manager, Task Manager, User Manager and Terminal. The App Store dock icon
-  is a stub ("coming soon") — the apps and games on the image are HTML files
-  in `apps/` and `games/`.
+  is a stub ("coming soon") — beyond the native windows, the appliance
+  ships Jeff's own single-file HTML office suite and games in
+  `system/apps/` and `system/games/`, running in LenaOS's own browser
+  (see [Office apps and games](#office-apps-and-games)).
 - **Files** — FAT32 and exFAT filesystems, read and write, with LBA48
   addressing for drives up to 2 TiB (exFAT verified at 64 MiB and
   256 GiB in QEMU).
@@ -90,6 +95,62 @@ The December 2026 build running in QEMU (1280×800). Windows have rounded corner
 *Desktop with the dock bar*
 
 More screenshots from the December 2026 tyre-kicking passes (including Terminal, Task Manager, User Manager, Paint and the login screen) are in `screenshots/`.
+
+## Office apps and games
+
+LenaOS is an appliance OS: no third-party apps, ever. What it runs
+beyond its native windows is Jeff's own local HTML5/CSS/JS single-page
+apps, in its own browser — and as of 14 Dec 2026 the full set runs
+there, verified in QEMU (loads, renders, accepts input, does its core
+job). They are vendored into this repo under `system/apps/` and
+`system/games/` from
+[hipparchus2000/apps](https://github.com/hipparchus2000/apps)
+(`scripts/sync-apps.py` re-vendors them), ship on the disk image via
+`scripts/create-image.py --system-dir system`, are listed on the
+image's `apps.html` launcher page, and are regression-tested by
+`tests/office_apps_games.py` in the test pipeline. Each app is a
+single HTML file with no library dependencies, its own JSON native
+format, and hand-rolled open-format (ODF/CSV/HTML/Markdown)
+import/export.
+
+- **Spreadsheet** (`system/apps/sheet.html`, `.jsheet`) — multiple
+  sheets with cross-sheet references, a safe formula parser (no
+  `eval()`), full function families, charts, ODS import/export
+  verified against LibreOffice, autosave and undo.
+- **Writer** (`system/apps/richtext-editor.html`, `.jdoc`) — rich
+  text with styles, tables, images, page layout and headers/footers,
+  ODT import/export verified against LibreOffice, HTML/Markdown/text
+  in and out.
+- **Slides** (`system/apps/slides.html`, `.jslides`) — thumbnails,
+  text boxes/shapes/images, themes, speaker notes, present mode,
+  ODP import/export.
+- **Draw** (`system/apps/draw.html`, `.jdraw`) — SVG canvas with
+  shapes, connectors that follow shapes, grouping and layers,
+  ODG/SVG import/export.
+- **Math** (`system/apps/math.html`, `.jmath`) — hand-written
+  TeX-like formula parser with live MathML preview and symbol
+  palette, ODF formula export/import.
+- **Base** (`system/apps/base.html`, `.jbase`) — typed tables, a
+  hand-rolled SQL engine (joins, grouping, aggregates), saved
+  queries, record forms and printable reports, CSV in/out.
+- Plus a calculator and a judge app, and the games: **Solitaire**
+  (Klondike with proven auto-complete), **Mahjongg** (3D-stacked
+  tiles), Backgammon, Space Invaders, Platform, Chicken Darts and
+  Decision Fatigue. One game, Swans (Three.js), still throws an
+  uncaught error in the LenaOS browser and is tracked as a known
+  exception in the test.
+
+![Spreadsheet in LenaOS](screenshots/lenaos-2026-12-14-spreadsheet.png)
+*Spreadsheet running in LenaOS's own browser, QEMU (14 Dec 2026)*
+
+![Solitaire in LenaOS](screenshots/lenaos-2026-12-14-solitaire.png)
+*Solitaire dealt in LenaOS*
+
+![Mahjongg in LenaOS](screenshots/lenaos-2026-12-14-mahjongg.png)
+*Mahjongg, 144 tiles stacked, in LenaOS*
+
+Writer, Slides and Base screenshots from the same run are in
+`screenshots/` (`lenaos-2026-12-14-*.png`).
 
 ## Current status (12 Dec 2026)
 

@@ -1,0 +1,1812 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Single-file presentation slides with themes, speaker notes, present mode and OpenDocument (.odp) import/export">
+<meta name="theme-color" content="#7d3c98">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Slides">
+<link rel="manifest" href="./slides.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='10' fill='%237d3c98'/%3E%3Crect x='12' y='18' width='76' height='52' rx='4' fill='white'/%3E%3Crect x='20' y='27' width='44' height='8' fill='%237d3c98'/%3E%3Crect x='20' y='42' width='60' height='5' fill='%23bdc3c7'/%3E%3Crect x='20' y='52' width='52' height='5' fill='%23bdc3c7'/%3E%3Cpath d='M42 78 L58 78 L50 90 Z' fill='white'/%3E%3C/svg%3E">
+<title>Slides</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#ececf1; height:100vh; display:flex; flex-direction:column; color:#222; }
+  .toolbar { background:#4a235a; color:#fff; padding:7px 10px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+  .toolbar button, .toolbar select { background:#7d3c98; color:#fff; border:none; padding:6px 10px; border-radius:4px; cursor:pointer; font-size:13px; }
+  .toolbar button:hover, .toolbar select:hover { background:#8e44ad; }
+  .toolbar button:disabled { background:#6c5b73; cursor:default; }
+  .toolbar button.active { background:#a569bd; outline:2px solid #e8daef; }
+  .toolbar input[type="text"] { padding:6px 8px; border:none; border-radius:4px; font-size:13px; width:170px; }
+  .toolbar input[type="color"] { width:34px; height:28px; border:none; border-radius:4px; cursor:pointer; padding:0; background:none; }
+  .toolbar label { font-size:12px; }
+  .toolbar .sep { width:1px; align-self:stretch; background:#7d5a8c; margin:2px 2px; }
+  #dirtyDot { color:#f9e79f; font-size:16px; visibility:hidden; }
+  .main { flex:1; display:flex; min-height:0; }
+  .slide-list { width:196px; flex:none; overflow-y:auto; background:#dcdce4; padding:10px; display:flex; flex-direction:column; gap:10px; }
+  .thumb { cursor:pointer; }
+  .thumb .thumb-label { font-size:11px; color:#444; margin:2px 0 3px; display:flex; justify-content:space-between; }
+  .thumb.selected .slide-surface { outline:3px solid #7d3c98; }
+  .thumb .slide-surface { width:168px; box-shadow:0 1px 4px rgba(0,0,0,.35); }
+  .stage-wrap { flex:1; min-width:0; display:flex; flex-direction:column; padding:14px; gap:10px; overflow:auto; }
+  .stage-holder { flex:1; display:flex; align-items:center; justify-content:center; min-height:200px; }
+  .stage-holder .slide-surface { width:min(100%, calc((100vh - 300px) * 16 / 9)); min-width:320px; box-shadow:0 2px 14px rgba(0,0,0,.4); }
+  .notes-box label { font-size:12px; font-weight:600; color:#444; }
+  .notes-box textarea { width:100%; height:64px; padding:8px; border:1px solid #b8b8c4; border-radius:4px; font:inherit; font-size:13px; resize:vertical; }
+  .props { width:228px; flex:none; overflow-y:auto; background:#f4f4f8; border-left:1px solid #c9c9d4; padding:12px; font-size:13px; }
+  .props h3 { font-size:13px; margin-bottom:8px; color:#4a235a; }
+  .props .row { display:flex; gap:6px; align-items:center; margin-bottom:8px; flex-wrap:wrap; }
+  .props label { font-size:12px; color:#444; }
+  .props button { background:#7d3c98; color:#fff; border:none; padding:5px 9px; border-radius:4px; cursor:pointer; font-size:12px; }
+  .props button:hover { background:#8e44ad; }
+  .props button.active { background:#4a235a; outline:2px solid #d2b4de; }
+  .props input[type="number"] { width:62px; padding:4px; border:1px solid #b8b8c4; border-radius:4px; }
+  .props input[type="color"] { width:36px; height:26px; border:none; padding:0; background:none; cursor:pointer; }
+  .props textarea { width:100%; height:90px; padding:6px; border:1px solid #b8b8c4; border-radius:4px; font:inherit; font-size:13px; }
+  .props .hint { color:#666; font-size:12px; line-height:1.5; }
+  /* A slide surface: 960x540 logical units. Element geometry is in
+     percent; font/border sizes use container-query units so the same
+     markup scales from thumbnail to fullscreen to print. */
+  .slide-surface { position:relative; aspect-ratio:16/9; overflow:hidden; container-type:inline-size; background:#fff; flex:none; }
+  .el { position:absolute; }
+  .el-text { padding:0.8cqw 1.2cqw; white-space:pre-wrap; word-break:break-word; line-height:1.25; overflow:hidden; cursor:move; }
+  .el-text[contenteditable="true"] { cursor:text; outline:2px dashed #7d3c98; overflow:auto; }
+  .el-shape { cursor:move; }
+  .el-image { cursor:move; }
+  .el-image img { width:100%; height:100%; object-fit:contain; display:block; pointer-events:none; }
+  .el.selected { outline:2px solid #2980b9; outline-offset:1px; }
+  .resize-handle { position:absolute; right:-7px; bottom:-7px; width:14px; height:14px; background:#2980b9; border:2px solid #fff; border-radius:3px; cursor:nwse-resize; z-index:50; }
+  .status-bar { background:#4a235a; color:#e8daef; padding:5px 12px; font-size:13px; display:flex; gap:20px; flex-wrap:wrap; min-height:28px; align-items:center; }
+  #presentOverlay { display:none; position:fixed; inset:0; background:#000; z-index:1000; align-items:center; justify-content:center; cursor:pointer; }
+  #presentOverlay.open { display:flex; }
+  #presentOverlay .slide-surface { width:min(100vw, calc(100vh * 16 / 9)); }
+  #presentCounter { position:absolute; right:16px; bottom:12px; color:#fff; background:rgba(0,0,0,.55); padding:3px 10px; border-radius:10px; font-size:13px; }
+  #presentNotes { display:none; position:absolute; left:16px; bottom:12px; max-width:55vw; max-height:35vh; overflow:auto; color:#fff; background:rgba(0,0,0,.7); padding:10px 14px; border-radius:6px; font-size:14px; white-space:pre-wrap; }
+  #printArea { display:none; }
+  @media (max-width:900px) { .props { display:none; } .slide-list { width:130px; } .thumb .slide-surface { width:104px; } }
+  @page { size:landscape; margin:0; }
+  @media print {
+    body > *:not(#printArea) { display:none !important; }
+    #printArea { display:block; }
+    .print-slide { width:100vw; height:100vh; page-break-after:always; break-after:page; display:flex; align-items:center; justify-content:center; }
+    .print-slide:last-child { page-break-after:auto; break-after:auto; }
+    .print-slide .slide-surface { width:min(100vw, calc(100vh * 16 / 9)); -webkit-print-color-adjust:exact; print-color-adjust:exact; }
+  }
+</style>
+</head>
+<body>
+<div class="toolbar" id="toolbar">
+  <input type="text" id="deckTitle" title="Deck title" aria-label="Deck title">
+  <span id="dirtyDot" title="Unsaved changes (autosaved locally)">●</span>
+  <button id="btnNew" title="New deck">New</button>
+  <button id="btnOpen" title="Open .jslides or .odp">Open…</button>
+  <button id="btnSave" title="Save native .jslides">Save .jslides</button>
+  <button id="btnExportOdp" title="Export OpenDocument presentation">Export .odp</button>
+  <button id="btnPrint" title="Print / PDF, one slide per page">Print/PDF</button>
+  <div class="sep"></div>
+  <button id="btnUndo" title="Undo (Ctrl+Z)">↩ Undo</button>
+  <button id="btnRedo" title="Redo (Ctrl+Y)">↪ Redo</button>
+  <div class="sep"></div>
+  <button id="btnAddSlide">+ Slide</button>
+  <button id="btnDupSlide">Duplicate slide</button>
+  <button id="btnDelSlide">Delete slide</button>
+  <button id="btnSlideUp" title="Move slide earlier">↑</button>
+  <button id="btnSlideDown" title="Move slide later">↓</button>
+  <div class="sep"></div>
+  <button id="btnAddTitle">+ Title</button>
+  <button id="btnAddBody">+ Text</button>
+  <button id="btnAddRect">▭ Rect</button>
+  <button id="btnAddEllipse">⬭ Ellipse</button>
+  <button id="btnAddLine">╱ Line</button>
+  <button id="btnAddArrow">➜ Arrow</button>
+  <button id="btnAddImage">🖼 Image…</button>
+  <div class="sep"></div>
+  <label for="themeSelect">Theme</label>
+  <select id="themeSelect"></select>
+  <label for="bgColor">Slide bg</label>
+  <input type="color" id="bgColor" value="#ffffff">
+  <button id="btnClearBg" title="Use theme background for this slide">Theme bg</button>
+  <div class="sep"></div>
+  <button id="btnPresent" title="Present (fullscreen)">▶ Present</button>
+  <input type="file" id="fileInput" accept=".jslides,.json,.odp,application/json,application/vnd.oasis.opendocument.presentation" hidden>
+  <input type="file" id="imageInput" accept="image/*" hidden>
+</div>
+
+<div class="main">
+  <div class="slide-list" id="slideList"></div>
+  <div class="stage-wrap">
+    <div class="stage-holder" id="stageHolder"></div>
+    <div class="notes-box">
+      <label for="notesText">Speaker notes</label>
+      <textarea id="notesText" placeholder="Notes for this slide (exported to .odp, press N while presenting)"></textarea>
+    </div>
+  </div>
+  <div class="props" id="propsPanel"></div>
+</div>
+
+<div class="status-bar"><span id="slideCounter"></span><span id="statusMsg"></span></div>
+
+<div id="presentOverlay">
+  <div id="presentHolder"></div>
+  <div id="presentNotes"></div>
+  <div id="presentCounter"></div>
+</div>
+<div id="printArea"></div>
+
+<script>
+'use strict';
+/* ============================================================
+   Slides — single-file Impress-style presentation app.
+   No libraries, no eval. Native .jslides JSON; hand-rolled
+   OpenDocument (.odp) zip+XML import/export (mimetype stored
+   first, other entries deflated via CompressionStream with a
+   stored fallback; reader via central directory +
+   DecompressionStream), following the pattern in sheet.html.
+   Core model/ODF logic is DOM-independent (own small XML
+   parser instead of DOMParser) so it can be driven from Node
+   tests; all user text reaches the DOM via textContent and
+   XML via xmlEscape/xmlAttr.
+   Slide geometry: 960 x 540 logical units (16:9), exported
+   to a 25.4cm x 14.288cm ODP page.
+   ============================================================ */
+const SLIDE_W = 960, SLIDE_H = 540;
+const ODP_MIMETYPE = 'application/vnd.oasis.opendocument.presentation';
+const ODP_PAGE_W_CM = 25.4, ODP_PAGE_H_CM = 14.288;
+const AUTOSAVE_KEY = 'jslides-autosave-v1';
+const TEST_MODE = typeof location !== 'undefined' && /[?&]test\b/.test(location.search || '');
+
+const THEMES = [
+  { id:'light',  name:'Light',  bg:'#ffffff', bg2:null,      angle:0,   titleColor:'#1a1a2e', bodyColor:'#333333', accent:'#7d3c98' },
+  { id:'dark',   name:'Dark',   bg:'#1a1a2e', bg2:null,      angle:0,   titleColor:'#ffffff', bodyColor:'#d5d8dc', accent:'#af7ac5' },
+  { id:'ocean',  name:'Ocean',  bg:'#154360', bg2:'#2e86c1', angle:135, titleColor:'#ffffff', bodyColor:'#d6eaf8', accent:'#f9e79f' },
+  { id:'sunset', name:'Sunset', bg:'#7b241c', bg2:'#e67e22', angle:135, titleColor:'#ffffff', bodyColor:'#fdebd0', accent:'#f9e79f' },
+  { id:'forest', name:'Forest', bg:'#145a32', bg2:'#229954', angle:135, titleColor:'#ffffff', bodyColor:'#d5f5e3', accent:'#f9e79f' },
+  { id:'paper',  name:'Paper',  bg:'#fdf6e3', bg2:null,      angle:0,   titleColor:'#586e75', bodyColor:'#657b83', accent:'#b58900' },
+  { id:'mono',   name:'Mono',   bg:'#000000', bg2:null,      angle:0,   titleColor:'#ffffff', bodyColor:'#bbbbbb', accent:'#ffffff' }
+];
+function themeById(id) { return THEMES.find(t => t.id === id) || THEMES[0]; }
+
+/* ---------------- utils ---------------- */
+let uidCounter = 0;
+function uid(prefix) {
+  uidCounter++;
+  return (prefix || 'id') + '-' + Date.now().toString(36) + '-' + uidCounter.toString(36) +
+    '-' + Math.floor(Math.random() * 0xffffff).toString(36);
+}
+function clampNum(v, lo, hi, fallback) {
+  const n = typeof v === 'number' ? v : parseFloat(v);
+  if (!isFinite(n)) return fallback;
+  return Math.min(hi, Math.max(lo, n));
+}
+function validColor(c, fallback) {
+  return (typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c)) ? c.toLowerCase() : fallback;
+}
+function xmlEscape(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+function xmlAttr(s) { return xmlEscape(s).replace(/"/g, '&quot;'); }
+function clone(o) { return JSON.parse(JSON.stringify(o)); }
+function bytesToBase64(bytes) {
+  let s = '';
+  for (let i = 0; i < bytes.length; i += 0x8000)
+    s += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  return btoa(s);
+}
+function base64ToBytes(b64) {
+  const bin = atob(String(b64).replace(/\s+/g, ''));
+  const out = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+  return out;
+}
+const IMAGE_MIME_EXT = { 'image/png':'png', 'image/jpeg':'jpg', 'image/gif':'gif',
+  'image/webp':'webp', 'image/bmp':'bmp', 'image/svg+xml':'svg' };
+const EXT_IMAGE_MIME = { png:'image/png', jpg:'image/jpeg', jpeg:'image/jpeg', gif:'image/gif',
+  webp:'image/webp', bmp:'image/bmp', svg:'image/svg+xml', tif:'image/tiff', tiff:'image/tiff' };
+function validImageSrc(src) {
+  return typeof src === 'string' &&
+    /^data:image\/(png|jpeg|gif|webp|bmp|svg\+xml);base64,[A-Za-z0-9+/=\s]+$/.test(src);
+}
+
+/* ---------------- model ---------------- */
+function createTextElement(role, theme, text) {
+  theme = theme || THEMES[0];
+  const isTitle = role === 'title';
+  return { id: uid('el'), type:'text', role: isTitle ? 'title' : 'body',
+    x: isTitle ? 60 : 80, y: isTitle ? 50 : 170, w: isTitle ? 840 : 800, h: isTitle ? 100 : 300,
+    text: text != null ? String(text) : (isTitle ? 'Title' : '• Point one\n• Point two'),
+    fontSize: isTitle ? 48 : 28, bold: !!isTitle, italic: false,
+    color: isTitle ? theme.titleColor : theme.bodyColor, align: isTitle ? 'center' : 'left' };
+}
+function createShapeElement(shape, theme) {
+  theme = theme || THEMES[0];
+  const lineLike = shape === 'line' || shape === 'arrow';
+  return { id: uid('el'), type:'shape', shape: shape,
+    x: 330, y: lineLike ? 250 : 200, w: 300, h: lineLike ? 60 : 160,
+    fill: theme.accent, stroke: theme.accent, strokeWidth: lineLike ? 5 : 3,
+    flipX: false, flipY: false };
+}
+function createImageElement(src, alt) {
+  return { id: uid('el'), type:'image', x: 280, y: 120, w: 400, h: 300,
+    src: src, alt: String(alt || '') };
+}
+function createSlide(theme, titleText, bodyText) {
+  const elements = [];
+  if (titleText != null) elements.push(createTextElement('title', theme, titleText));
+  if (bodyText != null) elements.push(createTextElement('body', theme, bodyText));
+  return { id: uid('slide'), name: '', background: null, notes: '', elements: elements };
+}
+function createDeck(title) {
+  const theme = THEMES[0];
+  return { format:'jslides', version:1, title: title || 'Untitled presentation',
+    theme: theme.id,
+    slides: [ createSlide(theme, 'Title', 'Subtitle or first points'),
+              createSlide(theme, 'Second slide', '• Point one\n• Point two') ] };
+}
+
+function normalizeElement(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const base = { id: typeof raw.id === 'string' && raw.id ? raw.id : uid('el'),
+    x: clampNum(raw.x, -SLIDE_W, SLIDE_W * 2, 80), y: clampNum(raw.y, -SLIDE_H, SLIDE_H * 2, 80),
+    w: clampNum(raw.w, 4, SLIDE_W * 2, 300), h: clampNum(raw.h, 4, SLIDE_H * 2, 120) };
+  if (raw.type === 'text') {
+    return Object.assign(base, { type:'text',
+      role: raw.role === 'title' ? 'title' : 'body',
+      text: String(raw.text == null ? '' : raw.text).slice(0, 20000),
+      fontSize: clampNum(raw.fontSize, 8, 200, 28),
+      bold: !!raw.bold, italic: !!raw.italic,
+      color: validColor(raw.color, '#333333'),
+      align: ['left','center','right','justify'].includes(raw.align) ? raw.align : 'left' });
+  }
+  if (raw.type === 'shape') {
+    const shape = ['rect','ellipse','line','arrow'].includes(raw.shape) ? raw.shape : 'rect';
+    return Object.assign(base, { type:'shape', shape: shape,
+      fill: validColor(raw.fill, '#7d3c98'), stroke: validColor(raw.stroke, '#7d3c98'),
+      strokeWidth: clampNum(raw.strokeWidth, 0, 40, 3),
+      flipX: !!raw.flipX, flipY: !!raw.flipY });
+  }
+  if (raw.type === 'image') {
+    if (!validImageSrc(raw.src)) return null;
+    return Object.assign(base, { type:'image', src: raw.src,
+      alt: String(raw.alt || '').slice(0, 500) });
+  }
+  return null;
+}
+function normalizeDeck(raw) {
+  if (!raw || typeof raw !== 'object') throw new Error('Not a slides file');
+  if (raw.format !== 'jslides') throw new Error('Not a .jslides file (format=' + raw.format + ')');
+  if (!Array.isArray(raw.slides) || raw.slides.length === 0)
+    throw new Error('.jslides file has no slides');
+  const slides = raw.slides.slice(0, 500).map(s => {
+    s = (s && typeof s === 'object') ? s : {};
+    return { id: typeof s.id === 'string' && s.id ? s.id : uid('slide'),
+      name: String(s.name || '').slice(0, 200),
+      background: validColor(s.background, null),
+      notes: String(s.notes == null ? '' : s.notes).slice(0, 20000),
+      elements: (Array.isArray(s.elements) ? s.elements : [])
+        .slice(0, 1000).map(normalizeElement).filter(Boolean) };
+  });
+  return { format:'jslides', version:1,
+    title: String(raw.title || 'Untitled presentation').slice(0, 300),
+    theme: themeById(raw.theme).id, slides: slides };
+}
+function serializeDeck(d) { return JSON.stringify(normalizeDeck(d), null, 2); }
+function parseDeck(text) { return normalizeDeck(JSON.parse(text)); }
+function slideTitle(slide) {
+  const t = slide.elements.find(e => e.type === 'text' && e.role === 'title') ||
+            slide.elements.find(e => e.type === 'text');
+  const first = t ? t.text.split('\n')[0].trim() : '';
+  return slide.name || first || '(untitled)';
+}
+
+/* ---------------- state, undo, autosave ---------------- */
+let deck = createDeck();
+let currentSlide = 0;
+let selectedId = null;
+let dirty = false;
+let undoStack = [], redoStack = [];
+let statusMessage = '';
+let autosaveTimer = null;
+
+function current() { return deck.slides[Math.min(currentSlide, deck.slides.length - 1)]; }
+function selectedElement() {
+  return current() ? current().elements.find(e => e.id === selectedId) || null : null;
+}
+function snapshot() { return JSON.stringify({ deck: deck, currentSlide: currentSlide }); }
+function restoreSnapshot(s) {
+  const o = JSON.parse(s);
+  deck = normalizeDeck(o.deck);
+  currentSlide = clampNum(o.currentSlide, 0, deck.slides.length - 1, 0);
+  selectedId = null;
+}
+function pushUndo() {
+  undoStack.push(snapshot());
+  if (undoStack.length > 100) undoStack.shift();
+  redoStack = [];
+}
+function undo() {
+  if (!undoStack.length) return false;
+  redoStack.push(snapshot());
+  restoreSnapshot(undoStack.pop());
+  markDirty(); renderAll();
+  return true;
+}
+function redo() {
+  if (!redoStack.length) return false;
+  undoStack.push(snapshot());
+  restoreSnapshot(redoStack.pop());
+  markDirty(); renderAll();
+  return true;
+}
+function markDirty() {
+  dirty = true;
+  updateChrome();
+  if (TEST_MODE || typeof localStorage === 'undefined') return;
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(() => {
+    try { localStorage.setItem(AUTOSAVE_KEY, serializeDeck(deck)); }
+    catch (e) { setStatus('Autosave failed (storage full?): ' + e.message); }
+  }, 400);
+}
+function setStatus(msg) { statusMessage = msg || ''; updateChrome(); }
+function setDeck(d, msg) {
+  deck = normalizeDeck(d);
+  currentSlide = 0; selectedId = null;
+  undoStack = []; redoStack = [];
+  if (msg) statusMessage = msg;
+  renderAll();
+}
+
+/* Slide / element operations (all undoable, UI-safe in Node). */
+function addSlide(afterIndex) {
+  pushUndo();
+  const idx = afterIndex == null ? currentSlide : afterIndex;
+  deck.slides.splice(idx + 1, 0, createSlide(themeById(deck.theme), 'New slide', '• Point'));
+  currentSlide = idx + 1; selectedId = null;
+  markDirty(); renderAll();
+  return current();
+}
+function duplicateSlide(index) {
+  const i = index == null ? currentSlide : index;
+  if (!deck.slides[i]) return null;
+  pushUndo();
+  const copy = clone(deck.slides[i]);
+  copy.id = uid('slide');
+  copy.elements.forEach(e => { e.id = uid('el'); });
+  deck.slides.splice(i + 1, 0, copy);
+  currentSlide = i + 1; selectedId = null;
+  markDirty(); renderAll();
+  return copy;
+}
+function deleteSlide(index) {
+  const i = index == null ? currentSlide : index;
+  if (deck.slides.length <= 1 || !deck.slides[i]) return false;
+  pushUndo();
+  deck.slides.splice(i, 1);
+  currentSlide = Math.min(currentSlide, deck.slides.length - 1);
+  selectedId = null;
+  markDirty(); renderAll();
+  return true;
+}
+function moveSlide(from, to) {
+  if (from === to || !deck.slides[from] || to < 0 || to >= deck.slides.length) return false;
+  pushUndo();
+  const s = deck.slides.splice(from, 1)[0];
+  deck.slides.splice(to, 0, s);
+  currentSlide = to; selectedId = null;
+  markDirty(); renderAll();
+  return true;
+}
+function addElement(el) {
+  const norm = normalizeElement(el);
+  if (!norm) throw new Error('Invalid element');
+  pushUndo();
+  current().elements.push(norm);
+  selectedId = norm.id;
+  markDirty(); renderAll();
+  return norm;
+}
+function deleteElement(id) {
+  const els = current().elements;
+  const i = els.findIndex(e => e.id === (id || selectedId));
+  if (i < 0) return false;
+  pushUndo();
+  els.splice(i, 1);
+  if (selectedId === els[i] && els[i]) selectedId = null;
+  selectedId = null;
+  markDirty(); renderAll();
+  return true;
+}
+function duplicateElement(id) {
+  const el = current().elements.find(e => e.id === (id || selectedId));
+  if (!el) return null;
+  const copy = clone(el);
+  copy.id = uid('el'); copy.x += 24; copy.y += 24;
+  return addElement(copy);
+}
+/* dir +1 = bring forward (later in array = on top), -1 = send back. */
+function moveElementZ(id, dir) {
+  const els = current().elements;
+  const i = els.findIndex(e => e.id === (id || selectedId));
+  const j = i + (dir > 0 ? 1 : -1);
+  if (i < 0 || j < 0 || j >= els.length) return false;
+  pushUndo();
+  const t = els[i]; els[i] = els[j]; els[j] = t;
+  markDirty(); renderAll();
+  return true;
+}
+function applyTheme(themeId) {
+  pushUndo();
+  deck.theme = themeById(themeId).id;
+  markDirty(); renderAll();
+}
+function setSlideBackground(color) {
+  pushUndo();
+  current().background = validColor(color, null);
+  markDirty(); renderAll();
+}
+
+/* ============================================================
+   Zip writer/reader — same hand-rolled pattern as sheet.html.
+   ============================================================ */
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1);
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(bytes) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+/* entries: [{name, data: string|Uint8Array, method?, compData?}]
+   Caller puts "mimetype" first, as ODF requires. */
+function zipEntries(entries) {
+  const enc = new TextEncoder();
+  const chunks = [], central = [];
+  let offset = 0;
+  const now = new Date();
+  const dosTime = (now.getHours() << 11) | (now.getMinutes() << 5) | Math.floor(now.getSeconds() / 2);
+  const dosDate = ((Math.max(0, now.getFullYear() - 1980)) << 9) |
+    ((now.getMonth() + 1) << 5) | now.getDate();
+  for (const entry of entries) {
+    const name = enc.encode(entry.name);
+    const data = typeof entry.data === 'string' ? enc.encode(entry.data) : entry.data;
+    const method = entry.method || 0;
+    const compData = method === 8 ? entry.compData : data;
+    const crc = crc32(data);
+    const local = new DataView(new ArrayBuffer(30));
+    local.setUint32(0, 0x04034b50, true);
+    local.setUint16(4, 20, true);
+    local.setUint16(6, 0x0800, true);      // UTF-8 filenames
+    local.setUint16(8, method, true);
+    local.setUint16(10, dosTime, true);
+    local.setUint16(12, dosDate, true);
+    local.setUint32(14, crc, true);
+    local.setUint32(18, compData.length, true);
+    local.setUint32(22, data.length, true);
+    local.setUint16(26, name.length, true);
+    chunks.push(new Uint8Array(local.buffer), name, compData);
+    central.push({ name, crc, method, compSize: compData.length, size: data.length, offset });
+    offset += 30 + name.length + compData.length;
+  }
+  const centralStart = offset;
+  for (const c of central) {
+    const head = new DataView(new ArrayBuffer(46));
+    head.setUint32(0, 0x02014b50, true);
+    head.setUint16(4, 20, true);
+    head.setUint16(6, 20, true);
+    head.setUint16(8, 0x0800, true);
+    head.setUint16(10, c.method, true);
+    head.setUint16(12, dosTime, true);
+    head.setUint16(14, dosDate, true);
+    head.setUint32(16, c.crc, true);
+    head.setUint32(20, c.compSize, true);
+    head.setUint32(24, c.size, true);
+    head.setUint16(28, c.name.length, true);
+    head.setUint32(42, c.offset, true);
+    chunks.push(new Uint8Array(head.buffer), c.name);
+    offset += 46 + c.name.length;
+  }
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, central.length, true);
+  end.setUint16(10, central.length, true);
+  end.setUint32(12, offset - centralStart, true);
+  end.setUint32(16, centralStart, true);
+  chunks.push(new Uint8Array(end.buffer));
+  const out = new Uint8Array(offset + 22);
+  let pos = 0;
+  for (const chunk of chunks) { out.set(chunk, pos); pos += chunk.length; }
+  return out;
+}
+function zipStore(entries) {
+  return zipEntries(entries.map(e => ({ name: e.name, data: e.data, method: 0 })));
+}
+async function deflateRaw(bytes) {
+  if (typeof CompressionStream === 'undefined')
+    throw new Error('CompressionStream is not available');
+  const stream = new Blob([bytes]).stream().pipeThrough(new CompressionStream('deflate-raw'));
+  return new Uint8Array(await new Response(stream).arrayBuffer());
+}
+/* Deflate everything except "mimetype" (stored first per ODF);
+   stored fallback if compression is unavailable/fails. */
+async function zipDeflate(entries) {
+  const enc = new TextEncoder();
+  const prepared = [];
+  for (const entry of entries) {
+    const data = typeof entry.data === 'string' ? enc.encode(entry.data) : entry.data;
+    if (entry.name === 'mimetype') { prepared.push({ name: entry.name, data, method: 0 }); continue; }
+    try {
+      prepared.push({ name: entry.name, data, method: 8, compData: await deflateRaw(data) });
+    } catch (e) {
+      prepared.push({ name: entry.name, data, method: 0 });
+    }
+  }
+  return zipEntries(prepared);
+}
+function readZipDirectory(bytes) {
+  if (bytes.length < 22) throw new Error('Not a zip/ODP file (too small)');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  let eocd = -1;
+  const min = Math.max(0, bytes.length - 22 - 65536);
+  for (let i = bytes.length - 22; i >= min; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      if (i + 22 + view.getUint16(i + 20, true) === bytes.length) { eocd = i; break; }
+      if (eocd === -1) eocd = i;
+    }
+  }
+  if (eocd < 0) throw new Error('Not a zip/ODP file (no end-of-central-directory record)');
+  const count = view.getUint16(eocd + 10, true);
+  let off = view.getUint32(eocd + 16, true);
+  if (count === 0xFFFF || off === 0xFFFFFFFF) throw new Error('ZIP64 ODP files are not supported');
+  const dec = new TextDecoder();
+  const entries = new Map();
+  for (let n = 0; n < count; n++) {
+    if (off + 46 > bytes.length || view.getUint32(off, true) !== 0x02014b50)
+      throw new Error('Corrupt zip central directory');
+    const entry = {
+      flags: view.getUint16(off + 8, true), method: view.getUint16(off + 10, true),
+      crc: view.getUint32(off + 16, true), compSize: view.getUint32(off + 20, true),
+      uncompSize: view.getUint32(off + 24, true), localOffset: view.getUint32(off + 42, true)
+    };
+    const nameLen = view.getUint16(off + 28, true);
+    const extraLen = view.getUint16(off + 30, true);
+    const commentLen = view.getUint16(off + 32, true);
+    if (entry.compSize === 0xFFFFFFFF || entry.uncompSize === 0xFFFFFFFF ||
+        entry.localOffset === 0xFFFFFFFF)
+      throw new Error('ZIP64 ODP files are not supported');
+    entry.name = dec.decode(bytes.subarray(off + 46, off + 46 + nameLen));
+    entries.set(entry.name, entry);
+    off += 46 + nameLen + extraLen + commentLen;
+  }
+  return entries;
+}
+async function extractZipEntry(bytes, entry) {
+  if (entry.flags & 1) throw new Error('Encrypted ODP entries are not supported');
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const off = entry.localOffset;
+  if (off + 30 > bytes.length || view.getUint32(off, true) !== 0x04034b50)
+    throw new Error('Corrupt zip local header for ' + entry.name);
+  const nameLen = view.getUint16(off + 26, true);
+  const extraLen = view.getUint16(off + 28, true);
+  const start = off + 30 + nameLen + extraLen;
+  const comp = bytes.subarray(start, start + entry.compSize);
+  if (comp.length !== entry.compSize) throw new Error('Truncated zip entry ' + entry.name);
+  let data;
+  if (entry.method === 0) {
+    data = new Uint8Array(comp);
+  } else if (entry.method === 8) {
+    if (typeof DecompressionStream === 'undefined')
+      throw new Error('This browser cannot inflate compressed ODP entries (no DecompressionStream)');
+    try {
+      const stream = new Blob([comp]).stream().pipeThrough(new DecompressionStream('deflate-raw'));
+      data = new Uint8Array(await new Response(stream).arrayBuffer());
+    } catch (e) {
+      throw new Error('Could not inflate ODP entry ' + entry.name + ': ' + ((e && e.message) || e));
+    }
+  } else {
+    throw new Error('Unsupported zip compression method ' + entry.method + ' in ODP file');
+  }
+  if (data.length !== entry.uncompSize)
+    throw new Error('Zip entry ' + entry.name + ' has the wrong uncompressed size');
+  if (crc32(data) !== entry.crc)
+    throw new Error('Zip entry ' + entry.name + ' failed its CRC check');
+  return data;
+}
+
+/* ============================================================
+   Minimal XML parser (elements, attributes, text, CDATA,
+   entities, comments/PIs/DOCTYPE skipped). Enough for ODF
+   content.xml/styles.xml, identical in browser and Node.
+   Node: {tag, local, attrs:{fullName:value}, children:[node|
+   {text}]}. No eval, no external entities (XXE-safe: unknown
+   entities are left literal).
+   ============================================================ */
+function xmlDecodeEntities(s) {
+  return String(s).replace(/&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g, (m, e) => {
+    if (e === 'amp') return '&';
+    if (e === 'lt') return '<';
+    if (e === 'gt') return '>';
+    if (e === 'quot') return '"';
+    if (e === 'apos') return "'";
+    const code = e[1] === 'x' ? parseInt(e.slice(2), 16) : parseInt(e.slice(1), 10);
+    return (code >= 0 && code <= 0x10FFFF) ? String.fromCodePoint(code) : m;
+  });
+}
+function parseXML(xml) {
+  const s = String(xml);
+  let i = 0;
+  const root = { tag:'#root', local:'#root', attrs:{}, children:[] };
+  const stack = [root];
+  function pushText(t) { if (t) stack[stack.length - 1].children.push({ text: xmlDecodeEntities(t) }); }
+  while (i < s.length) {
+    const lt = s.indexOf('<', i);
+    if (lt < 0) { pushText(s.slice(i)); break; }
+    if (lt > i) pushText(s.slice(i, lt));
+    if (s.startsWith('<!--', lt)) {
+      const e = s.indexOf('-->', lt + 4); i = e < 0 ? s.length : e + 3;
+    } else if (s.startsWith('<![CDATA[', lt)) {
+      const e = s.indexOf(']]>', lt + 9);
+      const t = e < 0 ? s.slice(lt + 9) : s.slice(lt + 9, e);
+      if (t) stack[stack.length - 1].children.push({ text: t });
+      i = e < 0 ? s.length : e + 3;
+    } else if (s.startsWith('<?', lt)) {
+      const e = s.indexOf('?>', lt + 2); i = e < 0 ? s.length : e + 2;
+    } else if (s.startsWith('<!', lt)) {           // DOCTYPE etc.
+      let j = lt + 2, depth = 0;
+      while (j < s.length && (depth > 0 || s[j] !== '>')) {
+        if (s[j] === '[') depth++; else if (s[j] === ']') depth--;
+        j++;
+      }
+      i = j + 1;
+    } else if (s.startsWith('</', lt)) {
+      const e = s.indexOf('>', lt + 2);
+      if (e < 0) break;
+      const name = s.slice(lt + 2, e).trim();
+      for (let k = stack.length - 1; k > 0; k--) {
+        if (stack[k].tag === name) { stack.length = k; break; }
+      }
+      i = e + 1;
+    } else {
+      // start tag: scan to '>' respecting quoted attribute values
+      let j = lt + 1, quote = null;
+      while (j < s.length) {
+        const c = s[j];
+        if (quote) { if (c === quote) quote = null; }
+        else if (c === '"' || c === "'") quote = c;
+        else if (c === '>') break;
+        j++;
+      }
+      if (j >= s.length) break;
+      let inside = s.slice(lt + 1, j);
+      const selfClose = /\/\s*$/.test(inside);
+      if (selfClose) inside = inside.replace(/\/\s*$/, '');
+      const nameMatch = inside.match(/^\s*([^\s/>]+)/);
+      if (!nameMatch) { i = j + 1; continue; }
+      const tag = nameMatch[1];
+      const attrs = {};
+      const attrRe = /([^\s=/>]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
+      let m;
+      const rest = inside.slice(nameMatch[0].length);
+      while ((m = attrRe.exec(rest)) !== null)
+        attrs[m[1]] = xmlDecodeEntities(m[2] != null ? m[2] : m[3]);
+      const node = { tag: tag, local: tag.split(':').pop(), attrs: attrs, children: [] };
+      stack[stack.length - 1].children.push(node);
+      if (!selfClose) stack.push(node);
+      i = j + 1;
+    }
+  }
+  const el = root.children.find(c => c.tag);
+  if (!el) throw new Error('Empty XML document');
+  return el;
+}
+function xmlAttrOf(node, local) {
+  if (!node || !node.attrs) return null;
+  for (const k of Object.keys(node.attrs))
+    if (k === local || k.split(':').pop() === local) return node.attrs[k];
+  return null;
+}
+function xmlChildEls(node, local) {
+  return (node ? node.children : []).filter(c => c.tag && (local == null || c.local === local));
+}
+function xmlFindAll(node, local, out) {
+  out = out || [];
+  if (!node || !node.tag) return out;
+  if (node.local === local) out.push(node);
+  for (const c of node.children) if (c.tag) xmlFindAll(c, local, out);
+  return out;
+}
+function xmlTextOf(node) {
+  let t = '';
+  for (const c of (node ? node.children : [])) {
+    if (c.text != null) t += c.text;
+    else if (c.local === 's') t += ' '.repeat(parseInt(xmlAttrOf(c, 'c') || '1', 10) || 1);
+    else if (c.local === 'tab') t += '\t';
+    else if (c.local === 'line-break') t += '\n';
+    else t += xmlTextOf(c);
+  }
+  return t;
+}
+
+/* ============================================================
+   ODP export.
+   ============================================================ */
+const ODF_NS = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' +
+  'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" ' +
+  'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" ' +
+  'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" ' +
+  'xmlns:presentation="urn:oasis:names:tc:opendocument:xmlns:presentation:1.0" ' +
+  'xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" ' +
+  'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" ' +
+  'xmlns:xlink="http://www.w3.org/1999/xlink" ' +
+  'xmlns:dc="http://purl.org/dc/elements/1.1/" ' +
+  'xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0"';
+function cm(px) { return (px * ODP_PAGE_W_CM / SLIDE_W).toFixed(3) + 'cm'; }
+function pt(px) { return (px * 72 / 96).toFixed(1) + 'pt'; }  // 960px = 10in
+
+function buildODPEntries(d) {
+  d = normalizeDeck(d || deck);
+  const theme = themeById(d.theme);
+  const pictures = [];       // {path, bytes, mime}
+  const autoStyles = [];
+  let styleSeq = 0;
+  function graphicStyle(props) {
+    const name = 'G' + (++styleSeq);
+    autoStyles.push('<style:style style:name="' + name + '" style:family="graphic">' +
+      '<style:graphic-properties ' + props + '/></style:style>');
+    return name;
+  }
+  function textStyles(el) {
+    const pName = 'P' + (++styleSeq), tName = 'T' + styleSeq;
+    const align = el.align === 'justify' ? 'justify' : el.align;
+    autoStyles.push('<style:style style:name="' + pName + '" style:family="paragraph">' +
+      '<style:paragraph-properties fo:text-align="' + align + '"/>' +
+      '<style:text-properties fo:font-size="' + pt(el.fontSize) + '" fo:color="' + el.color + '"' +
+      (el.bold ? ' fo:font-weight="bold"' : '') +
+      (el.italic ? ' fo:font-style="italic"' : '') + '/></style:style>');
+    autoStyles.push('<style:style style:name="' + tName + '" style:family="text">' +
+      '<style:text-properties fo:font-size="' + pt(el.fontSize) + '" fo:color="' + el.color + '"' +
+      (el.bold ? ' fo:font-weight="bold"' : '') +
+      (el.italic ? ' fo:font-style="italic"' : '') + '/></style:style>');
+    return { p: pName, t: tName };
+  }
+  // Backgrounds are a full-page rect (gradient via draw:gradient),
+  // so per-slide overrides and theme gradients survive in any reader.
+  const gradientStyles = {};
+  function backgroundRect(slide) {
+    if (slide.background) {
+      const g = graphicStyle('draw:fill="solid" draw:fill-color="' + slide.background +
+        '" draw:stroke="none"');
+      return '<draw:rect draw:style-name="' + g + '" svg:x="0cm" svg:y="0cm" svg:width="' +
+        ODP_PAGE_W_CM + 'cm" svg:height="' + ODP_PAGE_H_CM + 'cm"/>';
+    }
+    if (theme.bg2) {
+      if (!gradientStyles[theme.id]) {
+        const gName = 'Grad' + theme.id;
+        autoStyles.push('<draw:gradient draw:name="' + gName + '" draw:style="linear" ' +
+          'draw:start-color="' + theme.bg + '" draw:end-color="' + theme.bg2 +
+          '" draw:angle="' + Math.round(theme.angle * 10) + '" draw:border="0%"/>');
+        gradientStyles[theme.id] =
+          graphicStyle('draw:fill="gradient" draw:fill-gradient-name="' + gName + '" draw:stroke="none"');
+      }
+      return '<draw:rect draw:style-name="' + gradientStyles[theme.id] +
+        '" svg:x="0cm" svg:y="0cm" svg:width="' + ODP_PAGE_W_CM + 'cm" svg:height="' +
+        ODP_PAGE_H_CM + 'cm"/>';
+    }
+    const g = graphicStyle('draw:fill="solid" draw:fill-color="' + theme.bg + '" draw:stroke="none"');
+    return '<draw:rect draw:style-name="' + g + '" svg:x="0cm" svg:y="0cm" svg:width="' +
+      ODP_PAGE_W_CM + 'cm" svg:height="' + ODP_PAGE_H_CM + 'cm"/>';
+  }
+  function paragraphs(text, styles) {
+    return String(text).split('\n').map(line =>
+      '<text:p text:style-name="' + styles.p + '">' +
+      (line ? '<text:span text:style-name="' + styles.t + '">' + xmlEscape(line) + '</text:span>' : '') +
+      '</text:p>').join('');
+  }
+  function elementXML(el) {
+    const geom = 'svg:x="' + cm(el.x) + '" svg:y="' + cm(el.y) +
+      '" svg:width="' + cm(el.w) + '" svg:height="' + cm(el.h) + '"';
+    if (el.type === 'text') {
+      const g = graphicStyle('draw:fill="none" draw:stroke="none" fo:padding="0.15cm"');
+      const st = textStyles(el);
+      const cls = el.role === 'title' ? 'title' : 'outline';
+      return '<draw:frame draw:style-name="' + g + '" presentation:class="' + cls + '" ' + geom +
+        '><draw:text-box>' + paragraphs(el.text, st) + '</draw:text-box></draw:frame>';
+    }
+    if (el.type === 'image') {
+      const m = el.src.match(/^data:([^;]+);base64,([\s\S]*)$/);
+      const mime = m ? m[1] : 'image/png';
+      const ext = IMAGE_MIME_EXT[mime] || 'png';
+      const path = 'Pictures/image' + (pictures.length + 1) + '.' + ext;
+      pictures.push({ path: path, mime: mime, bytes: base64ToBytes(m ? m[2] : '') });
+      const g = graphicStyle('draw:fill="none" draw:stroke="none"');
+      return '<draw:frame draw:style-name="' + g + '" ' + geom +
+        '><draw:image xlink:href="' + path + '" xlink:type="simple" xlink:show="embed" ' +
+        'xlink:actuate="onLoad"/></draw:frame>';
+    }
+    // shapes
+    if (el.shape === 'line' || el.shape === 'arrow') {
+      const marker = el.shape === 'arrow'
+        ? ' draw:marker-end-name="Arrow" draw:marker-end-width="0.45cm"' : '';
+      const g = graphicStyle('draw:fill="none" draw:stroke="solid" svg:stroke-color="' +
+        el.stroke + '" svg:stroke-width="' + cm(el.strokeWidth) + '"' + marker);
+      const x1 = el.flipX ? el.x + el.w : el.x, x2 = el.flipX ? el.x : el.x + el.w;
+      const y1 = el.flipY ? el.y + el.h : el.y, y2 = el.flipY ? el.y : el.y + el.h;
+      let xml = '<draw:line draw:style-name="' + g + '" svg:x1="' + cm(x1) + '" svg:y1="' + cm(y1) +
+        '" svg:x2="' + cm(x2) + '" svg:y2="' + cm(y2) + '"/>';
+      if (el.shape === 'arrow') {
+        // LibreOffice 24.2 drops draw:marker-end-name on import, so
+        // also draw the head as an explicit filled triangle. It is
+        // tagged so our importer folds it back into the arrow.
+        const dx = x2 - x1, dy = y2 - y1;
+        const len = Math.hypot(dx, dy) || 1;
+        const ux = dx / len, uy = dy / len;
+        const headLen = 30, headHalf = 13;
+        const bx = x2 - ux * headLen, by = y2 - uy * headLen;
+        const pts = [[x2, y2],
+                     [bx - uy * headHalf, by + ux * headHalf],
+                     [bx + uy * headHalf, by - ux * headHalf]];
+        const minX = Math.min(...pts.map(p => p[0])), minY = Math.min(...pts.map(p => p[1]));
+        const w = Math.max(1, Math.max(...pts.map(p => p[0])) - minX);
+        const h = Math.max(1, Math.max(...pts.map(p => p[1])) - minY);
+        const points = pts.map(p => Math.round((p[0] - minX) / w * 1000) + ',' +
+                                     Math.round((p[1] - minY) / h * 1000)).join(' ');
+        const hg = graphicStyle('draw:fill="solid" draw:fill-color="' + el.stroke +
+          '" draw:stroke="solid" svg:stroke-color="' + el.stroke + '" svg:stroke-width="0.02cm"');
+        xml += '<draw:polygon draw:name="slides-arrowhead" draw:style-name="' + hg +
+          '" svg:x="' + cm(minX) + '" svg:y="' + cm(minY) + '" svg:width="' + cm(w) +
+          '" svg:height="' + cm(h) + '" svg:viewBox="0 0 1000 1000" draw:points="' + points + '"/>';
+      }
+      return xml;
+    }
+    const g = graphicStyle('draw:fill="solid" draw:fill-color="' + el.fill +
+      '" draw:stroke="solid" svg:stroke-color="' + el.stroke +
+      '" svg:stroke-width="' + cm(el.strokeWidth) + '"');
+    const tag = el.shape === 'ellipse' ? 'draw:ellipse' : 'draw:rect';
+    return '<' + tag + ' draw:style-name="' + g + '" ' + geom + '/>';
+  }
+
+  const pages = d.slides.map((slide, i) => {
+    let xml = '<draw:page draw:name="' + xmlAttr(slideTitle(slide).slice(0, 80) || ('Slide ' + (i + 1))) +
+      '" draw:master-page-name="Default">';
+    xml += backgroundRect(slide);
+    xml += slide.elements.map(elementXML).join('');
+    if (slide.notes.trim()) {
+      const g = graphicStyle('draw:fill="none" draw:stroke="none"');
+      const st = textStyles({ fontSize: 18, color:'#000000', bold:false, italic:false, align:'left' });
+      xml += '<presentation:notes><draw:frame draw:style-name="' + g +
+        '" presentation:class="notes" svg:x="1cm" svg:y="10cm" svg:width="23cm" svg:height="8cm">' +
+        '<draw:text-box>' + paragraphs(slide.notes, st) + '</draw:text-box></draw:frame>' +
+        '</presentation:notes>';
+    }
+    return xml + '</draw:page>';
+  }).join('');
+
+  // Marker definition in the form LibreOffice itself writes, so the
+  // arrowhead survives an Impress round-trip.
+  const markerDef = '<draw:marker draw:name="Arrow" svg:viewBox="0 0 20 30" ' +
+    'svg:d="M10 0l-10 30h20z"/>';
+  const contentXml = '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<office:document-content ' + ODF_NS + ' office:version="1.2">' +
+    '<office:automatic-styles>' + autoStyles.join('') + '</office:automatic-styles>' +
+    '<office:body><office:presentation>' + pages + '</office:presentation></office:body>' +
+    '</office:document-content>';
+
+  const stylesXml = '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<office:document-styles ' + ODF_NS + ' office:version="1.2">' +
+    '<office:styles>' + markerDef +
+    '<style:default-style style:family="graphic"><style:graphic-properties ' +
+    'draw:fill="none" draw:stroke="none"/></style:default-style>' +
+    '</office:styles>' +
+    '<office:automatic-styles>' +
+    '<style:page-layout style:name="PL1"><style:page-layout-properties fo:page-width="' +
+    ODP_PAGE_W_CM + 'cm" fo:page-height="' + ODP_PAGE_H_CM + 'cm" fo:margin-top="0cm" ' +
+    'fo:margin-bottom="0cm" fo:margin-left="0cm" fo:margin-right="0cm" ' +
+    'style:print-orientation="landscape"/></style:page-layout>' +
+    '<style:style style:name="Mdp1" style:family="drawing-page">' +
+    '<style:drawing-page-properties draw:fill="solid" draw:fill-color="' + theme.bg + '"/>' +
+    '</style:style></office:automatic-styles>' +
+    '<office:master-styles><style:master-page style:name="Default" ' +
+    'style:page-layout-name="PL1" draw:style-name="Mdp1"/></office:master-styles>' +
+    '</office:document-styles>';
+
+  const metaXml = '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<office:document-meta ' + ODF_NS + ' office:version="1.2"><office:meta>' +
+    '<dc:title>' + xmlEscape(d.title) + '</dc:title>' +
+    '<meta:generator>slides.html (single-file)</meta:generator>' +
+    '</office:meta></office:document-meta>';
+
+  let manifest = '<manifest:file-entry manifest:full-path="/" manifest:media-type="' + ODP_MIMETYPE + '"/>' +
+    '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>' +
+    '<manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>' +
+    '<manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>';
+  for (const p of pictures)
+    manifest += '<manifest:file-entry manifest:full-path="' + p.path +
+      '" manifest:media-type="' + p.mime + '"/>';
+  const manifestXml = '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" ' +
+    'manifest:version="1.2">' + manifest + '</manifest:manifest>';
+
+  const entries = [
+    { name:'mimetype', data: ODP_MIMETYPE },
+    { name:'content.xml', data: contentXml },
+    { name:'styles.xml', data: stylesXml },
+    { name:'meta.xml', data: metaXml },
+    { name:'META-INF/manifest.xml', data: manifestXml }
+  ];
+  for (const p of pictures) entries.push({ name: p.path, data: p.bytes });
+  return entries;
+}
+function buildODPStored(d) { return zipStore(buildODPEntries(d)); }
+async function buildODP(d) { return zipDeflate(buildODPEntries(d)); }
+
+/* ============================================================
+   ODP import. Recovers slides/text/shapes/images/notes;
+   anything else is counted in `skipped` and reported.
+   ============================================================ */
+function odfLengthToCm(s) {
+  if (!s) return null;
+  const m = String(s).trim().match(/^([+-]?[\d.]+)\s*(cm|mm|in|pt|pc|px)?$/);
+  if (!m) return null;
+  const v = parseFloat(m[1]), u = m[2] || 'cm';
+  if (u === 'cm') return v;
+  if (u === 'mm') return v / 10;
+  if (u === 'in') return v * 2.54;
+  if (u === 'pt') return v * 2.54 / 72;
+  if (u === 'pc') return v * 2.54 / 6;
+  return v * 2.54 / 96; // px
+}
+function collectStyles(rootNode, map) {
+  for (const st of xmlFindAll(rootNode, 'style')) {
+    const name = xmlAttrOf(st, 'name');
+    if (!name) continue;
+    const rec = { family: xmlAttrOf(st, 'family'), parent: xmlAttrOf(st, 'parent-style-name'),
+      graphic: {}, paragraph: {}, text: {}, drawingPage: {} };
+    for (const child of xmlChildEls(st)) {
+      const bucket = child.local === 'graphic-properties' ? rec.graphic
+        : child.local === 'paragraph-properties' ? rec.paragraph
+        : child.local === 'text-properties' ? rec.text
+        : child.local === 'drawing-page-properties' ? rec.drawingPage : null;
+      if (!bucket) continue;
+      for (const k of Object.keys(child.attrs)) bucket[k.split(':').pop()] = child.attrs[k];
+    }
+    map.set(name, rec);
+  }
+  return map;
+}
+function resolveStyle(map, name, seen) {
+  const merged = { graphic:{}, paragraph:{}, text:{}, drawingPage:{} };
+  seen = seen || new Set();
+  const chain = [];
+  let cur = name;
+  while (cur && map.has(cur) && !seen.has(cur)) {
+    seen.add(cur);
+    chain.unshift(map.get(cur));
+    cur = map.get(cur).parent;
+  }
+  for (const rec of chain)
+    for (const b of Object.keys(merged)) Object.assign(merged[b], rec[b]);
+  return merged;
+}
+function odfColor(c, fallback) {
+  if (!c) return fallback;
+  c = String(c).trim();
+  if (/^#[0-9a-fA-F]{6}$/.test(c)) return c.toLowerCase();
+  const m = c.match(/^#([0-9a-fA-F]{3})$/);
+  if (m) return ('#' + m[1].split('').map(ch => ch + ch).join('')).toLowerCase();
+  return fallback;
+}
+function fontSizeToPx(s, fallback) {
+  if (!s) return fallback;
+  const m = String(s).match(/^([\d.]+)\s*(pt|px|cm|mm|in)?$/);
+  if (!m) return fallback;
+  const v = parseFloat(m[1]), u = m[2] || 'pt';
+  const px = u === 'pt' ? v * 96 / 72 : u === 'px' ? v
+    : u === 'cm' ? v * 96 / 2.54 : u === 'mm' ? v * 96 / 25.4 : v * 96;
+  return clampNum(px, 8, 200, fallback);
+}
+
+async function parseODP(bytes) {
+  if (!(bytes instanceof Uint8Array)) bytes = new Uint8Array(bytes);
+  const entries = readZipDirectory(bytes);
+  const skipped = [];
+  const skip = what => { if (!skipped.includes(what)) skipped.push(what); };
+  const dec = new TextDecoder();
+  if (entries.has('mimetype')) {
+    const mt = dec.decode(await extractZipEntry(bytes, entries.get('mimetype'))).trim();
+    if (mt && mt !== ODP_MIMETYPE)
+      throw new Error('Not an ODP presentation (mimetype ' + mt + ')');
+  }
+  if (!entries.has('content.xml')) throw new Error('ODP file has no content.xml');
+  const content = parseXML(dec.decode(await extractZipEntry(bytes, entries.get('content.xml'))));
+  const styleMap = new Map();
+  let stylesRoot = null;
+  if (entries.has('styles.xml')) {
+    try {
+      stylesRoot = parseXML(dec.decode(await extractZipEntry(bytes, entries.get('styles.xml'))));
+      collectStyles(stylesRoot, styleMap);
+    } catch (e) { skip('unreadable styles.xml'); }
+  }
+  collectStyles(content, styleMap);   // content automatic styles win on name clash
+
+  // Gradients defined in either file: name -> start colour (flattened).
+  const gradients = new Map();
+  for (const rootNode of [stylesRoot, content]) {
+    if (!rootNode) continue;
+    for (const g of xmlFindAll(rootNode, 'gradient'))
+      gradients.set(xmlAttrOf(g, 'name'), odfColor(xmlAttrOf(g, 'start-color'), null));
+  }
+  // Page layouts by name. NB the first layout in a LibreOffice file
+  // is usually the A4-portrait notes layout, so scaling must go via
+  // each slide's master page -> its layout, never "first layout".
+  const pageLayouts = new Map();
+  for (const rootNode of [stylesRoot, content]) {
+    if (!rootNode) continue;
+    for (const pl of xmlFindAll(rootNode, 'page-layout')) {
+      const props = xmlChildEls(pl, 'page-layout-properties')[0];
+      if (!props) continue;
+      const w = odfLengthToCm(xmlAttrOf(props, 'page-width'));
+      const h = odfLengthToCm(xmlAttrOf(props, 'page-height'));
+      if (w > 0 && h > 0) pageLayouts.set(xmlAttrOf(pl, 'name'), { w: w, h: h });
+    }
+  }
+  let pageWCm = ODP_PAGE_W_CM, pageHCm = ODP_PAGE_H_CM;
+  const sx = v => (v == null ? null : v / pageWCm * SLIDE_W);
+  const sy = v => (v == null ? null : v / pageHCm * SLIDE_H);
+  // Master pages: name -> background colour + page-layout name.
+  const masterBg = new Map(), masterLayout = new Map();
+  if (stylesRoot) {
+    for (const mp of xmlFindAll(stylesRoot, 'master-page')) {
+      const st = resolveStyle(styleMap, xmlAttrOf(mp, 'style-name'));
+      const col = odfColor(st.drawingPage['fill-color'], null);
+      if (col) masterBg.set(xmlAttrOf(mp, 'name'), col);
+      masterLayout.set(xmlAttrOf(mp, 'name'), xmlAttrOf(mp, 'page-layout-name'));
+    }
+  }
+  let title = 'Imported presentation';
+  if (entries.has('meta.xml')) {
+    try {
+      const meta = parseXML(dec.decode(await extractZipEntry(bytes, entries.get('meta.xml'))));
+      const t = xmlFindAll(meta, 'title')[0];
+      if (t && xmlTextOf(t).trim()) title = xmlTextOf(t).trim();
+    } catch (e) { /* title is optional */ }
+  }
+  if (xmlFindAll(content, 'animation').length || xmlFindAll(content, 'animate').length ||
+      xmlFindAll(content, 'transition-filter').length) skip('animations/transitions');
+
+  const pictureCache = new Map();
+  async function imageSrc(href, frameNode) {
+    if (href && pictureCache.has(href)) return pictureCache.get(href);
+    let src = null;
+    const bin = frameNode ? xmlFindAll(frameNode, 'binary-data')[0] : null;
+    if (bin) {
+      const b64 = xmlTextOf(bin).replace(/\s+/g, '');
+      const ext = (href || '').split('.').pop().toLowerCase();
+      src = 'data:' + (EXT_IMAGE_MIME[ext] || 'image/png') + ';base64,' + b64;
+    } else if (href && entries.has(href.replace(/^\.\//, ''))) {
+      const path = href.replace(/^\.\//, '');
+      const data = await extractZipEntry(bytes, entries.get(path));
+      const ext = path.split('.').pop().toLowerCase();
+      src = 'data:' + (EXT_IMAGE_MIME[ext] || 'image/png') + ';base64,' + bytesToBase64(data);
+    }
+    if (href) pictureCache.set(href, src);
+    return src;
+  }
+
+  function geomOf(node) {
+    return { x: sx(odfLengthToCm(xmlAttrOf(node, 'x'))),
+             y: sy(odfLengthToCm(xmlAttrOf(node, 'y'))),
+             w: sx(odfLengthToCm(xmlAttrOf(node, 'width'))),
+             h: sy(odfLengthToCm(xmlAttrOf(node, 'height'))) };
+  }
+  function textFromBox(box, cls) {
+    const paras = xmlChildEls(box, 'p').concat(xmlChildEls(box, 'h'));
+    const lines = [];
+    let style = null;
+    for (const p of paras.length ? paras : [box]) {
+      lines.push(xmlTextOf(p));
+      if (!style) {
+        const pStyle = resolveStyle(styleMap, xmlAttrOf(p, 'style-name'));
+        const span = xmlFindAll(p, 'span')[0];
+        const sStyle = span ? resolveStyle(styleMap, xmlAttrOf(span, 'style-name'))
+                            : { text:{}, paragraph:{} };
+        style = { text: Object.assign({}, pStyle.text, sStyle.text),
+                  paragraph: Object.assign({}, pStyle.paragraph, sStyle.paragraph) };
+      }
+    }
+    const isTitle = cls === 'title' || cls === 'subtitle';
+    const alignRaw = style ? style.paragraph['text-align'] : null;
+    return { text: lines.join('\n').replace(/\n+$/, ''),
+      role: isTitle ? 'title' : 'body',
+      fontSize: fontSizeToPx(style && style.text['font-size'], isTitle ? 48 : 28),
+      bold: !!(style && /bold|[6-9]00/.test(style.text['font-weight'] || '')),
+      italic: !!(style && style.text['font-style'] === 'italic'),
+      color: odfColor(style && style.text['color'], isTitle ? '#1a1a2e' : '#333333'),
+      align: ['left','center','right','justify'].includes(alignRaw) ? alignRaw
+        : (alignRaw === 'end' ? 'right' : isTitle ? 'center' : 'left') };
+  }
+
+  async function convertNode(node, slide, inGroup) {
+    const cls = xmlAttrOf(node, 'class');
+    const g = geomOf(node);
+    const style = resolveStyle(styleMap, xmlAttrOf(node, 'style-name'));
+    const gp = style.graphic;
+    const fill = gp['fill'] === 'gradient'
+      ? (gradients.get(gp['fill-gradient-name']) || '#7d3c98')
+      : odfColor(gp['fill-color'], '#7d3c98');
+    if (gp['fill'] === 'gradient') skip('gradient fills (flattened to start colour)');
+    const stroke = odfColor(gp['stroke-color'], fill);
+    const strokeWidth = clampNum(sx(odfLengthToCm(gp['stroke-width'])), 0, 40, 3);
+
+    switch (node.local) {
+      case 'frame': {
+        const img = xmlChildEls(node, 'image')[0];
+        const box = xmlChildEls(node, 'text-box')[0];
+        if (xmlFindAll(node, 'object').length || xmlFindAll(node, 'object-ole').length) {
+          skip('embedded objects/charts'); return;
+        }
+        if (img) {
+          const src = await imageSrc(xmlAttrOf(img, 'href'), img);
+          if (src && validImageSrc(src)) {
+            slide.elements.push(normalizeElement({ type:'image', src: src,
+              alt: '', x: g.x, y: g.y, w: g.w || 300, h: g.h || 200 }));
+          } else skip('unreadable/linked images');
+          return;
+        }
+        if (box) {
+          if (xmlFindAll(box, 'table').length) { skip('tables'); return; }
+          const t = textFromBox(box, cls);
+          if (t.text.trim() || cls === 'title')
+            slide.elements.push(normalizeElement(Object.assign({ type:'text',
+              x: g.x, y: g.y, w: g.w || 800, h: g.h || 100 }, t)));
+          return;
+        }
+        skip('empty/unsupported frames');
+        return;
+      }
+      case 'rect': case 'ellipse': case 'circle': {
+        // A full-page rect is the slide background (our own export
+        // writes one; other tools sometimes do too).
+        if (node.local === 'rect' && !inGroup && slide.elements.length === 0 &&
+            g.w != null && g.h != null && g.w > SLIDE_W * 0.95 && g.h > SLIDE_H * 0.95 &&
+            (g.x || 0) < SLIDE_W * 0.05 && (g.y || 0) < SLIDE_H * 0.05) {
+          slide.background = fill;
+          return;
+        }
+        const boxText = xmlChildEls(node, 'text-box')[0] || node;
+        const innerText = xmlChildEls(node, 'p').length ? textFromBox(node, cls).text : '';
+        slide.elements.push(normalizeElement({ type:'shape',
+          shape: node.local === 'rect' ? 'rect' : 'ellipse',
+          x: g.x, y: g.y, w: g.w || 200, h: g.h || 120,
+          fill: gp['fill'] === 'none' ? '#ffffff' : fill, stroke: stroke,
+          strokeWidth: strokeWidth }));
+        if (innerText.trim()) {
+          const t = textFromBox(boxText, cls);
+          slide.elements.push(normalizeElement(Object.assign({ type:'text',
+            x: g.x, y: g.y, w: g.w || 200, h: g.h || 120 }, t)));
+          skip('text inside shapes (kept as separate text box)');
+        }
+        return;
+      }
+      case 'polygon': case 'path': {
+        if (xmlAttrOf(node, 'name') === 'slides-arrowhead') {
+          // Head triangle written by our own exporter: fold it back
+          // into the line just before it, turning it into an arrow.
+          for (let k = slide.elements.length - 1; k >= 0; k--) {
+            const prev = slide.elements[k];
+            if (prev && prev.type === 'shape' && prev.shape === 'line') {
+              prev.shape = 'arrow';
+              break;
+            }
+          }
+          return;
+        }
+        skip('polygons/paths');
+        return;
+      }
+      case 'custom-shape': {
+        if (xmlAttrOf(node, 'name') === 'slides-arrowhead') {
+          for (let k = slide.elements.length - 1; k >= 0; k--) {
+            const prev = slide.elements[k];
+            if (prev && prev.type === 'shape' && prev.shape === 'line') {
+              prev.shape = 'arrow';
+              break;
+            }
+          }
+          return;
+        }
+        const enhanced = xmlChildEls(node, 'enhanced-geometry')[0];
+        const type = enhanced ? (xmlAttrOf(enhanced, 'type') || '') : '';
+        const shape = /ellipse|circle|oval/.test(type) ? 'ellipse' : 'rect';
+        if (!/rectangle|ellipse|circle|oval/.test(type))
+          skip('custom shapes (approximated as ' + shape + ')');
+        slide.elements.push(normalizeElement({ type:'shape', shape: shape,
+          x: g.x, y: g.y, w: g.w || 200, h: g.h || 120,
+          fill: gp['fill'] === 'none' ? '#ffffff' : fill, stroke: stroke,
+          strokeWidth: strokeWidth }));
+        if (xmlChildEls(node, 'p').length && xmlTextOf(node).trim()) {
+          const t = textFromBox(node, cls);
+          slide.elements.push(normalizeElement(Object.assign({ type:'text',
+            x: g.x, y: g.y, w: g.w || 200, h: g.h || 120 }, t)));
+        }
+        return;
+      }
+      case 'line': case 'connector': {
+        const x1 = sx(odfLengthToCm(xmlAttrOf(node, 'x1'))), y1 = sy(odfLengthToCm(xmlAttrOf(node, 'y1')));
+        const x2 = sx(odfLengthToCm(xmlAttrOf(node, 'x2'))), y2 = sy(odfLengthToCm(xmlAttrOf(node, 'y2')));
+        const isArrow = !!(gp['marker-end-name'] || gp['marker-start-name'] ||
+          gp['marker-end'] || gp['marker-start']);
+        slide.elements.push(normalizeElement({ type:'shape',
+          shape: isArrow ? 'arrow' : 'line',
+          x: Math.min(x1 || 0, x2 || 0), y: Math.min(y1 || 0, y2 || 0),
+          w: Math.max(4, Math.abs((x2 || 0) - (x1 || 0))),
+          h: Math.max(4, Math.abs((y2 || 0) - (y1 || 0))),
+          fill: stroke, stroke: stroke, strokeWidth: Math.max(1, strokeWidth),
+          flipX: (x2 || 0) < (x1 || 0), flipY: (y2 || 0) < (y1 || 0) }));
+        return;
+      }
+      case 'g': {
+        skip('grouped shapes (flattened, group transform ignored)');
+        for (const child of xmlChildEls(node)) await convertNode(child, slide, true);
+        return;
+      }
+      case 'notes': case 'page-thumbnail': case 'form': case 'controls':
+        return; // notes handled by caller; the rest is chrome
+      default:
+        skip('unsupported element <' + node.tag + '>');
+    }
+  }
+
+  const presentation = xmlFindAll(content, 'presentation')[0] || content;
+  const pages = xmlChildEls(presentation, 'page');
+  if (!pages.length) throw new Error('ODP file contains no slides (draw:page)');
+  const slides = [];
+  for (const page of pages) {
+    const layout = pageLayouts.get(masterLayout.get(xmlAttrOf(page, 'master-page-name')));
+    pageWCm = layout ? layout.w : ODP_PAGE_W_CM;
+    pageHCm = layout ? layout.h : ODP_PAGE_H_CM;
+    const slide = { id: uid('slide'), name: xmlAttrOf(page, 'name') || '',
+      background: masterBg.get(xmlAttrOf(page, 'master-page-name')) || null,
+      notes: '', elements: [] };
+    for (const child of xmlChildEls(page)) {
+      if (child.local === 'notes') {
+        const boxes = xmlFindAll(child, 'text-box');
+        const texts = boxes.map(b => xmlChildEls(b, 'p').map(p => xmlTextOf(p)).join('\n'))
+          .filter(t => t.trim());
+        slide.notes = texts.join('\n');
+      } else {
+        await convertNode(child, slide, false);
+      }
+    }
+    slide.elements = slide.elements.filter(Boolean);
+    slides.push(slide);
+  }
+  const imported = normalizeDeck({ format:'jslides', version:1, title: title,
+    theme: 'light', slides: slides });
+  return { deck: imported, skipped: skipped };
+}
+
+/* ============================================================
+   Rendering (browser only; guarded so Node can load the core).
+   ============================================================ */
+const hasDOM = typeof document !== 'undefined' && !!document.getElementById;
+let svgSeq = 0;
+function el(tag, className, text) {
+  const n = document.createElement(tag);
+  if (className) n.className = className;
+  if (text != null) n.textContent = text;
+  return n;
+}
+function slideBackgroundCSS(slide, theme) {
+  if (slide.background) return slide.background;
+  if (theme.bg2)
+    return 'linear-gradient(' + theme.angle + 'deg,' + theme.bg + ',' + theme.bg2 + ')';
+  return theme.bg;
+}
+function renderElement(node, interactive) {
+  const wrap = el('div', 'el');
+  wrap.dataset.id = node.id;
+  wrap.style.left = (node.x / SLIDE_W * 100) + '%';
+  wrap.style.top = (node.y / SLIDE_H * 100) + '%';
+  wrap.style.width = (node.w / SLIDE_W * 100) + '%';
+  wrap.style.height = (node.h / SLIDE_H * 100) + '%';
+  if (interactive && node.id === selectedId) wrap.classList.add('selected');
+  if (node.type === 'text') {
+    wrap.classList.add('el-text');
+    wrap.style.fontSize = (node.fontSize / 9.6) + 'cqw';
+    wrap.style.fontWeight = node.bold ? 'bold' : 'normal';
+    wrap.style.fontStyle = node.italic ? 'italic' : 'normal';
+    wrap.style.color = node.color;
+    wrap.style.textAlign = node.align;
+    wrap.textContent = node.text;
+  } else if (node.type === 'image') {
+    wrap.classList.add('el-image');
+    const img = el('img');
+    img.src = node.src;           // validated data: URI only
+    img.alt = node.alt || '';
+    img.draggable = false;
+    wrap.appendChild(img);
+  } else if (node.shape === 'line' || node.shape === 'arrow') {
+    wrap.classList.add('el-shape');
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 ' + node.w + ' ' + node.h);
+    svg.setAttribute('preserveAspectRatio', 'none');
+    svg.style.width = '100%'; svg.style.height = '100%'; svg.style.overflow = 'visible';
+    if (node.shape === 'arrow') {
+      const defs = document.createElementNS(NS, 'defs');
+      const marker = document.createElementNS(NS, 'marker');
+      const mid = 'arrowhead-' + (++svgSeq);
+      marker.setAttribute('id', mid);
+      marker.setAttribute('viewBox', '0 0 10 10');
+      marker.setAttribute('refX', '8'); marker.setAttribute('refY', '5');
+      marker.setAttribute('markerWidth', '6'); marker.setAttribute('markerHeight', '6');
+      marker.setAttribute('orient', 'auto-start-reverse');
+      const path = document.createElementNS(NS, 'path');
+      path.setAttribute('d', 'M 0 0 L 10 5 L 0 10 z');
+      path.setAttribute('fill', node.stroke);
+      marker.appendChild(path); defs.appendChild(marker); svg.appendChild(defs);
+      var markerUrl = 'url(#' + mid + ')';
+    }
+    const line = document.createElementNS(NS, 'line');
+    line.setAttribute('x1', node.flipX ? node.w : 0);
+    line.setAttribute('y1', node.flipY ? node.h : 0);
+    line.setAttribute('x2', node.flipX ? 0 : node.w);
+    line.setAttribute('y2', node.flipY ? 0 : node.h);
+    line.setAttribute('stroke', node.stroke);
+    line.setAttribute('stroke-width', node.strokeWidth);
+    line.setAttribute('vector-effect', 'non-scaling-stroke');
+    if (node.shape === 'arrow') line.setAttribute('marker-end', markerUrl);
+    svg.appendChild(line);
+    wrap.appendChild(svg);
+  } else {
+    wrap.classList.add('el-shape');
+    wrap.style.background = node.fill;
+    wrap.style.border = (node.strokeWidth / 9.6) + 'cqw solid ' + node.stroke;
+    if (node.shape === 'ellipse') wrap.style.borderRadius = '50%';
+    else wrap.style.borderRadius = '0.6cqw';
+  }
+  if (interactive && node.id === selectedId) {
+    const handle = el('div', 'resize-handle');
+    handle.dataset.resize = '1';
+    wrap.appendChild(handle);
+  }
+  return wrap;
+}
+function renderSlideSurface(slide, interactive) {
+  const surface = el('div', 'slide-surface');
+  surface.style.background = slideBackgroundCSS(slide, themeById(deck.theme));
+  for (const node of slide.elements) surface.appendChild(renderElement(node, interactive));
+  return surface;
+}
+function updateChrome() {
+  if (!hasDOM) return;
+  const dot = document.getElementById('dirtyDot');
+  if (dot) dot.style.visibility = dirty ? 'visible' : 'hidden';
+  const counter = document.getElementById('slideCounter');
+  if (counter) counter.textContent = 'Slide ' + (currentSlide + 1) + ' of ' + deck.slides.length;
+  const msg = document.getElementById('statusMsg');
+  if (msg) msg.textContent = statusMessage;
+  const undoBtn = document.getElementById('btnUndo');
+  const redoBtn = document.getElementById('btnRedo');
+  if (undoBtn) undoBtn.disabled = !undoStack.length;
+  if (redoBtn) redoBtn.disabled = !redoStack.length;
+  document.title = (dirty ? '● ' : '') + deck.title + ' — Slides';
+}
+function renderAll() {
+  if (!hasDOM || !document.getElementById('slideList')) { updateChrome(); return; }
+  // thumbnails
+  const list = document.getElementById('slideList');
+  list.textContent = '';
+  deck.slides.forEach((slide, i) => {
+    const thumb = el('div', 'thumb' + (i === currentSlide ? ' selected' : ''));
+    thumb.appendChild(renderSlideSurface(slide, false));
+    const label = el('div', 'thumb-label');
+    label.appendChild(el('span', null, (i + 1) + '. ' + slideTitle(slide)));
+    thumb.appendChild(label);
+    thumb.addEventListener('click', () => {
+      currentSlide = i; selectedId = null; renderAll();
+    });
+    list.appendChild(thumb);
+  });
+  const selThumb = list.children[currentSlide];
+  if (selThumb && selThumb.scrollIntoView) selThumb.scrollIntoView({ block:'nearest' });
+  // stage
+  const holder = document.getElementById('stageHolder');
+  holder.textContent = '';
+  const surface = renderSlideSurface(current(), true);
+  surface.id = 'stageSurface';
+  holder.appendChild(surface);
+  attachStageHandlers(surface);
+  // notes + title + theme (don't clobber while typing)
+  const notes = document.getElementById('notesText');
+  if (document.activeElement !== notes) notes.value = current().notes;
+  const titleInput = document.getElementById('deckTitle');
+  if (document.activeElement !== titleInput) titleInput.value = deck.title;
+  document.getElementById('themeSelect').value = deck.theme;
+  const bg = document.getElementById('bgColor');
+  bg.value = current().background || themeById(deck.theme).bg;
+  renderProps();
+  updateChrome();
+}
+function renderProps() {
+  const panel = document.getElementById('propsPanel');
+  if (!panel) return;
+  panel.textContent = '';
+  const node = selectedElement();
+  panel.appendChild(el('h3', null, node ? 'Selected: ' + node.type +
+    (node.type === 'shape' ? ' (' + node.shape + ')' : node.type === 'text' ? ' (' + node.role + ')' : '')
+    : 'Nothing selected'));
+  if (!node) {
+    panel.appendChild(el('div', 'hint',
+      'Click an element to select it. Drag to move, drag the blue corner to resize. ' +
+      'Double-click text to edit it in place. Delete key removes the selection; ' +
+      'arrow keys nudge it.'));
+    return;
+  }
+  function row() { const r = el('div', 'row'); panel.appendChild(r); return r; }
+  function button(parent, label, fn, active) {
+    const b = el('button', active ? 'active' : null, label);
+    b.addEventListener('click', fn);
+    parent.appendChild(b);
+    return b;
+  }
+  function mutate(fn) { pushUndo(); fn(node); markDirty(); renderAll(); }
+  if (node.type === 'text') {
+    const ta = el('textarea');
+    ta.value = node.text;
+    ta.addEventListener('change', () => mutate(n => { n.text = ta.value; }));
+    panel.appendChild(ta);
+    let r = row();
+    r.appendChild(el('label', null, 'Size'));
+    const size = el('input'); size.type = 'number'; size.min = 8; size.max = 200;
+    size.value = node.fontSize;
+    size.addEventListener('change', () =>
+      mutate(n => { n.fontSize = clampNum(size.value, 8, 200, 28); }));
+    r.appendChild(size);
+    button(r, 'B', () => mutate(n => { n.bold = !n.bold; }), node.bold);
+    button(r, 'I', () => mutate(n => { n.italic = !n.italic; }), node.italic);
+    r = row();
+    r.appendChild(el('label', null, 'Colour'));
+    const col = el('input'); col.type = 'color'; col.value = node.color;
+    col.addEventListener('change', () => mutate(n => { n.color = col.value; }));
+    r.appendChild(col);
+    for (const a of ['left','center','right'])
+      button(r, a[0].toUpperCase() + a.slice(1),
+        () => mutate(n => { n.align = a; }), node.align === a);
+  }
+  if (node.type === 'shape') {
+    let r = row();
+    if (node.shape === 'rect' || node.shape === 'ellipse') {
+      r.appendChild(el('label', null, 'Fill'));
+      const fill = el('input'); fill.type = 'color'; fill.value = node.fill;
+      fill.addEventListener('change', () => mutate(n => { n.fill = fill.value; }));
+      r.appendChild(fill);
+    }
+    r.appendChild(el('label', null, 'Line'));
+    const stroke = el('input'); stroke.type = 'color'; stroke.value = node.stroke;
+    stroke.addEventListener('change', () => mutate(n => { n.stroke = stroke.value; }));
+    r.appendChild(stroke);
+    const width = el('input'); width.type = 'number'; width.min = 0; width.max = 40;
+    width.value = node.strokeWidth; width.title = 'Stroke width';
+    width.addEventListener('change', () =>
+      mutate(n => { n.strokeWidth = clampNum(width.value, 0, 40, 3); }));
+    r.appendChild(width);
+  }
+  if (node.type === 'image') {
+    const r = row();
+    r.appendChild(el('label', null, 'Alt text'));
+    const alt = el('input'); alt.type = 'text'; alt.value = node.alt || '';
+    alt.addEventListener('change', () => mutate(n => { n.alt = alt.value; }));
+    r.appendChild(alt);
+  }
+  let r = row();
+  r.appendChild(el('label', null, 'Position ' + Math.round(node.x) + ',' + Math.round(node.y) +
+    '  size ' + Math.round(node.w) + '×' + Math.round(node.h)));
+  r = row();
+  button(r, 'Bring forward', () => moveElementZ(node.id, 1));
+  button(r, 'Send back', () => moveElementZ(node.id, -1));
+  r = row();
+  button(r, 'Duplicate', () => duplicateElement(node.id));
+  button(r, 'Delete', () => deleteElement(node.id));
+}
+
+/* Drag move / resize / inline text edit on the stage. */
+function attachStageHandlers(surface) {
+  surface.addEventListener('pointerdown', ev => {
+    const target = ev.target.closest ? ev.target.closest('.el') : null;
+    if (!target) { selectedId = null; renderAll(); return; }
+    const node = current().elements.find(e => e.id === target.dataset.id);
+    if (!node) return;
+    if (target.getAttribute('contenteditable') === 'true') return; // editing text
+    const wasSelected = selectedId === node.id;
+    selectedId = node.id;
+    const resizing = !!(ev.target.dataset && ev.target.dataset.resize);
+    const rect = surface.getBoundingClientRect();
+    const scale = SLIDE_W / rect.width;
+    const startX = ev.clientX, startY = ev.clientY;
+    const orig = { x: node.x, y: node.y, w: node.w, h: node.h };
+    let moved = false, undoPushed = false;
+    function onMove(e2) {
+      const dx = (e2.clientX - startX) * scale, dy = (e2.clientY - startY) * scale;
+      if (!moved && Math.abs(dx) + Math.abs(dy) < 2) return;
+      if (!undoPushed) { pushUndo(); undoPushed = true; }
+      moved = true;
+      if (resizing) {
+        node.w = clampNum(orig.w + dx, 16, SLIDE_W * 1.5, orig.w);
+        node.h = clampNum(orig.h + dy, 12, SLIDE_H * 1.5, orig.h);
+      } else {
+        node.x = clampNum(orig.x + dx, -node.w + 30, SLIDE_W - 30, orig.x);
+        node.y = clampNum(orig.y + dy, -node.h + 20, SLIDE_H - 20, orig.y);
+      }
+      // live-update just this element, full render on release
+      target.style.left = (node.x / SLIDE_W * 100) + '%';
+      target.style.top = (node.y / SLIDE_H * 100) + '%';
+      target.style.width = (node.w / SLIDE_W * 100) + '%';
+      target.style.height = (node.h / SLIDE_H * 100) + '%';
+    }
+    function onUp() {
+      document.removeEventListener('pointermove', onMove);
+      document.removeEventListener('pointerup', onUp);
+      if (moved) markDirty();
+      if (moved || !wasSelected) renderAll();
+    }
+    document.addEventListener('pointermove', onMove);
+    document.addEventListener('pointerup', onUp);
+    if (!wasSelected) renderAll();
+    ev.preventDefault();
+  });
+  surface.addEventListener('dblclick', ev => {
+    const target = ev.target.closest ? ev.target.closest('.el-text') : null;
+    if (!target) return;
+    const node = current().elements.find(e => e.id === target.dataset.id);
+    if (!node || node.type !== 'text') return;
+    selectedId = node.id;
+    pushUndo();
+    target.setAttribute('contenteditable', 'true');
+    target.focus();
+    document.execCommand && document.execCommand('selectAll', false, null);
+    function finish() {
+      target.removeEventListener('blur', finish);
+      node.text = target.innerText.replace(/\n$/, '');
+      target.removeAttribute('contenteditable');
+      markDirty(); renderAll();
+    }
+    target.addEventListener('blur', finish);
+  });
+}
+
+/* ---------------- present mode ---------------- */
+let presenting = false, presentIndex = 0, presentNotesShown = false;
+function renderPresent() {
+  const holder = document.getElementById('presentHolder');
+  holder.textContent = '';
+  holder.appendChild(renderSlideSurface(deck.slides[presentIndex], false));
+  document.getElementById('presentCounter').textContent =
+    (presentIndex + 1) + ' / ' + deck.slides.length;
+  const notes = document.getElementById('presentNotes');
+  notes.textContent = deck.slides[presentIndex].notes;
+  notes.style.display = (presentNotesShown && deck.slides[presentIndex].notes) ? 'block' : 'none';
+}
+function startPresent() {
+  presenting = true; presentIndex = currentSlide; presentNotesShown = false;
+  const overlay = document.getElementById('presentOverlay');
+  overlay.classList.add('open');
+  renderPresent();
+  if (overlay.requestFullscreen) overlay.requestFullscreen().catch(() => {});
+}
+function stopPresent() {
+  if (!presenting) return;
+  presenting = false;
+  document.getElementById('presentOverlay').classList.remove('open');
+  currentSlide = presentIndex;
+  if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+  renderAll();
+}
+function presentStep(d) {
+  presentIndex = clampNum(presentIndex + d, 0, deck.slides.length - 1, presentIndex);
+  renderPresent();
+}
+
+/* ---------------- file IO ---------------- */
+function download(filename, blob) {
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500);
+}
+function fileBase() {
+  return (deck.title || 'slides').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') || 'slides';
+}
+async function openFile(file) {
+  try {
+    if (/\.odp$/i.test(file.name)) {
+      const bytes = new Uint8Array(await file.arrayBuffer());
+      const result = await parseODP(bytes);
+      setDeck(result.deck);
+      dirty = true;
+      setStatus('Imported ' + file.name + ': ' + deck.slides.length + ' slide(s)' +
+        (result.skipped.length ? '. Skipped/approximated: ' + result.skipped.join('; ') : ''));
+      markDirty();
+    } else {
+      const text = await file.text();
+      setDeck(parseDeck(text));
+      dirty = false;
+      setStatus('Opened ' + file.name);
+      updateChrome();
+    }
+  } catch (e) {
+    setStatus('Could not open ' + file.name + ': ' + e.message);
+  }
+}
+function buildPrintArea() {
+  const area = document.getElementById('printArea');
+  area.textContent = '';
+  for (const slide of deck.slides) {
+    const page = el('div', 'print-slide');
+    page.appendChild(renderSlideSurface(slide, false));
+    area.appendChild(page);
+  }
+}
+
+/* ---------------- init / wiring ---------------- */
+function init() {
+  const themeSelect = document.getElementById('themeSelect');
+  for (const t of THEMES) {
+    const opt = el('option', null, t.name);
+    opt.value = t.id;
+    themeSelect.appendChild(opt);
+  }
+  // restore autosave
+  if (!TEST_MODE) {
+    try {
+      const saved = localStorage.getItem(AUTOSAVE_KEY);
+      if (saved) {
+        deck = parseDeck(saved);
+        statusMessage = 'Restored autosaved deck';
+      }
+    } catch (e) { /* corrupt autosave: start fresh */ }
+  }
+  const on = (id, ev, fn) => document.getElementById(id).addEventListener(ev, fn);
+  on('btnNew', 'click', () => {
+    if (dirty && !confirm('Start a new deck? Unsaved changes will be lost (autosave will be replaced).')) return;
+    setDeck(createDeck()); dirty = false; setStatus('New deck'); markDirty(); dirty = true; updateChrome();
+  });
+  on('btnOpen', 'click', () => document.getElementById('fileInput').click());
+  on('fileInput', 'change', ev => { if (ev.target.files[0]) openFile(ev.target.files[0]); ev.target.value = ''; });
+  on('btnSave', 'click', () => {
+    download(fileBase() + '.jslides', new Blob([serializeDeck(deck)], { type:'application/json' }));
+    dirty = false; setStatus('Saved ' + fileBase() + '.jslides'); updateChrome();
+  });
+  on('btnExportOdp', 'click', async () => {
+    try {
+      const bytes = await buildODP(deck);
+      download(fileBase() + '.odp', new Blob([bytes], { type: ODP_MIMETYPE }));
+      setStatus('Exported ' + fileBase() + '.odp (' + deck.slides.length + ' slides)');
+    } catch (e) { setStatus('ODP export failed: ' + e.message); }
+  });
+  on('btnPrint', 'click', () => { buildPrintArea(); window.print(); });
+  window.addEventListener('beforeprint', buildPrintArea);
+  on('btnUndo', 'click', undo);
+  on('btnRedo', 'click', redo);
+  on('btnAddSlide', 'click', () => addSlide());
+  on('btnDupSlide', 'click', () => duplicateSlide());
+  on('btnDelSlide', 'click', () => {
+    if (deck.slides.length <= 1) { setStatus('A deck needs at least one slide'); return; }
+    deleteSlide();
+  });
+  on('btnSlideUp', 'click', () => moveSlide(currentSlide, currentSlide - 1));
+  on('btnSlideDown', 'click', () => moveSlide(currentSlide, currentSlide + 1));
+  on('btnAddTitle', 'click', () => addElement(createTextElement('title', themeById(deck.theme))));
+  on('btnAddBody', 'click', () => addElement(createTextElement('body', themeById(deck.theme))));
+  for (const [id, shape] of [['btnAddRect','rect'], ['btnAddEllipse','ellipse'],
+                             ['btnAddLine','line'], ['btnAddArrow','arrow']])
+    on(id, 'click', () => addElement(createShapeElement(shape, themeById(deck.theme))));
+  on('btnAddImage', 'click', () => document.getElementById('imageInput').click());
+  on('imageInput', 'change', ev => {
+    const file = ev.target.files[0];
+    ev.target.value = '';
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      const src = String(reader.result);
+      if (!validImageSrc(src)) { setStatus('Unsupported image type: ' + file.type); return; }
+      addElement(createImageElement(src, file.name));
+      setStatus('Inserted image ' + file.name);
+    };
+    reader.readAsDataURL(file);
+  });
+  on('themeSelect', 'change', ev => applyTheme(ev.target.value));
+  on('bgColor', 'change', ev => setSlideBackground(ev.target.value));
+  on('btnClearBg', 'click', () => setSlideBackground(null));
+  on('btnPresent', 'click', startPresent);
+  on('deckTitle', 'input', ev => { deck.title = ev.target.value; markDirty(); });
+  let notesUndoPushed = false;
+  const notes = document.getElementById('notesText');
+  notes.addEventListener('focus', () => { notesUndoPushed = false; });
+  notes.addEventListener('input', () => {
+    if (!notesUndoPushed) { pushUndo(); notesUndoPushed = true; }
+    current().notes = notes.value;
+    markDirty();
+  });
+  document.getElementById('presentOverlay').addEventListener('click', () => presentStep(1));
+  document.addEventListener('fullscreenchange', () => {
+    if (presenting && !document.fullscreenElement) stopPresent();
+  });
+  document.addEventListener('keydown', ev => {
+    const tag = (document.activeElement && document.activeElement.tagName) || '';
+    const editing = tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' ||
+      (document.activeElement && document.activeElement.getAttribute &&
+       document.activeElement.getAttribute('contenteditable') === 'true');
+    if (presenting) {
+      if (ev.key === 'Escape') stopPresent();
+      else if (['ArrowRight','ArrowDown','PageDown',' '].includes(ev.key)) { presentStep(1); ev.preventDefault(); }
+      else if (['ArrowLeft','ArrowUp','PageUp'].includes(ev.key)) { presentStep(-1); ev.preventDefault(); }
+      else if (ev.key === 'Home') { presentIndex = 0; renderPresent(); }
+      else if (ev.key === 'End') { presentIndex = deck.slides.length - 1; renderPresent(); }
+      else if (ev.key === 'n' || ev.key === 'N') { presentNotesShown = !presentNotesShown; renderPresent(); }
+      return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'z') {
+      ev.shiftKey ? redo() : undo(); ev.preventDefault(); return;
+    }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 'y') { redo(); ev.preventDefault(); return; }
+    if ((ev.ctrlKey || ev.metaKey) && ev.key.toLowerCase() === 's') {
+      document.getElementById('btnSave').click(); ev.preventDefault(); return;
+    }
+    if (editing) return;
+    const node = selectedElement();
+    if ((ev.key === 'Delete' || ev.key === 'Backspace') && node) { deleteElement(node.id); ev.preventDefault(); }
+    else if (node && ev.key.startsWith('Arrow')) {
+      pushUndo();
+      const d = ev.shiftKey ? 10 : 1;
+      if (ev.key === 'ArrowLeft') node.x -= d;
+      if (ev.key === 'ArrowRight') node.x += d;
+      if (ev.key === 'ArrowUp') node.y -= d;
+      if (ev.key === 'ArrowDown') node.y += d;
+      markDirty(); renderAll(); ev.preventDefault();
+    }
+    else if (ev.key === 'PageDown') { currentSlide = Math.min(currentSlide + 1, deck.slides.length - 1); selectedId = null; renderAll(); }
+    else if (ev.key === 'PageUp') { currentSlide = Math.max(currentSlide - 1, 0); selectedId = null; renderAll(); }
+  });
+  window.addEventListener('beforeunload', ev => {
+    if (dirty) { ev.preventDefault(); ev.returnValue = ''; }
+  });
+  renderAll();
+}
+
+globalThis.SlidesApp = {
+  get deck() { return deck; },
+  get currentSlide() { return currentSlide; },
+  get dirty() { return dirty; },
+  THEMES, SLIDE_W, SLIDE_H, ODP_MIMETYPE,
+  createDeck, createSlide, createTextElement, createShapeElement, createImageElement,
+  normalizeDeck, normalizeElement, serializeDeck, parseDeck, slideTitle,
+  setDeck, addSlide, duplicateSlide, deleteSlide, moveSlide,
+  addElement, deleteElement, duplicateElement, moveElementZ,
+  applyTheme, setSlideBackground, undo, redo,
+  buildODPEntries, buildODP, buildODPStored, parseODP,
+  parseXML, crc32, zipStore, zipDeflate, readZipDirectory, extractZipEntry,
+  validImageSrc, xmlEscape
+};
+
+if (hasDOM && document.getElementById('slideList')) {
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
+  if ('serviceWorker' in navigator && !TEST_MODE) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./slides-sw.js')
+        .catch(error => console.log('ServiceWorker registration failed:', error));
+    });
+  }
+}
+</script>
+</body>
+</html>

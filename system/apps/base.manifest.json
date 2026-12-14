@@ -1,0 +1,36 @@
+{
+  "name": "Database App",
+  "short_name": "Database",
+  "description": "Single-file database: tables, SQL queries, forms, reports, CSV import/export",
+  "start_url": "./base.html",
+  "display": "standalone",
+  "background_color": "#f5f5f5",
+  "theme_color": "#5b2c6f",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20192%20192%27%3E%3Crect%20width%3D%27192%27%20height%3D%27192%27%20rx%3D%2724%27%20fill%3D%27%235b2c6f%27/%3E%3Cellipse%20cx%3D%2796%27%20cy%3D%2748%27%20rx%3D%2756%27%20ry%3D%2720%27%20fill%3D%27white%27/%3E%3Cpath%20d%3D%27M40%2048v96c0%2011%2025%2020%2056%2020s56-9%2056-20V48c0%2011-25%2020-56%2020S40%2059%2040%2048z%27%20fill%3D%27white%27%20opacity%3D%27.85%27/%3E%3Cpath%20d%3D%27M40%2096c0%2011%2025%2020%2056%2020s56-9%2056-20%27%20fill%3D%27none%27%20stroke%3D%27%235b2c6f%27%20stroke-width%3D%277%27/%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20512%20512%27%3E%3Crect%20width%3D%27512%27%20height%3D%27512%27%20rx%3D%2724%27%20fill%3D%27%235b2c6f%27/%3E%3Cellipse%20cx%3D%2796%27%20cy%3D%2748%27%20rx%3D%2756%27%20ry%3D%2720%27%20fill%3D%27white%27/%3E%3Cpath%20d%3D%27M40%2048v96c0%2011%2025%2020%2056%2020s56-9%2056-20V48c0%2011-25%2020-56%2020S40%2059%2040%2048z%27%20fill%3D%27white%27%20opacity%3D%27.85%27/%3E%3Cpath%20d%3D%27M40%2096c0%2011%2025%2020%2056%2020s56-9%2056-20%27%20fill%3D%27none%27%20stroke%3D%27%235b2c6f%27%20stroke-width%3D%277%27/%3E%3C/svg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": [
+    "productivity",
+    "utilities"
+  ],
+  "screenshots": [
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A//www.w3.org/2000/svg%27%20viewBox%3D%270%200%20540%20720%27%3E%3Crect%20width%3D%27540%27%20height%3D%27720%27%20fill%3D%27%23f5f5f5%27/%3E%3Crect%20width%3D%27540%27%20height%3D%2760%27%20fill%3D%27%235b2c6f%27/%3E%3Ctext%20x%3D%27270%27%20y%3D%27390%27%20font-size%3D%2780%27%20font-family%3D%27sans-serif%27%20font-weight%3D%27bold%27%20fill%3D%27%235b2c6f%27%20text-anchor%3D%27middle%27%3EDatabase%3C/text%3E%3C/svg%3E",
+      "sizes": "540x720",
+      "type": "image/svg+xml",
+      "form_factor": "narrow"
+    }
+  ]
+}

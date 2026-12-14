@@ -272,6 +272,39 @@
             display: block;
         }
 
+        .auto-banner {
+            position: fixed;
+            top: 16px;
+            left: 50%;
+            transform: translateX(-50%);
+            background: white;
+            color: #1e7a3e;
+            padding: 10px 22px;
+            border-radius: 999px;
+            box-shadow: 0 4px 16px rgba(0,0,0,0.35);
+            font-weight: 600;
+            white-space: nowrap;
+            pointer-events: none;
+            z-index: 900;
+            display: none;
+        }
+
+        .auto-banner.show {
+            display: block;
+            animation: bannerIn 0.3s ease-out;
+        }
+
+        @keyframes bannerIn {
+            from {
+                transform: translateX(-50%) translateY(-12px);
+                opacity: 0;
+            }
+            to {
+                transform: translateX(-50%) translateY(0);
+                opacity: 1;
+            }
+        }
+
         .hint-card {
             animation: pulse 1s ease-in-out 3;
         }
@@ -377,7 +410,10 @@
         <button onclick="game.newGame()">New Game</button>
         <button onclick="game.undo()" id="undoBtn">Undo</button>
         <button onclick="game.hint()" id="hintBtn">Hint</button>
+        <button onclick="game.startAutoComplete()" id="autoBtn" style="display: none;">Auto-complete</button>
     </div>
+
+    <div class="auto-banner" id="autoBanner">Solved &mdash; auto-completing&hellip; (Undo to stop)</div>
 
     <div class="game-container">
         <div class="top-row">
@@ -485,6 +521,12 @@
                 this.dragSource = null;
                 this.selectedCards = null;
                 this.selectedSource = null;
+                this.autoCompleting = false;
+                this.autoCompleteTimer = null;
+                this.autoCompleteGeneration = 0;
+                // Set when the player stops/undoes auto-complete, so it does
+                // not immediately restart; the Auto-complete button resumes it.
+                this.autoCompleteSuppressed = false;
                 this.init();
             }
 
@@ -520,6 +562,9 @@
             }
 
             newGame() {
+                this.cancelAutoComplete();
+                this.autoCompleteSuppressed = false;
+                document.getElementById('autoBtn').style.display = 'none';
                 this.history = [];
                 this.updateUndoButton();
 
@@ -576,6 +621,13 @@
             }
 
             undo() {
+                // During auto-complete, Undo stops the animation where it is;
+                // a second Undo then reverts the whole auto-complete (the
+                // state saved when it started is still on the history stack).
+                if (this.autoCompleting) {
+                    this.stopAutoComplete();
+                    return;
+                }
                 if (this.history.length === 0) return;
 
                 const state = this.history.pop();
@@ -611,6 +663,12 @@
 
                 this.render();
                 this.updateUndoButton();
+                // Undoing back into a completable position should not
+                // instantly re-trigger auto-complete; offer the button.
+                if (this.canAutoComplete()) {
+                    this.autoCompleteSuppressed = true;
+                }
+                this.updateAutoButton();
             }
 
             updateUndoButton() {
@@ -618,6 +676,7 @@
             }
 
             drawCard() {
+                if (this.autoCompleting) return;
                 if (this.stock.length === 0) {
                     if (this.waste.length === 0) return;
                     this.saveState();
@@ -631,6 +690,7 @@
                     this.waste.push(card);
                 }
                 this.render();
+                this.maybeAutoComplete();
             }
 
             canPlaceOnTableau(card, targetColumn) {
@@ -658,6 +718,7 @@
             }
 
             hint() {
+                if (this.autoCompleting) return;
                 document.querySelectorAll('.hint-card').forEach(el => el.classList.remove('hint-card'));
 
                 for (let col = 0; col < 7; col++) {
@@ -719,10 +780,241 @@
                     if (this.foundations[suit].length !== 13) return false;
                 }
                 setTimeout(() => {
-                    document.getElementById('overlay').classList.add('show');
-                    document.getElementById('winMessage').classList.add('show');
+                    // Re-check: Undo/New Game in the meantime cancels the win.
+                    if (SUITS.every(suit => this.foundations[suit].length === 13)) {
+                        document.getElementById('overlay').classList.add('show');
+                        document.getElementById('winMessage').classList.add('show');
+                    }
                 }, 300);
                 return true;
+            }
+
+            // --- Auto-complete -------------------------------------------------
+            // This game is Klondike, draw-1, with unlimited redeals, so once
+            // no tableau card is face-down the game is effectively won: every
+            // stock/waste card can be cycled to the top of the waste, and the
+            // lowest card any foundation needs can never be buried under a
+            // smaller card. Rather than rely on that argument alone (tableau
+            // order could in principle be blocked), detection simulates the
+            // finish on a copy of the position: foundation moves from tableau
+            // tops and the waste top, drawing/recycling the stock as needed,
+            // never flipping a face-down card and never moving tableau to
+            // tableau. It triggers only if that simulation puts every card
+            // on the foundations, so a face-down or blocked card prevents it.
+            canAutoComplete() {
+                const foundationHeight = {};
+                let remaining = 0;
+                for (let suit of SUITS) {
+                    foundationHeight[suit] = this.foundations[suit].length;
+                    remaining += 13 - foundationHeight[suit];
+                }
+                if (remaining === 0) return false; // already won
+
+                const tableau = this.tableau.map(col =>
+                    col.map(c => ({ suit: c.suit, value: c.value, faceUp: c.faceUp })));
+                const stock = this.stock.map(c => ({ suit: c.suit, value: c.value }));
+                const waste = this.waste.map(c => ({ suit: c.suit, value: c.value }));
+
+                let idleSteps = 0; // draws/recycles since last foundation move
+                while (remaining > 0) {
+                    let moved = false;
+                    for (let col = 0; col < 7 && !moved; col++) {
+                        const column = tableau[col];
+                        const top = column[column.length - 1];
+                        if (top && top.faceUp && top.value === foundationHeight[top.suit] + 1) {
+                            column.pop();
+                            foundationHeight[top.suit]++;
+                            remaining--;
+                            moved = true;
+                        }
+                    }
+                    if (!moved && waste.length > 0) {
+                        const top = waste[waste.length - 1];
+                        if (top.value === foundationHeight[top.suit] + 1) {
+                            waste.pop();
+                            foundationHeight[top.suit]++;
+                            remaining--;
+                            moved = true;
+                        }
+                    }
+                    if (moved) {
+                        idleSteps = 0;
+                        continue;
+                    }
+                    // No foundation move available: cycle the stock. If a
+                    // whole pass through stock+waste produces no move, the
+                    // position is blocked (or a needed card is face-down).
+                    if (stock.length === 0 && waste.length === 0) return false;
+                    if (++idleSteps > stock.length + waste.length + 1) return false;
+                    if (stock.length > 0) {
+                        waste.push(stock.pop());
+                    } else {
+                        while (waste.length > 0) stock.push(waste.pop());
+                    }
+                }
+                return true;
+            }
+
+            updateAutoButton() {
+                const show = !this.autoCompleting && this.canAutoComplete();
+                document.getElementById('autoBtn').style.display = show ? '' : 'none';
+            }
+
+            // Called after every player move. Starts auto-complete as soon as
+            // the position is effectively won, unless the player stopped or
+            // undid it earlier in this position (then the button offers it).
+            maybeAutoComplete() {
+                if (this.autoCompleting) return;
+                if (!this.canAutoComplete()) {
+                    this.autoCompleteSuppressed = false;
+                    this.updateAutoButton();
+                    return;
+                }
+                this.updateAutoButton();
+                if (!this.autoCompleteSuppressed) {
+                    this.startAutoComplete();
+                }
+            }
+
+            startAutoComplete() {
+                if (this.autoCompleting || !this.canAutoComplete()) return;
+                this.autoCompleteSuppressed = false;
+                this.clearSelection();
+                // One history entry for the whole auto-complete, so Undo
+                // (after stopping it) reverts to this exact position.
+                this.saveState();
+                this.autoCompleting = true;
+                document.getElementById('autoBtn').style.display = 'none';
+                document.getElementById('autoBanner').classList.add('show');
+                // Brief pause so the banner registers before cards fly.
+                this.scheduleAutoStep(650);
+            }
+
+            scheduleAutoStep(delay) {
+                const generation = ++this.autoCompleteGeneration;
+                this.autoCompleteTimer = setTimeout(() => {
+                    if (generation === this.autoCompleteGeneration && this.autoCompleting) {
+                        this.autoCompleteStep();
+                    }
+                }, delay);
+            }
+
+            cancelAutoComplete() {
+                this.autoCompleteGeneration++;
+                if (this.autoCompleteTimer !== null) {
+                    clearTimeout(this.autoCompleteTimer);
+                    this.autoCompleteTimer = null;
+                }
+                this.autoCompleting = false;
+                const banner = document.getElementById('autoBanner');
+                if (banner) banner.classList.remove('show');
+            }
+
+            stopAutoComplete() {
+                this.cancelAutoComplete();
+                this.autoCompleteSuppressed = true;
+                this.updateAutoButton();
+            }
+
+            finishAutoComplete() {
+                this.cancelAutoComplete();
+                this.updateAutoButton();
+            }
+
+            // Lowest available foundation move, tableau tops before waste.
+            findAutoCompleteMove() {
+                let best = null;
+                for (let col = 0; col < 7; col++) {
+                    const column = this.tableau[col];
+                    const top = column[column.length - 1];
+                    if (top && top.faceUp && this.canPlaceOnFoundation(top, top.suit)) {
+                        if (!best || top.value < best.card.value) {
+                            best = { card: top, source: `tableau-${col}` };
+                        }
+                    }
+                }
+                if (this.waste.length > 0) {
+                    const top = this.waste[this.waste.length - 1];
+                    if (this.canPlaceOnFoundation(top, top.suit)) {
+                        if (!best || top.value < best.card.value) {
+                            best = { card: top, source: 'waste' };
+                        }
+                    }
+                }
+                return best;
+            }
+
+            autoCompleteStep() {
+                const move = this.findAutoCompleteMove();
+                if (move) {
+                    const { card, source } = move;
+                    const fromRect = card.element ? card.element.getBoundingClientRect() : null;
+                    if (source === 'waste') {
+                        this.waste.pop();
+                    } else {
+                        this.tableau[parseInt(source.split('-')[1])].pop();
+                    }
+                    this.foundations[card.suit].push(card);
+                    this.render(); // also runs checkWin()
+                    this.flyCardToFoundation(card, fromRect);
+                    if (SUITS.every(suit => this.foundations[suit].length === 13)) {
+                        this.finishAutoComplete();
+                    } else {
+                        this.scheduleAutoStep(200);
+                    }
+                    return;
+                }
+                if (this.stock.length > 0) {
+                    const card = this.stock.pop();
+                    card.flip();
+                    this.waste.push(card);
+                    this.render();
+                    this.scheduleAutoStep(45);
+                    return;
+                }
+                if (this.waste.length > 0) {
+                    this.stock = this.waste.reverse();
+                    this.stock.forEach(card => card.faceUp = false);
+                    this.waste = [];
+                    this.render();
+                    this.scheduleAutoStep(150);
+                    return;
+                }
+                // Should not happen (detection simulated this finish), but
+                // never leave the game locked if the position changed.
+                this.finishAutoComplete();
+            }
+
+            // Animate a clone of the moved card from its old position to the
+            // foundation; the real card waits hidden underneath it.
+            flyCardToFoundation(card, fromRect) {
+                const dest = card.element;
+                if (!dest || !fromRect || fromRect.width === 0) return;
+                const destRect = dest.getBoundingClientRect();
+                if (destRect.width === 0) return;
+
+                const clone = document.createElement('div');
+                clone.className = dest.className;
+                clone.innerHTML = dest.innerHTML;
+                clone.style.position = 'fixed';
+                clone.style.left = `${fromRect.left}px`;
+                clone.style.top = `${fromRect.top}px`;
+                clone.style.width = `${fromRect.width}px`;
+                clone.style.height = `${fromRect.height}px`;
+                clone.style.zIndex = '600';
+                clone.style.pointerEvents = 'none';
+                clone.style.transition = 'transform 0.16s ease-in-out';
+                document.body.appendChild(clone);
+                dest.style.visibility = 'hidden';
+
+                requestAnimationFrame(() => {
+                    clone.style.transform =
+                        `translate(${destRect.left - fromRect.left}px, ${destRect.top - fromRect.top}px)`;
+                });
+                setTimeout(() => {
+                    clone.remove();
+                    dest.style.visibility = '';
+                }, 180);
             }
 
             render() {
@@ -792,10 +1084,12 @@
                             cardEl.addEventListener('click', (e) => {
                                 e.stopPropagation();
                                 e.preventDefault();
+                                if (this.autoCompleting) return;
                                 if (index === this.tableau[col].length - 1) {
                                     this.saveState();
                                     card.flip();
                                     this.render();
+                                    this.maybeAutoComplete();
                                 }
                             });
                         }
@@ -808,6 +1102,7 @@
             }
 
             handleDragStart(e, cards, source) {
+                if (this.autoCompleting) return;
                 this.draggedCards = cards;
                 this.dragSource = source;
                 e.dataTransfer.effectAllowed = 'move';
@@ -822,6 +1117,7 @@
             }
 
             handleDrop(e) {
+                if (this.autoCompleting) return;
                 e.preventDefault();
                 if (!this.draggedCards) return;
 
@@ -881,9 +1177,11 @@
                 }
 
                 this.render();
+                this.maybeAutoComplete();
             }
 
             tryAutoMove(card, source) {
+                if (this.autoCompleting) return;
                 for (let suit of SUITS) {
                     if (this.canPlaceOnFoundation(card, suit)) {
                         this.saveState();
@@ -898,6 +1196,7 @@
             }
 
             handleTouchSelect(cards, source, cardElement) {
+                if (this.autoCompleting) return;
                 // If clicking the same card, try to auto-move it first
                 if (this.selectedCards && this.selectedSource === source && this.selectedCards[0] === cards[0]) {
                     // Try auto-move on second tap
@@ -954,6 +1253,7 @@
             }
 
             handleTouchTarget(pile) {
+                if (this.autoCompleting) return;
                 if (!this.selectedCards) return;
 
                 const card = this.selectedCards[0];

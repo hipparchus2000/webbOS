@@ -14,9 +14,14 @@
     <title>Mahjong Solitaire</title>
     <style>
         :root {
-            --tile-width: 50px;
-            --tile-height: 66px;
+            /* Tile face size. renderBoard() reads these so the layout grid
+               can never drift out of sync with the rendered tiles again. */
+            --tile-width: 48px;
+            --tile-height: 64px;
             --tile-color: #f5f5dc;
+            /* Visible thickness of a tile: its side faces extrude this far
+               down-right from the face. */
+            --tile-thickness: 7px;
         }
 
         body {
@@ -154,83 +159,154 @@
             border-radius: 10px;
             box-shadow: inset 0 0 30px rgba(0, 0, 0, 0.3),
                 0 10px 30px rgba(0, 0, 0, 0.5);
-            max-width: calc(100% - 120px);
-            overflow: auto;
         }
 
         @media (min-width: 768px) {
             #game-board {
-                padding: 40px;
+                padding: 32px;
             }
         }
 
-        .board-container {
+        /* fitBoard() scales the fixed-size board down to the window via
+           this wrapper, so the whole stack is always visible (no scroll). */
+        .board-scaler {
             position: relative;
-            transform-style: preserve-3d;
         }
 
+        .board-container {
+            position: absolute;
+            top: 0;
+            left: 0;
+            transform-origin: top left;
+        }
+
+        /*
+         * 3D model: light comes from the top-left. A tile's face is shifted
+         * up-left by (LIFT_X, LIFT_Y) per layer in renderBoard(), so the
+         * tile underneath peeks out at the bottom-right. The face extrudes
+         * down-right into two side faces (::before = right, ::after =
+         * bottom) giving real thickness, and casts a shadow down-right
+         * onto whatever is below; the shadow grows with --z (the layer).
+         */
         .tile {
+            --z: 0;
             position: absolute;
             width: var(--tile-width);
             height: var(--tile-height);
             background: linear-gradient(135deg,
                     #fdfdf8 0%,
-                    #f8f8ed 20%,
-                    #e5e5d5 60%,
-                    #d0d0c0 100%);
-            border: none;
-            border-radius: 6px;
+                    #f8f8ed 25%,
+                    #e8e8d8 65%,
+                    #d4d4c2 100%);
+            border: 1px solid #33331f;
+            border-radius: 4px;
+            box-sizing: border-box;
             display: flex;
             justify-content: center;
             align-items: center;
-            font-size: 2.4rem;
+            font-size: 2.3rem;
             cursor: pointer;
-            box-shadow: inset 3px 3px 4px rgba(255, 255, 255, 0.95),
-                inset -3px -3px 4px rgba(0, 0, 0, 0.25),
-                5px 5px 10px rgba(0, 0, 0, 0.8),
-                3px 3px 0px rgba(0, 0, 0, 0.9);
+            box-shadow: inset 2px 2px 3px rgba(255, 255, 255, 0.95),
+                inset -2px -2px 3px rgba(0, 0, 0, 0.18),
+                calc(3px + var(--z) * 3px) calc(4px + var(--z) * 4px)
+                    calc(3px + var(--z) * 3px) rgba(15, 20, 5, 0.55);
             transition: transform 0.1s;
         }
 
+        /* Right side face: a parallelogram sheared down by the thickness. */
         .tile::before {
             content: '';
             position: absolute;
-            top: 0;
-            left: 0;
-            right: 0;
-            bottom: 0;
-            border: 4px solid;
-            border-color: #b0b0a0 #1a1a10 #1a1a10 #b0b0a0;
-            border-radius: 6px;
+            top: -1px;
+            left: 100%;
+            width: var(--tile-thickness);
+            height: calc(100% + 2px);
+            background: linear-gradient(to right, #a89a72, #8a7c56);
+            border: 1px solid #33331f;
+            border-left: none;
+            box-sizing: border-box;
+            transform: skewY(45deg);
+            transform-origin: top left;
             pointer-events: none;
         }
 
+        /* Bottom side face: darker, it catches the least light. */
         .tile::after {
             content: '';
             position: absolute;
-            top: 4px;
-            left: 4px;
-            right: 4px;
-            bottom: 4px;
-            border: 1px solid #2a2a20;
-            border-radius: 4px;
+            top: 100%;
+            left: -1px;
+            width: calc(100% + 2px);
+            height: var(--tile-thickness);
+            background: linear-gradient(to bottom, #77683f, #5c4f2e);
+            border: 1px solid #33331f;
+            border-top: none;
+            box-sizing: border-box;
+            transform: skewX(45deg);
+            transform-origin: top left;
             pointer-events: none;
+        }
+
+        /* Higher layers catch more light; lower ones sit in shade. */
+        .tile[data-layer="0"] {
+            background: linear-gradient(135deg, #f2f2e2 0%, #e6e6d2 55%, #c9c9b2 100%);
+        }
+
+        .tile[data-layer="1"] {
+            background: linear-gradient(135deg, #f8f8ec 0%, #ededda 55%, #d2d2bc 100%);
+        }
+
+        .tile[data-layer="2"] {
+            background: linear-gradient(135deg, #fcfcf4 0%, #f4f4e4 55%, #dbdbc6 100%);
+        }
+
+        .tile[data-layer="3"],
+        .tile[data-layer="4"] {
+            background: linear-gradient(135deg, #ffffff 0%, #fbfbef 55%, #e6e6d0 100%);
+        }
+
+        /* Free tiles lift slightly under the pointer; blocked ones don't. */
+        .tile:not(.blocked):hover {
+            transform: translate(-1px, -2px);
         }
 
         .tile.selected {
             background: #ffd700;
-            transform: translate(-2px, -2px);
-            box-shadow: 5px 5px 10px rgba(0, 0, 0, 0.7);
+            transform: translate(-2px, -3px);
+            outline: 3px solid #b8860b;
+            outline-offset: 1px;
+            box-shadow: inset 2px 2px 3px rgba(255, 255, 255, 0.8),
+                calc(6px + var(--z) * 3px) calc(8px + var(--z) * 4px)
+                    calc(5px + var(--z) * 3px) rgba(15, 20, 5, 0.6);
         }
 
         .tile.hint {
             animation: pulse 1.5s infinite;
             background: #ffeb3b;
+            outline: 3px solid #c49000;
+            outline-offset: 1px;
+        }
+
+        /*
+         * Blocked tiles are always slightly dulled so the playable (free)
+         * tiles stand out; the "Grey blocked" toggle makes it unmistakable.
+         */
+        .tile.blocked {
+            cursor: default;
+            box-shadow: inset 0 0 0 999px rgba(74, 78, 52, 0.20),
+                inset 2px 2px 3px rgba(255, 255, 255, 0.6),
+                inset -2px -2px 3px rgba(0, 0, 0, 0.18),
+                calc(3px + var(--z) * 3px) calc(4px + var(--z) * 4px)
+                    calc(3px + var(--z) * 3px) rgba(15, 20, 5, 0.55);
+        }
+
+        .tile.blocked .tile-content {
+            opacity: 0.72;
+            filter: saturate(0.45);
         }
 
         body.show-blocked .tile.blocked {
-            opacity: 0.4;
-            cursor: default;
+            opacity: 0.45;
         }
 
         .tile-content {
@@ -368,8 +444,10 @@
         </div>
 
         <div id="game-board">
-            <div id="board-container" class="board-container">
-                <!-- Tiles will be injected here -->
+            <div id="board-scaler" class="board-scaler">
+                <div id="board-container" class="board-container">
+                    <!-- Tiles will be injected here -->
+                </div>
             </div>
         </div>
 
@@ -401,6 +479,11 @@
                 this.layout = this.generateTurtleLayout();
 
                 this.boardContainer = document.getElementById('board-container');
+                this.boardScaler = document.getElementById('board-scaler');
+                this.gameBoard = document.getElementById('game-board');
+                this.boardW = 0;
+                this.boardH = 0;
+                window.addEventListener('resize', () => this.fitBoard());
                 this.scoreDisplay = document.getElementById('score-display');
                 this.remainingDisplay = document.getElementById('remaining-display');
                 this.messageOverlay = document.getElementById('message-overlay');
@@ -713,26 +796,41 @@
             }
 
             renderBoard() {
-                // Find board bounds to center it
-                let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity;
+                // Find board bounds
+                let minX = Infinity, maxX = -Infinity, minY = Infinity, maxY = -Infinity, maxZ = 0;
                 this.tiles.forEach(t => {
                     minX = Math.min(minX, t.x);
                     maxX = Math.max(maxX, t.x);
                     minY = Math.min(minY, t.y);
                     maxY = Math.max(maxY, t.y);
+                    maxZ = Math.max(maxZ, t.z);
                 });
 
-                // Calculate size
-                const tileW = 42; // matches css
-                const tileH = 58;
+                // Tile size comes from the CSS variables, so the grid the
+                // tiles are laid out on always matches the tiles themselves.
+                const css = getComputedStyle(document.documentElement);
+                const tileW = parseFloat(css.getPropertyValue('--tile-width'));
+                const tileH = parseFloat(css.getPropertyValue('--tile-height'));
+                const thickness = parseFloat(css.getPropertyValue('--tile-thickness'));
                 const unitX = tileW / 2;
                 const unitY = tileH / 2;
 
-                const boardW = (maxX - minX + 2) * unitX;
-                const boardH = (maxY - minY + 2) * unitY;
+                // Height cue: each layer sits LIFT_X/LIFT_Y further up-left
+                // than the one below, so lower tiles peek out bottom-right
+                // and the stack reads as a physical pile. The lift is baked
+                // into left/top (not transform) so the selected/hint/hover
+                // transforms still work, and click targets are exactly
+                // where the tiles are drawn.
+                const LIFT_X = 6;
+                const LIFT_Y = 7;
 
-                this.boardContainer.style.width = `${boardW}px`;
-                this.boardContainer.style.height = `${boardH}px`;
+                // Board size includes the total lift of the bottom layer
+                // plus the side faces extruding past the last row/column.
+                this.boardW = (maxX - minX + 2) * unitX + maxZ * LIFT_X + thickness;
+                this.boardH = (maxY - minY + 2) * unitY + maxZ * LIFT_Y + thickness;
+
+                this.boardContainer.style.width = `${this.boardW}px`;
+                this.boardContainer.style.height = `${this.boardH}px`;
 
                 this.tiles.forEach(tile => {
                     const el = document.createElement('div');
@@ -740,23 +838,27 @@
                     el.dataset.id = tile.id;
                     el.dataset.value = tile.value;
                     el.dataset.layer = tile.z;
+                    el.style.setProperty('--z', tile.z);
 
                     // Create tile content
                     this.renderTileContent(el, tile);
 
-                    // Position
-                    // x,y are in half-tile units.
-                    // We need to offset by minX, minY to start at 0,0
-                    const left = (tile.x - minX) * unitX;
-                    const top = (tile.y - minY) * unitY;
-                    const zIndex = tile.z * 10 + tile.x + tile.y; // Simple z-index sort
+                    // x,y are in half-tile units, offset so the board
+                    // starts at 0,0. Higher layers shift up-left; adding
+                    // maxZ*lift keeps every position positive.
+                    const left = (tile.x - minX) * unitX + (maxZ - tile.z) * LIFT_X;
+                    const top = (tile.y - minY) * unitY + (maxZ - tile.z) * LIFT_Y;
+
+                    // Paint order: layer first (a tile always covers the
+                    // ones beneath it, side faces and shadow included),
+                    // then front rows over back rows, right over left, so
+                    // a tile's side faces are hidden by the neighbour in
+                    // front of them exactly as in a real stack.
+                    const zIndex = tile.z * 10000 + (tile.y + 10) * 100 + (tile.x + 10);
 
                     el.style.left = `${left}px`;
                     el.style.top = `${top}px`;
                     el.style.zIndex = zIndex;
-
-                    // 3D lift - Enhanced for clearer layer separation
-                    el.style.transform = `translateZ(${tile.z * 15}px) translateX(${-tile.z * 2}px) translateY(${-tile.z * 2}px)`;
 
                     el.onclick = (e) => {
                         e.stopPropagation();
@@ -768,6 +870,22 @@
                 });
 
                 this.updateBlockedStatus();
+                this.fitBoard();
+            }
+
+            // Scale the whole board down (never up) so it fits the window
+            // alongside the fixed controls, instead of scrolling.
+            fitBoard() {
+                if (!this.boardW) return;
+                const pad = parseFloat(getComputedStyle(this.gameBoard).paddingLeft) * 2;
+                const availW = window.innerWidth - 150; // controls + margins
+                const availH = window.innerHeight - 40;
+                const scale = Math.max(0.25, Math.min(1,
+                    (availW - pad) / this.boardW,
+                    (availH - pad) / this.boardH));
+                this.boardContainer.style.transform = `scale(${scale})`;
+                this.boardScaler.style.width = `${this.boardW * scale}px`;
+                this.boardScaler.style.height = `${this.boardH * scale}px`;
             }
 
             isBlocked(tile) {
