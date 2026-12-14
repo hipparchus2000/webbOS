@@ -3632,18 +3632,58 @@ fn layout_grid(
             .filter(|&i| i < nrows)
             .collect();
         if !fr_rows.is_empty() {
-            let used: f32 = row_h.iter().sum::<f32>() + row_gap * (nrows.saturating_sub(1)) as f32;
-            let extra = (ch - used).max(0.0);
-            let fr_sum: f32 = fr_rows
-                .iter()
-                .map(|&i| match row_tracks[i] {
-                    Track::Fr(f) => f,
-                    _ => 0.0,
-                })
+            // Proper fr sizing: an fr track gets its share of the
+            // space left by non-fr tracks, NOT content height plus
+            // an equal slice of the leftover (that made empty chess
+            // rows shorter than piece rows). Content height is the
+            // track minimum (1fr = minmax(auto, 1fr)): tracks whose
+            // minimum exceeds their share freeze at the minimum and
+            // the rest re-split what remains.
+            let gaps = row_gap * (nrows.saturating_sub(1)) as f32;
+            let non_fr: f32 = (0..nrows)
+                .filter(|i| !fr_rows.contains(i))
+                .map(|i| row_h[i])
                 .sum();
-            for &i in &fr_rows {
-                if let Track::Fr(f) = row_tracks[i] {
-                    row_h[i] += extra * f / fr_sum.max(0.001);
+            let mut frozen: Vec<bool> = vec![false; nrows];
+            loop {
+                let frozen_h: f32 = fr_rows
+                    .iter()
+                    .filter(|&&i| frozen[i])
+                    .map(|&i| row_h[i])
+                    .sum();
+                let fr_sum: f32 = fr_rows
+                    .iter()
+                    .filter(|&&i| !frozen[i])
+                    .map(|&i| match row_tracks[i] {
+                        Track::Fr(f) => f,
+                        _ => 0.0,
+                    })
+                    .sum();
+                if fr_sum <= 0.001 {
+                    break;
+                }
+                let unit = ((ch - gaps - non_fr - frozen_h).max(0.0)) / fr_sum;
+                let mut froze_any = false;
+                for &i in &fr_rows {
+                    if frozen[i] {
+                        continue;
+                    }
+                    if let Track::Fr(f) = row_tracks[i] {
+                        if row_h[i] > unit * f {
+                            frozen[i] = true;
+                            froze_any = true;
+                        }
+                    }
+                }
+                if !froze_any {
+                    for &i in &fr_rows {
+                        if !frozen[i] {
+                            if let Track::Fr(f) = row_tracks[i] {
+                                row_h[i] = unit * f;
+                            }
+                        }
+                    }
+                    break;
                 }
             }
         }
