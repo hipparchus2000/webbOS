@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Single-file notes: search, pin, .jnote JSON import/export, autosave">
+<meta name="theme-color" content="#7d6608">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Notes">
+<link rel="manifest" href="./notes.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='12' fill='%237d6608'/%3E%3Crect x='18' y='12' width='64' height='76' rx='5' fill='%23fef9e7'/%3E%3Crect x='28' y='28' width='44' height='6' fill='%23b7950b'/%3E%3Crect x='28' y='44' width='44' height='5' fill='%23d5d8dc'/%3E%3Crect x='28' y='58' width='34' height='5' fill='%23d5d8dc'/%3E%3C/svg%3E">
+<title>Notes</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#f5f5f5; height:100vh; display:flex; flex-direction:column; }
+.toolbar { background:#7d6608; color:#fff; padding:8px 10px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+.toolbar button, .panel button { background:#b7950b; color:#fff; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-size:13px; }
+.toolbar button:hover, .panel button:hover { background:#7d6608; }
+.panel button.secondary { background:#95a5a6; }
+.panel button.danger { background:#c0392b; }
+.toolbar .title { font-weight:700; margin-right:8px; font-size:17px; }
+.toolbar .sep { width:1px; align-self:stretch; background:#d4ac0d; margin:2px 2px; }
+.main { flex:1; display:flex; min-height:0; }
+.sidebar { width:300px; background:#fef9e7; border-right:1px solid #f9e79f; padding:12px; overflow:auto; }
+.sidebar input[type=text] { width:100%; padding:8px; border:1px solid #d5d8dc; border-radius:4px; font-size:14px; margin-bottom:10px; }
+.note-item { display:block; width:100%; text-align:left; background:#fff; border:1px solid #f9e79f; border-radius:5px; padding:9px; margin-bottom:7px; cursor:pointer; font-family:inherit; }
+.note-item.active { background:#7d6608; color:#fff; }
+.note-item .t { font-weight:700; font-size:14px; display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.note-item .sub { font-size:12px; opacity:.75; display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; margin-top:2px; }
+.pin { color:#b7950b; font-weight:700; }
+.note-item.active .pin { color:#f9e79f; }
+.content { flex:1; padding:14px; background:#fff; overflow:auto; display:flex; flex-direction:column; min-width:0; }
+.content h2 { color:#7d6608; font-size:20px; margin-bottom:10px; }
+.msg { padding:9px 12px; border-radius:4px; margin-bottom:10px; font-size:14px; display:none; white-space:pre-wrap; }
+.msg.error { display:block; background:#fdedec; border:1px solid #e6b0aa; color:#922b21; }
+.msg.ok { display:block; background:#eafaf1; border:1px solid #a9dfbf; color:#1e8449; }
+label { display:block; font-size:13px; font-weight:600; color:#7d6608; margin:8px 0 3px; }
+#note-title { width:100%; padding:9px; border:1px solid #bdc3c7; border-radius:4px; font-size:17px; font-weight:600; font-family:inherit; }
+#note-body { flex:1; width:100%; min-height:220px; padding:10px; border:1px solid #bdc3c7; border-radius:4px; font-size:15px; line-height:1.5; font-family:inherit; }
+.row { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; align-items:center; }
+.meta { font-size:12px; color:#777; }
+.empty { color:#777; font-size:14px; line-height:1.5; }
+.status-bar { background:#7d6608; color:#fef9e7; padding:5px 12px; font-size:13px; }
+@media (max-width:700px) { .main { flex-direction:column; } .sidebar { width:auto; max-height:40vh; border-right:none; border-bottom:1px solid #f9e79f; } }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <span class="title">Notes</span>
+  <button id="btn-new">New note</button>
+  <button id="btn-pin">Pin / unpin</button>
+  <button id="btn-delete">Delete note</button>
+  <span class="sep"></span>
+  <button id="btn-export">Export .jnote</button>
+  <button id="btn-import">Import .jnote</button>
+  <input type="file" id="file-import" accept=".jnote,.json,application/json" hidden>
+</div>
+<div class="main">
+  <div class="sidebar">
+    <input type="text" id="search" placeholder="Search notes...">
+    <div id="note-list"></div>
+  </div>
+  <div class="content panel">
+    <div class="msg" id="msg"></div>
+    <h2 id="editor-title">Note</h2>
+    <label>Title <input type="text" id="note-title" placeholder="Untitled note"></label>
+    <label>Note <textarea id="note-body" placeholder="Write here. Changes autosave."></textarea></label>
+    <div class="row">
+      <button id="btn-pin2">Pin / unpin</button>
+      <button id="btn-delete2" class="danger">Delete note</button>
+      <span class="meta" id="note-meta"></span>
+    </div>
+  </div>
+</div>
+<div class="status-bar"><span id="status"></span></div>
+<script>
+/*CORE-BEGIN*/
+'use strict';
+function validateNote(raw){
+  raw = raw || {};
+  return {
+    id: String(raw.id || ''),
+    title: String(raw.title == null ? '' : raw.title),
+    body: String(raw.body == null ? '' : raw.body),
+    pinned: !!raw.pinned,
+    created: typeof raw.created === 'number' && isFinite(raw.created) ? raw.created : 0,
+    updated: typeof raw.updated === 'number' && isFinite(raw.updated) ? raw.updated : 0
+  };
+}
+function noteDisplayTitle(note){
+  var t = String(note.title || '').trim();
+  if (t) return t;
+  var first = String(note.body || '').trim().split('\n')[0].trim();
+  return first ? first.slice(0, 60) : 'Untitled note';
+}
+/* Pinned first, then most recently updated. */
+function sortNotes(notes){
+  return notes.slice().sort(function(a, b){
+    if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+    if (b.updated !== a.updated) return b.updated - a.updated;
+    return noteDisplayTitle(a) < noteDisplayTitle(b) ? -1 : 1;
+  });
+}
+function searchNotes(notes, query){
+  var q = String(query || '').trim().toLowerCase();
+  var sorted = sortNotes(notes);
+  if (!q) return sorted;
+  return sorted.filter(function(n){
+    return (n.title + '\n' + n.body).toLowerCase().indexOf(q) !== -1;
+  });
+}
+function wordCount(text){
+  var t = String(text || '').trim();
+  return t ? t.split(/\s+/).length : 0;
+}
+function emptyNotes(){ return { format: 'jnote', version: 1, notes: [] }; }
+function serializeNotes(data){
+  return JSON.stringify({ format: 'jnote', version: 1, notes: sortNotes(data.notes) }, null, 2);
+}
+function deserializeNotes(text){
+  var o;
+  try { o = JSON.parse(text); } catch (e) { throw new Error('Not valid JSON: ' + e.message); }
+  if (!o || o.format !== 'jnote') throw new Error('Not a .jnote file (missing format:"jnote")');
+  if (o.version !== 1) throw new Error('Unsupported .jnote version: ' + o.version);
+  if (!Array.isArray(o.notes)) throw new Error('.jnote file has no notes array');
+  var notes = o.notes.map(function(n){ return validateNote(n); });
+  notes.forEach(function(n, i){ if (!n.id) n.id = 'imported-' + (i + 1); });
+  return { format: 'jnote', version: 1, notes: sortNotes(notes) };
+}
+/*CORE-END*/
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { validateNote: validateNote, noteDisplayTitle: noteDisplayTitle, sortNotes: sortNotes,
+    searchNotes: searchNotes, wordCount: wordCount, emptyNotes: emptyNotes,
+    serializeNotes: serializeNotes, deserializeNotes: deserializeNotes };
+}
+</script>
+<script>
+(function(){
+'use strict';
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+var KEY = 'jnote-autosave-v1';
+var data = emptyNotes(), currentId = null;
+try {
+  var saved = window.localStorage.getItem(KEY);
+  if (saved) data = deserializeNotes(saved);
+} catch (e) { data = emptyNotes(); }
+
+function showMsg(text, kind){
+  var m = $('msg'); m.textContent = text || '';
+  m.className = 'msg' + (text ? ' ' + (kind || 'ok') : '');
+}
+function autosave(){
+  try {
+    window.localStorage.setItem(KEY, serializeNotes(data));
+    $('status').textContent = data.notes.length + ' note(s) — autosaved to this browser';
+  } catch (e) {
+    $('status').textContent = data.notes.length + ' note(s) — autosave unavailable (' + e.message + '); export a .jnote file';
+  }
+}
+function newId(){ return 'note-' + Date.now() + '-' + Math.floor(Math.random() * 1000000); }
+function current(){
+  for (var i = 0; i < data.notes.length; i++) if (data.notes[i].id === currentId) return data.notes[i];
+  return null;
+}
+function fmtTime(ts){
+  if (!ts) return '';
+  try { return new Date(ts).toLocaleString(); } catch (e) { return ''; }
+}
+function renderList(){
+  var notes = searchNotes(data.notes, $('search').value), html = '', i, n;
+  if (!notes.length)
+    html = '<p class="empty">' + (data.notes.length ? 'No notes match that search.' : 'No notes yet. Press "New note".') + '</p>';
+  for (i = 0; i < notes.length; i++){
+    n = notes[i];
+    html += '<button type="button" class="note-item' + (n.id === currentId ? ' active' : '') +
+      '" data-id="' + esc(n.id) + '"><span class="t">' + (n.pinned ? '<span class="pin">Pinned: </span>' : '') +
+      esc(noteDisplayTitle(n)) + '</span><span class="sub">' +
+      esc(String(n.body || '').replace(/\s+/g, ' ').slice(0, 70) || '(empty)') +
+      (n.updated ? ' — ' + esc(fmtTime(n.updated)) : '') + '</span></button>';
+  }
+  $('note-list').innerHTML = html;
+  var items = $('note-list').getElementsByTagName('button');
+  for (i = 0; i < items.length; i++) items[i].onclick = (function(id){
+    return function(){ selectNote(id); };
+  })(items[i].getAttribute('data-id'));
+}
+function renderEditor(){
+  var n = current();
+  $('note-title').disabled = !n; $('note-body').disabled = !n;
+  $('btn-pin').disabled = !n; $('btn-pin2').disabled = !n;
+  $('btn-delete').disabled = !n; $('btn-delete2').disabled = !n;
+  if (!n){
+    $('editor-title').textContent = 'No note selected';
+    $('note-title').value = ''; $('note-body').value = ''; $('note-meta').textContent = '';
+    return;
+  }
+  $('editor-title').textContent = (n.pinned ? 'Pinned note' : 'Note');
+  if (document.activeElement !== $('note-title')) $('note-title').value = n.title;
+  if (document.activeElement !== $('note-body')) $('note-body').value = n.body;
+  $('note-meta').textContent = wordCount(n.body) + ' word(s)' +
+    (n.updated ? ' — updated ' + fmtTime(n.updated) : '') +
+    (n.created ? ' — created ' + fmtTime(n.created) : '');
+}
+function render(){ renderList(); renderEditor(); }
+function selectNote(id){ currentId = id; render(); }
+function createNote(){
+  var t = Date.now();
+  var n = { id: newId(), title: '', body: '', pinned: false, created: t, updated: t };
+  data.notes.push(n); currentId = n.id;
+  autosave(); render(); $('note-title').focus();
+}
+function togglePin(){
+  var n = current(); if (!n) return;
+  n.pinned = !n.pinned; n.updated = Date.now();
+  autosave(); render(); showMsg(n.pinned ? 'Note pinned.' : 'Note unpinned.', 'ok');
+}
+function deleteNote(){
+  var n = current(); if (!n) return;
+  try { if (!window.confirm('Delete "' + noteDisplayTitle(n) + '"?')) return; } catch (e) {}
+  data.notes = data.notes.filter(function(x){ return x.id !== n.id; });
+  var rest = sortNotes(data.notes);
+  currentId = rest.length ? rest[0].id : null;
+  autosave(); render(); showMsg('Note deleted.', 'ok');
+}
+function onEdit(){
+  var n = current(); if (!n) return;
+  n.title = $('note-title').value; n.body = $('note-body').value; n.updated = Date.now();
+  autosave(); renderList(); renderEditor();
+}
+function download(name, text){
+  try {
+    var blob = new Blob([text], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function(){ try { URL.revokeObjectURL(a.href); } catch (e) {} }, 1000);
+  } catch (e) { showMsg('Export failed: ' + e.message, 'error'); }
+}
+
+$('btn-new').onclick = createNote;
+$('btn-pin').onclick = togglePin;
+$('btn-pin2').onclick = togglePin;
+$('btn-delete').onclick = deleteNote;
+$('btn-delete2').onclick = deleteNote;
+$('search').oninput = renderList;
+$('note-title').oninput = onEdit;
+$('note-body').oninput = onEdit;
+$('btn-export').onclick = function(){ download('notes.jnote', serializeNotes(data)); };
+$('btn-import').onclick = function(){ $('file-import').click(); };
+$('file-import').onchange = function(){
+  var f = this.files && this.files[0]; if (!f) return;
+  var reader = new FileReader();
+  reader.onload = function(){
+    try {
+      data = deserializeNotes(String(reader.result));
+      var sorted = sortNotes(data.notes);
+      currentId = sorted.length ? sorted[0].id : null;
+      autosave(); render();
+      showMsg('Imported ' + data.notes.length + ' note(s). This replaced the notes shown here.', 'ok');
+    } catch (e) { showMsg('Import failed: ' + e.message, 'error'); }
+  };
+  reader.onerror = function(){ showMsg('Could not read that file.', 'error'); };
+  reader.readAsText(f);
+  this.value = '';
+};
+var initial = sortNotes(data.notes);
+currentId = initial.length ? initial[0].id : null;
+autosave(); render();
+try {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./notes-sw.js');
+} catch (e) {}
+})();
+</script>
+</body>
+</html>

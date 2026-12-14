@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="2048 sliding tile puzzle with undo and best score">
+<meta name="theme-color" content="#8f7a66">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="2048">
+<link rel="manifest" href="./game2048.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='12' fill='%23edc22e'/%3E%3Ctext x='50' y='64' font-size='34' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold'%3E2048%3C/text%3E%3C/svg%3E">
+<title>2048</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background:linear-gradient(135deg,#faf8ef,#e8dfcf);min-height:100vh;color:#776e65;display:flex;flex-direction:column;align-items:center;padding:16px}
+h1{font-size:52px;color:#776e65}
+.bar{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:8px 0;align-items:center}
+button{padding:10px 16px;font-size:15px;font-weight:700;border:none;border-radius:8px;cursor:pointer;background:#8f7a66;color:#f9f6f2}
+button:disabled{opacity:.45;cursor:not-allowed}
+.scorebox{background:#bbada0;color:#fff;border-radius:8px;padding:6px 18px;text-align:center;font-weight:700}
+.scorebox small{display:block;font-size:11px;letter-spacing:1px;color:#eee4da}
+.scorebox span{font-size:22px}
+#status{font-size:18px;font-weight:700;min-height:26px;text-align:center}
+#grid{display:grid;grid-template-columns:repeat(4,1fr);gap:10px;background:#bbada0;padding:10px;border-radius:10px;width:min(94vw,460px);height:min(94vw,460px);touch-action:none}
+.tile{border-radius:8px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:clamp(22px,7vw,40px);background:rgba(238,228,218,.35);color:#776e65;user-select:none}
+.t2{background:#eee4da}.t4{background:#ede0c8}
+.t8{background:#f2b179;color:#f9f6f2}.t16{background:#f59563;color:#f9f6f2}
+.t32{background:#f67c5f;color:#f9f6f2}.t64{background:#f65e3b;color:#f9f6f2}
+.t128{background:#edcf72;color:#f9f6f2;font-size:clamp(20px,6vw,34px)}
+.t256{background:#edcc61;color:#f9f6f2;font-size:clamp(20px,6vw,34px)}
+.t512{background:#edc850;color:#f9f6f2;font-size:clamp(20px,6vw,34px)}
+.t1024{background:#edc53f;color:#f9f6f2;font-size:clamp(17px,5vw,28px)}
+.t2048{background:#edc22e;color:#f9f6f2;font-size:clamp(17px,5vw,28px);box-shadow:0 0 18px #edc22e}
+.tbig{background:#3c3a32;color:#f9f6f2;font-size:clamp(15px,4.5vw,24px)}
+.tile.new{animation:pop .18s ease}
+@keyframes pop{0%{transform:scale(.6)}100%{transform:scale(1)}}
+#controls{display:grid;grid-template-columns:repeat(3,64px);grid-template-rows:repeat(3,56px);gap:6px;margin-top:14px}
+#controls button{font-size:22px;padding:0}
+#up{grid-column:2;grid-row:1}#left{grid-column:1;grid-row:2}
+#down{grid-column:2;grid-row:3}#right{grid-column:3;grid-row:2}
+.help{opacity:.85;font-size:13px;margin-top:10px;text-align:center;max-width:520px}
+</style>
+</head>
+<body>
+<h1>2048</h1>
+<div class="bar">
+<div class="scorebox"><small>SCORE</small><span id="score">0</span></div>
+<div class="scorebox"><small>BEST</small><span id="best">0</span></div>
+<button id="newBtn">New game</button>
+<button id="undoBtn">Undo</button>
+</div>
+<div id="status"></div>
+<div id="grid"></div>
+<div id="controls">
+<button id="up">&#9650;</button>
+<button id="left">&#9664;</button>
+<button id="right">&#9654;</button>
+<button id="down">&#9660;</button>
+</div>
+<div class="help">Arrow keys / WASD, buttons, or swipe to slide tiles. Equal tiles merge — reach 2048! U or Undo takes back a move.</div>
+<script>
+'use strict';
+/* ---------- Pure 2048 logic (no DOM). Grid = 4x4 array of numbers, 0 = empty ---------- */
+var Game2048Logic=(function(){
+  var SIZE=4;
+  function emptyGrid(){
+    var g=[];for(var r=0;r<SIZE;r++){var row=[];for(var c=0;c<SIZE;c++)row.push(0);g.push(row);}
+    return g;
+  }
+  function clone(g){return g.map(function(row){return row.slice();});}
+  // slide one row left, merging equal neighbours once; returns {row,score}
+  function slideRow(row){
+    var vals=row.filter(function(v){return v!==0;}),out=[],score=0,i;
+    for(i=0;i<vals.length;i++){
+      if(i+1<vals.length&&vals[i]===vals[i+1]){
+        out.push(vals[i]*2);score+=vals[i]*2;i++;
+      }else out.push(vals[i]);
+    }
+    while(out.length<SIZE)out.push(0);
+    return {row:out,score:score};
+  }
+  function transpose(g){
+    var out=emptyGrid();
+    for(var r=0;r<SIZE;r++)for(var c=0;c<SIZE;c++)out[c][r]=g[r][c];
+    return out;
+  }
+  function reverseRows(g){
+    return g.map(function(row){return row.slice().reverse();});
+  }
+  // dir: 'left'|'right'|'up'|'down' -> {grid,score,moved}
+  function move(grid,dir){
+    var g=clone(grid);
+    if(dir==='right')g=reverseRows(g);
+    else if(dir==='up')g=transpose(g);
+    else if(dir==='down')g=reverseRows(transpose(g));
+    var total=0;
+    g=g.map(function(row){
+      var res=slideRow(row);total+=res.score;return res.row;
+    });
+    if(dir==='right')g=reverseRows(g);
+    else if(dir==='up')g=transpose(g);
+    else if(dir==='down')g=transpose(reverseRows(g));
+    var moved=false;
+    for(var r=0;r<SIZE;r++)for(var c=0;c<SIZE;c++)
+      if(g[r][c]!==grid[r][c])moved=true;
+    return {grid:g,score:total,moved:moved};
+  }
+  function emptyCells(g){
+    var out=[];
+    for(var r=0;r<SIZE;r++)for(var c=0;c<SIZE;c++)if(!g[r][c])out.push([r,c]);
+    return out;
+  }
+  // add a random 2 (90%) or 4 (10%); returns [r,c] or null
+  function spawn(g){
+    var cells=emptyCells(g);
+    if(!cells.length)return null;
+    var cell=cells[Math.floor(Math.random()*cells.length)];
+    g[cell[0]][cell[1]]=Math.random()<0.9?2:4;
+    return cell;
+  }
+  function newGrid(){
+    var g=emptyGrid();spawn(g);spawn(g);return g;
+  }
+  function canMove(g){
+    if(emptyCells(g).length)return true;
+    for(var r=0;r<SIZE;r++)for(var c=0;c<SIZE;c++){
+      if(c+1<SIZE&&g[r][c]===g[r][c+1])return true;
+      if(r+1<SIZE&&g[r][c]===g[r+1][c])return true;
+    }
+    return false;
+  }
+  function maxTile(g){
+    var m=0;
+    for(var r=0;r<SIZE;r++)for(var c=0;c<SIZE;c++)if(g[r][c]>m)m=g[r][c];
+    return m;
+  }
+  return {SIZE:SIZE,emptyGrid:emptyGrid,clone:clone,slideRow:slideRow,move:move,
+    spawn:spawn,newGrid:newGrid,canMove:canMove,maxTile:maxTile,emptyCells:emptyCells};
+})();
+if(typeof module!=='undefined'&&module.exports)module.exports=Game2048Logic;
+
+/* ---------- UI ---------- */
+function lsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
+function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
+if(typeof document!=='undefined'&&document.getElementById&&document.getElementById('grid')){
+(function(){
+  var gridEl=document.getElementById('grid'),status=document.getElementById('status'),
+      undoBtn=document.getElementById('undoBtn');
+  var grid,score,best=+(lsGet('game2048-best')||0),history=[],won=false,newCell=null;
+  document.getElementById('best').textContent=best;
+  function save(){
+    lsSet('game2048-save',JSON.stringify({grid:grid,score:score,history:history,won:won}));
+  }
+  function newGame(){
+    grid=Game2048Logic.newGrid();score=0;history=[];won=false;newCell=null;
+    status.textContent='';save();render();
+  }
+  function render(){
+    gridEl.innerHTML='';
+    for(var r=0;r<4;r++)for(var c=0;c<4;c++){
+      var v=grid[r][c],d=document.createElement('div');
+      d.className='tile'+(v?(v>2048?' tbig':' t'+v):'');
+      if(newCell&&newCell[0]===r&&newCell[1]===c)d.className+=' new';
+      d.textContent=v||'';
+      gridEl.appendChild(d);
+    }
+    document.getElementById('score').textContent=score;
+    undoBtn.disabled=!history.length;
+  }
+  function doMove(dir){
+    var res=Game2048Logic.move(grid,dir);
+    if(!res.moved)return;
+    history.push({grid:Game2048Logic.clone(grid),score:score,won:won});
+    if(history.length>100)history.shift();
+    grid=res.grid;score+=res.score;
+    newCell=Game2048Logic.spawn(grid);
+    if(score>best){best=score;lsSet('game2048-best',String(best));
+      document.getElementById('best').textContent=best;}
+    if(!won&&Game2048Logic.maxTile(grid)>=2048){
+      won=true;status.textContent='🎉 You made 2048! Keep going…';
+    }else if(!Game2048Logic.canMove(grid)){
+      status.textContent='Game over — score '+score+'. Undo or start again.';
+    }else if(won){
+      status.textContent='🎉 You made 2048! Keep going…';
+    }else status.textContent='';
+    save();render();
+  }
+  function undo(){
+    if(!history.length)return;
+    var prev=history.pop();
+    grid=prev.grid;score=prev.score;won=prev.won;newCell=null;
+    status.textContent='';save();render();
+  }
+  document.getElementById('newBtn').onclick=newGame;
+  undoBtn.onclick=undo;
+  document.getElementById('up').onclick=function(){doMove('up');};
+  document.getElementById('down').onclick=function(){doMove('down');};
+  document.getElementById('left').onclick=function(){doMove('left');};
+  document.getElementById('right').onclick=function(){doMove('right');};
+  document.addEventListener('keydown',function(e){
+    var k=e.key;
+    if(k==='ArrowUp'||k==='w'||k==='W'){doMove('up');e.preventDefault();}
+    else if(k==='ArrowDown'||k==='s'||k==='S'){doMove('down');e.preventDefault();}
+    else if(k==='ArrowLeft'||k==='a'||k==='A'){doMove('left');e.preventDefault();}
+    else if(k==='ArrowRight'||k==='d'||k==='D'){doMove('right');e.preventDefault();}
+    else if(k==='u'||k==='U')undo();
+  });
+  var touchX=null,touchY=null;
+  gridEl.addEventListener('touchstart',function(e){
+    touchX=e.touches[0].clientX;touchY=e.touches[0].clientY;
+  },{passive:true});
+  gridEl.addEventListener('touchend',function(e){
+    if(touchX===null)return;
+    var dx=e.changedTouches[0].clientX-touchX,dy=e.changedTouches[0].clientY-touchY;
+    if(Math.abs(dx)>24||Math.abs(dy)>24){
+      if(Math.abs(dx)>Math.abs(dy))doMove(dx>0?'right':'left');
+      else doMove(dy>0?'down':'up');
+    }
+    touchX=touchY=null;
+  },{passive:true});
+  var restored=false;
+  try{
+    var d=JSON.parse(lsGet('game2048-save')||'null');
+    if(d&&d.grid&&d.grid.length===4){
+      grid=d.grid;score=d.score||0;history=d.history||[];won=!!d.won;restored=true;
+    }
+  }catch(e){}
+  if(restored)render();else newGame();
+  if('serviceWorker' in navigator){
+    try{navigator.serviceWorker.register('./game2048-sw.js');}catch(e){}
+  }
+})();
+}
+</script>
+</body>
+</html>

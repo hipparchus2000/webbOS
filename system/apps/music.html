@@ -1,0 +1,173 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Local music player: playlist, file playback, sample tones, .jmusic export">
+<meta name="theme-color" content="#1e8449"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Music">
+<link rel="manifest" href="./music.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%231e8449'/%3E%3Ccircle cx='34' cy='74' r='13' fill='white'/%3E%3Ccircle cx='76' cy='66' r='13' fill='white'/%3E%3Cpath d='M47 74 V24 L89 16 V66' stroke='white' stroke-width='7' fill='none'/%3E%3C/svg%3E">
+<title>Music</title><style>
+*{margin:0;padding:0;box-sizing:border-box}body{font-family:'Segoe UI',Tahoma,sans-serif;background:#e8f3ec;height:100vh;display:flex;flex-direction:column}
+.bar{background:#1e8449;color:#fff;padding:6px 8px;display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.bar button{background:#27ae60;color:#fff;border:0;padding:6px 10px;border-radius:4px;cursor:pointer;font-size:13px}
+.bar button:hover{background:#229954}.bar button.on{background:#145a32;outline:2px solid #abebc6}
+.note{font-size:12px;background:#f9e79f;padding:5px 10px;color:#555}
+#list{flex:1;overflow:auto;padding:10px}
+.track{background:#fff;border:1px solid #c8e0d0;border-radius:5px;padding:8px 10px;margin-bottom:6px;cursor:pointer;font-size:14px;display:flex;gap:8px;align-items:center}
+.track.cur{background:#d5f5e3;border-color:#27ae60;font-weight:600}
+.track .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.track .meta{font-size:11px;color:#777;font-weight:400}
+.track button{background:#e74c3c;color:#fff;border:0;border-radius:3px;padding:2px 8px;cursor:pointer}
+.badge{background:#f39c12;color:#fff;border-radius:3px;padding:0 4px;font-size:10px}
+.empty{text-align:center;color:#666;padding:40px}
+.player{background:#145a32;color:#fff;padding:10px}
+#now{font-size:14px;margin-bottom:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.controls{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.controls button{background:#27ae60;color:#fff;border:0;padding:8px 14px;border-radius:4px;cursor:pointer;font-size:15px}
+#prog{flex:1;min-width:120px}.time{font-size:12px;min-width:86px;text-align:center}
+.status{background:#f0f7f2;border-top:1px solid #bcd8c6;padding:5px 10px;font-size:12px;min-height:26px}
+</style></head><body>
+<div class="bar"><b>Music</b>
+<button id="btnAdd">Add audio files…</button><input type="file" id="fileIn" accept="audio/*" multiple style="display:none">
+<button id="btnTones">Add sample tones</button>
+<button id="btnShuffle">Shuffle: off</button><button id="btnRepeat">Repeat: off</button>
+<button id="btnClear">Clear playlist</button>
+<button id="btnExport">Export .jmusic</button><button id="btnImport">Import .jmusic</button>
+<input type="file" id="impIn" accept=".jmusic,application/json" style="display:none"></div>
+<div class="note">Local only — audio files play from your device via object URLs and are never uploaded. File contents are not saved (re-add files after reloading; only playlist names are remembered). <span class="badge">SAMPLE</span> tones are generated live with WebAudio, if available.</div>
+<div id="list"></div>
+<div class="player"><div id="now">Nothing playing.</div>
+<div class="controls"><button id="btnPrev">⏮</button><button id="btnPlay">▶</button><button id="btnNext">⏭</button>
+<span class="time" id="tCur">0:00</span><input type="range" id="prog" min="0" max="1000" value="0"><span class="time" id="tDur">0:00</span>
+<label style="font-size:12px">Vol <input type="range" id="vol" min="0" max="100" value="80" style="width:70px"></label></div></div>
+<div class="status" id="status">Ready.</div>
+<audio id="audio"></audio>
+<script>
+'use strict';
+var KEY='music.v1', tracks=[], cur=-1, playing=false, shuffle=false, repeat=false;
+var audio=document.getElementById('audio'), actx=null, osc=null, gain=null, toneTimer=null, toneStart=0, toneOffset=0;
+function $(id){return document.getElementById(id);}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function status(m){$('status').textContent=m;}
+function uid(){return 't'+Date.now().toString(36)+Math.floor(Math.random()*1e6).toString(36);}
+function fmt(s){if(!isFinite(s)||s<0)s=0;s=Math.floor(s);return Math.floor(s/60)+':'+('0'+(s%60)).slice(-2);}
+function store(){try{localStorage.setItem(KEY,JSON.stringify(tracks.map(function(t){
+ return {name:t.name,size:t.size||0,kind:t.kind,freq:t.freq||0,dur:t.dur||0};})));}catch(e){}}
+function load(){try{var a=JSON.parse(localStorage.getItem(KEY)||'[]');
+ if(a&&a.length!==undefined)a.forEach(function(t){if(t&&t.name)tracks.push({id:uid(),name:String(t.name),
+  size:t.size||0,kind:t.kind==='sample'?'sample':'missing',freq:t.freq||440,dur:t.dur||8,url:null});});}catch(e){}}
+function render(){var L=$('list');L.innerHTML='';
+ if(!tracks.length)L.innerHTML='<div class="empty">Playlist is empty. Add audio files or sample tones.</div>';
+ tracks.forEach(function(t,i){var d=document.createElement('div');d.className='track'+(i===cur?' cur':'');
+  var meta=t.kind==='sample'?'generated tone · '+fmt(t.dur):t.kind==='missing'?'file not loaded — re-add it to play':
+   (t.size?Math.round(t.size/1024)+' KB':'');
+  d.innerHTML='<span>'+(i+1)+'.</span><span class="nm">'+(t.kind==='sample'?'<span class="badge">SAMPLE</span> ':'')
+   +esc(t.name)+'</span><span class="meta">'+esc(meta)+'</span><button title="Remove">✕</button>';
+  d.onclick=function(){playAt(i);};
+  d.getElementsByTagName('button')[0].onclick=function(e){e.stopPropagation();removeAt(i);};
+  L.appendChild(d);});
+ $('btnPlay').textContent=playing?'⏸':'▶';}
+function removeAt(i){if(i===cur)stopAll();if(tracks[i].url){try{URL.revokeObjectURL(tracks[i].url);}catch(e){}}
+ tracks.splice(i,1);if(cur>i)cur--;else if(cur===i)cur=-1;store();render();status('Removed track.');}
+function stopTone(){if(toneTimer){clearInterval(toneTimer);toneTimer=null;}
+ if(osc){try{osc.stop();}catch(e){}try{osc.disconnect();}catch(e){}osc=null;}}
+function stopAll(){playing=false;try{audio.pause();}catch(e){}stopTone();render();}
+function setProgress(c,d){$('tCur').textContent=fmt(c);$('tDur').textContent=fmt(d);
+ $('prog').value=d>0?Math.round(1000*c/d):0;}
+function playAt(i){if(i<0||i>=tracks.length)return;var t=tracks[i];
+ stopTone();try{audio.pause();}catch(e){}
+ if(t.kind==='missing'){cur=i;playing=false;render();
+  status('“'+t.name+'” is only a remembered playlist entry — re-add the file to play it.');return;}
+ cur=i;$('now').textContent=(t.kind==='sample'?'[SAMPLE] ':'')+t.name;
+ if(t.kind==='sample')playTone(t,0);
+ else{audio.src=t.url;audio.volume=$('vol').value/100;
+  var p=null;try{p=audio.play();}catch(e){}
+  if(p&&p.catch)p.catch(function(){playing=false;render();status('Playback was blocked or the file format is unsupported.');});
+  playing=true;}
+ render();}
+function playTone(t,offset){var AC=window.AudioContext||window.webkitAudioContext;
+ if(!AC){playing=false;status('WebAudio is not available in this browser, so sample tones cannot play. Audio files may still work.');render();return;}
+ try{if(!actx)actx=new AC();if(actx.state==='suspended')actx.resume();
+  gain=actx.createGain();gain.gain.value=($('vol').value/100)*0.18;gain.connect(actx.destination);
+  osc=actx.createOscillator();osc.type='sine';
+  /* gentle two-note sample melody around the base frequency */
+  var now=actx.currentTime,notes=[1,1.25,1.5,1.25],step=(t.dur-offset)/Math.max(1,Math.round((t.dur-offset)/2));
+  osc.frequency.setValueAtTime(t.freq*Math.pow(2,0),now);
+  for(var k=0;k*step<t.dur-offset;k++)
+   osc.frequency.setValueAtTime(t.freq*notes[k%4],now+k*step);
+  osc.connect(gain);osc.start();
+  toneOffset=offset;toneStart=Date.now();playing=true;
+  toneTimer=setInterval(function(){var c=toneOffset+(Date.now()-toneStart)/1000;
+   if(c>=t.dur){onEnded();}else setProgress(c,t.dur);},200);
+  setProgress(offset,t.dur);status('Playing generated SAMPLE tone.');
+ }catch(e){playing=false;status('WebAudio failed: '+e.message);render();}}
+function pauseResume(){if(cur<0){if(tracks.length)playAt(0);return;}
+ var t=tracks[cur];
+ if(playing){playing=false;
+  if(t.kind==='sample'){toneOffset+=(Date.now()-toneStart)/1000;stopTone();}
+  else try{audio.pause();}catch(e){}
+ }else{
+  if(t.kind==='sample')playTone(t,Math.min(toneOffset,t.dur-0.1));
+  else if(t.kind==='file'){var p=null;try{p=audio.play();}catch(e){}
+   if(p&&p.catch)p.catch(function(){status('Playback blocked.');});playing=true;}
+  else{playAt(cur);return;}}
+ render();}
+function nextIndex(){if(!tracks.length)return -1;
+ if(shuffle&&tracks.length>1){var n=cur;while(n===cur)n=Math.floor(Math.random()*tracks.length);return n;}
+ return cur+1<tracks.length?cur+1:(repeat?0:-1);}
+function onEnded(){stopTone();playing=false;
+ if(repeat&&cur>=0){playAt(cur);return;}
+ var n=nextIndex();if(n>=0)playAt(n);else{setProgress(0,0);render();status('End of playlist.');}}
+function addFiles(files){var n=0;
+ Array.prototype.forEach.call(files,function(f){
+  var url=null;try{url=URL.createObjectURL(f);}catch(e){}
+  if(!url){status('Object URLs unavailable — cannot play local files in this browser.');return;}
+  tracks.push({id:uid(),name:f.name,size:f.size,kind:'file',url:url});n++;});
+ store();render();if(n)status('Added '+n+' track(s). Click one to play.');}
+function addTones(){[['Sample tone — C4 area',262],['Sample tone — E4 area',330],['Sample tone — A4 area',440]]
+ .forEach(function(s){tracks.push({id:uid(),name:s[0],kind:'sample',freq:s[1],dur:8,size:0,url:null});});
+ store();render();status('Added 3 generated SAMPLE tones (WebAudio).');}
+function download(name,text){var b=new Blob([text],{type:'application/json'}),u=null;
+ try{u=URL.createObjectURL(b);}catch(e){}
+ var a=document.createElement('a');a.href=u||('data:application/json;charset=utf-8,'+encodeURIComponent(text));
+ a.download=name;document.body.appendChild(a);a.click();document.body.removeChild(a);
+ if(u)setTimeout(function(){try{URL.revokeObjectURL(u);}catch(e){}},2000);}
+function exportData(){return {format:'jmusic',version:1,exported:new Date().toISOString(),
+ note:'Playlist metadata only — audio file contents are not included; re-add files to play them.',
+ tracks:tracks.map(function(t){return {name:t.name,size:t.size||0,kind:t.kind,freq:t.freq||0,dur:t.dur||0};})};}
+function importData(obj){if(!obj||obj.format!=='jmusic'||!obj.tracks||obj.tracks.length===undefined)
+  throw new Error('Not a .jmusic file.');var n=0;
+ obj.tracks.forEach(function(t){if(t&&t.name){tracks.push({id:uid(),name:String(t.name),size:t.size||0,
+  kind:t.kind==='sample'?'sample':'missing',freq:t.freq||440,dur:t.dur||8,url:null});n++;}});
+ store();render();return n;}
+$('btnAdd').onclick=function(){$('fileIn').click();};
+$('fileIn').onchange=function(){addFiles(this.files);this.value='';};
+$('btnTones').onclick=addTones;
+$('btnShuffle').onclick=function(){shuffle=!shuffle;this.textContent='Shuffle: '+(shuffle?'on':'off');this.className=shuffle?'on':'';};
+$('btnRepeat').onclick=function(){repeat=!repeat;this.textContent='Repeat: '+(repeat?'on':'off');this.className=repeat?'on':'';};
+$('btnClear').onclick=function(){stopAll();tracks.forEach(function(t){if(t.url)try{URL.revokeObjectURL(t.url);}catch(e){}});
+ tracks=[];cur=-1;$('now').textContent='Nothing playing.';setProgress(0,0);store();render();status('Playlist cleared.');};
+$('btnExport').onclick=function(){download('playlist.jmusic',JSON.stringify(exportData(),null,2));
+ status('Exported playlist metadata ('+tracks.length+' tracks) to playlist.jmusic. Audio data is not included.');};
+$('btnImport').onclick=function(){$('impIn').click();};
+$('impIn').onchange=function(){var f=this.files[0];this.value='';if(!f)return;
+ var r=new FileReader();r.onload=function(){try{status('Imported '+importData(JSON.parse(String(r.result)))
+  +' playlist entr(ies). File tracks need re-adding before they can play.');}
+  catch(e){status('Import failed: '+e.message);}};
+ r.onerror=function(){status('Import failed: could not read file.');};r.readAsText(f);};
+$('btnPlay').onclick=pauseResume;
+$('btnNext').onclick=function(){var n=nextIndex();if(n>=0)playAt(n);else status('No next track.');};
+$('btnPrev').onclick=function(){if(cur>0)playAt(cur-1);else if(tracks.length)playAt(0);};
+$('prog').oninput=function(){if(cur<0)return;var t=tracks[cur],frac=this.value/1000;
+ if(t.kind==='sample'){if(playing){stopTone();playTone(t,frac*t.dur);}else{toneOffset=frac*t.dur;setProgress(toneOffset,t.dur);}}
+ else if(isFinite(audio.duration)&&audio.duration>0){try{audio.currentTime=frac*audio.duration;}catch(e){}}};
+$('vol').oninput=function(){audio.volume=this.value/100;
+ if(gain)try{gain.gain.value=(this.value/100)*0.18;}catch(e){}};
+audio.ontimeupdate=function(){setProgress(audio.currentTime,audio.duration);};
+audio.onended=onEnded;
+audio.onerror=function(){if(cur>=0&&tracks[cur].kind==='file'){playing=false;render();
+ status('Could not play that file (unsupported format?).');}};
+if('serviceWorker' in navigator){try{navigator.serviceWorker.register('./music-sw.js');}catch(e){}}
+load();if(!tracks.length)addTones();else render();
+if(typeof module!=='undefined'&&module.exports)module.exports={fmt:fmt,exportData:exportData,importData:importData,esc:esc};
+</script></body></html>

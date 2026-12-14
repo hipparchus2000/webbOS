@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Snake game with speed levels and best score">
+<meta name="theme-color" content="#1e7a3e">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Snake">
+<link rel="manifest" href="./snake.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%231e7a3e'/%3E%3Crect x='14' y='58' width='18' height='18' fill='%23a5d6a7'/%3E%3Crect x='34' y='58' width='18' height='18' fill='%2366bb6a'/%3E%3Crect x='54' y='58' width='18' height='18' fill='%232e9e4f'/%3E%3Crect x='54' y='36' width='18' height='18' fill='%232e9e4f'/%3E%3Ccircle cx='84' cy='24' r='9' fill='%23e05252'/%3E%3C/svg%3E">
+<title>Snake</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background:linear-gradient(135deg,#14532d,#1e7a3e);min-height:100vh;color:#fff;display:flex;flex-direction:column;align-items:center;padding:14px}
+h1{margin-bottom:6px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:8px 0;align-items:center}
+button,select{padding:10px 16px;font-size:15px;font-weight:600;border:none;border-radius:8px;cursor:pointer;background:#e8f5e9;color:#14532d}
+button:active{background:#f2b705}
+#info{font-size:18px;font-weight:700;min-height:26px;text-align:center}
+canvas{background:#0e2a18;border:3px solid #a5d6a7;border-radius:6px;width:min(92vw,480px);height:min(92vw,480px);touch-action:none}
+#controls{display:grid;grid-template-columns:repeat(3,64px);grid-template-rows:repeat(3,56px);gap:6px;margin-top:12px}
+#controls button{font-size:22px;padding:0}
+#up{grid-column:2;grid-row:1}#left{grid-column:1;grid-row:2}
+#down{grid-column:2;grid-row:3}#right{grid-column:3;grid-row:2}
+#pauseBtn2{grid-column:2;grid-row:2;font-size:15px}
+.help{opacity:.85;font-size:13px;margin-top:10px;text-align:center;max-width:520px}
+</style>
+</head>
+<body>
+<h1>&#128013; Snake</h1>
+<div id="info"></div>
+<div class="bar">
+<button id="newBtn">New game</button>
+<button id="pauseBtn">Pause</button>
+<label>Speed <select id="speedSel"><option value="220">Slow</option><option value="150" selected>Normal</option><option value="95">Fast</option><option value="60">Turbo</option></select></label>
+</div>
+<canvas id="game" width="480" height="480"></canvas>
+<div id="controls">
+<button id="up">&#9650;</button>
+<button id="left">&#9664;</button>
+<button id="pauseBtn2">&#10073;&#10073;</button>
+<button id="right">&#9654;</button>
+<button id="down">&#9660;</button>
+</div>
+<div class="help">Arrow keys / WASD, on-screen buttons, or swipe. Eat apples, don't hit the walls or yourself. Speed creeps up as you eat.</div>
+<script>
+'use strict';
+/* ---------- Pure snake logic (no DOM) ---------- */
+var SnakeLogic=(function(){
+  var SIZE=20;
+  function newGame(){
+    var mid=Math.floor(SIZE/2);
+    var s={snake:[{x:mid,y:mid},{x:mid-1,y:mid},{x:mid-2,y:mid}],
+           dir:{x:1,y:0},pendingDir:{x:1,y:0},food:null,score:0,over:false,won:false};
+    s.food=placeFood(s);
+    return s;
+  }
+  function placeFood(s){
+    var free=[];
+    for(var y=0;y<SIZE;y++)for(var x=0;x<SIZE;x++){
+      var onSnake=false;
+      for(var i=0;i<s.snake.length;i++)
+        if(s.snake[i].x===x&&s.snake[i].y===y){onSnake=true;break;}
+      if(!onSnake)free.push({x:x,y:y});
+    }
+    if(!free.length)return null;
+    return free[Math.floor(Math.random()*free.length)];
+  }
+  function setDirection(s,dx,dy){
+    // ignore reversing into yourself (judged against current heading)
+    if(s.snake.length>1&&dx===-s.dir.x&&dy===-s.dir.y)return false;
+    s.pendingDir={x:dx,y:dy};
+    return true;
+  }
+  // advance one step; returns 'ok' | 'eat' | 'dead' | 'won'
+  function step(s){
+    if(s.over)return 'dead';
+    s.dir=s.pendingDir;
+    var head={x:s.snake[0].x+s.dir.x,y:s.snake[0].y+s.dir.y};
+    if(head.x<0||head.y<0||head.x>=SIZE||head.y>=SIZE){s.over=true;return 'dead';}
+    var eating=s.food&&head.x===s.food.x&&head.y===s.food.y;
+    // body to check: tail vacates unless eating
+    var limit=eating?s.snake.length:s.snake.length-1;
+    for(var i=0;i<limit;i++)
+      if(s.snake[i].x===head.x&&s.snake[i].y===head.y){s.over=true;return 'dead';}
+    s.snake.unshift(head);
+    if(eating){
+      s.score+=10;
+      s.food=placeFood(s);
+      if(!s.food){s.over=true;s.won=true;return 'won';}
+      return 'eat';
+    }
+    s.snake.pop();
+    return 'ok';
+  }
+  function intervalFor(base,score){
+    return Math.max(45,base-Math.floor(score/50)*8);
+  }
+  return {SIZE:SIZE,newGame:newGame,placeFood:placeFood,
+    setDirection:setDirection,step:step,intervalFor:intervalFor};
+})();
+if(typeof module!=='undefined'&&module.exports)module.exports=SnakeLogic;
+
+/* ---------- UI ---------- */
+function lsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
+function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
+if(typeof document!=='undefined'&&document.getElementById&&document.getElementById('game')){
+(function(){
+  var cv=document.getElementById('game'),ctx=cv.getContext('2d'),
+      info=document.getElementById('info'),speedSel=document.getElementById('speedSel');
+  var CELL=cv.width/SnakeLogic.SIZE;
+  var game,best=+(lsGet('snake-best')||0),timer=null,paused=false,started=false;
+  function renderInfo(msg){
+    info.textContent=msg||('Score '+game.score+'   Best '+best+'   Length '+game.snake.length);
+  }
+  function restartTimer(){
+    if(timer)clearInterval(timer);
+    timer=setInterval(tick,SnakeLogic.intervalFor(+speedSel.value,game.score));
+  }
+  function newGame(){
+    game=SnakeLogic.newGame();paused=false;started=false;
+    document.getElementById('pauseBtn').textContent='Pause';
+    renderInfo('Press an arrow key or tap a direction to start. Best '+best);
+    draw();
+    if(timer)clearInterval(timer);
+  }
+  function start(){
+    if(started||game.over)return;
+    started=true;restartTimer();renderInfo();
+  }
+  function tick(){
+    if(paused||game.over)return;
+    var res=SnakeLogic.step(game);
+    if(res==='eat'){
+      if(game.score>best){best=game.score;lsSet('snake-best',String(best));}
+      restartTimer(); // speed up gradually
+    }
+    if(res==='dead'||res==='won'){
+      if(game.score>best){best=game.score;lsSet('snake-best',String(best));}
+      renderInfo(game.won?'🏆 You filled the board! Score '+game.score
+                         :'💀 Game over — score '+game.score+' (best '+best+')');
+      if(timer)clearInterval(timer);
+    }else renderInfo();
+    draw();
+  }
+  function draw(){
+    ctx.fillStyle='#0e2a18';ctx.fillRect(0,0,cv.width,cv.height);
+    ctx.strokeStyle='rgba(255,255,255,.05)';
+    for(var i=1;i<SnakeLogic.SIZE;i++){
+      ctx.beginPath();ctx.moveTo(i*CELL,0);ctx.lineTo(i*CELL,cv.height);ctx.stroke();
+      ctx.beginPath();ctx.moveTo(0,i*CELL);ctx.lineTo(cv.width,i*CELL);ctx.stroke();
+    }
+    if(game.food){
+      ctx.fillStyle='#e05252';
+      ctx.beginPath();
+      ctx.arc(game.food.x*CELL+CELL/2,game.food.y*CELL+CELL/2,CELL*0.38,0,Math.PI*2);
+      ctx.fill();
+      ctx.fillStyle='#2e9e4f';
+      ctx.fillRect(game.food.x*CELL+CELL/2-1,game.food.y*CELL+2,3,6);
+    }
+    for(i=game.snake.length-1;i>=0;i--){
+      var seg=game.snake[i];
+      var t=game.snake.length>1?i/(game.snake.length-1):0;
+      ctx.fillStyle=i===0?'#a5d6a7':('rgb('+Math.round(46+40*(1-t))+','+
+        Math.round(158-50*t)+','+Math.round(79-20*t)+')');
+      var pad=i===0?1:2;
+      ctx.fillRect(seg.x*CELL+pad,seg.y*CELL+pad,CELL-2*pad,CELL-2*pad);
+      if(i===0){
+        ctx.fillStyle='#0e2a18';
+        var ex=seg.x*CELL+CELL/2+game.dir.x*5,ey=seg.y*CELL+CELL/2+game.dir.y*5;
+        ctx.beginPath();ctx.arc(ex-game.dir.y*5,ey-game.dir.x*5,2.4,0,Math.PI*2);ctx.fill();
+        ctx.beginPath();ctx.arc(ex+game.dir.y*5,ey+game.dir.x*5,2.4,0,Math.PI*2);ctx.fill();
+      }
+    }
+    if(paused){
+      ctx.fillStyle='rgba(0,0,0,.55)';ctx.fillRect(0,0,cv.width,cv.height);
+      ctx.fillStyle='#fff';ctx.font='bold 30px sans-serif';ctx.textAlign='center';
+      ctx.fillText('Paused',cv.width/2,cv.height/2);
+    }
+  }
+  function steer(dx,dy){
+    if(game.over)return;
+    SnakeLogic.setDirection(game,dx,dy);
+    start();
+  }
+  function togglePause(){
+    if(!started||game.over)return;
+    paused=!paused;
+    document.getElementById('pauseBtn').textContent=paused?'Resume':'Pause';
+    draw();
+  }
+  document.getElementById('newBtn').onclick=newGame;
+  document.getElementById('pauseBtn').onclick=togglePause;
+  document.getElementById('pauseBtn2').onclick=togglePause;
+  speedSel.onchange=function(){if(started&&!game.over)restartTimer();};
+  document.getElementById('up').onclick=function(){steer(0,-1);};
+  document.getElementById('down').onclick=function(){steer(0,1);};
+  document.getElementById('left').onclick=function(){steer(-1,0);};
+  document.getElementById('right').onclick=function(){steer(1,0);};
+  document.addEventListener('keydown',function(e){
+    var k=e.key;
+    if(k==='ArrowUp'||k==='w'||k==='W'){steer(0,-1);e.preventDefault();}
+    else if(k==='ArrowDown'||k==='s'||k==='S'){steer(0,1);e.preventDefault();}
+    else if(k==='ArrowLeft'||k==='a'||k==='A'){steer(-1,0);e.preventDefault();}
+    else if(k==='ArrowRight'||k==='d'||k==='D'){steer(1,0);e.preventDefault();}
+    else if(k===' '||k==='p'||k==='P'){togglePause();e.preventDefault();}
+  });
+  var touchX=null,touchY=null;
+  cv.addEventListener('touchstart',function(e){
+    touchX=e.touches[0].clientX;touchY=e.touches[0].clientY;
+  },{passive:true});
+  cv.addEventListener('touchend',function(e){
+    if(touchX===null)return;
+    var dx=e.changedTouches[0].clientX-touchX,dy=e.changedTouches[0].clientY-touchY;
+    if(Math.abs(dx)>24||Math.abs(dy)>24){
+      if(Math.abs(dx)>Math.abs(dy))steer(dx>0?1:-1,0);else steer(0,dy>0?1:-1);
+    }
+    touchX=touchY=null;
+  },{passive:true});
+  newGame();
+  if('serviceWorker' in navigator){
+    try{navigator.serviceWorker.register('./snake-sw.js');}catch(e){}
+  }
+})();
+}
+</script>
+</body>
+</html>

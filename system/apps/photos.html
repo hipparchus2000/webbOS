@@ -1,0 +1,128 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Local photo viewer: grid, slideshow, .jphotos import/export">
+<meta name="theme-color" content="#7d3c98"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Photos">
+<link rel="manifest" href="./photos.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%237d3c98'/%3E%3Ccircle cx='70' cy='28' r='12' fill='%23f9e79f'/%3E%3Cpath d='M8 88 L38 48 L58 72 L72 56 L94 88 Z' fill='white'/%3E%3C/svg%3E">
+<title>Photos</title><style>
+*{margin:0;padding:0;box-sizing:border-box}body{font-family:'Segoe UI',Tahoma,sans-serif;background:#ece7f0;height:100vh;display:flex;flex-direction:column}
+.bar{background:#7d3c98;color:#fff;padding:6px 8px;display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.bar b{margin-right:4px}.bar button{background:#9b59b6;color:#fff;border:0;padding:6px 10px;border-radius:4px;cursor:pointer;font-size:13px}
+.bar button:hover{background:#884ea0}.bar button:disabled{background:#999;cursor:default}
+.note{font-size:12px;background:#f9e79f;padding:5px 10px;color:#555}
+#grid{flex:1;overflow:auto;padding:12px;display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:12px;align-content:start}
+.card{background:#fff;border-radius:6px;overflow:hidden;box-shadow:0 1px 5px rgba(0,0,0,.25);cursor:pointer;border:3px solid transparent}
+.card.sel{border-color:#7d3c98}.card img{width:100%;height:120px;object-fit:cover;display:block;background:#ddd}
+.cap{font-size:12px;padding:5px 7px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{background:#f39c12;color:#fff;border-radius:3px;padding:0 4px;font-size:10px}
+.empty{grid-column:1/-1;text-align:center;color:#666;padding:40px}
+.status{background:#f4f0f7;border-top:1px solid #cbb8d8;padding:5px 10px;font-size:12px;min-height:26px}
+#viewer{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;flex-direction:column;z-index:9}
+#viewer.open{display:flex}#viewer img{flex:1;min-height:0;width:100%;object-fit:contain}
+.vbar{color:#fff;padding:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
+.vbar button{background:#9b59b6;color:#fff;border:0;padding:6px 12px;border-radius:4px;cursor:pointer}
+#vname{flex:1;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+</style></head><body>
+<div class="bar"><b>Photos</b>
+<button id="btnAdd">Add photos…</button><input type="file" id="fileIn" accept="image/*" multiple style="display:none">
+<button id="btnSamples">Add sample placeholders</button>
+<button id="btnShow">Slideshow</button><button id="btnDel">Delete selected</button>
+<button id="btnExport">Export .jphotos</button><button id="btnImport">Import .jphotos</button>
+<input type="file" id="impIn" accept=".jphotos,application/json" style="display:none">
+<span id="count"></span></div>
+<div class="note">Local only — photos stay in this browser (localStorage, size-guarded). Nothing is uploaded. Items marked <span class="badge">SAMPLE</span> are generated placeholders, not real photos.</div>
+<div id="grid"></div><div class="status" id="status">Ready.</div>
+<div id="viewer"><div class="vbar"><span id="vname"></span>
+<button id="vPrev">◀ Prev</button><button id="vPlay">▶ Slideshow</button><button id="vNext">Next ▶</button>
+<button id="vDel">Delete</button><button id="vClose">Close ✕</button></div><img id="vimg" alt=""></div>
+<script>
+'use strict';
+var MAX_FILE=1500000, KEY='photos.v1', photos=[], selId=null, viewIdx=-1, timer=null;
+function $(id){return document.getElementById(id);}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function status(m){$('status').textContent=m;}
+function uid(){return 'p'+Date.now().toString(36)+Math.floor(Math.random()*1e6).toString(36);}
+function store(){try{localStorage.setItem(KEY,JSON.stringify(photos));return true;}
+ catch(e){status('Storage full/unavailable — photos kept for this session only, not saved. Export .jphotos to keep them.');return false;}}
+function load(){try{var r=localStorage.getItem(KEY);if(r){var a=JSON.parse(r);if(a&&a.length!==undefined)photos=a;}}catch(e){photos=[];}}
+function sampleSVG(n,hue,label){var s="<svg xmlns='http://www.w3.org/2000/svg' width='640' height='480'>"
+ +"<rect width='640' height='480' fill='hsl("+hue+",55%,72%)'/>"
+ +"<circle cx='"+(120+n*90)+"' cy='110' r='48' fill='hsl("+(hue+50)+",85%,60%)'/>"
+ +"<path d='M0 480 L200 "+(240+n*20)+" L360 380 L480 "+(260+n*15)+" L640 480 Z' fill='hsl("+hue+",45%,42%)'/>"
+ +"<text x='320' y='455' font-family='sans-serif' font-size='30' fill='white' text-anchor='middle'>SAMPLE "+label+"</text></svg>";
+ return 'data:image/svg+xml;charset=utf-8,'+encodeURIComponent(s);}
+function addSamples(){var hues=[265,200,140,25];for(var i=0;i<4;i++)
+ photos.push({id:uid(),name:'Sample placeholder '+(i+1),dataUrl:sampleSVG(i,hues[i],String(i+1)),added:Date.now(),size:0,sample:true});
+ store();render();status('Added 4 generated SAMPLE placeholders.');}
+function render(){var g=$('grid');g.innerHTML='';
+ if(!photos.length)g.innerHTML='<div class="empty">No photos yet. Use “Add photos…” or add sample placeholders.</div>';
+ photos.forEach(function(p,i){var d=document.createElement('div');d.className='card'+(p.id===selId?' sel':'');
+  d.innerHTML='<img alt=""><div class="cap">'+(p.sample?'<span class="badge">SAMPLE</span> ':'')+esc(p.name)+'</div>';
+  d.getElementsByTagName('img')[0].src=p.dataUrl;
+  d.onclick=function(){selId=p.id;render();};
+  d.ondblclick=function(){openViewer(i);};g.appendChild(d);});
+ $('count').textContent=photos.length+' photo(s)';}
+function openViewer(i){if(!photos.length)return;viewIdx=(i+photos.length)%photos.length;
+ var p=photos[viewIdx];$('vimg').src=p.dataUrl;
+ $('vname').textContent=(viewIdx+1)+' / '+photos.length+' — '+(p.sample?'[SAMPLE] ':'')+p.name;
+ $('viewer').className='open';}
+function closeViewer(){stopShow();$('viewer').className='';}
+function stopShow(){if(timer){clearInterval(timer);timer=null;$('vPlay').textContent='▶ Slideshow';}}
+function toggleShow(){if(timer){stopShow();return;}
+ if(!photos.length){status('Nothing to show.');return;}
+ if(viewIdx<0||$('viewer').className!=='open')openViewer(0);
+ $('vPlay').textContent='⏸ Pause';
+ timer=setInterval(function(){openViewer(viewIdx+1);},3000);}
+function deleteAt(i){if(i<0||i>=photos.length)return;var n=photos[i].name;
+ photos.splice(i,1);selId=null;store();render();status('Deleted “'+n+'”.');
+ if($('viewer').className==='open'){if(photos.length)openViewer(Math.min(i,photos.length-1));else closeViewer();}}
+function addFiles(files){var pending=files.length,added=0,skipped=[];
+ if(!pending)return;
+ Array.prototype.forEach.call(files,function(f){
+  if(f.size>MAX_FILE){skipped.push(f.name+' ('+Math.round(f.size/1024)+' KB > '+Math.round(MAX_FILE/1024)+' KB limit)');done();return;}
+  if(f.type&&f.type.indexOf('image/')!==0){skipped.push(f.name+' (not an image)');done();return;}
+  var r=new FileReader();
+  r.onload=function(){photos.push({id:uid(),name:f.name,dataUrl:String(r.result),added:Date.now(),size:f.size,sample:false});added++;done();};
+  r.onerror=function(){skipped.push(f.name+' (read error)');done();};
+  try{r.readAsDataURL(f);}catch(e){skipped.push(f.name+' (read error)');done();}
+ });
+ function done(){if(--pending>0)return;store();render();
+  status('Added '+added+' photo(s).'+(skipped.length?' Skipped: '+skipped.join('; '):''));}}
+function download(name,text){var b=new Blob([text],{type:'application/json'}),u=null;
+ try{u=URL.createObjectURL(b);}catch(e){}
+ var a=document.createElement('a');a.href=u||('data:application/json;charset=utf-8,'+encodeURIComponent(text));
+ a.download=name;document.body.appendChild(a);a.click();document.body.removeChild(a);
+ if(u)setTimeout(function(){try{URL.revokeObjectURL(u);}catch(e){}},2000);}
+function exportData(){return {format:'jphotos',version:1,exported:new Date().toISOString(),
+ photos:photos.map(function(p){return {name:p.name,added:p.added,size:p.size||0,sample:!!p.sample,dataUrl:p.dataUrl};})};}
+function importData(obj){if(!obj||obj.format!=='jphotos'||!obj.photos||obj.photos.length===undefined)
+  throw new Error('Not a .jphotos file.');
+ var n=0;obj.photos.forEach(function(p){if(p&&typeof p.dataUrl==='string'&&p.dataUrl.indexOf('data:image/')===0){
+  photos.push({id:uid(),name:String(p.name||'Imported photo'),dataUrl:p.dataUrl,added:p.added||Date.now(),size:p.size||0,sample:!!p.sample});n++;}});
+ store();render();return n;}
+$('btnAdd').onclick=function(){$('fileIn').click();};
+$('fileIn').onchange=function(){addFiles(this.files);this.value='';};
+$('btnSamples').onclick=addSamples;
+$('btnShow').onclick=toggleShow;
+$('btnDel').onclick=function(){var i=-1;photos.forEach(function(p,j){if(p.id===selId)i=j;});
+ if(i<0)status('Select a photo first (single click), then Delete. Double-click opens it.');else deleteAt(i);};
+$('btnExport').onclick=function(){download('photos.jphotos',JSON.stringify(exportData(),null,2));
+ status('Exported '+photos.length+' photo(s) (metadata + embedded image data) to photos.jphotos.');};
+$('btnImport').onclick=function(){$('impIn').click();};
+$('impIn').onchange=function(){var f=this.files[0];this.value='';if(!f)return;
+ var r=new FileReader();r.onload=function(){try{status('Imported '+importData(JSON.parse(String(r.result)))+' photo(s).');}
+  catch(e){status('Import failed: '+e.message);}};
+ r.onerror=function(){status('Import failed: could not read file.');};r.readAsText(f);};
+$('vPrev').onclick=function(){openViewer(viewIdx-1);};
+$('vNext').onclick=function(){openViewer(viewIdx+1);};
+$('vPlay').onclick=toggleShow;$('vClose').onclick=closeViewer;
+$('vDel').onclick=function(){deleteAt(viewIdx);};
+document.onkeydown=function(e){if($('viewer').className!=='open')return;
+ if(e.key==='Escape')closeViewer();else if(e.key==='ArrowRight')openViewer(viewIdx+1);
+ else if(e.key==='ArrowLeft')openViewer(viewIdx-1);};
+if('serviceWorker' in navigator){try{navigator.serviceWorker.register('./photos-sw.js');}catch(e){}}
+load();if(!photos.length)addSamples();else render();
+if(typeof module!=='undefined'&&module.exports)module.exports={sampleSVG:sampleSVG,exportData:exportData,importData:importData,esc:esc};
+</script></body></html>

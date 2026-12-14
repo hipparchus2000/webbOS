@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Minesweeper with difficulties, flags and best times">
+<meta name="theme-color" content="#37474f">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Minesweeper">
+<link rel="manifest" href="./minesweeper.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%2337474f'/%3E%3Ccircle cx='50' cy='54' r='26' fill='%23111'/%3E%3Cpath d='M50 14v14M50 80v10M14 54h10M76 54h10M25 29l8 8M75 29l-8 8' stroke='%23111' stroke-width='7'/%3E%3C/svg%3E">
+<title>Minesweeper</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background:linear-gradient(135deg,#263238,#455a64);min-height:100vh;color:#fff;display:flex;flex-direction:column;align-items:center;padding:16px}
+h1{margin-bottom:6px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:8px 0;align-items:center}
+button,select{padding:9px 14px;font-size:15px;font-weight:600;border:none;border-radius:8px;cursor:pointer;background:#eceff1;color:#263238}
+button.on{background:#f2b705}
+#info{font-size:17px;font-weight:700;min-height:26px;text-align:center}
+#wrap{overflow:auto;max-width:96vw;padding:4px}
+#grid{display:grid;gap:2px;background:#90a4ae;padding:4px;border-radius:6px;width:max-content;margin:0 auto}
+.cell{width:32px;height:32px;display:flex;align-items:center;justify-content:center;font-weight:800;font-size:17px;cursor:pointer;user-select:none;background:#b0bec5;border-radius:3px;color:#111}
+.cell:hover{background:#cfd8dc}
+.cell.open{background:#eceff1;cursor:default}
+.cell.mine{background:#e05252}
+.cell.flag{background:#b0bec5}
+.n1{color:#1565c0}.n2{color:#2e7d32}.n3{color:#c62828}.n4{color:#283593}
+.n5{color:#6a1b1b}.n6{color:#00838f}.n7{color:#111}.n8{color:#616161}
+.help{opacity:.85;font-size:13px;margin-top:10px;text-align:center;max-width:560px}
+@media(max-width:560px){.cell{width:28px;height:28px;font-size:15px}}
+</style>
+</head>
+<body>
+<h1>&#128163; Minesweeper</h1>
+<div id="info"></div>
+<div class="bar">
+<label>Difficulty <select id="diffSel">
+<option value="beginner">Beginner 9×9 · 10</option>
+<option value="intermediate" selected>Intermediate 16×16 · 40</option>
+<option value="expert">Expert 30×16 · 99</option>
+</select></label>
+<button id="newBtn">&#128578; New game</button>
+<button id="flagBtn">Flag mode: off</button>
+</div>
+<div id="wrap"><div id="grid"></div></div>
+<div class="help">Left-click / tap to reveal, right-click to flag (or use Flag mode). Click a revealed number whose flags match to clear its neighbours. First click is always safe.</div>
+<script>
+'use strict';
+/* ---------- Pure minesweeper logic (no DOM) ---------- */
+var MinesLogic=(function(){
+  var LEVELS={beginner:{w:9,h:9,mines:10},
+              intermediate:{w:16,h:16,mines:40},
+              expert:{w:30,h:16,mines:99}};
+  function neighbours(w,h,i){
+    var r=Math.floor(i/w),c=i%w,out=[];
+    for(var dr=-1;dr<=1;dr++)for(var dc=-1;dc<=1;dc++){
+      if(!dr&&!dc)continue;
+      var nr=r+dr,nc=c+dc;
+      if(nr>=0&&nr<h&&nc>=0&&nc<w)out.push(nr*w+nc);
+    }
+    return out;
+  }
+  // board: {w,h,mineCount,mines:[bool],count:[n],open:[bool],flag:[bool],placed:bool}
+  function newBoard(level){
+    var L=LEVELS[level]||LEVELS.beginner,n=L.w*L.h;
+    var b={level:level,w:L.w,h:L.h,mineCount:L.mines,mines:[],count:[],open:[],flag:[],placed:false};
+    for(var i=0;i<n;i++){b.mines.push(false);b.count.push(0);b.open.push(false);b.flag.push(false);}
+    return b;
+  }
+  function placeMines(b,safe){
+    var banned={};banned[safe]=1;
+    neighbours(b.w,b.h,safe).forEach(function(i){banned[i]=1;});
+    var spots=[];
+    for(var i=0;i<b.w*b.h;i++)if(!banned[i])spots.push(i);
+    for(var k=spots.length-1;k>0;k--){
+      var j=Math.floor(Math.random()*(k+1)),t=spots[k];spots[k]=spots[j];spots[j]=t;
+    }
+    for(var m=0;m<b.mineCount;m++)b.mines[spots[m]]=true;
+    for(i=0;i<b.w*b.h;i++){
+      if(b.mines[i]){b.count[i]=-1;continue;}
+      var c=0,ns=neighbours(b.w,b.h,i);
+      for(var q=0;q<ns.length;q++)if(b.mines[ns[q]])c++;
+      b.count[i]=c;
+    }
+    b.placed=true;
+    return b;
+  }
+  // reveal cell i (flood fill); returns 'mine' | 'ok'
+  function reveal(b,i){
+    if(b.open[i]||b.flag[i])return 'ok';
+    if(!b.placed)placeMines(b,i);
+    if(b.mines[i]){b.open[i]=true;return 'mine';}
+    var stack=[i];
+    while(stack.length){
+      var cur=stack.pop();
+      if(b.open[cur]||b.flag[cur]||b.mines[cur])continue;
+      b.open[cur]=true;
+      if(b.count[cur]===0){
+        var ns=neighbours(b.w,b.h,cur);
+        for(var q=0;q<ns.length;q++)if(!b.open[ns[q]])stack.push(ns[q]);
+      }
+    }
+    return 'ok';
+  }
+  // chord: if flags around an open number match it, reveal the rest
+  function chord(b,i){
+    if(!b.open[i]||b.count[i]<=0)return 'ok';
+    var ns=neighbours(b.w,b.h,i),flags=0,q;
+    for(q=0;q<ns.length;q++)if(b.flag[ns[q]])flags++;
+    if(flags!==b.count[i])return 'ok';
+    for(q=0;q<ns.length;q++){
+      if(!b.open[ns[q]]&&!b.flag[ns[q]]){
+        if(reveal(b,ns[q])==='mine')return 'mine';
+      }
+    }
+    return 'ok';
+  }
+  function isWon(b){
+    for(var i=0;i<b.w*b.h;i++)if(!b.mines[i]&&!b.open[i])return false;
+    return b.placed;
+  }
+  function flagsUsed(b){var n=0;for(var i=0;i<b.flag.length;i++)if(b.flag[i])n++;return n;}
+  return {LEVELS:LEVELS,newBoard:newBoard,placeMines:placeMines,reveal:reveal,
+    chord:chord,isWon:isWon,neighbours:neighbours,flagsUsed:flagsUsed};
+})();
+if(typeof module!=='undefined'&&module.exports)module.exports=MinesLogic;
+
+/* ---------- UI ---------- */
+function lsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
+function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
+if(typeof document!=='undefined'&&document.getElementById&&document.getElementById('grid')){
+(function(){
+  var gridEl=document.getElementById('grid'),info=document.getElementById('info'),
+      diffSel=document.getElementById('diffSel'),flagBtn=document.getElementById('flagBtn'),
+      newBtn=document.getElementById('newBtn');
+  var board=null,seconds=0,timer=null,over=false,flagMode=false,started=false;
+  function fmt(s){var m=Math.floor(s/60),ss=s%60;return m+':'+(ss<10?'0':'')+ss;}
+  function save(){
+    lsSet('mines-save',JSON.stringify({board:board,seconds:seconds,over:over,started:started}));
+  }
+  function startTimer(){
+    if(timer)clearInterval(timer);
+    timer=setInterval(function(){
+      if(started&&!over){seconds++;renderInfo();if(seconds%5===0)save();}
+    },1000);
+  }
+  function renderInfo(msg){
+    var best=lsGet('mines-best-'+board.level);
+    info.textContent=msg||('💣 '+(board.mineCount-MinesLogic.flagsUsed(board))+
+      '   ⏱ '+fmt(seconds)+(best?'   Best '+fmt(+best):''));
+  }
+  function newGame(){
+    board=MinesLogic.newBoard(diffSel.value);
+    seconds=0;over=false;started=false;
+    newBtn.textContent='🙂 New game';
+    save();render();
+  }
+  function render(){
+    gridEl.style.gridTemplateColumns='repeat('+board.w+',32px)';
+    gridEl.innerHTML='';
+    for(var i=0;i<board.w*board.h;i++){
+      (function(i){
+        var d=document.createElement('div');d.className='cell';
+        if(board.open[i]){
+          d.className+=' open';
+          if(board.mines[i]){d.className+=' mine';d.textContent='💣';}
+          else if(board.count[i]>0){d.textContent=board.count[i];d.className+=' n'+board.count[i];}
+        }else if(board.flag[i]){
+          d.className+=' flag';d.textContent='🚩';
+          if(over&&board.placed&&!board.mines[i])d.textContent='❌';
+        }else if(over&&board.placed&&board.mines[i]){
+          d.textContent='💣';
+        }
+        d.onclick=function(){onCell(i,false);};
+        d.oncontextmenu=function(e){e.preventDefault();onCell(i,true);};
+        gridEl.appendChild(d);
+      })(i);
+    }
+    if(!over)renderInfo();
+  }
+  function finish(won){
+    over=true;
+    if(won){
+      for(var i=0;i<board.flag.length;i++)if(board.mines[i])board.flag[i]=true;
+      var best=lsGet('mines-best-'+board.level);
+      if(!best||seconds<+best)lsSet('mines-best-'+board.level,String(seconds));
+      newBtn.textContent='😎 New game';
+      render();renderInfo('🎉 You win in '+fmt(seconds)+'!');
+    }else{
+      newBtn.textContent='😵 New game';
+      render();renderInfo('💥 Boom! Game over — time '+fmt(seconds));
+    }
+    save();
+  }
+  function onCell(i,rightClick){
+    if(over)return;
+    var wantFlag=rightClick||flagMode;
+    if(wantFlag){
+      if(board.open[i])return;
+      board.flag[i]=!board.flag[i];
+      save();render();return;
+    }
+    if(board.flag[i])return;
+    if(!started){started=true;startTimer();}
+    var res=board.open[i]?MinesLogic.chord(board,i):MinesLogic.reveal(board,i);
+    if(res==='mine'){finish(false);return;}
+    if(MinesLogic.isWon(board)){finish(true);return;}
+    save();render();
+  }
+  newBtn.onclick=newGame;
+  diffSel.onchange=newGame;
+  flagBtn.onclick=function(){
+    flagMode=!flagMode;
+    flagBtn.textContent='Flag mode: '+(flagMode?'on':'off');
+    flagBtn.className=flagMode?'on':'';
+  };
+  var restored=false;
+  try{
+    var d=JSON.parse(lsGet('mines-save')||'null');
+    if(d&&d.board&&d.board.w&&d.board.mines){
+      board=d.board;seconds=d.seconds||0;over=!!d.over;started=!!d.started;
+      diffSel.value=board.level;restored=true;
+    }
+  }catch(e){}
+  if(restored){render();startTimer();if(over)renderInfo('Game over — start a new game.');}
+  else newGame();
+  if('serviceWorker' in navigator){
+    try{navigator.serviceWorker.register('./minesweeper-sw.js');}catch(e){}
+  }
+})();
+}
+</script>
+</body>
+</html>

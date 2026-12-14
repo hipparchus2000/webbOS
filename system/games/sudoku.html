@@ -1,0 +1,317 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Sudoku with generated puzzles, pencil marks and timer">
+<meta name="theme-color" content="#2f4b7c">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Sudoku">
+<link rel="manifest" href="./sudoku.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%232f4b7c'/%3E%3Ctext x='50' y='72' font-size='56' text-anchor='middle' fill='white' font-family='sans-serif' font-weight='bold'%3E9%3C/text%3E%3C/svg%3E">
+<title>Sudoku</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background:linear-gradient(135deg,#1d3357,#2f4b7c);min-height:100vh;color:#fff;display:flex;flex-direction:column;align-items:center;padding:16px}
+h1{margin-bottom:6px}
+.bar{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:8px 0;align-items:center}
+button,select{padding:9px 14px;font-size:15px;font-weight:600;border:none;border-radius:8px;cursor:pointer;background:#dbe7f7;color:#1d3357}
+button.on{background:#f2b705;color:#222}
+button:hover{filter:brightness(1.08)}
+#info{font-size:16px;font-weight:600;min-height:24px;text-align:center}
+#grid{display:grid;grid-template-columns:repeat(9,1fr);width:min(94vw,486px);height:min(94vw,486px);background:#fff;border:3px solid #111;border-radius:4px;overflow:hidden}
+.cell{border:1px solid #bbb;display:flex;align-items:center;justify-content:center;font-size:clamp(18px,5vw,28px);color:#1450a0;cursor:pointer;user-select:none;position:relative;background:#fff}
+.cell.given{color:#111;font-weight:700}
+.cell.sel{background:#ffe28a}
+.cell.peer{background:#e8f0fb}
+.cell.same{background:#bcd6f7}
+.cell.wrong{color:#c0392b;background:#fdecea}
+.cell.br{border-right:3px solid #111}.cell.bb{border-bottom:3px solid #111}
+.notes{display:grid;grid-template-columns:repeat(3,1fr);width:100%;height:100%;font-size:clamp(9px,2.4vw,13px);color:#555;text-align:center;align-items:center}
+#pad{display:grid;grid-template-columns:repeat(9,1fr);gap:6px;width:min(94vw,486px);margin-top:12px}
+#pad button{padding:14px 0;font-size:20px}
+.help{opacity:.85;font-size:13px;margin-top:10px;text-align:center;max-width:520px}
+</style>
+</head>
+<body>
+<h1>Sudoku</h1>
+<div id="info"></div>
+<div class="bar">
+<label>Difficulty <select id="diffSel"><option value="easy">Easy</option><option value="medium" selected>Medium</option><option value="hard">Hard</option></select></label>
+<button id="newBtn">New puzzle</button>
+<button id="pencilBtn">Pencil: off</button>
+<button id="checkBtn">Check</button>
+<button id="hintBtn">Hint</button>
+<button id="eraseBtn">Erase</button>
+</div>
+<div id="grid"></div>
+<div id="pad"></div>
+<div class="help">Tap a cell then a number (or use keyboard: arrows, 1–9, Delete; P toggles pencil marks). Every puzzle has a unique solution.</div>
+<script>
+'use strict';
+/* ---------- Pure sudoku logic (no DOM). Grid = array of 81, 0 = empty ---------- */
+var SudokuLogic=(function(){
+  function shuffled(a){a=a.slice();for(var i=a.length-1;i>0;i--){var j=Math.floor(Math.random()*(i+1));var t=a[i];a[i]=a[j];a[j]=t;}return a;}
+  function candidates(g,i){
+    var r=Math.floor(i/9),c=i%9,used={},j;
+    for(j=0;j<9;j++){used[g[r*9+j]]=1;used[g[j*9+c]]=1;}
+    var br=Math.floor(r/3)*3,bc=Math.floor(c/3)*3;
+    for(var dr=0;dr<3;dr++)for(var dc=0;dc<3;dc++)used[g[(br+dr)*9+bc+dc]]=1;
+    var out=[];for(j=1;j<=9;j++)if(!used[j])out.push(j);
+    return out;
+  }
+  function pickCell(g){
+    var best=-1,bestC=null;
+    for(var i=0;i<81;i++)if(g[i]===0){
+      var cs=candidates(g,i);
+      if(cs.length===0)return {i:i,cs:cs};
+      if(!bestC||cs.length<bestC.length){best=i;bestC=cs;if(cs.length===1)break;}
+    }
+    return best<0?null:{i:best,cs:bestC};
+  }
+  function countSolutions(g,limit){
+    g=g.slice();var count=0;
+    function rec(){
+      if(count>=limit)return;
+      var pick=pickCell(g);
+      if(!pick){count++;return;}
+      for(var k=0;k<pick.cs.length;k++){
+        g[pick.i]=pick.cs[k];rec();g[pick.i]=0;
+        if(count>=limit)return;
+      }
+    }
+    rec();
+    return count;
+  }
+  function solve(g){
+    g=g.slice();
+    function rec(){
+      var pick=pickCell(g);
+      if(!pick)return true;
+      for(var k=0;k<pick.cs.length;k++){
+        g[pick.i]=pick.cs[k];
+        if(rec())return true;
+        g[pick.i]=0;
+      }
+      return false;
+    }
+    return rec()?g:null;
+  }
+  function fullGrid(){
+    var g=[];for(var i=0;i<81;i++)g.push(0);
+    function rec(){
+      var pick=pickCell(g);
+      if(!pick)return true;
+      var cs=shuffled(pick.cs);
+      for(var k=0;k<cs.length;k++){g[pick.i]=cs[k];if(rec())return true;g[pick.i]=0;}
+      return false;
+    }
+    rec();
+    return g;
+  }
+  var TARGETS={easy:42,medium:33,hard:27};
+  function generate(difficulty){
+    var solution=fullGrid();
+    var puzzle=solution.slice();
+    var target=TARGETS[difficulty]||33;
+    var order=shuffled(range(81));
+    var clues=81;
+    // remove in symmetric pairs where possible, keeping a unique solution
+    for(var n=0;n<order.length&&clues>target;n++){
+      var i=order[n], j=80-i;
+      if(puzzle[i]===0)continue;
+      var cells=(j!==i&&puzzle[j]!==0&&clues-2>=target)?[i,j]:[i];
+      var saved=[];for(var q=0;q<cells.length;q++)saved.push(puzzle[cells[q]]);
+      for(var q2=0;q2<cells.length;q2++)puzzle[cells[q2]]=0;
+      if(countSolutions(puzzle,2)!==1){
+        for(var q3=0;q3<cells.length;q3++)puzzle[cells[q3]]=saved[q3];
+      }else clues-=cells.length;
+    }
+    return {puzzle:puzzle,solution:solution,clues:clues};
+  }
+  function range(n){var a=[];for(var i=0;i<n;i++)a.push(i);return a;}
+  function isComplete(g,solution){
+    for(var i=0;i<81;i++)if(g[i]!==solution[i])return false;
+    return true;
+  }
+  return {candidates:candidates,countSolutions:countSolutions,solve:solve,
+    fullGrid:fullGrid,generate:generate,isComplete:isComplete,TARGETS:TARGETS};
+})();
+if(typeof module!=='undefined'&&module.exports)module.exports=SudokuLogic;
+
+/* ---------- UI ---------- */
+function lsGet(k){try{return localStorage.getItem(k);}catch(e){return null;}}
+function lsSet(k,v){try{localStorage.setItem(k,v);}catch(e){}}
+if(typeof document!=='undefined'&&document.getElementById&&document.getElementById('grid')){
+(function(){
+  var gridEl=document.getElementById('grid'),info=document.getElementById('info'),
+      pad=document.getElementById('pad'),diffSel=document.getElementById('diffSel'),
+      pencilBtn=document.getElementById('pencilBtn');
+  var puzzle=[],solution=[],values=[],given=[],notes=[],selected=-1,
+      pencil=false,seconds=0,timer=null,done=false,checkedWrong={};
+  function fmt(s){var m=Math.floor(s/60),ss=s%60;return m+':'+(ss<10?'0':'')+ss;}
+  function bestKey(){return 'sudoku-best-'+diffSel.value;}
+  function save(){
+    lsSet('sudoku-save',JSON.stringify({puzzle:puzzle,solution:solution,values:values,
+      notes:notes,diff:diffSel.value,seconds:seconds,done:done}));
+  }
+  function startTimer(){
+    if(timer)clearInterval(timer);
+    timer=setInterval(function(){if(!done){seconds++;renderInfo();if(seconds%5===0)save();}},1000);
+  }
+  function renderInfo(){
+    var best=lsGet(bestKey());
+    info.textContent=(done?'Solved! ':'')+'Time '+fmt(seconds)+
+      (best?'  ·  Best ('+diffSel.value+') '+fmt(+best):'');
+  }
+  function newPuzzle(){
+    info.textContent='Generating…';
+    setTimeout(function(){
+      var g=SudokuLogic.generate(diffSel.value);
+      puzzle=g.puzzle;solution=g.solution;values=puzzle.slice();
+      given=[];for(var gi=0;gi<puzzle.length;gi++)given.push(puzzle[gi]!==0);
+      notes=[];for(var i=0;i<81;i++)notes.push([]);
+      selected=-1;seconds=0;done=false;checkedWrong={};
+      save();render();startTimer();
+    },30);
+  }
+  function render(){
+    gridEl.innerHTML='';
+    var selVal=selected>=0?values[selected]:0;
+    for(var i=0;i<81;i++){
+      (function(i){
+        var r=Math.floor(i/9),c=i%9;
+        var d=document.createElement('div');
+        d.className='cell'+(given[i]?' given':'');
+        if(c%3===2&&c<8)d.className+=' br';
+        if(r%3===2&&r<8)d.className+=' bb';
+        if(selected>=0){
+          var sr=Math.floor(selected/9),sc=selected%9;
+          if(i===selected)d.className+=' sel';
+          else if(r===sr||c===sc||(Math.floor(r/3)===Math.floor(sr/3)&&Math.floor(c/3)===Math.floor(sc/3)))
+            d.className+=' peer';
+          if(selVal&&values[i]===selVal&&i!==selected)d.className+=' same';
+        }
+        if(checkedWrong[i])d.className+=' wrong';
+        if(values[i])d.textContent=values[i];
+        else if(notes[i].length){
+          var nd=document.createElement('div');nd.className='notes';
+          for(var n=1;n<=9;n++){
+            var sp=document.createElement('span');
+            sp.textContent=notes[i].indexOf(n)>=0?n:'';
+            nd.appendChild(sp);
+          }
+          d.appendChild(nd);
+        }
+        d.onclick=function(){selected=i;render();};
+        gridEl.appendChild(d);
+      })(i);
+    }
+    renderInfo();
+  }
+  function clearNotesAround(i,val){
+    var r=Math.floor(i/9),c=i%9;
+    for(var j=0;j<81;j++){
+      var jr=Math.floor(j/9),jc=j%9;
+      if(jr===r||jc===c||(Math.floor(jr/3)===Math.floor(r/3)&&Math.floor(jc/3)===Math.floor(c/3))){
+        var k=notes[j].indexOf(val);
+        if(k>=0)notes[j].splice(k,1);
+      }
+    }
+  }
+  function enter(n){
+    if(selected<0||given[selected]||done)return;
+    delete checkedWrong[selected];
+    if(pencil){
+      if(values[selected])return;
+      var k=notes[selected].indexOf(n);
+      if(k>=0)notes[selected].splice(k,1);else{notes[selected].push(n);notes[selected].sort();}
+    }else{
+      values[selected]=(values[selected]===n)?0:n;
+      if(values[selected]){notes[selected]=[];clearNotesAround(selected,n);}
+      if(SudokuLogic.isComplete(values,solution)){
+        done=true;
+        var best=lsGet(bestKey());
+        if(!best||seconds<+best)lsSet(bestKey(),String(seconds));
+      }
+    }
+    save();render();
+  }
+  for(var n=1;n<=9;n++){
+    (function(n){
+      var b=document.createElement('button');b.textContent=n;
+      b.onclick=function(){enter(n);};pad.appendChild(b);
+    })(n);
+  }
+  document.getElementById('newBtn').onclick=newPuzzle;
+  diffSel.onchange=newPuzzle;
+  pencilBtn.onclick=function(){
+    pencil=!pencil;
+    pencilBtn.textContent='Pencil: '+(pencil?'on':'off');
+    pencilBtn.className=pencil?'on':'';
+  };
+  document.getElementById('eraseBtn').onclick=function(){
+    if(selected<0||given[selected]||done)return;
+    values[selected]=0;notes[selected]=[];delete checkedWrong[selected];
+    save();render();
+  };
+  document.getElementById('checkBtn').onclick=function(){
+    checkedWrong={};var wrong=0,empty=0;
+    for(var i=0;i<81;i++){
+      if(!values[i])empty++;
+      else if(values[i]!==solution[i]){checkedWrong[i]=1;wrong++;}
+    }
+    render();
+    info.textContent=wrong?wrong+' wrong cell'+(wrong>1?'s':'')+' highlighted.':
+      (empty?'All filled cells correct — '+empty+' to go.':'All correct!');
+  };
+  document.getElementById('hintBtn').onclick=function(){
+    if(done)return;
+    var empties=[];
+    for(var i=0;i<81;i++)if(values[i]!==solution[i])empties.push(i);
+    if(!empties.length)return;
+    var i=(selected>=0&&values[selected]!==solution[selected]&&!given[selected])
+      ?selected:empties[Math.floor(Math.random()*empties.length)];
+    values[i]=solution[i];notes[i]=[];selected=i;delete checkedWrong[i];
+    clearNotesAround(i,values[i]);
+    seconds+=30; // hint penalty
+    if(SudokuLogic.isComplete(values,solution))done=true;
+    save();render();
+  };
+  document.addEventListener('keydown',function(e){
+    var k=e.key;
+    if(k>='1'&&k<='9')enter(+k);
+    else if(k==='Backspace'||k==='Delete'||k==='0')document.getElementById('eraseBtn').onclick();
+    else if(k==='p'||k==='P')pencilBtn.onclick();
+    else if(k.indexOf('Arrow')===0){
+      e.preventDefault();
+      if(selected<0)selected=0;
+      var r=Math.floor(selected/9),c=selected%9;
+      if(k==='ArrowUp')r=Math.max(0,r-1);
+      if(k==='ArrowDown')r=Math.min(8,r+1);
+      if(k==='ArrowLeft')c=Math.max(0,c-1);
+      if(k==='ArrowRight')c=Math.min(8,c+1);
+      selected=r*9+c;render();
+    }
+  });
+  // restore or start
+  var restored=false;
+  try{
+    var d=JSON.parse(lsGet('sudoku-save')||'null');
+    if(d&&d.puzzle&&d.puzzle.length===81&&d.solution){
+      puzzle=d.puzzle;solution=d.solution;values=d.values;notes=d.notes||[];
+      while(notes.length<81)notes.push([]);
+      given=[];for(var gi=0;gi<puzzle.length;gi++)given.push(puzzle[gi]!==0);
+      if(d.diff)diffSel.value=d.diff;
+      seconds=d.seconds||0;done=!!d.done;restored=true;
+    }
+  }catch(e){}
+  if(restored){render();startTimer();}else newPuzzle();
+  if('serviceWorker' in navigator){
+    try{navigator.serviceWorker.register('./sudoku-sw.js');}catch(e){}
+  }
+})();
+}
+</script>
+</body>
+</html>

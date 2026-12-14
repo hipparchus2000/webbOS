@@ -5,8 +5,8 @@ Builds a disk image from the vendored system/apps + system/games
 (scripts/sync-apps.py), boots x86_64 in QEMU, logs in, navigates to
 each app/game, performs a core action via the serial browser hooks,
 and screenshots it. Fails (exit 1) if any app does not navigate or
-throws an uncaught JS error — except SWANS.HTM, a known-failing
-Three.js game kept as a tracked exception.
+throws an uncaught JS error. SWANS.HTM (Three.js/WebGL) must load
+three.min.js and degrade gracefully where WebGL is unavailable.
 
 Usage: python3 tests/office_apps_games.py [NAME.HTM ...]
 Part of the LenaOS test pipeline alongside tests/stage77_final.py.
@@ -26,8 +26,14 @@ FILES = [("SHEET.HTM","apps/sheet.html"),("WRITE.HTM","apps/richtext-editor.html
          ("SOLIT.HTM","games/solitaire.html"),("MAHJ.HTM","games/mahjong.html"),
          ("BACKG.HTM","games/backgammon.html"),("INVAD.HTM","games/invaders.html"),
          ("PLATF.HTM","games/platform.html"),("DARTS.HTM","games/chicken-darts.html"),
-         ("DECIS.HTM","games/decision.html"),("SWANS.HTM","games/swans.html")]
-KNOWN_FAILING = {"SWANS.HTM"}  # uncaught error (Three.js); tracked, not a regression gate
+         ("DECIS.HTM","games/decision.html"),("SWANS.HTM","games/swans.html"),
+         ("CALC.HTM","apps/calc.html"),("CALEN.HTM","apps/calendar.html"),
+         ("NOTES.HTM","apps/notes.html"),("WEATH.HTM","apps/weather.html"),
+         ("CLOCK.HTM","apps/clock.html"),("PHOTO.HTM","apps/photos.html"),
+         ("MUSIC.HTM","apps/music.html"),("EMAIL.HTM","apps/email.html"),
+         ("CHESS.HTM","games/chess.html"),("SUDOK.HTM","games/sudoku.html"),
+         ("MINES.HTM","games/minesweeper.html"),("BLOCK.HTM","games/blocks.html"),
+         ("SNAKE.HTM","games/snake.html"),("G2048.HTM","games/game2048.html")]
 
 ACTIONS = {
  "SHEET.HTM": [("browser click 200 300","click"),("browser type 42","type"),
@@ -51,7 +57,31 @@ ACTIONS = {
  "BACKG.HTM": [("browser click 512 384","click")],
  "DARTS.HTM": [("browser click 512 384","click")],
  "DECIS.HTM": [("browser click 512 384","click")],
- "SWANS.HTM": [("browser eval typeof THREE","eval =>")],
+ "SWANS.HTM": [("browser eval typeof THREE","eval =>"),
+               ("browser eval document.body.textContent.indexOf('WebGL')","eval =>")],
+ "CALC.HTM": [("browser click 512 400","click"),
+              ("browser eval document.querySelectorAll('button').length","eval =>")],
+ "CALEN.HTM": [("browser click 512 300","click"),
+               ("browser eval document.body.textContent.indexOf('Calendar')","eval =>")],
+ "NOTES.HTM": [("browser click 200 200","click"),
+               ("browser eval document.body.textContent.indexOf('Notes')","eval =>")],
+ "WEATH.HTM": [("browser eval document.body.textContent.indexOf('SAMPLE')","eval =>")],
+ "CLOCK.HTM": [("browser eval document.body.textContent.indexOf('Clock')","eval =>")],
+ "PHOTO.HTM": [("browser click 300 300","click"),
+               ("browser eval document.body.textContent.indexOf('SAMPLE')","eval =>")],
+ "MUSIC.HTM": [("browser click 300 300","click"),
+               ("browser eval document.body.textContent.indexOf('SAMPLE')","eval =>")],
+ "EMAIL.HTM": [("browser click 200 300","click"),
+               ("browser eval document.body.textContent.indexOf('Outbox')","eval =>")],
+ "CHESS.HTM": [("browser click 400 400","click"),
+               ("browser eval document.querySelectorAll('*').length","eval =>")],
+ "SUDOK.HTM": [("browser click 400 300","click"),
+               ("browser eval document.querySelectorAll('*').length","eval =>")],
+ "MINES.HTM": [("browser click 400 300","click"),
+               ("browser eval document.querySelectorAll('*').length","eval =>")],
+ "BLOCK.HTM": [("browser key ArrowLeft","key"),("browser key ArrowDown","key")],
+ "SNAKE.HTM": [("browser key ArrowRight","key")],
+ "G2048.HTM": [("browser key ArrowLeft","key"),("browser key ArrowUp","key")],
 }
 
 def run(cmd):
@@ -63,6 +93,10 @@ def make_image():
     run([sys.executable, f"{REPO}/scripts/create-image.py", "--size", "384",
          "-o", img, "--setup-pending", "--system-dir",
          os.path.join(REPO, "system"), BOOTLOADER, KERNEL])
+    # Swans loads three.min.js relative to itself; the flat test
+    # copies need it at the image root too (real image: GAMES/).
+    run([sys.executable, f"{REPO}/scripts/add-files-to-image.py",
+         img, "three.min.js", os.path.join(REPO, "system/games/three.min.js")])
     for name, src in FILES:
         run([sys.executable, f"{REPO}/scripts/add-files-to-image.py",
              img, name, os.path.join(REPO, "system", src)])
@@ -98,7 +132,7 @@ def main():
             vm.pump(2)
             err = "Uncaught" in vm.buf[m:].decode(errors="replace")
             print(f"\n=== {name} nav={ok} uncaught={err}")
-            if (not ok or err) and name not in KNOWN_FAILING:
+            if not ok or err:
                 failures.append(name)
             for cmd, wait in ACTIONS.get(name, []):
                 mm = vm.mark(); vm.cmd(cmd, wait=wait, timeout=90); vm.pump(1)
@@ -118,7 +152,7 @@ def main():
               os.path.getsize(dest) if os.path.exists(dest) else r.stderr.strip())
     if failures:
         print("FAIL:", ", ".join(failures)); return 1
-    print("PASS: all office apps + games (except known-failing SWANS.HTM)")
+    print(f"PASS: all {len(FILES)} office apps + games")
     return 0
 
 if __name__ == "__main__":

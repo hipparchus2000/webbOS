@@ -1,0 +1,36 @@
+{
+  "name": "Weather App",
+  "short_name": "Weather",
+  "description": "Single-file weather log: manual observations, labelled sample data, .jweather JSON",
+  "start_url": "./weather.html",
+  "display": "standalone",
+  "background_color": "#f5f5f5",
+  "theme_color": "#117a65",
+  "orientation": "any",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20192%20192%27%3E%3Crect%20width%3D%27192%27%20height%3D%27192%27%20rx%3D%2724%27%20fill%3D%27%23117a65%27%2F%3E%3Ccircle%20cx%3D%2766%27%20cy%3D%2766%27%20r%3D%2730%27%20fill%3D%27%23f9e79f%27%2F%3E%3Cellipse%20cx%3D%27112%27%20cy%3D%27124%27%20rx%3D%2756%27%20ry%3D%2734%27%20fill%3D%27white%27%2F%3E%3Cellipse%20cx%3D%2778%27%20cy%3D%27136%27%20rx%3D%2742%27%20ry%3D%2727%27%20fill%3D%27white%27%2F%3E%3C%2Fsvg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20192%20192%27%3E%3Crect%20width%3D%27192%27%20height%3D%27192%27%20rx%3D%2724%27%20fill%3D%27%23117a65%27%2F%3E%3Ccircle%20cx%3D%2766%27%20cy%3D%2766%27%20r%3D%2730%27%20fill%3D%27%23f9e79f%27%2F%3E%3Cellipse%20cx%3D%27112%27%20cy%3D%27124%27%20rx%3D%2756%27%20ry%3D%2734%27%20fill%3D%27white%27%2F%3E%3Cellipse%20cx%3D%2778%27%20cy%3D%27136%27%20rx%3D%2742%27%20ry%3D%2727%27%20fill%3D%27white%27%2F%3E%3C%2Fsvg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": [
+    "productivity",
+    "utilities"
+  ],
+  "screenshots": [
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20540%20720%27%3E%3Crect%20width%3D%27540%27%20height%3D%27720%27%20fill%3D%27%23f5f5f5%27%2F%3E%3Crect%20width%3D%27540%27%20height%3D%2760%27%20fill%3D%27%23117a65%27%2F%3E%3Ctext%20x%3D%27270%27%20y%3D%27390%27%20font-size%3D%2780%27%20font-family%3D%27sans-serif%27%20font-weight%3D%27bold%27%20fill%3D%27%23117a65%27%20text-anchor%3D%27middle%27%3EWeather%3C%2Ftext%3E%3C%2Fsvg%3E",
+      "sizes": "540x720",
+      "type": "image/svg+xml",
+      "form_factor": "narrow"
+    }
+  ]
+}

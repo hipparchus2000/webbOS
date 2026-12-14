@@ -42,8 +42,13 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   queries, `localStorage`, and HTTPS via in-tree TLS 1.3 with the full
   Mozilla root store (113 roots). WebAssembly execution is deferred
   (a parser exists).
-- **Apps** — seven native Rust windows: Browser, Notepad, Paint, File
-  Manager, Task Manager, User Manager and Terminal. The App Store dock icon
+- **Apps** — eight native Rust windows: Browser, Notepad, Paint, File
+  Manager, Task Manager, User Manager, Terminal and Settings.
+  **Settings** includes scheduled inference jobs: run a prompt against
+  the local model every hour, daily, weekdays, weekly, on chosen
+  weekdays, or once — persisted in `/JOBS.TXT`, results logged to
+  `/JOBS.LOG`, allowlisted todo tools only. See
+  [docs/SETTINGS.md](docs/SETTINGS.md). The App Store dock icon
   is a stub ("coming soon") — beyond the native windows, the appliance
   ships Jeff's own single-file HTML office suite and games in
   `system/apps/` and `system/games/`, running in LenaOS's own browser
@@ -61,6 +66,20 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   for the 1.5B — that is an emulator rate, not a native one.
   Speech-in is Whisper-tiny.en; speech-out is Piper (VITS) with a
   formant fallback when the voice model is absent.
+  **Entropy-triggered knowledge lookup:** every generated token's
+  entropy is measured; when an answer's mean entropy exceeds a
+  configurable threshold (`ai entropy`, default 1.0 nats) the
+  appliance consults a local knowledge store before trusting the
+  answer, regenerates grounded in the retrieved passage, and cites
+  it. Fallback chain: local store → Wikipedia online (if a network
+  is configured) → an explicit "I don't know, and I can't look it
+  up" — never a fluent guess. The store is pluggable: drop a built
+  `KNOWLEDG.LKB`/`KNOWLEDG.IDX` pair on the boot disk or data
+  partition, or `.lkb` files in `/KNOWLEDGE/`. Chosen Wikipedia
+  tier is Simple English text-only (~1.1 GB ZIM, fits FAT32);
+  `scripts/fetch-wikipedia.py` fetches and converts it,
+  `scripts/build-knowledge.py` builds stores from any articles.
+  See [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md).
 - **Audio** — playback via Intel HDA with AC97 fallback, 48 kHz 16-bit
   stereo, plus HDA capture with voice-activity detection (real-mic
   fidelity unproven in QEMU).
@@ -133,12 +152,23 @@ import/export.
 - **Base** (`system/apps/base.html`, `.jbase`) — typed tables, a
   hand-rolled SQL engine (joins, grouping, aggregates), saved
   queries, record forms and printable reports, CSV in/out.
-- Plus a calculator and a judge app, and the games: **Solitaire**
+- **Daily apps** (14 Dec 2026) — **Calendar** (`.jcal`), **Notes**
+  (`.jnote`), **Weather** (`.jweather`, local-first: SAMPLE-labelled
+  offline data, manual observations, online refresh only on press),
+  **Clock** (`.jclock`, timer/stopwatch/alarms), **Photos**
+  (`.jphotos`, local viewer), **Music** (`.jmusic`, local player),
+  **Email** (`.jmail`, local mailbox shell — no server, Send queues
+  to the Outbox), plus a calculator and a judge app.
+- **Classic games** (14 Dec 2026) — **Chess** (legal moves,
+  alpha-beta engine), **Sudoku** (unique-solution generator),
+  **Minesweeper**, **Blocks** (Tetris-style), **Snake**, **2048**,
+  and the earlier games: **Solitaire**
   (Klondike with proven auto-complete), **Mahjongg** (3D-stacked
   tiles), Backgammon, Space Invaders, Platform, Chicken Darts and
-  Decision Fatigue. One game, Swans (Three.js), still throws an
-  uncaught error in the LenaOS browser and is tracked as a known
-  exception in the test.
+  Decision Fatigue and Swans (Three.js stadium FPS; needs WebGL,
+  so in LenaOS it loads and shows a clear "needs WebGL" message
+  rather than failing). All 28 apps/games pass the pipeline test
+  clean, no exceptions.
 
 ![Spreadsheet in LenaOS](screenshots/lenaos-2026-12-14-spreadsheet.png)
 *Spreadsheet running in LenaOS's own browser, QEMU (14 Dec 2026)*

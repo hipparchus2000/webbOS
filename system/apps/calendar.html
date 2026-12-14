@@ -1,0 +1,319 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Single-file calendar: month view, events, .jcal JSON import/export, autosave">
+<meta name="theme-color" content="#2471a3">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Calendar">
+<link rel="manifest" href="./calendar.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='12' fill='%232471a3'/%3E%3Crect x='12' y='20' width='76' height='68' rx='6' fill='white'/%3E%3Crect x='12' y='20' width='76' height='18' fill='%23aed6f1'/%3E%3Ccircle cx='32' cy='58' r='6' fill='%232471a3'/%3E%3Ccircle cx='52' cy='58' r='6' fill='%23c0392b'/%3E%3Ccircle cx='70' cy='74' r='6' fill='%232471a3'/%3E%3C/svg%3E">
+<title>Calendar</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#f5f5f5; min-height:100vh; display:flex; flex-direction:column; }
+.toolbar { background:#2471a3; color:#fff; padding:8px 10px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+.toolbar button, .panel button { background:#2e86c1; color:#fff; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-size:13px; }
+.toolbar button:hover, .panel button:hover { background:#1a5276; }
+.panel button.secondary { background:#95a5a6; }
+.panel button.danger { background:#c0392b; }
+.toolbar .title { font-weight:700; margin-right:8px; font-size:17px; }
+.toolbar .sep { width:1px; align-self:stretch; background:#5dade2; margin:2px 2px; }
+.main { flex:1; display:flex; gap:0; min-height:0; }
+.content { flex:1; padding:14px; background:#fff; overflow:auto; min-width:0; }
+.sidebar { width:320px; background:#ebf5fb; border-left:1px solid #aed6f1; padding:14px; overflow:auto; }
+.sidebar h2, .content h2 { color:#1a5276; font-size:20px; margin-bottom:10px; }
+.sidebar h3 { color:#1a5276; font-size:14px; margin:14px 0 6px; }
+.month-head { display:flex; align-items:center; gap:10px; margin-bottom:10px; }
+.month-head h2 { margin:0; }
+.weekdays, .grid { display:grid; grid-template-columns:repeat(7,1fr); gap:4px; }
+.weekdays div { text-align:center; font-weight:700; color:#1a5276; padding:6px 0; font-size:13px; }
+.cell { min-height:86px; border:1px solid #d6eaf8; border-radius:6px; padding:5px; background:#fff; cursor:pointer; text-align:left; font-family:inherit; vertical-align:top; }
+.cell:hover { border-color:#2e86c1; }
+.cell.out { background:#f2f3f4; color:#999; }
+.cell.today { border:2px solid #c0392b; background:#fdedec; }
+.cell.selected { outline:3px solid #2471a3; }
+.cell .dnum { font-weight:700; font-size:14px; }
+.cell.today .dnum { color:#c0392b; }
+.chip { display:block; background:#d6eaf8; color:#1a5276; border-radius:3px; padding:2px 4px; margin-top:3px; font-size:11px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.more { font-size:11px; color:#666; }
+.msg { padding:9px 12px; border-radius:4px; margin-bottom:10px; font-size:14px; display:none; white-space:pre-wrap; }
+.msg.error { display:block; background:#fdedec; border:1px solid #e6b0aa; color:#922b21; }
+.msg.ok { display:block; background:#eafaf1; border:1px solid #a9dfbf; color:#1e8449; }
+label { display:block; font-size:13px; font-weight:600; color:#1a5276; margin:10px 0 3px; }
+input[type=text], input[type=date], input[type=time], textarea { width:100%; padding:7px 8px; border:1px solid #bdc3c7; border-radius:4px; font-size:14px; font-family:inherit; }
+textarea { min-height:70px; }
+.row { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+.event-item { display:block; width:100%; text-align:left; background:#fff; border:1px solid #aed6f1; border-radius:4px; padding:8px; margin-bottom:6px; cursor:pointer; font-size:14px; font-family:inherit; }
+.event-item.active { background:#2471a3; color:#fff; }
+.event-item .sub { display:block; font-size:12px; opacity:.8; }
+.note { font-size:13px; color:#555; line-height:1.5; }
+.status-bar { background:#2471a3; color:#d6eaf8; padding:5px 12px; font-size:13px; }
+@media (max-width:800px) { .main { flex-direction:column; } .sidebar { width:auto; border-left:none; border-top:1px solid #aed6f1; } .cell { min-height:58px; } }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <span class="title">Calendar</span>
+  <button id="btn-prev">Previous month</button>
+  <button id="btn-today">Today</button>
+  <button id="btn-next">Next month</button>
+  <span class="sep"></span>
+  <button id="btn-add">Add event</button>
+  <button id="btn-export">Export .jcal</button>
+  <button id="btn-import">Import .jcal</button>
+  <input type="file" id="file-import" accept=".jcal,.json,application/json" hidden>
+</div>
+<div class="main">
+  <div class="content">
+    <div class="msg" id="msg"></div>
+    <div class="month-head"><h2 id="month-title">Month</h2></div>
+    <div class="weekdays"><div>Mon</div><div>Tue</div><div>Wed</div><div>Thu</div><div>Fri</div><div>Sat</div><div>Sun</div></div>
+    <div class="grid" id="grid"></div>
+    <p class="note" style="margin-top:10px">Click a day to select it. Today is outlined in red. Events autosave to this browser; export a .jcal file for a durable copy.</p>
+  </div>
+  <div class="sidebar panel">
+    <h2 id="day-title">Day</h2>
+    <div id="day-events"></div>
+    <h3 id="form-title">New event</h3>
+    <label>Title <input type="text" id="ev-title" placeholder="Event title"></label>
+    <label>Date <input type="date" id="ev-date"></label>
+    <label>Start time (optional) <input type="time" id="ev-time"></label>
+    <label>End time (optional) <input type="time" id="ev-end"></label>
+    <label>Notes <textarea id="ev-notes" placeholder="Notes"></textarea></label>
+    <div class="row">
+      <button id="btn-save">Save event</button>
+      <button id="btn-clear" class="secondary">Clear form</button>
+      <button id="btn-delete" class="danger">Delete event</button>
+    </div>
+  </div>
+</div>
+<div class="status-bar"><span id="status"></span></div>
+<script>
+/*CORE-BEGIN*/
+'use strict';
+var MONTH_NAMES = ['January','February','March','April','May','June','July','August','September','October','November','December'];
+function pad2(n){ n = String(n); return n.length < 2 ? '0' + n : n; }
+function dateKey(y, m, d){ return y + '-' + pad2(m + 1) + '-' + pad2(d); }
+function isLeap(y){ return (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0; }
+function daysInMonth(y, m){ return [31, isLeap(y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m]; }
+function isValidDateKey(s){
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(s || ''))) return false;
+  var p = s.split('-'), y = +p[0], m = +p[1] - 1, d = +p[2];
+  return m >= 0 && m < 12 && d >= 1 && d <= daysInMonth(y, m);
+}
+function isValidTime(s){ return s === '' || /^([01]\d|2[0-3]):[0-5]\d$/.test(String(s || '')); }
+function addMonths(y, m, delta){
+  var t = y * 12 + m + delta;
+  return { year: Math.floor(t / 12), month: ((t % 12) + 12) % 12 };
+}
+/* Monday-first 6x7 grid covering the given month (month 0-11). */
+function monthGrid(y, m){
+  var first = new Date(y, m, 1);
+  var lead = (first.getDay() + 6) % 7; /* Mon=0 */
+  var cells = [], i, dt;
+  for (i = 0; i < 42; i++){
+    dt = new Date(y, m, 1 - lead + i);
+    cells.push({ year: dt.getFullYear(), month: dt.getMonth(), day: dt.getDate(),
+      key: dateKey(dt.getFullYear(), dt.getMonth(), dt.getDate()), inMonth: dt.getMonth() === m });
+  }
+  return cells;
+}
+function validateEvent(raw){
+  raw = raw || {};
+  var title = String(raw.title || '').trim();
+  if (!title) throw new Error('Event title must not be empty');
+  if (!isValidDateKey(raw.date)) throw new Error('Event date must be a valid YYYY-MM-DD date');
+  var time = String(raw.time || ''), end = String(raw.end || '');
+  if (!isValidTime(time)) throw new Error('Start time must be HH:MM');
+  if (!isValidTime(end)) throw new Error('End time must be HH:MM');
+  if (time && end && end < time) throw new Error('End time is before start time');
+  return { id: String(raw.id || ''), title: title, date: raw.date, time: time, end: end,
+    notes: String(raw.notes || '') };
+}
+function sortEvents(events){
+  return events.slice().sort(function(a, b){
+    if (a.date !== b.date) return a.date < b.date ? -1 : 1;
+    if ((a.time || '') !== (b.time || '')) return (a.time || '') < (b.time || '') ? -1 : 1;
+    return a.title < b.title ? -1 : (a.title > b.title ? 1 : 0);
+  });
+}
+function eventsForDay(events, key){
+  return sortEvents(events.filter(function(e){ return e.date === key; }));
+}
+function emptyCalendar(){ return { format: 'jcal', version: 1, events: [] }; }
+function serializeCalendar(cal){
+  return JSON.stringify({ format: 'jcal', version: 1, events: sortEvents(cal.events) }, null, 2);
+}
+function deserializeCalendar(text){
+  var o;
+  try { o = JSON.parse(text); } catch (e) { throw new Error('Not valid JSON: ' + e.message); }
+  if (!o || o.format !== 'jcal') throw new Error('Not a .jcal file (missing format:"jcal")');
+  if (o.version !== 1) throw new Error('Unsupported .jcal version: ' + o.version);
+  if (!Array.isArray(o.events)) throw new Error('.jcal file has no events array');
+  var events = o.events.map(function(e, i){
+    try { return validateEvent(e); }
+    catch (err) { throw new Error('Event ' + (i + 1) + ': ' + err.message); }
+  });
+  events.forEach(function(e, i){ if (!e.id) e.id = 'imported-' + (i + 1); });
+  return { format: 'jcal', version: 1, events: sortEvents(events) };
+}
+/*CORE-END*/
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { MONTH_NAMES: MONTH_NAMES, pad2: pad2, dateKey: dateKey, daysInMonth: daysInMonth,
+    isValidDateKey: isValidDateKey, isValidTime: isValidTime, addMonths: addMonths, monthGrid: monthGrid,
+    validateEvent: validateEvent, sortEvents: sortEvents, eventsForDay: eventsForDay,
+    emptyCalendar: emptyCalendar, serializeCalendar: serializeCalendar, deserializeCalendar: deserializeCalendar };
+}
+</script>
+<script>
+(function(){
+'use strict';
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+var KEY = 'jcal-autosave-v1';
+var now = new Date();
+var viewYear = now.getFullYear(), viewMonth = now.getMonth();
+var selectedKey = dateKey(now.getFullYear(), now.getMonth(), now.getDate());
+var editingId = null;
+var cal = emptyCalendar();
+try {
+  var saved = window.localStorage.getItem(KEY);
+  if (saved) cal = deserializeCalendar(saved);
+} catch (e) { cal = emptyCalendar(); }
+
+function showMsg(text, kind){
+  var m = $('msg'); m.textContent = text || '';
+  m.className = 'msg' + (text ? ' ' + (kind || 'ok') : '');
+}
+function autosave(){
+  try {
+    window.localStorage.setItem(KEY, serializeCalendar(cal));
+    $('status').textContent = cal.events.length + ' event(s) — autosaved to this browser';
+  } catch (e) {
+    $('status').textContent = cal.events.length + ' event(s) — autosave unavailable (' + e.message + '); export a .jcal file';
+  }
+}
+function newId(){ return 'ev-' + Date.now() + '-' + Math.floor(Math.random() * 1000000); }
+function todayKey(){ var d = new Date(); return dateKey(d.getFullYear(), d.getMonth(), d.getDate()); }
+
+function render(){
+  $('month-title').textContent = MONTH_NAMES[viewMonth] + ' ' + viewYear;
+  var cells = monthGrid(viewYear, viewMonth), tk = todayKey(), html = '', i, c, evs, j;
+  for (i = 0; i < cells.length; i++){
+    c = cells[i]; evs = eventsForDay(cal.events, c.key);
+    html += '<button type="button" class="cell' + (c.inMonth ? '' : ' out') +
+      (c.key === tk ? ' today' : '') + (c.key === selectedKey ? ' selected' : '') +
+      '" data-key="' + c.key + '"><span class="dnum">' + c.day + '</span>';
+    for (j = 0; j < Math.min(evs.length, 3); j++)
+      html += '<span class="chip">' + esc((evs[j].time ? evs[j].time + ' ' : '') + evs[j].title) + '</span>';
+    if (evs.length > 3) html += '<span class="more">+' + (evs.length - 3) + ' more</span>';
+    html += '</button>';
+  }
+  $('grid').innerHTML = html;
+  var btns = $('grid').getElementsByTagName('button');
+  for (i = 0; i < btns.length; i++) btns[i].onclick = (function(key){
+    return function(){ selectDay(key); };
+  })(btns[i].getAttribute('data-key'));
+  renderDay();
+}
+function renderDay(){
+  $('day-title').textContent = selectedKey + (selectedKey === todayKey() ? ' (today)' : '');
+  var evs = eventsForDay(cal.events, selectedKey), html = '', i;
+  if (!evs.length) html = '<p class="note">No events this day.</p>';
+  for (i = 0; i < evs.length; i++)
+    html += '<button type="button" class="event-item' + (evs[i].id === editingId ? ' active' : '') +
+      '" data-id="' + esc(evs[i].id) + '">' + esc(evs[i].title) +
+      '<span class="sub">' + esc(evs[i].time ? evs[i].time + (evs[i].end ? '–' + evs[i].end : '') : 'All day') +
+      (evs[i].notes ? ' — ' + esc(evs[i].notes) : '') + '</span></button>';
+  $('day-events').innerHTML = html;
+  var items = $('day-events').getElementsByTagName('button');
+  for (i = 0; i < items.length; i++) items[i].onclick = (function(id){
+    return function(){ editEvent(id); };
+  })(items[i].getAttribute('data-id'));
+  $('btn-delete').style.display = editingId ? '' : 'none';
+  $('form-title').textContent = editingId ? 'Edit event' : 'New event';
+}
+function selectDay(key){
+  selectedKey = key;
+  var p = key.split('-'); viewYear = +p[0]; viewMonth = +p[1] - 1;
+  if (!editingId) $('ev-date').value = key;
+  render();
+}
+function clearForm(){
+  editingId = null;
+  $('ev-title').value = ''; $('ev-date').value = selectedKey;
+  $('ev-time').value = ''; $('ev-end').value = ''; $('ev-notes').value = '';
+  renderDay();
+}
+function editEvent(id){
+  for (var i = 0; i < cal.events.length; i++) if (cal.events[i].id === id){
+    var e = cal.events[i]; editingId = id;
+    $('ev-title').value = e.title; $('ev-date').value = e.date;
+    $('ev-time').value = e.time; $('ev-end').value = e.end; $('ev-notes').value = e.notes;
+    renderDay(); return;
+  }
+}
+function saveEvent(){
+  try {
+    var ev = validateEvent({ id: editingId || newId(), title: $('ev-title').value,
+      date: $('ev-date').value, time: $('ev-time').value, end: $('ev-end').value, notes: $('ev-notes').value });
+    var found = false;
+    cal.events = cal.events.map(function(e){ if (e.id === ev.id){ found = true; return ev; } return e; });
+    if (!found) cal.events.push(ev);
+    cal.events = sortEvents(cal.events);
+    selectedKey = ev.date;
+    var p = ev.date.split('-'); viewYear = +p[0]; viewMonth = +p[1] - 1;
+    editingId = ev.id;
+    autosave(); render(); showMsg('Saved "' + ev.title + '" on ' + ev.date + '.', 'ok');
+  } catch (e) { showMsg(e.message, 'error'); }
+}
+function download(name, text){
+  try {
+    var blob = new Blob([text], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function(){ try { URL.revokeObjectURL(a.href); } catch (e) {} }, 1000);
+  } catch (e) { showMsg('Export failed: ' + e.message, 'error'); }
+}
+
+$('btn-prev').onclick = function(){ var r = addMonths(viewYear, viewMonth, -1); viewYear = r.year; viewMonth = r.month; render(); };
+$('btn-next').onclick = function(){ var r = addMonths(viewYear, viewMonth, 1); viewYear = r.year; viewMonth = r.month; render(); };
+$('btn-today').onclick = function(){ clearForm(); selectDay(todayKey()); };
+$('btn-add').onclick = function(){ clearForm(); $('ev-title').focus(); };
+$('btn-save').onclick = saveEvent;
+$('btn-clear').onclick = clearForm;
+$('btn-delete').onclick = function(){
+  if (!editingId) return;
+  try { if (!window.confirm('Delete this event?')) return; } catch (e) {}
+  cal.events = cal.events.filter(function(e){ return e.id !== editingId; });
+  clearForm(); autosave(); render(); showMsg('Event deleted.', 'ok');
+};
+$('btn-export').onclick = function(){ download('calendar.jcal', serializeCalendar(cal)); };
+$('btn-import').onclick = function(){ $('file-import').click(); };
+$('file-import').onchange = function(){
+  var f = this.files && this.files[0]; if (!f) return;
+  var reader = new FileReader();
+  reader.onload = function(){
+    try {
+      cal = deserializeCalendar(String(reader.result));
+      editingId = null; autosave(); render();
+      showMsg('Imported ' + cal.events.length + ' event(s).', 'ok');
+    } catch (e) { showMsg('Import failed: ' + e.message, 'error'); }
+  };
+  reader.onerror = function(){ showMsg('Could not read that file.', 'error'); };
+  reader.readAsText(f);
+  this.value = '';
+};
+$('ev-date').value = selectedKey;
+autosave(); render();
+try {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./calendar-sw.js');
+} catch (e) {}
+})();
+</script>
+</body>
+</html>

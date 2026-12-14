@@ -1,0 +1,485 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Single-file clock: analogue and digital clock, timer, stopwatch, alarms">
+<meta name="theme-color" content="#212f3d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Clock">
+<link rel="manifest" href="./clock.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='12' fill='%23212f3d'/%3E%3Ccircle cx='50' cy='50' r='38' fill='white'/%3E%3Cpath d='M50 50V28M50 50l16 10' stroke='%23212f3d' stroke-width='6' stroke-linecap='round' fill='none'/%3E%3Ccircle cx='50' cy='50' r='4' fill='%23c0392b'/%3E%3C/svg%3E">
+<title>Clock</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#f5f5f5; min-height:100vh; display:flex; flex-direction:column; }
+.toolbar { background:#212f3d; color:#fff; padding:8px 10px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+.toolbar button, .panel button { background:#2e4053; color:#fff; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-size:13px; }
+.toolbar button:hover, .panel button:hover { background:#1b2631; }
+.toolbar button.active { background:#c0392b; }
+.panel button.secondary { background:#95a5a6; }
+.panel button.danger { background:#c0392b; }
+.toolbar .title { font-weight:700; margin-right:8px; font-size:17px; }
+.toolbar .sep { width:1px; align-self:stretch; background:#5d6d7e; margin:2px 2px; }
+.content { flex:1; padding:16px; background:#fff; overflow:auto; }
+.panel { display:none; max-width:760px; margin:0 auto; text-align:center; }
+.panel.open { display:block; }
+.panel h2 { color:#212f3d; font-size:22px; margin-bottom:12px; }
+.msg { padding:10px 12px; border-radius:4px; margin:0 auto 12px; font-size:15px; display:none; max-width:760px; white-space:pre-wrap; }
+.msg.error { display:block; background:#fdedec; border:1px solid #e6b0aa; color:#922b21; }
+.msg.ok { display:block; background:#eafaf1; border:1px solid #a9dfbf; color:#1e8449; }
+.msg.alarm { display:block; background:#c0392b; border:2px solid #922b21; color:#fff; font-weight:700; font-size:18px; }
+.digital { font-size:64px; font-weight:700; color:#212f3d; font-variant-numeric:tabular-nums; }
+.date-line { font-size:18px; color:#555; margin-bottom:14px; }
+canvas { max-width:90vw; height:auto; }
+.big { font-size:56px; font-weight:700; color:#212f3d; font-variant-numeric:tabular-nums; margin:14px 0; }
+.row { display:flex; gap:8px; flex-wrap:wrap; justify-content:center; margin:12px 0; align-items:end; }
+label { display:block; font-size:13px; font-weight:600; color:#212f3d; text-align:left; }
+input[type=number], input[type=time], input[type=text] { padding:8px; border:1px solid #bdc3c7; border-radius:4px; font-size:16px; font-family:inherit; width:90px; }
+input[type=text] { width:200px; }
+input[type=time] { width:130px; }
+.laps, .alarms { text-align:left; max-width:480px; margin:10px auto; }
+.laps li { margin:4px 0 4px 22px; font-size:15px; font-variant-numeric:tabular-nums; }
+.alarm-item { display:flex; gap:10px; align-items:center; background:#eaeded; border:1px solid #d5d8dc; border-radius:6px; padding:10px; margin-bottom:8px; }
+.alarm-item .t { font-size:24px; font-weight:700; font-variant-numeric:tabular-nums; }
+.alarm-item .lbl { flex:1; font-size:14px; }
+.alarm-item.off { opacity:.55; }
+.note { font-size:13px; color:#555; line-height:1.5; }
+.status-bar { background:#212f3d; color:#d6dbdf; padding:5px 12px; font-size:13px; }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <span class="title">Clock</span>
+  <button id="tab-clock" class="active">Clock</button>
+  <button id="tab-timer">Timer</button>
+  <button id="tab-stopwatch">Stopwatch</button>
+  <button id="tab-alarms">Alarms</button>
+  <span class="sep"></span>
+  <button id="btn-export">Export alarms .jclock</button>
+  <button id="btn-import">Import .jclock</button>
+  <input type="file" id="file-import" accept=".jclock,.json,application/json" hidden>
+</div>
+<div class="content">
+  <div class="msg" id="msg"></div>
+
+  <section class="panel open" id="panel-clock">
+    <h2>Clock</h2>
+    <div class="digital" id="digital">--:--:--</div>
+    <div class="date-line" id="date-line"></div>
+    <canvas id="analogue" width="320" height="320">Analogue clock (canvas not supported in this browser)</canvas>
+  </section>
+
+  <section class="panel" id="panel-timer">
+    <h2>Timer</h2>
+    <div class="row">
+      <label>Hours <input type="number" id="timer-h" min="0" max="99" value="0"></label>
+      <label>Minutes <input type="number" id="timer-m" min="0" max="59" value="5"></label>
+      <label>Seconds <input type="number" id="timer-s" min="0" max="59" value="0"></label>
+    </div>
+    <div class="big" id="timer-display">05:00</div>
+    <div class="row">
+      <button id="btn-timer-start">Start timer</button>
+      <button id="btn-timer-pause" class="secondary">Pause timer</button>
+      <button id="btn-timer-reset" class="secondary">Reset timer</button>
+    </div>
+    <p class="note">Quick timers:</p>
+    <div class="row">
+      <button class="quick" data-secs="60">1 minute</button>
+      <button class="quick" data-secs="300">5 minutes</button>
+      <button class="quick" data-secs="600">10 minutes</button>
+      <button class="quick" data-secs="1800">30 minutes</button>
+    </div>
+  </section>
+
+  <section class="panel" id="panel-stopwatch">
+    <h2>Stopwatch</h2>
+    <div class="big" id="sw-display">00:00.0</div>
+    <div class="row">
+      <button id="btn-sw-start">Start stopwatch</button>
+      <button id="btn-sw-pause" class="secondary">Pause stopwatch</button>
+      <button id="btn-sw-lap" class="secondary">Lap</button>
+      <button id="btn-sw-reset" class="secondary">Reset stopwatch</button>
+    </div>
+    <ol class="laps" id="laps"></ol>
+  </section>
+
+  <section class="panel" id="panel-alarms">
+    <h2>Alarms</h2>
+    <div class="row">
+      <label>Time <input type="time" id="alarm-time" value="07:00"></label>
+      <label>Label <input type="text" id="alarm-label" placeholder="e.g. Wake up"></label>
+      <button id="btn-alarm-add">Add alarm</button>
+    </div>
+    <div class="alarms" id="alarm-list"></div>
+    <p class="note">Alarms are saved in this browser and ring while this page is open.
+    They cannot ring if the page or browser is closed — that is an honest limit of a web page.</p>
+  </section>
+</div>
+<div class="status-bar"><span id="status"></span></div>
+<script>
+/*CORE-BEGIN*/
+'use strict';
+function pad2(n){ n = String(n); return n.length < 2 ? '0' + n : n; }
+function formatClockTime(d){
+  return pad2(d.getHours()) + ':' + pad2(d.getMinutes()) + ':' + pad2(d.getSeconds());
+}
+/* Milliseconds -> "H:MM:SS" or "MM:SS" (never negative). */
+function formatDuration(ms){
+  var total = Math.max(0, Math.round(ms / 1000));
+  var h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+  return h > 0 ? h + ':' + pad2(m) + ':' + pad2(s) : pad2(m) + ':' + pad2(s);
+}
+/* Milliseconds -> "MM:SS.t" for the stopwatch (hours prepended if needed). */
+function formatStopwatch(ms){
+  ms = Math.max(0, ms);
+  var total = Math.floor(ms / 1000);
+  var h = Math.floor(total / 3600), m = Math.floor((total % 3600) / 60), s = total % 60;
+  var tenths = Math.floor((ms % 1000) / 100);
+  return (h > 0 ? h + ':' + pad2(m) : pad2(m)) + ':' + pad2(s) + '.' + tenths;
+}
+function timerTotalMs(h, m, s){
+  h = Number(h) || 0; m = Number(m) || 0; s = Number(s) || 0;
+  if (h < 0 || m < 0 || s < 0) throw new Error('Timer values must not be negative');
+  var total = ((h * 60 + m) * 60 + s) * 1000;
+  if (total <= 0) throw new Error('Set a timer longer than zero');
+  return total;
+}
+/* Remaining ms given an end timestamp (0 once passed). */
+function timerRemaining(endAt, nowMs){ return Math.max(0, endAt - nowMs); }
+/* Elapsed stopwatch ms from accumulated + current run. */
+function stopwatchElapsed(accumulatedMs, startedAt, nowMs){
+  return accumulatedMs + (startedAt === null ? 0 : Math.max(0, nowMs - startedAt));
+}
+function isValidAlarmTime(s){ return /^([01]\d|2[0-3]):[0-5]\d$/.test(String(s || '')); }
+function validateAlarm(raw){
+  raw = raw || {};
+  if (!isValidAlarmTime(raw.time)) throw new Error('Alarm time must be HH:MM');
+  return { id: String(raw.id || ''), time: raw.time,
+    label: String(raw.label || ''), enabled: raw.enabled !== false };
+}
+function sortAlarms(alarms){
+  return alarms.slice().sort(function(a, b){ return a.time < b.time ? -1 : (a.time > b.time ? 1 : 0); });
+}
+/* Milliseconds from `now` (a Date) until the next enabled alarm, or null. */
+function msUntilNextAlarm(alarms, now){
+  var best = null, i, a, target;
+  for (i = 0; i < alarms.length; i++){
+    a = alarms[i];
+    if (!a.enabled) continue;
+    target = new Date(now.getFullYear(), now.getMonth(), now.getDate(),
+      +a.time.slice(0, 2), +a.time.slice(3, 5), 0, 0);
+    if (target.getTime() <= now.getTime()) target.setDate(target.getDate() + 1);
+    var diff = target.getTime() - now.getTime();
+    if (best === null || diff < best.ms) best = { alarm: a, ms: diff, at: target };
+  }
+  return best;
+}
+/* Alarms due in the current minute of `now` (a Date). */
+function alarmsDueAt(alarms, now){
+  var hhmm = pad2(now.getHours()) + ':' + pad2(now.getMinutes());
+  return alarms.filter(function(a){ return a.enabled && a.time === hhmm; });
+}
+function emptyClock(){ return { format: 'jclock', version: 1, alarms: [] }; }
+function serializeClock(data){
+  return JSON.stringify({ format: 'jclock', version: 1, alarms: sortAlarms(data.alarms) }, null, 2);
+}
+function deserializeClock(text){
+  var o;
+  try { o = JSON.parse(text); } catch (e) { throw new Error('Not valid JSON: ' + e.message); }
+  if (!o || o.format !== 'jclock') throw new Error('Not a .jclock file (missing format:"jclock")');
+  if (o.version !== 1) throw new Error('Unsupported .jclock version: ' + o.version);
+  if (!Array.isArray(o.alarms)) throw new Error('.jclock file has no alarms array');
+  var alarms = o.alarms.map(function(a, i){
+    try { return validateAlarm(a); }
+    catch (err) { throw new Error('Alarm ' + (i + 1) + ': ' + err.message); }
+  });
+  alarms.forEach(function(a, i){ if (!a.id) a.id = 'imported-' + (i + 1); });
+  return { format: 'jclock', version: 1, alarms: sortAlarms(alarms) };
+}
+/*CORE-END*/
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { pad2: pad2, formatClockTime: formatClockTime, formatDuration: formatDuration,
+    formatStopwatch: formatStopwatch, timerTotalMs: timerTotalMs, timerRemaining: timerRemaining,
+    stopwatchElapsed: stopwatchElapsed, isValidAlarmTime: isValidAlarmTime, validateAlarm: validateAlarm,
+    sortAlarms: sortAlarms, msUntilNextAlarm: msUntilNextAlarm, alarmsDueAt: alarmsDueAt,
+    emptyClock: emptyClock, serializeClock: serializeClock, deserializeClock: deserializeClock };
+}
+</script>
+<script>
+(function(){
+'use strict';
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+var KEY = 'jclock-alarms-v1';
+var data = emptyClock();
+try {
+  var saved = window.localStorage.getItem(KEY);
+  if (saved) data = deserializeClock(saved);
+} catch (e) { data = emptyClock(); }
+
+var timer = { totalMs: 5 * 60 * 1000, endAt: null, remainingMs: 5 * 60 * 1000, running: false };
+var sw = { accumulatedMs: 0, startedAt: null, laps: [] };
+var lastFiredKey = '';
+
+function showMsg(text, kind){
+  var m = $('msg'); m.textContent = text || '';
+  m.className = 'msg' + (text ? ' ' + (kind || 'ok') : '');
+}
+function autosave(){
+  try {
+    window.localStorage.setItem(KEY, serializeClock(data));
+    updateStatus('alarms saved in this browser');
+  } catch (e) {
+    updateStatus('alarm autosave unavailable (' + e.message + '); export a .jclock file');
+  }
+}
+function updateStatus(extra){
+  var next = msUntilNextAlarm(data.alarms, new Date());
+  $('status').textContent = data.alarms.length + ' alarm(s)' +
+    (next ? ' — next ' + next.alarm.time + (next.alarm.label ? ' (' + next.alarm.label + ')' : '') +
+      ' in ' + formatDuration(next.ms) : ' — none enabled') +
+    (extra ? ' — ' + extra : '');
+}
+function beep(times){
+  try {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    var ctx = beep.ctx || (beep.ctx = new AC());
+    if (ctx.resume) ctx.resume();
+    for (var i = 0; i < (times || 3); i++){
+      var osc = ctx.createOscillator(), gain = ctx.createGain();
+      osc.type = 'sine'; osc.frequency.value = 880;
+      gain.gain.value = 0.15;
+      osc.connect(gain); gain.connect(ctx.destination);
+      var t = ctx.currentTime + i * 0.35;
+      osc.start(t); osc.stop(t + 0.25);
+    }
+  } catch (e) {}
+}
+
+/* Tabs */
+var tabs = ['clock', 'timer', 'stopwatch', 'alarms'];
+tabs.forEach(function(name){
+  $('tab-' + name).onclick = function(){
+    tabs.forEach(function(n){
+      $('tab-' + n).className = n === name ? 'active' : '';
+      $('panel-' + n).className = 'panel' + (n === name ? ' open' : '');
+    });
+  };
+});
+
+/* Analogue clock */
+function drawAnalogue(d){
+  var canvas = $('analogue');
+  if (!canvas.getContext) return;
+  var ctx;
+  try { ctx = canvas.getContext('2d'); } catch (e) { return; }
+  if (!ctx) return;
+  var cx = 160, cy = 160, r = 150, i, ang;
+  ctx.clearRect(0, 0, 320, 320);
+  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.fillStyle = '#fdfefe'; ctx.fill();
+  ctx.lineWidth = 4; ctx.strokeStyle = '#212f3d'; ctx.stroke();
+  ctx.fillStyle = '#212f3d'; ctx.font = 'bold 22px sans-serif';
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  for (i = 1; i <= 12; i++){
+    ang = i * Math.PI / 6 - Math.PI / 2;
+    ctx.fillText(String(i), cx + Math.cos(ang) * (r - 26), cy + Math.sin(ang) * (r - 26));
+  }
+  for (i = 0; i < 60; i++){
+    ang = i * Math.PI / 30;
+    ctx.beginPath();
+    ctx.lineWidth = i % 5 === 0 ? 3 : 1;
+    ctx.strokeStyle = '#5d6d7e';
+    ctx.moveTo(cx + Math.sin(ang) * (r - (i % 5 === 0 ? 14 : 8)), cy - Math.cos(ang) * (r - (i % 5 === 0 ? 14 : 8)));
+    ctx.lineTo(cx + Math.sin(ang) * (r - 4), cy - Math.cos(ang) * (r - 4));
+    ctx.stroke();
+  }
+  function hand(fraction, length, width, colour){
+    var a = fraction * Math.PI * 2 - Math.PI / 2;
+    ctx.beginPath(); ctx.lineWidth = width; ctx.strokeStyle = colour; ctx.lineCap = 'round';
+    ctx.moveTo(cx, cy);
+    ctx.lineTo(cx + Math.cos(a) * length, cy + Math.sin(a) * length);
+    ctx.stroke();
+  }
+  var secs = d.getSeconds() + d.getMilliseconds() / 1000;
+  var mins = d.getMinutes() + secs / 60;
+  var hrs = (d.getHours() % 12) + mins / 60;
+  hand(hrs / 12, r * 0.52, 8, '#212f3d');
+  hand(mins / 60, r * 0.78, 5, '#212f3d');
+  hand(secs / 60, r * 0.86, 2, '#c0392b');
+  ctx.beginPath(); ctx.arc(cx, cy, 6, 0, Math.PI * 2);
+  ctx.fillStyle = '#c0392b'; ctx.fill();
+}
+
+/* Timer */
+function setTimerFromInputs(){
+  timer.totalMs = timerTotalMs($('timer-h').value, $('timer-m').value, $('timer-s').value);
+  timer.remainingMs = timer.totalMs; timer.endAt = null; timer.running = false;
+}
+function renderTimer(){
+  var ms = timer.running ? timerRemaining(timer.endAt, Date.now()) : timer.remainingMs;
+  $('timer-display').textContent = formatDuration(ms);
+}
+$('btn-timer-start').onclick = function(){
+  try {
+    if (!timer.running && (timer.remainingMs <= 0 || timer.remainingMs === timer.totalMs)) setTimerFromInputs();
+    if (timer.remainingMs <= 0) setTimerFromInputs();
+    timer.endAt = Date.now() + timer.remainingMs;
+    timer.running = true;
+    showMsg('Timer running: ' + formatDuration(timer.remainingMs) + '.', 'ok');
+    renderTimer();
+  } catch (e) { showMsg(e.message, 'error'); }
+};
+$('btn-timer-pause').onclick = function(){
+  if (!timer.running) return;
+  timer.remainingMs = timerRemaining(timer.endAt, Date.now());
+  timer.running = false; timer.endAt = null;
+  showMsg('Timer paused at ' + formatDuration(timer.remainingMs) + '.', 'ok');
+  renderTimer();
+};
+$('btn-timer-reset').onclick = function(){
+  try { setTimerFromInputs(); } catch (e) {
+    timer.totalMs = 0; timer.remainingMs = 0; timer.running = false; timer.endAt = null;
+  }
+  showMsg('Timer reset.', 'ok'); renderTimer();
+};
+var quickBtns = document.getElementsByClassName('quick');
+for (var qi = 0; qi < quickBtns.length; qi++) quickBtns[qi].onclick = (function(btn){
+  return function(){
+    var secs = +btn.getAttribute('data-secs');
+    $('timer-h').value = Math.floor(secs / 3600);
+    $('timer-m').value = Math.floor((secs % 3600) / 60);
+    $('timer-s').value = secs % 60;
+    try { setTimerFromInputs(); } catch (e) {}
+    $('btn-timer-start').onclick();
+  };
+})(quickBtns[qi]);
+
+/* Stopwatch */
+function renderStopwatch(){
+  $('sw-display').textContent = formatStopwatch(stopwatchElapsed(sw.accumulatedMs, sw.startedAt, Date.now()));
+}
+function renderLaps(){
+  var html = '', i, prev = 0;
+  for (i = 0; i < sw.laps.length; i++){
+    html += '<li>' + formatStopwatch(sw.laps[i]) + ' (lap ' + formatStopwatch(sw.laps[i] - prev) + ')</li>';
+    prev = sw.laps[i];
+  }
+  $('laps').innerHTML = html;
+}
+$('btn-sw-start').onclick = function(){
+  if (sw.startedAt !== null) return;
+  sw.startedAt = Date.now(); renderStopwatch();
+};
+$('btn-sw-pause').onclick = function(){
+  if (sw.startedAt === null) return;
+  sw.accumulatedMs = stopwatchElapsed(sw.accumulatedMs, sw.startedAt, Date.now());
+  sw.startedAt = null; renderStopwatch();
+};
+$('btn-sw-lap').onclick = function(){
+  sw.laps.push(stopwatchElapsed(sw.accumulatedMs, sw.startedAt, Date.now()));
+  renderLaps();
+};
+$('btn-sw-reset').onclick = function(){
+  sw.accumulatedMs = 0; sw.startedAt = null; sw.laps = [];
+  renderStopwatch(); renderLaps();
+};
+
+/* Alarms */
+function renderAlarms(){
+  var alarms = sortAlarms(data.alarms), html = '', i, a;
+  if (!alarms.length) html = '<p class="note">No alarms yet. Add one above.</p>';
+  for (i = 0; i < alarms.length; i++){
+    a = alarms[i];
+    html += '<div class="alarm-item' + (a.enabled ? '' : ' off') + '">' +
+      '<span class="t">' + esc(a.time) + '</span>' +
+      '<span class="lbl">' + esc(a.label || '(no label)') + (a.enabled ? '' : ' — off') + '</span>' +
+      '<button type="button" class="secondary" data-toggle="' + esc(a.id) + '">' + (a.enabled ? 'Turn off' : 'Turn on') + '</button>' +
+      '<button type="button" class="danger" data-del="' + esc(a.id) + '">Delete</button></div>';
+  }
+  $('alarm-list').innerHTML = html;
+  var btns = $('alarm-list').getElementsByTagName('button');
+  for (i = 0; i < btns.length; i++) btns[i].onclick = (function(btn){
+    return function(){
+      var toggleId = btn.getAttribute('data-toggle'), delId = btn.getAttribute('data-del');
+      if (toggleId) data.alarms.forEach(function(x){ if (x.id === toggleId) x.enabled = !x.enabled; });
+      if (delId) data.alarms = data.alarms.filter(function(x){ return x.id !== delId; });
+      autosave(); renderAlarms();
+    };
+  })(btns[i]);
+}
+$('btn-alarm-add').onclick = function(){
+  try {
+    var a = validateAlarm({ id: 'alarm-' + Date.now() + '-' + Math.floor(Math.random() * 1000000),
+      time: $('alarm-time').value, label: $('alarm-label').value.trim(), enabled: true });
+    data.alarms.push(a);
+    autosave(); renderAlarms();
+    showMsg('Alarm set for ' + a.time + (a.label ? ' (' + a.label + ')' : '') + '.', 'ok');
+  } catch (e) { showMsg(e.message, 'error'); }
+};
+function download(name, text){
+  try {
+    var blob = new Blob([text], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function(){ try { URL.revokeObjectURL(a.href); } catch (e) {} }, 1000);
+  } catch (e) { showMsg('Export failed: ' + e.message, 'error'); }
+}
+$('btn-export').onclick = function(){ download('alarms.jclock', serializeClock(data)); };
+$('btn-import').onclick = function(){ $('file-import').click(); };
+$('file-import').onchange = function(){
+  var f = this.files && this.files[0]; if (!f) return;
+  var reader = new FileReader();
+  reader.onload = function(){
+    try {
+      data = deserializeClock(String(reader.result));
+      autosave(); renderAlarms();
+      showMsg('Imported ' + data.alarms.length + ' alarm(s).', 'ok');
+    } catch (e) { showMsg('Import failed: ' + e.message, 'error'); }
+  };
+  reader.onerror = function(){ showMsg('Could not read that file.', 'error'); };
+  reader.readAsText(f);
+  this.value = '';
+};
+
+/* Main tick */
+function tick(){
+  var d = new Date();
+  $('digital').textContent = formatClockTime(d);
+  try {
+    $('date-line').textContent = d.toLocaleDateString(undefined,
+      { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+  } catch (e) { $('date-line').textContent = d.toDateString(); }
+  drawAnalogue(d);
+  if (timer.running){
+    renderTimer();
+    if (timerRemaining(timer.endAt, Date.now()) <= 0){
+      timer.running = false; timer.endAt = null; timer.remainingMs = 0;
+      renderTimer(); beep(5);
+      showMsg('Timer finished!', 'alarm');
+    }
+  }
+  if (sw.startedAt !== null) renderStopwatch();
+  var due = alarmsDueAt(data.alarms, d);
+  var key = d.getFullYear() + '-' + d.getMonth() + '-' + d.getDate() + ' ' +
+    pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+  if (due.length && lastFiredKey !== key){
+    lastFiredKey = key;
+    beep(6);
+    showMsg('Alarm: ' + due.map(function(a){ return a.time + (a.label ? ' — ' + a.label : ''); }).join(', '), 'alarm');
+  }
+  updateStatus();
+}
+autosave(); renderAlarms(); renderTimer(); renderStopwatch(); tick();
+setInterval(tick, 200);
+try {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./clock-sw.js');
+} catch (e) {}
+})();
+</script>
+</body>
+</html>

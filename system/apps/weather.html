@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Single-file weather log: manual observations, clearly labelled sample data, optional online refresh, .jweather JSON">
+<meta name="theme-color" content="#117a65">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Weather">
+<link rel="manifest" href="./weather.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='12' fill='%23117a65'/%3E%3Ccircle cx='34' cy='34' r='16' fill='%23f9e79f'/%3E%3Cellipse cx='58' cy='64' rx='30' ry='18' fill='white'/%3E%3Cellipse cx='40' cy='70' rx='22' ry='14' fill='white'/%3E%3C/svg%3E">
+<title>Weather</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#f5f5f5; min-height:100vh; display:flex; flex-direction:column; }
+.toolbar { background:#117a65; color:#fff; padding:8px 10px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
+.toolbar button, .panel button { background:#148f77; color:#fff; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-size:13px; }
+.toolbar button:hover, .panel button:hover { background:#0e6655; }
+.panel button.secondary { background:#95a5a6; }
+.panel button.danger { background:#c0392b; }
+.toolbar .title { font-weight:700; margin-right:8px; font-size:17px; }
+.toolbar .sep { width:1px; align-self:stretch; background:#48c9b0; margin:2px 2px; }
+.main { flex:1; display:flex; min-height:0; }
+.content { flex:1; padding:14px; background:#fff; overflow:auto; min-width:0; }
+.sidebar { width:330px; background:#e8f8f5; border-left:1px solid #a3e4d7; padding:14px; overflow:auto; }
+h2 { color:#0e6655; font-size:20px; margin-bottom:10px; }
+h3 { color:#0e6655; font-size:14px; margin:14px 0 6px; }
+.banner { background:#fef9e7; border:2px solid #f39c12; color:#7e5109; border-radius:6px; padding:10px 12px; margin-bottom:12px; font-size:14px; line-height:1.5; }
+.banner.live { background:#eafaf1; border-color:#27ae60; color:#1e8449; }
+.msg { padding:9px 12px; border-radius:4px; margin-bottom:10px; font-size:14px; display:none; white-space:pre-wrap; }
+.msg.error { display:block; background:#fdedec; border:1px solid #e6b0aa; color:#922b21; }
+.msg.ok { display:block; background:#eafaf1; border:1px solid #a9dfbf; color:#1e8449; }
+.current { display:flex; gap:18px; flex-wrap:wrap; align-items:center; background:#e8f8f5; border:1px solid #a3e4d7; border-radius:8px; padding:16px; margin-bottom:14px; }
+.big-temp { font-size:52px; font-weight:700; color:#0e6655; }
+.cond { font-size:20px; font-weight:600; }
+.detail { font-size:14px; color:#444; line-height:1.6; }
+table { border-collapse:collapse; width:100%; margin-bottom:12px; }
+th { background:#e8f8f5; border:1px solid #a3e4d7; padding:7px 8px; text-align:left; font-size:13px; }
+td { border:1px solid #d5d8dc; padding:6px 8px; font-size:13px; vertical-align:top; }
+td button { padding:3px 8px; font-size:12px; }
+label { display:block; font-size:13px; font-weight:600; color:#0e6655; margin:9px 0 3px; }
+input[type=text], input[type=number], input[type=datetime-local], select, textarea { width:100%; padding:7px 8px; border:1px solid #bdc3c7; border-radius:4px; font-size:14px; font-family:inherit; }
+textarea { min-height:55px; }
+.row { display:flex; gap:8px; flex-wrap:wrap; margin-top:12px; }
+.note { font-size:13px; color:#555; line-height:1.5; }
+.tag { font-size:10px; font-weight:700; border-radius:3px; padding:1px 5px; color:#fff; background:#f39c12; }
+.tag.manual { background:#148f77; }
+.tag.online { background:#2471a3; }
+.status-bar { background:#117a65; color:#d1f2eb; padding:5px 12px; font-size:13px; }
+@media (max-width:850px) { .main { flex-direction:column; } .sidebar { width:auto; border-left:none; border-top:1px solid #a3e4d7; } }
+</style>
+</head>
+<body>
+<div class="toolbar">
+  <span class="title">Weather</span>
+  <button id="btn-refresh">Refresh online (optional)</button>
+  <button id="btn-clear-sample">Clear sample data</button>
+  <span class="sep"></span>
+  <button id="btn-export">Export .jweather</button>
+  <button id="btn-import">Import .jweather</button>
+  <input type="file" id="file-import" accept=".jweather,.json,application/json" hidden>
+</div>
+<div class="main">
+  <div class="content panel">
+    <div class="msg" id="msg"></div>
+    <div class="banner" id="banner"></div>
+    <h2 id="place-title">Weather</h2>
+    <div class="current" id="current"></div>
+    <h3>Observations (newest first)</h3>
+    <div id="obs-table"></div>
+    <p class="note" id="summary"></p>
+    <p class="note" style="margin-top:8px">This app is local-first: it works fully offline from observations you enter yourself.
+    Nothing is fetched unless you press "Refresh online", and that needs latitude/longitude below.
+    Sample rows are invented example data, labelled SAMPLE, and are never presented as live weather.</p>
+  </div>
+  <div class="sidebar panel">
+    <h2>Place</h2>
+    <label>Place name <input type="text" id="place" placeholder="e.g. Aberystwyth"></label>
+    <label>Latitude (for optional online refresh) <input type="number" id="lat" step="any" placeholder="e.g. 52.41"></label>
+    <label>Longitude <input type="number" id="lon" step="any" placeholder="e.g. -4.09"></label>
+    <div class="row"><button id="btn-save-place">Save place</button></div>
+
+    <h3 style="margin-top:20px">Add manual observation</h3>
+    <label>Date and time <input type="datetime-local" id="ob-when"></label>
+    <label>Temperature (°C) <input type="number" id="ob-temp" step="any" placeholder="e.g. 11.5"></label>
+    <label>Condition
+      <select id="ob-cond">
+        <option>Clear</option><option>Sunny</option><option>Partly cloudy</option><option>Cloudy</option>
+        <option>Overcast</option><option>Fog</option><option>Drizzle</option><option>Rain</option>
+        <option>Heavy rain</option><option>Snow</option><option>Thunderstorm</option><option>Windy</option>
+      </select>
+    </label>
+    <label>Humidity (%) <input type="number" id="ob-hum" step="any" min="0" max="100"></label>
+    <label>Wind (km/h) <input type="number" id="ob-wind" step="any" min="0"></label>
+    <label>Pressure (hPa) <input type="number" id="ob-pres" step="any"></label>
+    <label>Notes <textarea id="ob-notes" placeholder="e.g. read off garden thermometer"></textarea></label>
+    <div class="row"><button id="btn-add-obs">Add observation</button></div>
+  </div>
+</div>
+<div class="status-bar"><span id="status"></span></div>
+<script>
+/*CORE-BEGIN*/
+'use strict';
+function numOrNull(v){
+  if (v === null || v === undefined || v === '') return null;
+  var n = Number(v);
+  return isFinite(n) ? n : NaN;
+}
+function cToF(c){ return c === null || c === undefined ? null : c * 9 / 5 + 32; }
+function validateObservation(raw){
+  raw = raw || {};
+  var when = String(raw.when || '');
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(when)) throw new Error('Observation needs a date and time');
+  var temp = numOrNull(raw.tempC);
+  if (temp === null || isNaN(temp)) throw new Error('Temperature (°C) must be a number');
+  if (temp < -90 || temp > 60) throw new Error('Temperature (°C) looks out of range: ' + temp);
+  var hum = numOrNull(raw.humidity), wind = numOrNull(raw.windKmh), pres = numOrNull(raw.pressureHpa);
+  if (isNaN(hum)) throw new Error('Humidity must be a number');
+  if (hum !== null && (hum < 0 || hum > 100)) throw new Error('Humidity must be 0–100%');
+  if (isNaN(wind) || (wind !== null && wind < 0)) throw new Error('Wind must be a number, 0 or more');
+  if (isNaN(pres)) throw new Error('Pressure must be a number');
+  var source = ['sample', 'manual', 'online'].indexOf(raw.source) !== -1 ? raw.source : 'manual';
+  return { id: String(raw.id || ''), when: when.slice(0, 16), tempC: temp,
+    condition: String(raw.condition || '—'), humidity: hum, windKmh: wind, pressureHpa: pres,
+    notes: String(raw.notes || ''), source: source };
+}
+function sortObservations(obs){
+  return obs.slice().sort(function(a, b){ return a.when < b.when ? 1 : (a.when > b.when ? -1 : 0); });
+}
+function latestObservation(obs){
+  var s = sortObservations(obs);
+  return s.length ? s[0] : null;
+}
+function hasSample(obs){
+  for (var i = 0; i < obs.length; i++) if (obs[i].source === 'sample') return true;
+  return false;
+}
+function summarise(obs){
+  if (!obs.length) return null;
+  var temps = obs.map(function(o){ return o.tempC; });
+  var sum = temps.reduce(function(a, b){ return a + b; }, 0);
+  return { count: obs.length, minC: Math.min.apply(null, temps),
+    maxC: Math.max.apply(null, temps), avgC: sum / temps.length };
+}
+/* Invented example rows. Always labelled SAMPLE in the UI; fixed past dates
+   so they cannot be mistaken for current conditions. */
+function sampleWeather(){
+  return { format: 'jweather', version: 1, place: 'Example Town (sample)', lat: null, lon: null,
+    observations: [
+      validateObservation({ id: 'sample-1', when: '2026-01-01T09:00', tempC: 6, condition: 'Cloudy',
+        humidity: 81, windKmh: 18, pressureHpa: 1008, notes: 'SAMPLE invented data', source: 'sample' }),
+      validateObservation({ id: 'sample-2', when: '2026-01-01T15:00', tempC: 9, condition: 'Partly cloudy',
+        humidity: 72, windKmh: 22, pressureHpa: 1012, notes: 'SAMPLE invented data', source: 'sample' }),
+      validateObservation({ id: 'sample-3', when: '2026-01-02T09:00', tempC: 4, condition: 'Rain',
+        humidity: 90, windKmh: 30, pressureHpa: 998, notes: 'SAMPLE invented data', source: 'sample' })
+    ] };
+}
+function emptyWeather(){
+  return { format: 'jweather', version: 1, place: '', lat: null, lon: null, observations: [] };
+}
+function serializeWeather(data){
+  return JSON.stringify({ format: 'jweather', version: 1, place: data.place || '',
+    lat: data.lat, lon: data.lon, observations: sortObservations(data.observations) }, null, 2);
+}
+function deserializeWeather(text){
+  var o;
+  try { o = JSON.parse(text); } catch (e) { throw new Error('Not valid JSON: ' + e.message); }
+  if (!o || o.format !== 'jweather') throw new Error('Not a .jweather file (missing format:"jweather")');
+  if (o.version !== 1) throw new Error('Unsupported .jweather version: ' + o.version);
+  if (!Array.isArray(o.observations)) throw new Error('.jweather file has no observations array');
+  var obs = o.observations.map(function(x, i){
+    try { return validateObservation(x); }
+    catch (err) { throw new Error('Observation ' + (i + 1) + ': ' + err.message); }
+  });
+  obs.forEach(function(x, i){ if (!x.id) x.id = 'imported-' + (i + 1); });
+  var lat = numOrNull(o.lat), lon = numOrNull(o.lon);
+  return { format: 'jweather', version: 1, place: String(o.place || ''),
+    lat: isNaN(lat) ? null : lat, lon: isNaN(lon) ? null : lon,
+    observations: sortObservations(obs) };
+}
+/* Map an Open-Meteo current-weather JSON response to an observation.
+   Pure, so it can be tested without any network. */
+function observationFromOpenMeteo(json, whenStr){
+  if (!json || !json.current) throw new Error('Online response had no current weather');
+  var c = json.current;
+  var codes = { 0:'Clear', 1:'Mainly clear', 2:'Partly cloudy', 3:'Overcast', 45:'Fog', 48:'Fog',
+    51:'Drizzle', 53:'Drizzle', 55:'Drizzle', 61:'Rain', 63:'Rain', 65:'Heavy rain',
+    71:'Snow', 73:'Snow', 75:'Snow', 80:'Rain showers', 81:'Rain showers', 82:'Heavy rain showers',
+    95:'Thunderstorm', 96:'Thunderstorm', 99:'Thunderstorm' };
+  return validateObservation({
+    id: 'online-' + Date.now(),
+    when: String(c.time || whenStr || '').slice(0, 16),
+    tempC: c.temperature_2m,
+    condition: codes[c.weather_code] || ('Weather code ' + c.weather_code),
+    humidity: c.relative_humidity_2m,
+    windKmh: c.wind_speed_10m,
+    pressureHpa: c.surface_pressure,
+    notes: 'Fetched online from Open-Meteo',
+    source: 'online'
+  });
+}
+/*CORE-END*/
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { cToF: cToF, validateObservation: validateObservation,
+    sortObservations: sortObservations, latestObservation: latestObservation, hasSample: hasSample,
+    summarise: summarise, sampleWeather: sampleWeather, emptyWeather: emptyWeather,
+    serializeWeather: serializeWeather, deserializeWeather: deserializeWeather,
+    observationFromOpenMeteo: observationFromOpenMeteo };
+}
+</script>
+<script>
+(function(){
+'use strict';
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+  return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]; }); }
+var KEY = 'jweather-autosave-v1';
+var data = null;
+try {
+  var saved = window.localStorage.getItem(KEY);
+  if (saved) data = deserializeWeather(saved);
+} catch (e) { data = null; }
+if (!data) data = sampleWeather(); /* first run: labelled sample only */
+
+function showMsg(text, kind){
+  var m = $('msg'); m.textContent = text || '';
+  m.className = 'msg' + (text ? ' ' + (kind || 'ok') : '');
+}
+function autosave(){
+  try {
+    window.localStorage.setItem(KEY, serializeWeather(data));
+    $('status').textContent = data.observations.length + ' observation(s) — autosaved to this browser (offline data)';
+  } catch (e) {
+    $('status').textContent = data.observations.length + ' observation(s) — autosave unavailable (' + e.message + '); export a .jweather file';
+  }
+}
+function fmtNum(v, unit){
+  return v === null || v === undefined ? '—' : (Math.round(v * 10) / 10) + unit;
+}
+function tag(source){
+  if (source === 'sample') return '<span class="tag">SAMPLE</span>';
+  if (source === 'online') return '<span class="tag online">ONLINE</span>';
+  return '<span class="tag manual">MANUAL</span>';
+}
+function render(){
+  var latest = latestObservation(data.observations);
+  var sample = hasSample(data.observations);
+  var banner = $('banner');
+  if (latest && latest.source === 'online'){
+    banner.className = 'banner live';
+    banner.textContent = 'Latest reading was fetched online from Open-Meteo at ' + latest.when.replace('T', ' ') +
+      '. Older rows may be manual or sample — check each row label.';
+  } else {
+    banner.className = 'banner';
+    banner.textContent = 'OFFLINE / LOCAL DATA — this is not live weather. ' +
+      (sample ? 'Rows labelled SAMPLE are invented example data. ' : '') +
+      'Add your own observations on the right, or press "Refresh online" (needs latitude/longitude) to try fetching current conditions.';
+  }
+  $('place-title').textContent = data.place ? 'Weather — ' + data.place : 'Weather (no place set)';
+  if (document.activeElement !== $('place')) $('place').value = data.place || '';
+  if (document.activeElement !== $('lat')) $('lat').value = data.lat === null ? '' : data.lat;
+  if (document.activeElement !== $('lon')) $('lon').value = data.lon === null ? '' : data.lon;
+
+  if (!latest){
+    $('current').innerHTML = '<div class="detail">No observations yet. Add a manual observation to get started.</div>';
+  } else {
+    $('current').innerHTML =
+      '<div class="big-temp">' + fmtNum(latest.tempC, '°C') + '</div>' +
+      '<div><div class="cond">' + esc(latest.condition) + ' ' + tag(latest.source) + '</div>' +
+      '<div class="detail">' + esc(latest.when.replace('T', ' ')) +
+      (latest.source === 'sample' ? ' — SAMPLE, not current weather' : '') + '<br>' +
+      fmtNum(cToF(latest.tempC), '°F') + ' · Humidity ' + fmtNum(latest.humidity, '%') +
+      ' · Wind ' + fmtNum(latest.windKmh, ' km/h') + ' · Pressure ' + fmtNum(latest.pressureHpa, ' hPa') +
+      (latest.notes ? '<br>' + esc(latest.notes) : '') + '</div></div>';
+  }
+
+  var obs = sortObservations(data.observations), html = '', i, o;
+  if (!obs.length) html = '<p class="note">No observations.</p>';
+  else {
+    html = '<table><tr><th>When</th><th>Source</th><th>Temp</th><th>Condition</th><th>Humidity</th><th>Wind</th><th>Pressure</th><th>Notes</th><th></th></tr>';
+    for (i = 0; i < obs.length; i++){
+      o = obs[i];
+      html += '<tr><td>' + esc(o.when.replace('T', ' ')) + '</td><td>' + tag(o.source) + '</td><td>' +
+        fmtNum(o.tempC, '°C') + '</td><td>' + esc(o.condition) + '</td><td>' + fmtNum(o.humidity, '%') +
+        '</td><td>' + fmtNum(o.windKmh, ' km/h') + '</td><td>' + fmtNum(o.pressureHpa, ' hPa') +
+        '</td><td>' + esc(o.notes) + '</td><td><button type="button" class="danger" data-del="' +
+        esc(o.id) + '">Delete</button></td></tr>';
+    }
+    html += '</table>';
+  }
+  $('obs-table').innerHTML = html;
+  var btns = $('obs-table').getElementsByTagName('button');
+  for (i = 0; i < btns.length; i++) btns[i].onclick = (function(id){
+    return function(){
+      data.observations = data.observations.filter(function(x){ return x.id !== id; });
+      autosave(); render(); showMsg('Observation deleted.', 'ok');
+    };
+  })(btns[i].getAttribute('data-del'));
+
+  var s = summarise(data.observations);
+  $('summary').textContent = s ? ('Summary of ' + s.count + ' stored observation(s): min ' +
+    fmtNum(s.minC, '°C') + ', max ' + fmtNum(s.maxC, '°C') + ', average ' + fmtNum(s.avgC, '°C') +
+    (sample ? ' (includes SAMPLE rows)' : '') + '.') : '';
+}
+function download(name, text){
+  try {
+    var blob = new Blob([text], { type: 'application/json' });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = name;
+    document.body.appendChild(a); a.click(); document.body.removeChild(a);
+    setTimeout(function(){ try { URL.revokeObjectURL(a.href); } catch (e) {} }, 1000);
+  } catch (e) { showMsg('Export failed: ' + e.message, 'error'); }
+}
+function nowLocalInput(){
+  var d = new Date();
+  function p(n){ return (n < 10 ? '0' : '') + n; }
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + 'T' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+$('btn-save-place').onclick = function(){
+  var lat = $('lat').value === '' ? null : Number($('lat').value);
+  var lon = $('lon').value === '' ? null : Number($('lon').value);
+  if ((lat !== null && (isNaN(lat) || lat < -90 || lat > 90)) ||
+      (lon !== null && (isNaN(lon) || lon < -180 || lon > 180))){
+    showMsg('Latitude must be -90 to 90 and longitude -180 to 180.', 'error'); return;
+  }
+  data.place = $('place').value.trim(); data.lat = lat; data.lon = lon;
+  autosave(); render(); showMsg('Place saved.', 'ok');
+};
+$('btn-add-obs').onclick = function(){
+  try {
+    var o = validateObservation({
+      id: 'manual-' + Date.now() + '-' + Math.floor(Math.random() * 1000000),
+      when: $('ob-when').value, tempC: $('ob-temp').value, condition: $('ob-cond').value,
+      humidity: $('ob-hum').value, windKmh: $('ob-wind').value, pressureHpa: $('ob-pres').value,
+      notes: $('ob-notes').value, source: 'manual' });
+    data.observations.push(o);
+    autosave(); render(); showMsg('Manual observation added.', 'ok');
+  } catch (e) { showMsg(e.message, 'error'); }
+};
+$('btn-clear-sample').onclick = function(){
+  var before = data.observations.length;
+  data.observations = data.observations.filter(function(o){ return o.source !== 'sample'; });
+  if (data.place.indexOf('(sample)') !== -1) data.place = '';
+  autosave(); render();
+  showMsg(before === data.observations.length ? 'No sample data to clear.' : 'Sample data cleared.', 'ok');
+};
+$('btn-refresh').onclick = function(){
+  /* The ONLY network use in this app, and only on this explicit press. */
+  if (data.lat === null || data.lon === null){
+    showMsg('Set and save latitude/longitude first, then press Refresh online. Showing local/offline data meanwhile.', 'error');
+    return;
+  }
+  if (typeof fetch !== 'function'){
+    showMsg('This browser has no fetch, so online refresh is unavailable. Showing local/offline data.', 'error');
+    return;
+  }
+  var url = 'https://api.open-meteo.com/v1/forecast?latitude=' + encodeURIComponent(data.lat) +
+    '&longitude=' + encodeURIComponent(data.lon) +
+    '&current=temperature_2m,relative_humidity_2m,weather_code,wind_speed_10m,surface_pressure';
+  showMsg('Trying to fetch current weather from Open-Meteo...', 'ok');
+  fetch(url).then(function(resp){
+    if (!resp.ok) throw new Error('HTTP ' + resp.status);
+    return resp.json();
+  }).then(function(json){
+    var o = observationFromOpenMeteo(json, nowLocalInput());
+    data.observations.push(o);
+    autosave(); render();
+    showMsg('Online reading added (' + o.when.replace('T', ' ') + ', ' + o.tempC + '°C, ' + o.condition + ').', 'ok');
+  }).catch(function(e){
+    showMsg('Online refresh failed (' + e.message + ') — you may be offline. Showing local/offline data; nothing was changed.', 'error');
+  });
+};
+$('btn-export').onclick = function(){ download('weather.jweather', serializeWeather(data)); };
+$('btn-import').onclick = function(){ $('file-import').click(); };
+$('file-import').onchange = function(){
+  var f = this.files && this.files[0]; if (!f) return;
+  var reader = new FileReader();
+  reader.onload = function(){
+    try {
+      data = deserializeWeather(String(reader.result));
+      autosave(); render();
+      showMsg('Imported ' + data.observations.length + ' observation(s).', 'ok');
+    } catch (e) { showMsg('Import failed: ' + e.message, 'error'); }
+  };
+  reader.onerror = function(){ showMsg('Could not read that file.', 'error'); };
+  reader.readAsText(f);
+  this.value = '';
+};
+$('ob-when').value = nowLocalInput();
+autosave(); render();
+try {
+  if ('serviceWorker' in navigator) navigator.serviceWorker.register('./weather-sw.js');
+} catch (e) {}
+})();
+</script>
+</body>
+</html>

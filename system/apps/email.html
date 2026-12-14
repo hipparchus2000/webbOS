@@ -1,0 +1,150 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Local email client shell: folders, compose, drafts, outbox, .jmail import/export">
+<meta name="theme-color" content="#2471a3"><meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Email">
+<link rel="manifest" href="./email.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%232471a3'/%3E%3Crect x='10' y='24' width='80' height='52' rx='5' fill='white'/%3E%3Cpath d='M12 28 L50 56 L88 28' stroke='%232471a3' stroke-width='6' fill='none'/%3E%3C/svg%3E">
+<title>Email</title><style>
+*{margin:0;padding:0;box-sizing:border-box}body{font-family:'Segoe UI',Tahoma,sans-serif;background:#eaf2f8;height:100vh;display:flex;flex-direction:column}
+.bar{background:#2471a3;color:#fff;padding:6px 8px;display:flex;gap:5px;flex-wrap:wrap;align-items:center}
+.bar button{background:#2e86c1;color:#fff;border:0;padding:6px 10px;border-radius:4px;cursor:pointer;font-size:13px}
+.bar button:hover{background:#2874a6}.bar input{padding:6px;border:0;border-radius:4px;font-size:13px}
+.note{font-size:12px;background:#f9e79f;padding:5px 10px;color:#555}
+.main{flex:1;display:flex;min-height:0}
+#folders{width:150px;background:#d6eaf8;padding:8px;display:flex;flex-direction:column;gap:4px}
+#folders button{text-align:left;background:transparent;border:0;padding:7px 9px;border-radius:4px;cursor:pointer;font-size:13px}
+#folders button.sel{background:#2471a3;color:#fff;font-weight:600}
+#list{width:300px;background:#fff;border-right:1px solid #bcd;border-left:1px solid #bcd;overflow:auto}
+.msg{padding:8px 10px;border-bottom:1px solid #e5e8e8;cursor:pointer;font-size:13px}
+.msg.sel{background:#d6eaf8}.msg.unread{font-weight:700}
+.msg .sub{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.msg .meta{font-size:11px;color:#777;font-weight:400;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{background:#f39c12;color:#fff;border-radius:3px;padding:0 4px;font-size:10px}
+.empty{text-align:center;color:#666;padding:30px 10px;font-size:13px}
+#read{flex:1;overflow:auto;padding:16px;background:#fdfefe;min-width:0}
+#read h2{font-size:18px;margin-bottom:8px;word-wrap:break-word}
+#read .meta{font-size:12px;color:#666;margin-bottom:12px;line-height:1.6}
+#read .body{white-space:pre-wrap;font-size:14px;line-height:1.5;word-wrap:break-word}
+#read .acts{margin-top:16px;display:flex;gap:6px;flex-wrap:wrap}
+#read .acts button,.compose button{background:#2e86c1;color:#fff;border:0;padding:6px 12px;border-radius:4px;cursor:pointer}
+.compose{display:flex;flex-direction:column;gap:8px}
+.compose input,.compose textarea{padding:8px;border:1px solid #aed6f1;border-radius:4px;font:inherit;font-size:14px;width:100%}
+.compose textarea{min-height:220px;resize:vertical}
+.status{background:#f0f6fa;border-top:1px solid #bcd;padding:5px 10px;font-size:12px;min-height:26px}
+@media(max-width:700px){#folders{width:104px}#list{width:170px}}
+</style></head><body>
+<div class="bar"><b>Email</b>
+<button id="btnCompose">✉ Compose</button>
+<button id="btnSamples">Restore sample messages</button>
+<button id="btnExport">Export .jmail</button><button id="btnImport">Import .jmail</button>
+<input type="file" id="impIn" accept=".jmail,application/json" style="display:none">
+<input id="search" type="search" placeholder="Search this folder…" style="flex:1;min-width:140px"></div>
+<div class="note">⚠ No mail server is connected. This is a local mailbox shell: nothing is sent or received over the network. “Send” puts a message in the local Outbox only. Messages marked <span class="badge">SAMPLE</span> are built-in examples, not real mail.</div>
+<div class="main"><div id="folders"></div><div id="list"></div><div id="read"></div></div>
+<div class="status" id="status">Ready.</div>
+<script>
+'use strict';
+var KEY='email.v1', FOLDERS=[['inbox','📥 Inbox'],['sent','📤 Sent'],['drafts','📝 Drafts'],['outbox','🕐 Outbox (local)']];
+var mail=[], folder='inbox', selId=null, composing=null;
+function $(id){return document.getElementById(id);}
+function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
+function status(m){$('status').textContent=m;}
+function uid(){return 'm'+Date.now().toString(36)+Math.floor(Math.random()*1e6).toString(36);}
+function store(){try{localStorage.setItem(KEY,JSON.stringify(mail));return true;}
+ catch(e){status('Storage unavailable/full — mailbox kept for this session only. Export .jmail to keep it.');return false;}}
+function load(){try{var a=JSON.parse(localStorage.getItem(KEY)||'null');
+ if(a&&a.length!==undefined){mail=a;return true;}}catch(e){}return false;}
+function samples(){var now=Date.now();return [
+ {id:uid(),folder:'inbox',from:'sample@example.invalid',to:'you (local)',subject:'[SAMPLE] Welcome to the local mailbox',
+  body:'This is a SAMPLE message built into the app.\n\nNo mail server is connected, so no real email arrives here. Compose a message and press Send: it will sit in the Outbox on this device only.',
+  date:now-86400000,read:false,sample:true},
+ {id:uid(),folder:'inbox',from:'sample@example.invalid',to:'you (local)',subject:'[SAMPLE] Folders, drafts and .jmail',
+  body:'SAMPLE message.\n\nDrafts you save, messages you queue in the Outbox, and these samples can be exported together as a .jmail JSON file and imported again later.',
+  date:now-43200000,read:true,sample:true},
+ {id:uid(),folder:'drafts',from:'you (local)',to:'',subject:'[SAMPLE] An example draft',
+  body:'SAMPLE draft. Open it, edit it, save it, or queue it to the local Outbox.',
+  date:now-3600000,read:true,sample:true}];}
+function inFolder(){var q=$('search').value.toLowerCase();
+ return mail.filter(function(m){return m.folder===folder&&(!q||
+  (m.subject+' '+m.from+' '+m.to+' '+m.body).toLowerCase().indexOf(q)>=0);})
+  .sort(function(a,b){return b.date-a.date;});}
+function fmtDate(t){try{return new Date(t).toLocaleString();}catch(e){return '';}}
+function render(){var F=$('folders');F.innerHTML='';
+ FOLDERS.forEach(function(f){var n=mail.filter(function(m){return m.folder===f[0];}).length;
+  var un=mail.filter(function(m){return m.folder===f[0]&&!m.read;}).length;
+  var b=document.createElement('button');b.className=f[0]===folder?'sel':'';
+  b.textContent=f[1]+' ('+n+(un?', '+un+' unread':'')+')';
+  b.onclick=function(){folder=f[0];selId=null;composing=null;render();};F.appendChild(b);});
+ var L=$('list');L.innerHTML='';var msgs=inFolder();
+ if(!msgs.length)L.innerHTML='<div class="empty">No messages here'+($('search').value?' matching your search':'')+'.</div>';
+ msgs.forEach(function(m){var d=document.createElement('div');
+  d.className='msg'+(m.id===selId?' sel':'')+(m.read?'':' unread');
+  d.innerHTML='<div class="sub">'+(m.sample?'<span class="badge">SAMPLE</span> ':'')+esc(m.subject||'(no subject)')+'</div>'
+   +'<div class="meta">'+esc(folder==='inbox'?m.from:m.to||'(no recipient)')+' · '+esc(fmtDate(m.date))+'</div>';
+  d.onclick=function(){selId=m.id;composing=null;m.read=true;store();render();};
+  L.appendChild(d);});
+ renderRead();}
+function find(id){for(var i=0;i<mail.length;i++)if(mail[i].id===id)return mail[i];return null;}
+function renderRead(){var R=$('read');
+ if(composing){renderCompose(R);return;}
+ var m=find(selId);
+ if(!m){R.innerHTML='<div class="empty">Select a message, or Compose a new one.<br><br>Reminder: no server is connected — this mailbox is local to this browser.</div>';return;}
+ R.innerHTML='<h2>'+(m.sample?'<span class="badge">SAMPLE</span> ':'')+esc(m.subject||'(no subject)')+'</h2>'
+  +'<div class="meta">From: '+esc(m.from)+'<br>To: '+esc(m.to||'(none)')+'<br>Date: '+esc(fmtDate(m.date))
+  +'<br>Folder: '+esc(m.folder)+(m.folder==='outbox'?'<br><b>Queued locally only — not sent (no server connected).</b>':'')+'</div>'
+  +'<div class="body">'+esc(m.body)+'</div>'
+  +'<div class="acts"><button id="rReply">Reply</button>'
+  +(m.folder==='drafts'?'<button id="rEdit">Edit draft</button>':'')
+  +'<button id="rUnread">Mark unread</button><button id="rDel">Delete</button></div>';
+ $('rReply').onclick=function(){composing={id:null,to:m.from,subject:'Re: '+(m.subject||''),body:'\n\n--- On '+fmtDate(m.date)+', '+m.from+' wrote:\n'+m.body};render();};
+ var ed=$('rEdit');if(ed)ed.onclick=function(){composing={id:m.id,to:m.to,subject:m.subject,body:m.body};render();};
+ $('rUnread').onclick=function(){m.read=false;store();render();};
+ $('rDel').onclick=function(){mail=mail.filter(function(x){return x.id!==m.id;});selId=null;store();render();status('Message deleted (locally).');};}
+function renderCompose(R){R.innerHTML='<div class="compose"><h2>'+(composing.id?'Edit draft':'New message')+'</h2>'
+ +'<input id="cTo" placeholder="To" value="'+esc(composing.to)+'">'
+ +'<input id="cSub" placeholder="Subject" value="'+esc(composing.subject)+'">'
+ +'<textarea id="cBody" placeholder="Message…">'+esc(composing.body)+'</textarea>'
+ +'<div style="display:flex;gap:6px;flex-wrap:wrap"><button id="cSend">Send → local Outbox</button>'
+ +'<button id="cDraft">Save draft</button><button id="cCancel">Cancel</button></div>'
+ +'<div style="font-size:12px;color:#666">No server is connected: “Send” only queues the message in this browser’s Outbox. It is not delivered anywhere.</div></div>';
+ function collect(){return {to:$('cTo').value.trim(),subject:$('cSub').value,body:$('cBody').value};}
+ function save(dest){var c=collect();
+  if(dest==='outbox'&&!c.to){status('Add a recipient before queueing to the Outbox.');return;}
+  if(composing.id)mail=mail.filter(function(x){return x.id!==composing.id;});
+  var m={id:uid(),folder:dest,from:'you (local)',to:c.to,subject:c.subject,body:c.body,date:Date.now(),read:true,sample:false};
+  mail.push(m);folder=dest;selId=m.id;composing=null;store();render();
+  status(dest==='outbox'?'Queued in the local Outbox. NOT sent — no mail server is connected.':'Draft saved locally.');}
+ $('cSend').onclick=function(){save('outbox');};
+ $('cDraft').onclick=function(){save('drafts');};
+ $('cCancel').onclick=function(){composing=null;render();status('Compose cancelled.');};}
+function download(name,text){var b=new Blob([text],{type:'application/json'}),u=null;
+ try{u=URL.createObjectURL(b);}catch(e){}
+ var a=document.createElement('a');a.href=u||('data:application/json;charset=utf-8,'+encodeURIComponent(text));
+ a.download=name;document.body.appendChild(a);a.click();document.body.removeChild(a);
+ if(u)setTimeout(function(){try{URL.revokeObjectURL(u);}catch(e){}},2000);}
+function exportData(){return {format:'jmail',version:1,exported:new Date().toISOString(),
+ note:'Local mailbox export. No server was involved; outbox messages were never sent.',
+ messages:mail.map(function(m){return {folder:m.folder,from:m.from,to:m.to,subject:m.subject,body:m.body,date:m.date,read:!!m.read,sample:!!m.sample};})};}
+function importData(obj){if(!obj||obj.format!=='jmail'||!obj.messages||obj.messages.length===undefined)
+  throw new Error('Not a .jmail file.');var valid={inbox:1,sent:1,drafts:1,outbox:1},n=0;
+ obj.messages.forEach(function(m){if(m&&valid[m.folder]){mail.push({id:uid(),folder:m.folder,
+  from:String(m.from||''),to:String(m.to||''),subject:String(m.subject||''),body:String(m.body||''),
+  date:+m.date||Date.now(),read:!!m.read,sample:!!m.sample});n++;}});
+ store();render();return n;}
+$('btnCompose').onclick=function(){composing={id:null,to:'',subject:'',body:''};render();};
+$('btnSamples').onclick=function(){mail=mail.concat(samples());store();render();status('Sample messages restored (labelled SAMPLE).');};
+$('search').oninput=render;
+$('btnExport').onclick=function(){download('mailbox.jmail',JSON.stringify(exportData(),null,2));
+ status('Exported '+mail.length+' local message(s) to mailbox.jmail.');};
+$('btnImport').onclick=function(){$('impIn').click();};
+$('impIn').onchange=function(){var f=this.files[0];this.value='';if(!f)return;
+ var r=new FileReader();r.onload=function(){try{status('Imported '+importData(JSON.parse(String(r.result)))+' message(s) into the local mailbox.');}
+  catch(e){status('Import failed: '+e.message);}};
+ r.onerror=function(){status('Import failed: could not read file.');};r.readAsText(f);};
+if('serviceWorker' in navigator){try{navigator.serviceWorker.register('./email-sw.js');}catch(e){}}
+if(!load()||!mail.length){if(!mail.length){mail=samples();store();}}
+render();
+if(typeof module!=='undefined'&&module.exports)module.exports={samples:samples,exportData:exportData,importData:importData,esc:esc};
+</script></body></html>
