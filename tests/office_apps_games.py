@@ -5,8 +5,8 @@ Builds a disk image from the vendored system/apps + system/games
 (scripts/sync-apps.py), boots x86_64 in QEMU, logs in, navigates to
 each app/game, performs a core action via the serial browser hooks,
 and screenshots it. Fails (exit 1) if any app does not navigate or
-throws an uncaught JS error. SWANS.HTM (Three.js/WebGL) must load
-three.min.js and degrade gracefully where WebGL is unavailable.
+throws an uncaught JS error. (Swans was removed from LenaOS
+14 Dec 2026 — not in keeping; it stays in the apps repo.)
 
 Usage: python3 tests/office_apps_games.py [NAME.HTM ...]
 Part of the LenaOS test pipeline alongside tests/stage77_final.py.
@@ -26,7 +26,7 @@ FILES = [("SHEET.HTM","apps/sheet.html"),("WRITE.HTM","apps/richtext-editor.html
          ("SOLIT.HTM","games/solitaire.html"),("MAHJ.HTM","games/mahjong.html"),
          ("BACKG.HTM","games/backgammon.html"),("INVAD.HTM","games/invaders.html"),
          ("PLATF.HTM","games/platform.html"),("DARTS.HTM","games/chicken-darts.html"),
-         ("DECIS.HTM","games/decision.html"),("SWANS.HTM","games/swans.html"),
+         ("DECIS.HTM","games/decision.html"),
          ("CALC.HTM","apps/calc.html"),("CALEN.HTM","apps/calendar.html"),
          ("NOTES.HTM","apps/notes.html"),("WEATH.HTM","apps/weather.html"),
          ("CLOCK.HTM","apps/clock.html"),("PHOTO.HTM","apps/photos.html"),
@@ -57,8 +57,6 @@ ACTIONS = {
  "BACKG.HTM": [("browser click 512 384","click")],
  "DARTS.HTM": [("browser click 512 384","click")],
  "DECIS.HTM": [("browser click 512 384","click")],
- "SWANS.HTM": [("browser eval typeof THREE","eval =>"),
-               ("browser eval document.body.textContent.indexOf('WebGL')","eval =>")],
  "CALC.HTM": [("browser click 512 400","click"),
               ("browser eval document.querySelectorAll('button').length","eval =>")],
  "CALEN.HTM": [("browser click 512 300","click"),
@@ -93,10 +91,6 @@ def make_image():
     run([sys.executable, f"{REPO}/scripts/create-image.py", "--size", "384",
          "-o", img, "--setup-pending", "--system-dir",
          os.path.join(REPO, "system"), BOOTLOADER, KERNEL])
-    # Swans loads three.min.js relative to itself; the flat test
-    # copies need it at the image root too (real image: GAMES/).
-    run([sys.executable, f"{REPO}/scripts/add-files-to-image.py",
-         img, "three.min.js", os.path.join(REPO, "system/games/three.min.js")])
     for name, src in FILES:
         run([sys.executable, f"{REPO}/scripts/add-files-to-image.py",
              img, name, os.path.join(REPO, "system", src)])

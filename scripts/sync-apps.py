@@ -13,7 +13,10 @@ they live in the apps repo. judge.html loads React/Tailwind from a
 CDN and uses JSX, breaking the single-file / no-library rule (and it
 cannot work offline or in LenaOS's own browser). Jeff, 14 Dec 2026:
 it should not be on the system. Its manifest and service worker are
-excluded with it, and any stale vendored copy is removed.
+excluded with it, and any stale vendored copy is removed. Swans (the
+derby game, with its three.min.js) is likewise excluded: Jeff,
+14 Dec 2026, it is not in keeping with LenaOS. It stays in the apps
+repo; it just does not ship on the OS.
 """
 import glob, os, shutil, sys
 
@@ -26,6 +29,10 @@ EXCLUDE = {
     "judge.html",           # CDN React/Tailwind + JSX; not single-file
     "judge.manifest.json",
     "judge-sw.js",
+    "swans.html",           # derby game; not in keeping with LenaOS
+    "swans.manifest.json",
+    "swans-sw.js",
+    "three.min.js",         # only Swans used it
 }
 
 def main():
