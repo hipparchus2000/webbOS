@@ -822,12 +822,12 @@ function renderIntro(){
   ctx.globalAlpha=1;
   /* title */
   var titleA=clamp((t-0.7)/1.1,0,1);
-  ctx.globalAlpha=titleA;ctx.textAlign='center';
+  ctx.globalAlpha=titleA;ctx.textAlign='center';ctx.textBaseline='alphabetic';
   ctx.font='bold 64px sans-serif';
   ctx.fillStyle='rgba(0,0,0,0.35)';ctx.fillText('CAPY KART',W/2+3,86);
   ctx.fillStyle='#fff8e1';ctx.fillText('CAPY KART',W/2,83);
   ctx.font='bold 24px sans-serif';ctx.fillStyle='#1b5e20';
-  ctx.fillText('· The Unhurried Grand Prix ·',W/2,118);
+  ctx.fillText('· The Unhurried Grand Prix ·',W/2,122);
   ctx.globalAlpha=1;
   if(t>4.6){
     ctx.font='bold 21px sans-serif';ctx.fillStyle='#ffffff';
