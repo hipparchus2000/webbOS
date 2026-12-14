@@ -1,8 +1,8 @@
-# WebbOS Specification Document
+# LenaOS Specification Document (formerly WebbOS)
 
 > **Version:** 0.1.0  
 > **Date:** 2026-01-29  
-> **Status:** Draft - Pending Review
+> **Status:** Historical draft (Jan 2026) + Dec 2026 addendum (§11). Current architecture: docs/ARCHITECTURE.md; testing: docs/TESTING.md
 
 ---
 
@@ -855,3 +855,34 @@ stages:
 > 2. Confirm/modify requirements
 > 3. Approve architecture decisions
 > 4. Begin Phase 1 implementation
+## 11. Addendum — 14 Dec 2026
+
+Sections 1–10 are the original Jan 2026 draft, kept for history; where they
+conflict with this addendum, the addendum and Jeff's later decisions win.
+
+- Renamed LenaOS; appliance OS, single address space, no third-party apps
+  (app store §6 superseded), no preemption/user-mode/syscall completeness.
+- x86_64 + ARM64 (Pi 3/4/5 build; QEMU boot x86 + Pi 3). Real hardware pending.
+- Own browser runs 28 vendored HTML apps/games: office suite (Writer, Sheet,
+  Slides, Draw, Math, Base), daily apps (Calendar, Notes, Weather, Clock,
+  Photos, Music, Email shell, Calculator), games (Solitaire, Mahjongg,
+  Chess, Sudoku, Minesweeper, Blocks, Snake, 2048, Swans with eight
+  switchable derbies, etc.). Pipeline 28/28 PASS 14 Dec 2026.
+- Native desktop apps improved: Paint (tools/undo/PNG), Notepad, Terminal,
+  Task/User Manager, Settings pane with scheduled inference jobs
+  (docs/SETTINGS.md). Proportional anti-aliased font; monospace kept for
+  terminal/tables.
+- Local inference: Qwen2.5 0.5B/1.5B, Whisper, Piper voice loop, allowlisted
+  tools. Entropy-triggered RAG: high-entropy answers consult pluggable local
+  knowledge store (Simple English Wikipedia tier, docs/KNOWLEDGE.md), then
+  online Wikipedia, else honest don't-know with citation.
+- AI evaluation framework in-tree (docs/EVAL.md): 37 labelled cases,
+  retrieval/branch/answer/hallucination/citation/grounding metrics, entropy
+  calibration, regression gate; standard datasets (TruthfulQA, SQuAD, etc.)
+  being converted to same TSV format. [Inferred: dataset list per Jeff
+  14 Dec "do them all".]
+- Testing cadence (Jeff, 14 Dec): fast tests every checkin (platformtest
+  70/70, apps pipeline, settings/knowledge/eval unit legs); intermittent/
+  on-demand: full WPT + Test262 + other browser suites, full LLM eval
+  datasets, lint/static analysis (rustfmt/clippy/cargo audit, ruff,
+  eslint/prettier). Results categorised; fix what we care about.

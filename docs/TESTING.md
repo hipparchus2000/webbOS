@@ -192,3 +192,16 @@ cargo install cargo-fuzz
 # Run fuzzer
 cargo fuzz run parser
 ```
+## Cadence (Jeff, 14 Dec 2026)
+
+- **Every checkin (fast):** platformtest, office/daily apps+games pipeline
+  (28 apps/games, core action + screenshot each), settings-jobs,
+  entropy-knowledge and ai-eval unit legs, native-apps test.
+- **Intermittent / on-demand (not every checkin):** full Web Platform Tests
+  and Test262 and other browser compliance suites (full, not curated —
+  failures categorised, then decide what we care about); full LLM evaluation
+  datasets (TruthfulQA, SQuAD, Natural Questions, TriviaQA, FEVER, HaluEval,
+  MMLU, IFEval converted to eval TSV); lint/static analysis (rustfmt,
+  clippy, cargo audit; ruff for Python; eslint/prettier for apps).
+- Eval framework: docs/EVAL.md. Knowledge/RAG: docs/KNOWLEDGE.md.
+  Settings jobs: docs/SETTINGS.md.

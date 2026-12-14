@@ -27,3 +27,26 @@ works when this is relevant.
 
 Stop after major steps like specification stage for the user to confirm specification
 is correct before proceeding.
+---
+## Status addendum — 14 Dec 2026 (LenaOS)
+
+Original brief above preserved unchanged. Project renamed LenaOS (formerly
+WebbOS). Current state against the brief:
+
+0. Bootloader: done (UEFI x86_64, Pi 3/4/5 builds; boots to login in QEMU).
+1. Minimal Rust OS: done in emulation — single-address-space appliance design,
+   no third-party apps ever (Jeff's decision, supersedes app-store item 4).
+2. Browser: own HTML/CSS/JS engine, TLS 1.3, internationalisation basics;
+   runs complex local web apps. Full WPT/Test262 compliance runs are
+   intermittent/on-demand, not per-checkin.
+3. Login/desktop: native desktop (proportional anti-aliased font), native
+   apps (Paint, Notepad, Terminal, Task/User Manager, Settings with scheduled
+   inference jobs), plus 28 vendored HTML apps/games (office suite, daily
+   apps, games incl. Swans derbies) in the browser.
+4. App store: superseded — no third-party apps; own apps vendored in build.
+
+Added since brief (Jeff-directed): local inference (Qwen/Whisper/Piper voice
+loop), entropy-triggered RAG lookup (local pluggable store, online fallback,
+honest don't-know), AI evaluation framework + standard datasets, scheduled
+inference jobs. Testing: fast tests per checkin; full browser suites, LLM
+eval and lint/static analysis intermittent.
