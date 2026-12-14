@@ -19,7 +19,7 @@ def main():
     for sub in ("apps", "games"):
         dst = os.path.join(REPO, "system", sub)
         os.makedirs(dst, exist_ok=True)
-        for pat in ("*.html", "*.manifest.json", "*-sw.js"):
+        for pat in ("*.html", "*.manifest.json", "*-sw.js", "three.min.js"):
             for f in sorted(glob.glob(os.path.join(SRC, sub, pat))):
                 shutil.copy2(f, dst); n += 1
                 print("vendored", sub + "/" + os.path.basename(f))

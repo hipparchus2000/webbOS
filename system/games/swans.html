@@ -96,17 +96,24 @@
 
     <div id="blocker">
         <div id="instructions">
-            <h1>JACK ARMY DEFENSE</h1>
+            <h1 id="game-title">JACK ARMY DEFENSE</h1>
             <p>Click to Play</p>
-            <p>Currently at: Swansea.com Stadium</p>
+            <p id="venue-line">Currently at: Swansea.com Stadium</p>
             <p>Controls: W,A,S,D to Move | Mouse to Look | Click to Shoot Footballs</p>
-            <p><small>Target the Bluebirds (Cardiff Fans) to clear the pitch!</small></p>
+            <p><small id="target-line">Target the Bluebirds (Cardiff Fans) to clear the pitch!</small></p>
+            <p>
+              <label>Derby:
+                <select id="derby-select"></select>
+              </label>
+              <button id="swap-sides" type="button">Swap sides</button>
+            </p>
+            <p><small id="side-line"></small></p>
         </div>
     </div>
 
     <div id="hud">
         <div id="score-board">
-            <span class="swansea-logo">SWANSEA CITY</span> <span id="score">0</span> - <span id="enemies-count">0</span> CARDIFF
+            <span class="swansea-logo" id="home-name">SWANSEA CITY</span> <span id="score">0</span> - <span id="enemies-count">0</span> <span id="away-name">CARDIFF</span>
         </div>
         <div id="crosshair"></div>
     </div>
@@ -122,24 +129,67 @@
         let moveRight = false;
         let canJump = false;
 
+        // Graceful degradation: this game needs Three.js + WebGL.
+        // Browsers without WebGL (e.g. LenaOS) get a clear message
+        // instead of an uncaught error.
+        const webglOK = typeof THREE !== 'undefined' && (function () {
+            try {
+                const c = document.createElement('canvas');
+                return !!(c.getContext('webgl') || c.getContext('experimental-webgl'));
+            } catch (e) { return false; }
+        })();
+
         let prevTime = performance.now();
-        const velocity = new THREE.Vector3();
-        const direction = new THREE.Vector3();
+        const velocity = webglOK ? new THREE.Vector3() : null;
+        const direction = webglOK ? new THREE.Vector3() : null;
 
         const footballs = [];
         const enemies = [];
         let score = 0;
         const enemyCountStart = 20;
         
-        // Colors
-        const COLOR_SWANSEA_WHITE = 0xFFFFFF;
-        const COLOR_SWANSEA_BLACK = 0x000000;
-        const COLOR_PITCH = 0x2d5a27; // Green
-        const COLOR_CARDIFF_BLUE = 0x0033ff; // Bluebirds blue
+        // --- Local derbies: pick a fixture, play either side ---
+        // shirt/shorts = kit colours; fans = nickname for the target crowd.
+        const DERBIES = [
+          { name:'South Wales Derby', venue:'Swansea.com Stadium',
+            home:{team:'SWANSEA CITY', fans:'Jack Army', shirt:0xffffff, trim:0x111111, shorts:0xffffff},
+            away:{team:'CARDIFF CITY', fans:'Bluebirds', shirt:0x1c4fd6, trim:0xffffff, shorts:0xffffff} },
+          { name:'Merseyside Derby', venue:'Anfield',
+            home:{team:'LIVERPOOL', fans:'Reds', shirt:0xc8102e, trim:0xffffff, shorts:0xc8102e},
+            away:{team:'EVERTON', fans:'Toffees', shirt:0x003399, trim:0xffffff, shorts:0xffffff} },
+          { name:'Manchester Derby', venue:'Old Trafford',
+            home:{team:'MAN UTD', fans:'Red Devils', shirt:0xda291c, trim:0xffffff, shorts:0xffffff},
+            away:{team:'MAN CITY', fans:'Citizens', shirt:0x6cabdd, trim:0xffffff, shorts:0xffffff} },
+          { name:'Old Firm', venue:'Celtic Park',
+            home:{team:'CELTIC', fans:'Bhoys', shirt:0x018749, trim:0xffffff, shorts:0xffffff},
+            away:{team:'RANGERS', fans:'Gers', shirt:0x1b458f, trim:0xffffff, shorts:0xffffff} },
+          { name:'Tyne-Wear Derby', venue:"St James' Park",
+            home:{team:'NEWCASTLE', fans:'Magpies', shirt:0x241f20, trim:0xffffff, shorts:0x241f20},
+            away:{team:'SUNDERLAND', fans:'Black Cats', shirt:0xeb172b, trim:0xffffff, shorts:0x241f20} },
+          { name:'North London Derby', venue:'Emirates Stadium',
+            home:{team:'ARSENAL', fans:'Gunners', shirt:0xef0107, trim:0xffffff, shorts:0xffffff},
+            away:{team:'TOTTENHAM', fans:'Spurs', shirt:0xffffff, trim:0x132257, shorts:0x132257} },
+          { name:'West London Derby', venue:'Stamford Bridge',
+            home:{team:'CHELSEA', fans:'Blues', shirt:0x034694, trim:0xffffff, shorts:0x034694},
+            away:{team:'ARSENAL', fans:'Gunners', shirt:0xef0107, trim:0xffffff, shorts:0xffffff} },
+          { name:'Second City Derby', venue:'Villa Park',
+            home:{team:'ASTON VILLA', fans:'Villans', shirt:0x670e36, trim:0x95bfe5, shorts:0xffffff},
+            away:{team:'BIRMINGHAM', fans:'Blues', shirt:0x0000ff, trim:0xffffff, shorts:0xffffff} },
+        ];
+        let derbyIndex = 0, swapped = false;
+        const mySide = () => swapped ? DERBIES[derbyIndex].away : DERBIES[derbyIndex].home;
+        const foeSide = () => swapped ? DERBIES[derbyIndex].home : DERBIES[derbyIndex].away;
+        const COLOR_PITCH = 0x2d5a27;
 
         // --- Initialization ---
-        init();
-        animate();
+        if (webglOK) {
+            init();
+            animate();
+        } else {
+            const el = document.getElementById('instructions');
+            if (el) el.innerHTML = '<p>Jack Army Defense needs WebGL, which this browser does not provide.</p>' +
+                '<p>Try a browser with WebGL enabled to play.</p>';
+        }
 
         function init() {
             // Scene setup
@@ -156,10 +206,23 @@
             light.position.set(0, 20, 0);
             scene.add(light);
 
-            const dirLight = new THREE.DirectionalLight(0xffffff, 0.6);
-            dirLight.position.set(50, 100, 50);
+            const dirLight = new THREE.DirectionalLight(0xfff2dd, 0.85);
+            dirLight.position.set(60, 90, 40);
             dirLight.castShadow = true;
+            dirLight.shadow.mapSize.set(2048, 2048);
+            dirLight.shadow.camera.left = -80; dirLight.shadow.camera.right = 80;
+            dirLight.shadow.camera.top = 60; dirLight.shadow.camera.bottom = -60;
+            dirLight.shadow.bias = -0.0005;
             scene.add(dirLight);
+            // Floodlights at the corners
+            [[-65,-45],[65,-45],[-65,45],[65,45]].forEach(([fx,fz]) => {
+                const pole = new THREE.Mesh(new THREE.CylinderGeometry(0.25,0.35,26,8),
+                    new THREE.MeshStandardMaterial({color:0x555c63, roughness:0.6, metalness:0.6}));
+                pole.position.set(fx,13,fz); scene.add(pole);
+                const head = new THREE.Mesh(new THREE.BoxGeometry(4.5,2.2,0.4),
+                    new THREE.MeshStandardMaterial({color:0x222222, emissive:0xfff6d8, emissiveIntensity:0.9}));
+                head.position.set(fx,26.5,fz); head.lookAt(0,0,0); scene.add(head);
+            });
 
             // --- The Stadium (Procedural) ---
             createStadium();
@@ -172,6 +235,8 @@
             renderer.setPixelRatio(window.devicePixelRatio);
             renderer.setSize(window.innerWidth, window.innerHeight);
             renderer.shadowMap.enabled = true;
+            renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+            if ('outputEncoding' in renderer) renderer.outputEncoding = THREE.sRGBEncoding;
             document.body.appendChild(renderer.domElement);
 
             // --- Controls (PointerLock) ---
@@ -182,20 +247,68 @@
             document.addEventListener('click', onMouseClick);
         }
 
+        function makePitchTexture() {
+            const c = document.createElement('canvas'); c.width = 512; c.height = 256;
+            const g = c.getContext('2d');
+            for (let i = 0; i < 16; i++) {           // mowing stripes
+                g.fillStyle = i % 2 ? '#2f7a2e' : '#358a33';
+                g.fillRect(i * 32, 0, 32, 256);
+            }
+            for (let i = 0; i < 9000; i++) {         // grass speckle
+                g.fillStyle = Math.random() < 0.5 ? 'rgba(0,60,0,0.18)' : 'rgba(190,255,170,0.10)';
+                g.fillRect(Math.random()*512, Math.random()*256, 2, 2);
+            }
+            const t = new THREE.CanvasTexture(c);
+            t.anisotropy = 4; return t;
+        }
+
+        function makeBallTexture() {
+            // Classic black-pentagon football, drawn once and reused.
+            const c = document.createElement('canvas'); c.width = 256; c.height = 128;
+            const g = c.getContext('2d');
+            g.fillStyle = '#f7f7f7'; g.fillRect(0,0,256,128);
+            const pent = (x,y,r,rot) => { g.beginPath();
+                for (let i=0;i<5;i++){ const a=rot+i*Math.PI*2/5;
+                    const px=x+Math.cos(a)*r, py=y+Math.sin(a)*r;
+                    i?g.lineTo(px,py):g.moveTo(px,py); }
+                g.closePath(); g.fillStyle='#151515'; g.fill();
+                g.strokeStyle='rgba(0,0,0,0.35)'; g.stroke(); };
+            for (let row=0; row<3; row++)
+                for (let col=0; col<6; col++)
+                    pent(col*44 + (row%2?22:0), 22+row*42, 13, row*0.6+col);
+            g.strokeStyle='rgba(0,0,0,0.15)';
+            for (let i=0;i<6;i++){ g.beginPath(); g.moveTo(i*44,0); g.lineTo(i*44+22,128); g.stroke(); }
+            return new THREE.CanvasTexture(c);
+        }
+        let ballTexture = null;
+
         function createStadium() {
             // 1. The Pitch
             const pitchGeometry = new THREE.PlaneGeometry(120, 80);
-            const pitchMaterial = new THREE.MeshStandardMaterial({ 
-                color: COLOR_PITCH,
-                roughness: 0.8
+            const pitchMaterial = new THREE.MeshStandardMaterial({
+                map: makePitchTexture(), roughness: 0.95
             });
             const pitch = new THREE.Mesh(pitchGeometry, pitchMaterial);
             pitch.rotation.x = -Math.PI / 2;
             pitch.receiveShadow = true;
             scene.add(pitch);
 
-            // Pitch lines (Simplified)
+            // Pitch lines
             const lineMat = new THREE.MeshBasicMaterial({ color: 0xffffff });
+            const line = (w,d,x,z) => { const m=new THREE.Mesh(new THREE.PlaneGeometry(w,d),lineMat);
+                m.rotation.x=-Math.PI/2; m.position.set(x,0.04,z); scene.add(m); };
+            line(105,0.25,0,-34); line(105,0.25,0,34);          // touchlines
+            line(0.25,68,-52.5,0); line(0.25,68,52.5,0);        // goal lines
+            [-1,1].forEach(sgn => {                              // boxes + spots
+                line(16.5,0.25,sgn*44.25,-20.16); line(16.5,0.25,sgn*44.25,20.16);
+                line(0.25,40.32,sgn*36,0);
+                line(5.5,0.25,sgn*49.75,-9.16); line(5.5,0.25,sgn*49.75,9.16);
+                line(0.25,18.32,sgn*47,0);
+                const spot=new THREE.Mesh(new THREE.CircleGeometry(0.35,16),lineMat);
+                spot.rotation.x=-Math.PI/2; spot.position.set(sgn*41.5,0.045,0); scene.add(spot);
+            });
+            const cspot=new THREE.Mesh(new THREE.CircleGeometry(0.35,16),lineMat);
+            cspot.rotation.x=-Math.PI/2; cspot.position.set(0,0.045,0); scene.add(cspot);
             
             // Center circle
             const circleGeo = new THREE.RingGeometry(9, 9.2, 32);
@@ -235,11 +348,35 @@
             stand.receiveShadow = true;
             scene.add(stand);
 
-            // Seats (visual trick: just rows of black/white cubes on top)
-            // Simplified: Just make the top face look like seats (Texture or color variation could go here)
-            // Let's add a "Roof" to make it look like a stadium
+            // Crowd: instanced heads/shoulders in home colours, tiered rows
+            const crowdMat = new THREE.MeshStandardMaterial({ roughness: 0.9 });
+            const cols = Math.max(10, Math.floor(Math.max(w,d) / 1.6));
+            const rows = 7;
+            const crowd = new THREE.InstancedMesh(
+                new THREE.BoxGeometry(0.85, 1.05, 0.55), crowdMat, cols * rows);
+            const dummy = new THREE.Object3D(); const col = new THREE.Color();
+            const home = mySide(); let idx = 0;
+            const alongX = w >= d;
+            for (let r = 0; r < rows; r++) for (let i = 0; i < cols; i++) {
+                const t = cols === 1 ? 0 : i/(cols-1) - 0.5;
+                const depthOff = (r - rows/2) * (Math.min(w,d) * 0.11);
+                dummy.position.set(
+                    x + (alongX ? t*w*0.94 : depthOff),
+                    2.2 + r*1.55,
+                    z + (alongX ? depthOff : t*d*0.94));
+                dummy.rotation.y = alongX ? (z > 0 ? Math.PI : 0) : (x > 0 ? -Math.PI/2 : Math.PI/2);
+                dummy.updateMatrix(); crowd.setMatrixAt(idx, dummy.matrix);
+                const pick = Math.random();
+                col.setHex(pick < 0.55 ? home.shirt : pick < 0.8 ? home.trim : 0xd9b48f);
+                col.offsetHSL(0, 0, (Math.random()-0.5)*0.08);
+                crowd.setColorAt(idx, col); idx++;
+            }
+            crowd.instanceMatrix.needsUpdate = true;
+            if (crowd.instanceColor) crowd.instanceColor.needsUpdate = true;
+            scene.add(crowd);
+            // Roof in home trim colour
             const roofGeo = new THREE.BoxGeometry(w, 1, d + 10);
-            const roofMat = new THREE.MeshStandardMaterial({ color: COLOR_SWANSEA_WHITE });
+            const roofMat = new THREE.MeshStandardMaterial({ color: mySide().trim, roughness: 0.7 });
             const roof = new THREE.Mesh(roofGeo, roofMat);
             roof.position.set(x, y + h/2 + 5, z - (z > 0 ? 5 : -5)); // Offset inwards slightly
             scene.add(roof);
@@ -267,24 +404,32 @@
         }
 
         function spawnEnemies(count) {
-            const enemyGeo = new THREE.CylinderGeometry(0.5, 0.5, 1.8, 16);
-            const headGeo = new THREE.SphereGeometry(0.3, 16, 16);
-            const material = new THREE.MeshStandardMaterial({ color: COLOR_CARDIFF_BLUE }); // Blue shirt
-            const skinMat = new THREE.MeshStandardMaterial({ color: 0xffccaa });
+            const foe = foeSide();
+            const shirtMat = new THREE.MeshStandardMaterial({ color: foe.shirt, roughness: 0.85 });
+            const trimMat  = new THREE.MeshStandardMaterial({ color: foe.trim, roughness: 0.85 });
+            const shortsMat= new THREE.MeshStandardMaterial({ color: foe.shorts, roughness: 0.9 });
+            const skinTones = [0xffccaa, 0xe8b48c, 0xc68863, 0x8d5524, 0xf1c27d];
 
             for (let i = 0; i < count; i++) {
                 const enemyGroup = new THREE.Group();
-
-                // Body
-                const body = new THREE.Mesh(enemyGeo, material);
-                body.position.y = 0.9;
-                body.castShadow = true;
-                enemyGroup.add(body);
-
-                // Head
-                const head = new THREE.Mesh(headGeo, skinMat);
-                head.position.y = 1.9; // On top of body
-                enemyGroup.add(head);
+                const skinMat = new THREE.MeshStandardMaterial({
+                    color: skinTones[i % skinTones.length], roughness: 0.7 });
+                const add = (geo, mat, x, y, z, rz) => {
+                    const m = new THREE.Mesh(geo, mat);
+                    m.position.set(x, y, z); if (rz) m.rotation.z = rz;
+                    m.castShadow = true; enemyGroup.add(m); return m; };
+                // Legs + shorts + torso with trim stripe + arms + head
+                add(new THREE.CylinderGeometry(0.13,0.11,0.75,8), skinMat, -0.17, 0.38, 0);
+                add(new THREE.CylinderGeometry(0.13,0.11,0.75,8), skinMat,  0.17, 0.38, 0);
+                add(new THREE.BoxGeometry(0.62,0.42,0.36), shortsMat, 0, 0.92, 0);
+                add(new THREE.CylinderGeometry(0.34,0.42,0.78,12), shirtMat, 0, 1.5, 0);
+                add(new THREE.CylinderGeometry(0.43,0.45,0.14,12), trimMat, 0, 1.22, 0);
+                add(new THREE.CylinderGeometry(0.10,0.09,0.68,8), shirtMat, -0.5, 1.45, 0,  0.35);
+                add(new THREE.CylinderGeometry(0.10,0.09,0.68,8), shirtMat,  0.5, 1.45, 0, -0.35);
+                add(new THREE.SphereGeometry(0.27,18,14), skinMat, 0, 2.12, 0);
+                add(new THREE.SphereGeometry(0.28,18,8,0,Math.PI*2,0,Math.PI/2.4),
+                    new THREE.MeshStandardMaterial({color:[0x2b2118,0x111111,0x6b4a2a,0xb8b0a4][i%4], roughness:1}),
+                    0, 2.16, 0); // hair cap
 
                 // Random Position on pitch
                 const x = (Math.random() - 0.5) * 100; // Keep within pitch bounds
@@ -400,10 +545,10 @@
         // --- Game Mechanics ---
 
         function shootFootball() {
-            const footballGeo = new THREE.SphereGeometry(0.3, 8, 8);
-            // Simple black and white texture approximation via face colors? 
-            // Just use white for now for performance/simplicity or load a generic texture
-            const footballMat = new THREE.MeshStandardMaterial({ color: 0xffffff }); 
+            const footballGeo = new THREE.SphereGeometry(0.32, 28, 20);
+            if (!ballTexture) ballTexture = makeBallTexture();
+            const footballMat = new THREE.MeshStandardMaterial({
+                map: ballTexture, roughness: 0.55 });
             
             const football = new THREE.Mesh(footballGeo, footballMat);
             
@@ -416,15 +561,61 @@
             const dir = new THREE.Vector3();
             camera.getWorldDirection(dir);
             
+            football.castShadow = true;
             football.userData = {
-                velocity: dir.multiplyScalar(30), // Speed
+                velocity: dir.multiplyScalar(30),
                 gravity: new THREE.Vector3(0, -15, 0),
-                active: true
+                active: true, bounces: 0
             };
 
             scene.add(football);
             footballs.push(football);
         }
+
+        function applyDerbyText() {
+            const d = DERBIES[derbyIndex], me = mySide(), foe = foeSide();
+            document.title = d.name + ' — ' + me.team + ' v ' + foe.team;
+            document.getElementById('game-title').innerText =
+                me.fans.toUpperCase() + ' DEFENSE';
+            document.getElementById('venue-line').innerText =
+                d.name + ' at ' + d.venue + ' — you are ' + me.team;
+            document.getElementById('target-line').innerText =
+                'Target the ' + foe.fans + ' (' + foe.team + ' fans) to clear the pitch!';
+            document.getElementById('side-line').innerText =
+                'Playing as ' + me.team + ' against ' + foe.team;
+            document.getElementById('home-name').innerText = me.team;
+            document.getElementById('away-name').innerText = foe.team;
+        }
+
+        function restartMatch() {
+            if (!webglOK) { applyDerbyText(); return; }
+            enemies.forEach(e => scene.remove(e)); enemies.length = 0;
+            footballs.forEach(b => scene.remove(b)); footballs.length = 0;
+            score = 0;
+            // Rebuild stadium so crowd/roof wear the new home colours
+            const keep = [];
+            scene.children.forEach(o => { if (o.isLight) keep.push(o); });
+            scene.children.slice().forEach(o => { if (!o.isLight) scene.remove(o); });
+            createStadium();
+            spawnEnemies(enemyCountStart);
+            applyDerbyText(); updateScore();
+        }
+
+        (function wireDerbyUI() {
+            const sel = document.getElementById('derby-select');
+            sel.innerHTML = DERBIES.map((d, i) =>
+                '<option value="' + i + '">' + d.name + ': ' +
+                d.home.team + ' v ' + d.away.team + '</option>').join('');
+            sel.onchange = () => {
+                derbyIndex = Number(sel.value); swapped = false; restartMatch();
+            };
+            sel.onclick = e => { if (e && e.stopPropagation) e.stopPropagation(); };
+            document.getElementById('swap-sides').onclick = e => {
+                if (e && e.stopPropagation) e.stopPropagation();
+                swapped = !swapped; restartMatch();
+            };
+            applyDerbyText();
+        })();
 
         function updateScore() {
             const remaining = enemies.length;
@@ -434,9 +625,9 @@
             if(remaining === 0 && score > 0) {
                 // Win condition
                 const h1 = document.querySelector('#instructions h1');
-                h1.innerText = "VICTORY! SWANSEA WINS!";
+                h1.innerText = 'VICTORY! ' + mySide().team + ' WINS!';
                 const p = document.querySelector('#instructions p');
-                p.innerText = "The stadium is clear.";
+                p.innerText = 'The stadium is clear of ' + foeSide().fans + '.';
             }
         }
 
@@ -444,10 +635,16 @@
             // Football vs Ground/Bounds
             for (let i = footballs.length - 1; i >= 0; i--) {
                 const b = footballs[i];
-                if (b.position.y < 0.3 || b.position.x > 70 || b.position.x < -70 || b.position.z > 50 || b.position.z < -50) {
-                    scene.remove(b);
-                    footballs.splice(i, 1);
-                    continue;
+                if (b.position.x > 70 || b.position.x < -70 || b.position.z > 50 || b.position.z < -50) {
+                    scene.remove(b); footballs.splice(i, 1); continue;
+                }
+                if (b.position.y < 0.32 && b.userData.velocity.y < 0) {
+                    b.position.y = 0.32;                 // bounce, losing energy
+                    b.userData.velocity.y *= -0.55;
+                    b.userData.velocity.x *= 0.82; b.userData.velocity.z *= 0.82;
+                    if (++b.userData.bounces > 6 || Math.abs(b.userData.velocity.y) < 1.2) {
+                        scene.remove(b); footballs.splice(i, 1); continue;
+                    }
                 }
 
                 // Football vs Enemy
@@ -483,7 +680,7 @@
                 if (enemy.position.x > 55 || enemy.position.x < -55) enemy.userData.direction.x *= -1;
                 if (enemy.position.z > 35 || enemy.position.z < -35) enemy.userData.direction.z *= -1;
 
-                // Face direction
+                enemy.position.y = Math.abs(Math.sin(performance.now()/160 + enemy.userData.id)) * 0.09;
                 enemy.lookAt(enemy.position.clone().add(enemy.userData.direction));
             });
         }
@@ -533,8 +730,12 @@
                 footballs.forEach(b => {
                     b.userData.velocity.add(b.userData.gravity.clone().multiplyScalar(delta));
                     b.position.add(b.userData.velocity.clone().multiplyScalar(delta));
-                    b.rotation.x += 10 * delta;
-                    b.rotation.z += 10 * delta;
+                    // Roll about the axis across the direction of travel
+                    const v = b.userData.velocity;
+                    const axis = new THREE.Vector3(v.z, 0, -v.x);
+                    if (axis.lengthSq() > 0.01)
+                        b.rotateOnWorldAxis(axis.normalize(),
+                            Math.hypot(v.x, v.z) * delta / 0.32);
                 });
 
                 updateEnemies(delta);
