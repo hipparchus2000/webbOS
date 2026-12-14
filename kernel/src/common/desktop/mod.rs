@@ -200,6 +200,20 @@ impl DesktopManager {
             singleton: false,
         });
         
+        // Settings (native window; HTML content unused, same as
+        // the other hosted apps)
+        self.register_app(Application {
+            id: 0,
+            name: String::from("settings"),
+            title: String::from("Settings"),
+            icon: '⚙',
+            description: String::from("Scheduled inference jobs and general settings"),
+            html_content: String::new(),
+            css_styles: String::new(),
+            js_scripts: String::new(),
+            singleton: true,
+        });
+
         // Web Browser
         self.register_app(Application {
             id: 0,

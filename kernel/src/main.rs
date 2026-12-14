@@ -99,6 +99,10 @@ mod ota;
 // Stage 75 slice C: platform features (clipboard/display/a11y/i18n/PDF/vault/...).
 #[path = "common/platform/mod.rs"]
 mod platform;
+// Scheduled inference jobs (Settings pane backend): flexible
+// schedules, persistence, allowlisted tool loop only.
+#[path = "common/scheduler.rs"]
+mod scheduler;
 
 use arch::cpu;
 use arch::interrupts;
@@ -703,6 +707,9 @@ fn desktop_event_loop() {
             if browser::poll_timers() {
                 desktop::ui::redraw_if_browser_open();
             }
+            // Scheduled inference jobs (Settings): throttled
+            // internally to one due-check per second.
+            scheduler::tick();
             desktop::ui::sync_browser_geometry();
 
             // Stage 75: pump xHCI events (HID reports inject into
@@ -983,6 +990,9 @@ fn kernel_main() -> ! {
             }
                 // Stage 61: fire due JS timers on the current page.
                 browser::poll_timers();
+                // Scheduled inference jobs fire at the prompt /
+                // login screen too, not only on the desktop.
+                scheduler::tick();
             }
 
             if let Some(c) = key_opt {
@@ -1970,6 +1980,11 @@ fn process_command(cmd: &[u8]) {
         ai::handle_command(rest.trim());
         return;
     }
+    if cmd_str == "jobs" || cmd_str.starts_with("jobs ") {
+        // Scheduled inference jobs (same backend as Settings pane).
+        scheduler::handle_command(cmd_str.strip_prefix("jobs").unwrap_or("").trim());
+        return;
+    }
     if cmd_str.starts_with("dns ") {
         if !net::dhcp::is_bound() { net::dhcp::start_dhcp(); }
         let rest = cmd_str.strip_prefix("dns ").unwrap_or("").trim();
@@ -2422,7 +2437,7 @@ fn process_command(cmd: &[u8]) {
             println!("Launched {} (window {})", app_name, window_id);
         } else {
             println!("Failed to launch {}", app_name);
-            println!("Available apps: filemanager, notepad, paint, taskmanager, usermanager, terminal, browser");
+            println!("Available apps: filemanager, notepad, paint, settings, taskmanager, usermanager, terminal, browser");
         }
         return;
     }
@@ -2646,7 +2661,7 @@ fn process_command(cmd: &[u8]) {
                     println!("Launched {} (window {})", app_name, window_id);
                 } else {
                     println!("Failed to launch {}", app_name);
-                    println!("Available apps: filemanager, notepad, paint, taskmanager, usermanager, terminal, browser");
+                    println!("Available apps: filemanager, notepad, paint, settings, taskmanager, usermanager, terminal, browser");
                 }
             } else {
                 println!("Usage: launch <app_name>");

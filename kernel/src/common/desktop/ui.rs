@@ -330,7 +330,7 @@ impl DesktopUI {
         // with the real framebuffer size) is authoritative, so
         // click hit-testing always matches what was drawn.
         // (label, char, icon path, app name)
-        let defs: [(&str, char, Option<&str>, &str); 8] = [
+        let defs: [(&str, char, Option<&str>, &str); 9] = [
             ("Browser", 'B', Some("system/icons/globe_icon_64.png"), "browser"),
             ("Files", 'F', Some("system/icons/filemanager_icon_64.png"), "filemanager"),
             ("Notepad", 'N', Some("system/icons/notepad_icon_64.png"), "notepad"),
@@ -338,6 +338,7 @@ impl DesktopUI {
             ("Tasks", 'K', Some("system/icons/taskmanager_icon_64.png"), "taskmanager"),
             ("Users", 'U', Some("system/icons/usermanager_icon_64.png"), "usermanager"),
             ("Paint", 'P', Some("system/icons/paint_icon_64.png"), "paint"),
+            ("Settings", 'S', None, "settings"),
             ("App Store", 'A', Some("system/icons/appstore_icon_64.png"), "appstore"),
         ];
         self.dock_icons = defs
@@ -1287,7 +1288,7 @@ impl DesktopUI {
                     } else {
                         format!("{} mode(s) enumerated", modes.len())
                     };
-                    let know = if crate::fs::boot_disk::is_file(crate::ai::knowledge::STORE_PATH) {
+                    let know = if crate::fs::boot_disk::is_file("/KNOWLEDG.LKB") {
                         "indexed store present (/KNOWLEDG.LKB)"
                     } else {
                         "no indexed store (/KNOWLEDG.LKB absent)"
