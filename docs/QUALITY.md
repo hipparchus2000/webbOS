@@ -8,9 +8,19 @@ QEMU test drivers and the 37-case eval seed set (see README
 
 | Area | Tool | How |
 |---|---|---|
-| Rust kernel/bootloader | rustfmt (check only for now), clippy, cargo audit | `cargo +nightly-2025-01-15 fmt --all -- --check`; `cargo +nightly-2025-01-15 clippy -p kernel --target x86_64-unknown-none -Z build-std=core,compiler_builtins,alloc` (bootloader: `-p bootloader --target x86_64-unknown-uefi`) |
-| Python scripts/tests | ruff | `ruff check scripts/ tests/`; `ruff format --check` (report only) |
-| Apps JS/HTML (single-file, inline JS) | ESLint correctness rules on extracted JS + `node --check`; Prettier report-only | dev-only tooling via npx; nothing ships in the HTML, runtime stays dependency-free |
+| Rust kernel/bootloader | clippy, cargo audit | `cargo +nightly-2025-01-15 clippy -p kernel --target x86_64-unknown-none -Z build-std=core,compiler_builtins,alloc` (bootloader: `-p bootloader --target x86_64-unknown-uefi`) |
+| Python scripts/tests | ruff lint (correctness rules only; whitespace/layout rules excluded) | `ruff check scripts/ tests/` |
+| Apps JS/HTML (single-file, inline JS) | ESLint correctness rules on extracted JS + `node --check` | dev-only tooling via npx; nothing ships in the HTML, runtime stays dependency-free |
+
+**Formatting is not part of the style check.** rustfmt, Prettier
+and `ruff format` are not gates and are not run as checks
+(Jeff, 14 Dec 2026): prettying code creates large diffs that are
+pure review noise and destroy blame, for no functional gain.
+Whitespace/layout findings are likewise excluded. The style check
+is correctness linters only — clippy, ruff lint, ESLint
+correctness. The formatter measurements in the first-run report
+below are kept as the evidence for that decision, not as a
+to-do list.
 
 ## First run, 14 Dec 2026
 
@@ -23,7 +33,8 @@ QEMU test drivers and the 37-case eval seed set (see README
   lines. **Not mass-applied** — that diff destroys blame for no
   functional gain. If adopted: add `rustfmt.toml` plus
   `#[rustfmt::skip]` on the data tables first, then one dedicated
-  formatting commit.
+  formatting commit. (Superseded by the no-formatting-gate
+  policy above.)
 - **clippy kernel: 907 diagnostics in 91 files** (44 deny-by-default
   errors, 863 warnings). Top: `dead_code` 429 (much is deliberate
   register-map/API surface), `approx_constant` 41 (errors),
@@ -58,7 +69,7 @@ for IDT entries, index loops driving MMIO/parallel arrays,
   image scripts. **No undefined names, no syntax errors**
   (F821/E9 clean).
 - **ruff format --check: 21/21 files would reformat. Not
-  mass-applied**, same blame argument as rustfmt.
+  applied** — formatting is not a gate (see above).
 - Real issues found were mostly test false-pass risks; fixed:
   stale `paint.png` could pass the native-apps PNG check if
   `mcopy` failed (now deleted first, return code checked); the
@@ -91,13 +102,15 @@ for IDT entries, index loops driving MMIO/parallel arrays,
 - **Prettier: all 60 files would change, +56% lines. Not
   mass-applied** — the compact single-file style is deliberate;
   the churn would double through the vendored LenaOS copy and risk
-  regressions in the spreadsheet/wordprocessor for no gain. At
-  most: new files only, if ever.
+  regressions in the spreadsheet/wordprocessor for no gain.
+  Prettier is not a gate (see above).
 
 ## Policy
 
-- Report first, fix real bugs, don't mass-reformat without a
-  dedicated commit and a reason.
+- Report first, fix real bugs. No mass reformatting, and no
+  formatting/whitespace gates at all: rustfmt, Prettier and
+  `ruff format` are not run as checks, because the resulting
+  diffs are unnecessary code-review work.
 - New code should be clean under clippy/ruff/ESLint-correctness as
   far as practical; existing intentional patterns get an
   `#[allow]`/comment, not a rewrite.

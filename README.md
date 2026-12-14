@@ -520,19 +520,21 @@ From the original specification (`urs.md`):
   decide what we care about for an appliance browser. First full
   run in progress at time of writing; results land here and in
   [docs/TESTING.md](docs/TESTING.md) when known.
-- **Lint / static analysis (intermittent, same cadence):** clippy
-  and rustfmt-check for the Rust kernel/bootloader, ruff for the
-  Python scripts/tests, ESLint correctness rules + `node --check`
-  for the single-file apps (Prettier report-only). First run
+- **Lint / static analysis (intermittent, same cadence):**
+  correctness linters only — clippy for the Rust
+  kernel/bootloader, ruff lint for the Python scripts/tests,
+  ESLint correctness rules + `node --check` for the single-file
+  apps. Formatting/whitespace is deliberately not checked:
+  rustfmt, Prettier and `ruff format` are not gates, because
+  mass reformatting is pure code-review noise. First run
   14 Dec 2026: clippy 907 kernel diagnostics (429 dead code, much
   of it deliberate register-map surface; 13 `static_mut_refs` and
   one `mut_from_ref` queued as real fixes), ruff 126 findings with
   no undefined names, ESLint 0 real errors once browser globals
   are declared. Real bugs found were fixed (including three test
   false-pass risks); mass reformatting was measured — rustfmt
-  48k changed lines, Prettier +56% app lines — and deliberately
-  not applied. Full report and policy in
-  [docs/QUALITY.md](docs/QUALITY.md).
+  48k changed lines, Prettier +56% app lines — and rejected.
+  Full report and policy in [docs/QUALITY.md](docs/QUALITY.md).
 
 ## Documentation
 
