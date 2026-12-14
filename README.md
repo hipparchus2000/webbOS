@@ -518,13 +518,20 @@ From the original specification (`urs.md`):
   honest caveats in [docs/EVAL.md](docs/EVAL.md).
 - **Browser compliance (periodic / on-demand, not every checkin):**
   the full Web Platform Tests and Test262 suites — full, not
-  curated — plus the other standard browser checks, run against
-  LenaOS's own browser via the harness in
-  `tests/browser-compliance/`; failures are categorised (JS
-  language, DOM, CSS layout, HTML parsing, APIs) and then we
-  decide what we care about for an appliance browser. First full
-  run in progress at time of writing; results land here and in
-  [docs/TESTING.md](docs/TESTING.md) when known.
+  curated — plus Acid3 and HTML5test/CSS3test-equivalent feature
+  probes, run against LenaOS's own browser via the harness in
+  `tests/browser-compliance/` (the real kernel browser sources
+  compiled natively on the host; reftests/manual tests counted
+  but not run — no pixel comparison headless). First full run
+  14 Dec 2026: Test262 26,747/107,772 executions pass (24.8%;
+  53,999 files), WPT 43,410/289,501 subtests pass (15.0%, 20.1%
+  excluding the generated editing matrix; 36,624 files run),
+  probes 118/142 (CSS detection unreliable — `CSS.supports`
+  always says yes), Acid3 NORESULT (needs iframe + postMessage).
+  Six real engine bugs found and fixed during the run.
+  Failures categorised and ranked by whether they matter for an
+  appliance browser in
+  [docs/BROWSER-COMPLIANCE.md](docs/BROWSER-COMPLIANCE.md).
 - **Lint / static analysis (intermittent, same cadence):**
   correctness linters only — clippy for the Rust
   kernel/bootloader, ruff lint for the Python scripts/tests,

@@ -1,0 +1,15 @@
+[package]
+name = "lenaos-browser-compliance"
+version = "0.1.0"
+edition = "2021"
+
+# Standalone: not a workspace member of the kernel workspace.
+[workspace]
+
+[dependencies]
+spin = { version = "0.9", default-features = false, features = ["use_ticket_mutex", "lazy"] }
+
+[profile.release]
+opt-level = 2
+debug = false
+panic = "unwind"

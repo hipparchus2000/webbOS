@@ -1,0 +1,257 @@
+# Browser compliance — full suites, first run (14 Dec 2026)
+
+Jeff's instruction: full test, not curated — run everything, then
+figure out what is missing and whether we care.
+
+**Cadence: periodic / on-demand, NOT every checkin** (same policy
+as the external LLM eval datasets). The per-checkin gates remain
+the QEMU drivers in `tests/` (apps/games pipeline, platformtest,
+settings jobs, entropy/RAG, AI eval seed set). Run these suites
+when the browser changes materially, or to re-baseline.
+
+## How it was run
+
+Harness in `tests/browser-compliance/`. Running ~90,000 test
+files through QEMU is not feasible, so the harness compiles the
+actual kernel browser sources (`kernel/src/common/browser/*.rs`:
+html, css, layout, image, regex, vp8, js) natively on the host
+via `#[path]` includes, stubbing only the platform edges:
+network fetch/XHR always fail (no server), a virtual timer clock
+the runner advances, fixed font metrics, empty cookie jar,
+in-memory disk for localStorage. Everything being measured —
+parser, CSS, layout inputs, JS engine — is the real LenaOS code.
+
+Suites (shallow clones, 14 Dec 2026):
+
+- Test262 at `e4a5a93b` (12 Dec 2026)
+- WPT at `914ed2a2` (14 Dec 2026)
+
+`run.py` supervises sharded batches with checkpoint JSONL;
+a hanging/crashing test is marked TIMEOUT/CRASH and the run
+resumes after it. `analyse.py` summarises a results directory.
+Raw results are not committed (tens of MB); they live with the
+run, this report is the record.
+
+## Test262 (JavaScript language)
+
+53,999 test files (fixtures excluded, as the suite requires),
+run in both sloppy and strict mode where the frontmatter allows:
+107,772 executions.
+
+| Result | Count |
+|---|---:|
+| PASS | 26,747 (24.8%) |
+| FAIL | 80,865 |
+| PANIC | 60 |
+| TIMEOUT | 60 |
+| CRASH | 40 |
+
+13,681 files (25.3%) pass in every mode they run in. Excluding
+Temporal and intl402 (not implemented at all, and huge: 13,388
+executions between them), the pass rate is 29.2%.
+
+Selected areas (pass/total executions):
+
+| Area | Rate |
+|---|---:|
+| language/block-scope | 98.6% |
+| language/literals | 84.9% |
+| language/types | 83.4% |
+| language/function-code | 77.9% |
+| language/identifiers | 64.9% |
+| built-ins/String | 49.0% |
+| language/expressions | 41.6% |
+| built-ins/Number | 41.2% |
+| language/statements | 31.9% |
+| built-ins/RegExp | 23.2% |
+| built-ins/Array | 21.0% |
+| built-ins/Function | 21.5% |
+| built-ins/Object | 18.5% |
+| built-ins/Promise | 18.1% |
+| built-ins/JSON | 18.1% |
+| built-ins/Date | 16.9% |
+| built-ins/Map | 15.8% |
+| built-ins/Set | 12.0% |
+| built-ins/DataView | 10.7% |
+| built-ins/ArrayBuffer | 7.7% |
+| language/eval-code | 5.9% |
+| built-ins/TypedArray | 5.3% |
+| built-ins/Temporal, intl402/*, Iterator, WeakMap | ~0% |
+
+Reading: the everyday language core (literals, block scope,
+functions, strings, numbers) is substantially there. The long
+tail is spec-exactness: property descriptors, prototype chains,
+error types thrown (or not thrown — "expected a TypeError but
+no exception was thrown" and friends account for thousands),
+iterator protocol details, TypedArray/DataView semantics.
+25,248 failures have no message (mostly negative tests where
+the expected error never arrives, and silent parse failures).
+
+There is no strict/sloppy distinction in the engine — both
+modes run the same semantics, which itself fails strict-only
+tests. That is a finding, not a harness artefact.
+
+## WPT (Web Platform Tests)
+
+Inventory of the clone: 34,483 testharness files and 2,141
+crashtests were run (36,624 files). 22,111 reftests were **not
+run** — they need pixel comparison against reference renders,
+which the headless harness does not do — and 1,197 manual tests
+were not run (they need a human). The remaining ~111k files are
+resources/support/reference material. So: full testharness +
+crashtest coverage, no visual reftest coverage. Do not claim
+more than that.
+
+Files: PASS 1,055, PASS_WITH_ERRORS 145, FAIL 19,064,
+ERROR 9,558, NORESULT 6,793, TIMEOUT 8, PANIC 1.
+Subtests (deduplicated): 289,501 total, PASS 43,410 (15.0%),
+FAIL 243,096, NOTRUN 2,966, TIMEOUT 29. The `editing` area
+alone contributes 73,938 generated execCommand subtests at
+0.1% pass; excluding it, subtest pass is 20.1%.
+
+Selected areas (subtest pass rate):
+
+| Area | Rate | Note |
+|---|---:|---|
+| encoding | 79.8% | TextEncoder/Decoder solid |
+| FileAPI | 42.2% | |
+| html | 33.4% | parsing/semantics partial |
+| css | 18.9% | testharness only; layout is mostly reftests, not run |
+| url | 12.1% | |
+| xhr | 7.3% | network stubbed in harness — understates |
+| dom | 6.5% | core DOM spec-exactness weak |
+| fetch | 4.5% | network stubbed — understates |
+| webstorage | 2.8% | localStorage works, spec surface doesn't |
+| svg | 2.1% | |
+| shadow-dom | 1.2% | not implemented |
+| custom-elements | 0.4% | not implemented |
+| service-workers, webrtc, webxr, webnn, wasm | ~0% | not implemented |
+
+ERROR/NORESULT files (16,351) are mostly tests whose setup
+needs something absent (a constructor, an iframe/postMessage,
+a server, a worker) before any subtest can run. The single
+biggest failure message, 71,629 subtests, is testharness setup
+throwing "undefined is not a function" — one missing API
+cascading through a generated test matrix.
+
+## Acid3, HTML5test/CSS3test equivalents
+
+Acid3 (from WPT `acid/acid3/`) reports NORESULT: it runs the
+numbered tests inside an iframe and reports via postMessage,
+neither of which the engine/harness supports, so no honest
+/100 score is obtainable headless today. That is itself the
+finding; a score would need iframe + postMessage support first.
+
+Feature-detection probes (`probes.html`, the HTML5test/CSS3test
+questions asked directly in the engine): 118/142 overall —
+javascript 29/41, dom 44/52, html-elements 12/16, css 33/33.
+The CSS score is **unreliable**: `CSS.supports` returns true
+even for nonsense and unknown properties appear present in
+`div.style`, so CSS detection always says yes. Treat CSS as
+unmeasured by probes; WPT css testharness (18.9%) is the
+honest number, with layout proper unmeasured (reftests).
+
+Missing per probes, verified directly (not detection
+artefacts): `eval`, optional chaining `?.`, logical assignment
+`||=`, BigInt (literal parses as a plain number), WeakMap,
+Intl, WebAssembly, Atomics/SharedArrayBuffer,
+FinalizationRegistry, Error cause; DOM: custom elements,
+shadow DOM, template element content, FormData, WebSocket,
+Worker, crypto.subtle, IndexedDB; elements: audio/video
+canPlayType, WebGL, drag-and-drop. Present despite first
+appearances: template literals, nullish coalescing, async
+functions, generators, private class fields, spread,
+destructuring, arrow functions, classes.
+
+## Bugs the suites found, fixed during the run
+
+Initially every WPT file errored: testharness.js itself threw.
+Six real engine bugs were found and fixed (kernel still builds
+for x86_64; harness re-run after each):
+
+1. `addEventListener`/`removeEventListener`/`dispatchEvent`
+   existed on `window` but not as bare globals.
+2. Arrays/strings/functions/numbers/booleans did not inherit
+   `Object.prototype` methods (`[].hasOwnProperty` undefined).
+3. Computed access `obj[p]` returned undefined for functions,
+   primitives and non-numeric array/string keys.
+4. Builtin prototype objects were empty (`Array.prototype.slice`
+   undefined) — this alone failed nearly every WPT subtest.
+5. Regex rejected surrogate escapes (`/[\ud800-\udbff]/` was a
+   SyntaxError); non-scalar code points now map to a
+   never-matching noncharacter.
+6. Scope leak on throw: `for`/`for-in` and function calls did
+   not restore scope depth when the body threw, so the next
+   call lost its locals.
+
+Also noted, not fixed: `Function` constructor undefined;
+`typeof Promise/Map/Set` is "object", not "function";
+`[].__proto__ === Array.prototype` is false; JSON.stringify of
+a circular structure recurses instead of throwing; a CSS
+crashtest with huge negative `word-spacing` hangs layout
+(marked TIMEOUT); testharness result rendering hits the step
+limit in a timer.
+
+## What is missing, ranked by impact on real web apps
+
+Care (would break or degrade ordinary pages/apps LenaOS might
+plausibly open, and LenaOS's own HTML apps):
+
+1. **`eval` and the `Function` constructor** — absent entirely.
+   Bundlers, template engines and plenty of plain sites use
+   them; also blocks feature-detection idioms.
+2. **Optional chaining `?.` and logical assignment** — now
+   ubiquitous in shipped JS; a parse error kills the whole
+   script block.
+3. **Prototype/descriptor exactness** — `__proto__`, real
+   prototype chains, property descriptors, `typeof` of builtin
+   constructors. Libraries feature-detect and subclass against
+   these; wrong answers cascade (see the 71k setup failures).
+4. **DOM core exactness** (6.5%) — node/element semantics,
+   ranges, tree walking. Everything sits on this.
+5. **Error behaviour** — throwing the right error type, and
+   throwing at all. Silent success where a TypeError is
+   required corrupts library control flow invisibly.
+6. **iframe + postMessage** — embedded content, and the gate
+   to even measuring Acid3.
+7. **FormData, template element, WebSocket** — ordinary app
+   plumbing.
+8. **CSS layout measurement** — unknown, not known-bad:
+   reftests are the measure and they were not run. Needs a
+   render-and-compare path before any claim either way.
+9. **TypedArray/DataView/ArrayBuffer exactness** — matters
+   for binary formats, canvas, audio; LenaOS already decodes
+   images/audio natively, so this is for web content.
+10. **Strict mode** — no strict/sloppy split; strict-only
+    semantics (and errors) are absent.
+
+Don't care for an appliance browser (LenaOS runs its own local
+HTML apps; the browser is untrusted surface, not a general web
+client — absence here is arguably attack surface saved):
+
+- Temporal, Intl (large, locale data), WeakMap/Finalization
+  Registry, Atomics/SharedArrayBuffer, BigInt (borderline:
+  cheap to add later if an app needs it).
+- Custom elements, shadow DOM (framework component models —
+  LenaOS apps don't use them; general web increasingly does,
+  so revisit only if general-web browsing becomes a goal).
+- Service workers, WebRTC, WebXR, WebNN, WebCodecs, WebAudio
+  (native audio exists), IndexedDB, WebAssembly (native
+  inference exists), workers (single-threaded appliance),
+  editing/execCommand, referrer-policy/mixed-content/CSP
+  header machinery (no server ecosystem to satisfy), SVG
+  beyond basic shapes, MathML.
+
+## Honest summary
+
+Against the full standard suites LenaOS's browser is at
+roughly a quarter of Test262 and a sixth to a fifth of WPT
+testharness subtests, with visual layout unmeasured. That is
+the expected shape for a from-scratch appliance browser: the
+everyday core its own 29 apps/games exercise works (pipeline
+green), and the failures concentrate in spec-exactness,
+generated test matrices for absent APIs, and whole subsystems
+LenaOS deliberately does not have. The fixes above came
+directly from running the full suites; the ranked list is the
+agenda if/when browser work resumes. Re-run periodically, not
+per checkin, and compare against these numbers.

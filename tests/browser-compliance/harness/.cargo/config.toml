@@ -1,0 +1,6 @@
+# Host harness: override the kernel workspace config (which targets
+# x86_64-unknown-none with build-std) for this crate only.
+[build]
+target = "x86_64-unknown-linux-gnu"
+[unstable]
+build-std = []

@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html><head><title>feature probes</title></head><body>
+<div id="probe"></div>
+<canvas id="cv" width="10" height="10"></canvas>
+<script>
+// Syntax probes live in separate blocks: a syntax error kills
+// only its own block, and eval is not used (eval is currently
+// undefined in the engine, which would false-negative these).
+window.__syntax = {};
+</script>
+<script>try { window.__syntax.Nullish = (null ?? 3) === 3; } catch(e) {}</script>
+<script>try { window.__syntax.ClassPrivate = typeof (class { #x = 1; get(){ return this.#x; } }) === 'function'; } catch(e) {}</script>
+<script>try { window.__syntax.AsyncAwait = typeof (async function(){ return 1; }) === 'function'; } catch(e) {}</script>
+<script>try { window.__syntax.Generators = typeof (function*(){ yield 1; }) === 'function'; } catch(e) {}</script>
+<script>try { window.__syntax.TemplateLiterals = `a${1+1}b` === 'a2b'; } catch(e) {}</script>
+<script>try { window.__syntax.Eval = eval('1+1') === 2; } catch(e) {}</script>
+<script>try { window.__syntax.OptionalChaining = ({a:{b:2}})?.a?.b === 2; } catch(e) {}</script>
+<script>try { var _x = 0; _x ||= 5; window.__syntax.LogicalAssign = _x === 5; } catch(e) {}</script>
+<script>try { window.__syntax.BigIntLiteral = 10n + 1n === 11n; } catch(e) {}</script>
+<script>
+// HTML5test / CSS3test equivalents: feature-detection probes,
+// scored pass/total per category. Not the sites themselves
+// (they need a live browser and their scoring servers); the
+// same detection questions, run in the LenaOS engine.
+var results = {};
+function cat(name, tests) {
+  var pass = 0, failed = [];
+  for (var k in tests) {
+    var ok = false;
+    try { ok = !!tests[k](); } catch (e) { ok = false; }
+    if (ok) pass++; else failed.push(k);
+  }
+  results[name] = {pass: pass, total: Object.keys(tests).length, failed: failed};
+}
+function has(o, p) { return function(){ return o !== undefined && o !== null && typeof o[p] !== 'undefined'; }; }
+function typeOf(name) { return function(){ return typeof globalThis[name] !== 'undefined'; }; }
+function elem(tag) { return document.createElement(tag); }
+function styleProp(p) { return function(){ return p in elem('div').style; }; }
+function cssSupports(p, v) { return function(){
+  return typeof CSS !== 'undefined' && CSS.supports && CSS.supports(p, v); }; }
+
+cat('javascript', {
+  Promise: typeOf('Promise'), Map: typeOf('Map'), Set: typeOf('Set'),
+  Symbol: typeOf('Symbol'), Proxy: typeOf('Proxy'), Reflect: typeOf('Reflect'),
+  BigInt: typeOf('BigInt'), WeakMap: typeOf('WeakMap'),
+  ArrayFrom: has(Array, 'from'), ArrayIncludes: has(Array.prototype, 'includes'),
+  ObjectAssign: has(Object, 'assign'), ObjectEntries: has(Object, 'entries'),
+  StringPadStart: has(String.prototype, 'padStart'),
+  StringReplaceAll: has(String.prototype, 'replaceAll'),
+  NumberIsInteger: has(Number, 'isInteger'),
+  globalThis: typeOf('globalThis'), queueMicrotask: typeOf('queueMicrotask'),
+  structuredClone: typeOf('structuredClone'),
+  Intl: typeOf('Intl'), WebAssembly: typeOf('WebAssembly'),
+  Atomics: typeOf('Atomics'), SharedArrayBuffer: typeOf('SharedArrayBuffer'),
+  FinalizationRegistry: typeOf('FinalizationRegistry'),
+  AggregateError: typeOf('AggregateError'),
+  ArrayAt: has(Array.prototype, 'at'),
+  ObjectHasOwn: has(Object, 'hasOwn'),
+  ErrorCause: function(){ return new Error('x', {cause: 1}).cause === 1; },
+  RegExpNamedGroups: function(){ return /(?<y>\d+)/.exec('a1').groups.y === '1'; },
+  RegExpLookbehind: function(){ return /(?<=a)b/.test('ab'); },
+  OptionalChaining: function(){ return !!window.__syntax.OptionalChaining; },
+  Nullish: function(){ return !!window.__syntax.Nullish; },
+  LogicalAssign: function(){ return !!window.__syntax.LogicalAssign; },
+  ClassPrivate: function(){ return !!window.__syntax.ClassPrivate; },
+  AsyncAwait: function(){ return !!window.__syntax.AsyncAwait; },
+  Generators: function(){ return !!window.__syntax.Generators; },
+  Destructuring: function(){ var [a, b] = [1, 2]; return a + b === 3; },
+  Spread: function(){ return Math.max(...[1, 9, 2]) === 9; },
+  TemplateLiterals: function(){ return !!window.__syntax.TemplateLiterals; },
+  BigIntLiteral: function(){ return window.__syntax.BigIntLiteral === true; },
+  Eval: function(){ return !!window.__syntax.Eval; },
+  ArrowFunctions: function(){ return [1].map(x => x + 1)[0] === 2; }
+});
+cat('dom', {
+  querySelector: has(document, 'querySelector'),
+  querySelectorAll: has(document, 'querySelectorAll'),
+  getElementById: has(document, 'getElementById'),
+  createElement: has(document, 'createElement'),
+  documentAddEventListener: has(document, 'addEventListener'),
+  globalAddEventListener: function(){ return typeof addEventListener !== 'undefined'; },
+  classList: function(){ return 'classList' in elem('div'); },
+  dataset: function(){ return 'dataset' in elem('div'); },
+  textContent: function(){ return 'textContent' in elem('div'); },
+  innerHTML: function(){ return 'innerHTML' in elem('div'); },
+  append: has(elem('div'), 'append'),
+  remove: has(elem('div'), 'remove'),
+  closest: has(elem('div'), 'closest'),
+  matches: has(elem('div'), 'matches'),
+  getBoundingClientRect: has(elem('div'), 'getBoundingClientRect'),
+  getComputedStyle: typeOf('getComputedStyle'),
+  MutationObserver: typeOf('MutationObserver'),
+  IntersectionObserver: typeOf('IntersectionObserver'),
+  ResizeObserver: typeOf('ResizeObserver'),
+  CustomElements: function(){ return 'customElements' in window; },
+  ShadowDOM: has(elem('div'), 'attachShadow'),
+  TemplateElement: function(){ return 'content' in elem('template'); },
+  DOMParser: typeOf('DOMParser'),
+  XMLSerializer: typeOf('XMLSerializer'),
+  Event: typeOf('Event'), CustomEvent: typeOf('CustomEvent'),
+  requestAnimationFrame: typeOf('requestAnimationFrame'),
+  matchMedia: typeOf('matchMedia'),
+  history: function(){ return 'history' in window; },
+  location: function(){ return 'location' in window; },
+  navigator: function(){ return 'navigator' in window; },
+  localStorage: function(){ return 'localStorage' in window; },
+  sessionStorage: function(){ return 'sessionStorage' in window; },
+  indexedDB: function(){ return 'indexedDB' in window; },
+  fetch: typeOf('fetch'), XMLHttpRequest: typeOf('XMLHttpRequest'),
+  WebSocket: typeOf('WebSocket'), Worker: typeOf('Worker'),
+  URL: typeOf('URL'), URLSearchParams: typeOf('URLSearchParams'),
+  FormData: typeOf('FormData'), Blob: typeOf('Blob'),
+  FileReader: typeOf('FileReader'),
+  TextEncoder: typeOf('TextEncoder'), TextDecoder: typeOf('TextDecoder'),
+  crypto: function(){ return 'crypto' in window; },
+  cryptoSubtle: function(){ return !!(window.crypto && crypto.subtle); },
+  performance: function(){ return 'performance' in window; },
+  devicePixelRatio: function(){ return 'devicePixelRatio' in window; },
+  innerWidth: function(){ return 'innerWidth' in window; },
+  alert: typeOf('alert'), print: typeOf('print')
+});
+cat('html-elements', {
+  canvas: function(){ return !!elem('canvas').getContext; },
+  canvas2d: function(){ return !!document.getElementById('cv').getContext('2d'); },
+  webgl: function(){ return !!elem('canvas').getContext('webgl'); },
+  video: function(){ return 'canPlayType' in elem('video'); },
+  audio: function(){ return 'canPlayType' in elem('audio'); },
+  svgCreateElementNS: function(){ return document.createElementNS !== undefined; },
+  details: function(){ return 'open' in elem('details'); },
+  dialog: function(){ return 'showModal' in elem('dialog'); },
+  inputDate: function(){ var i = elem('input'); i.type = 'date'; return i.type === 'date'; },
+  inputColor: function(){ var i = elem('input'); i.type = 'color'; return i.type === 'color'; },
+  inputRange: function(){ var i = elem('input'); i.type = 'range'; return i.type === 'range'; },
+  progress: function(){ return 'value' in elem('progress'); },
+  meter: function(){ return 'value' in elem('meter'); },
+  formValidation: function(){ return 'checkValidity' in elem('input'); },
+  contentEditable: function(){ return 'contentEditable' in elem('div'); },
+  dragAndDrop: function(){ return 'draggable' in elem('div'); }
+});
+cat('css', {
+  flexbox: cssSupports('display', 'flex'),
+  grid: cssSupports('display', 'grid'),
+  customProperties: cssSupports('--x', '1'),
+  calc: cssSupports('width', 'calc(1px + 1px)'),
+  transforms: styleProp('transform'),
+  transitions: styleProp('transition'),
+  animations: styleProp('animation'),
+  borderRadius: styleProp('borderRadius'),
+  boxShadow: styleProp('boxShadow'),
+  textShadow: styleProp('textShadow'),
+  gradients: cssSupports('background', 'linear-gradient(red, blue)'),
+  mediaQueries: function(){ return matchMedia('(min-width: 100px)').matches !== undefined; },
+  positionSticky: cssSupports('position', 'sticky'),
+  aspectRatio: cssSupports('aspect-ratio', '1/1'),
+  gap: styleProp('gap'),
+  objectFit: styleProp('objectFit'),
+  filter: styleProp('filter'),
+  backdropFilter: styleProp('backdropFilter'),
+  clipPath: styleProp('clipPath'),
+  mask: styleProp('mask'),
+  containerQueries: cssSupports('container-type', 'inline-size'),
+  hasSelector: function(){ return document.querySelector(':has(div)') !== undefined; },
+  colorMix: cssSupports('color', 'color-mix(in srgb, red, blue)'),
+  oklch: cssSupports('color', 'oklch(0.5 0.1 180)'),
+  subgrid: cssSupports('grid-template-columns', 'subgrid'),
+  scrollSnap: styleProp('scrollSnapType'),
+  overscroll: styleProp('overscrollBehavior'),
+  touchAction: styleProp('touchAction'),
+  userSelect: styleProp('userSelect'),
+  pointerEvents: styleProp('pointerEvents'),
+  willChange: styleProp('willChange'),
+  contain: styleProp('contain'),
+  contentVisibility: styleProp('contentVisibility')
+});
+var totalPass = 0, totalAll = 0;
+for (var k in results) {
+  console.log(k + ': ' + results[k].pass + '/' + results[k].total +
+              ' failed=[' + results[k].failed.join(', ') + ']');
+  totalPass += results[k].pass; totalAll += results[k].total;
+}
+console.log('TOTAL: ' + totalPass + '/' + totalAll);
+</script>
+</body></html>

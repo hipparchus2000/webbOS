@@ -913,13 +913,11 @@ fn atan_approx(x: f64) -> f64 {
     }
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
     let mut v = x.abs();
-    let mut base = 0.0;
     if v > 1.0 {
-        base = core::f64::consts::FRAC_PI_2;
         v = 1.0 / v;
         // atan(|x|) = PI/2 - atan(1/|x|)
         let inner = atan_small(v);
-        return sign * (base - inner);
+        return sign * (core::f64::consts::FRAC_PI_2 - inner);
     }
     sign * atan_small(v)
 }
@@ -1004,7 +1002,7 @@ pub fn fmt_number(n: f64) -> String {
 /// no `ln` (std-only), and `Math.pow` / `**` with a non-integer
 /// exponent need it.
 fn ln_approx(x: f64) -> f64 {
-    const LN2: f64 = 0.6931471805599453;
+    const LN2: f64 = core::f64::consts::LN_2;
     if x <= 0.0 {
         return f64::NAN;
     }
@@ -1028,7 +1026,7 @@ fn ln_approx(x: f64) -> f64 {
 
 /// `exp` via range reduction + Taylor series.
 fn exp_approx(x: f64) -> f64 {
-    const LN2: f64 = 0.6931471805599453;
+    const LN2: f64 = core::f64::consts::LN_2;
     if x > 709.0 {
         return f64::INFINITY;
     }
@@ -1513,8 +1511,23 @@ impl JsContext {
         let doc = ctx.document_wrapper();
         ctx.define_global("window", Value::Object(win.clone()));
         ctx.define_global("self", Value::Object(win.clone()));
-        ctx.define_global("globalThis", Value::Object(win));
+        ctx.define_global("globalThis", Value::Object(win.clone()));
         ctx.define_global("document", Value::Object(doc));
+        // Window event-target methods are also bare globals in
+        // browsers (addEventListener(...) with no receiver);
+        // testharness.js and much real code rely on it. Bind
+        // `this` to the window wrapper.
+        for (name, kind) in [("addEventListener", 12u32),
+                             ("removeEventListener", 13),
+                             ("dispatchEvent", 60)] {
+            let f = native_fn(name, kind, native_dom_method);
+            if let Value::Function(func) = &f {
+                func.props.lock().insert(
+                    String::from("__bound_this"),
+                    Value::Object(win.clone()));
+            }
+            ctx.define_global(name, f);
+        }
         // Stage 70: read-only location snapshot of the page URL.
         // `set_base_url` refreshes it (mod sets the URL after
         // construction); `window.location` is computed fresh.
@@ -1770,6 +1783,65 @@ impl JsContext {
             ]));
         }
         self.install_web_globals();
+        self.populate_builtin_prototypes();
+    }
+
+    /// Fill Array/String/Number/Boolean/Object prototype objects
+    /// with their methods, so `Array.prototype.slice.call(...)`,
+    /// `Object.prototype.toString.call(...)` and friends work —
+    /// instance method access is synthesized in get_member, but
+    /// the prototype objects themselves were empty (found by
+    /// WPT: every testharness subtest failed on `.call`).
+    fn populate_builtin_prototypes(&mut self) {
+        fn fill(ctx: &JsContext, ctor: &str, methods: Vec<(&str, Value)>) {
+            if let Value::Function(f) = ctx.get(ctor) {
+                let proto = function_prototype(&f);
+                let mut obj = proto.lock();
+                for (name, v) in methods {
+                    obj.set(name, v);
+                }
+                obj.set("constructor", Value::Function(f.clone()));
+            }
+        }
+        let array_names = ["push","pop","shift","unshift","slice","join",
+            "indexOf","includes","map","filter","forEach","reduce",
+            "reverse","concat","sort","find","findIndex","some","every",
+            "splice","flat","flatMap","at","fill","copyWithin",
+            "reduceRight","findLast","findLastIndex","entries","keys",
+            "values","toReversed","toSorted","with"];
+        fill(self, "Array", array_names.iter().map(|n| {
+            (*n, native_fn(n, array_method_kind(n).unwrap_or(0),
+                           native_array_method))
+        }).collect());
+        let string_names = ["charAt","charCodeAt","slice","substring",
+            "indexOf","includes","startsWith","endsWith","toUpperCase",
+            "toLowerCase","trim","split","replace","repeat","concat",
+            "at","match","matchAll","search","padStart","padEnd",
+            "replaceAll","trimStart","trimEnd","localeCompare",
+            "codePointAt","normalize","substr","lastIndexOf"];
+        fill(self, "String", string_names.iter().map(|n| {
+            (*n, native_fn(n, string_method_kind(n).unwrap_or(0),
+                           native_string_method))
+        }).collect());
+        fill(self, "Number", vec![
+            ("toString", native_fn("toString", 0, native_number_method)),
+            ("toFixed", native_fn("toFixed", 1, native_number_method)),
+            ("valueOf", native_fn("valueOf", 2, native_number_method)),
+            ("toPrecision", native_fn("toPrecision", 3, native_number_method)),
+            ("toExponential", native_fn("toExponential", 4, native_number_method)),
+            ("toLocaleString", native_fn("toLocaleString", 0, native_number_method)),
+        ]);
+        fill(self, "Boolean", vec![
+            ("toString", native_fn("toString", 0, native_bool_method)),
+            ("valueOf", native_fn("valueOf", 1, native_bool_method)),
+        ]);
+        fill(self, "Object", vec![
+            ("toString", native_fn("toString", 0, native_object_proto)),
+            ("valueOf", native_fn("valueOf", 1, native_object_proto)),
+            ("hasOwnProperty", native_fn("hasOwnProperty", 2, native_object_proto)),
+            ("isPrototypeOf", native_fn("isPrototypeOf", 3, native_object_proto)),
+            ("propertyIsEnumerable", native_fn("propertyIsEnumerable", 4, native_object_proto)),
+        ]);
     }
 
     /// Slice A globals: Date/Error/typed arrays/Blob/DOMParser/
@@ -5044,14 +5116,24 @@ impl JsContext {
         label: &Option<String>,
     ) -> Result<Flow, JsErr> {
         self.push_scope();
+        let r = self.eval_for_inner(init, cond, update, body, label);
+        self.pop_scope();
+        r
+    }
+
+    fn eval_for_inner(
+        &mut self,
+        init: &Option<Box<Statement>>,
+        cond: &Option<Expr>,
+        update: &Option<Expr>,
+        body: &Statement,
+        label: &Option<String>,
+    ) -> Result<Flow, JsErr> {
         let mut result = Flow::Normal(Value::Undefined);
         if let Some(init) = init {
             match self.eval_statement(init)? {
                 Flow::Normal(_) => {}
-                other => {
-                    self.pop_scope();
-                    return Ok(other);
-                }
+                other => return Ok(other),
             }
         }
         loop {
@@ -5075,7 +5157,6 @@ impl JsContext {
                 self.eval_expr(u)?;
             }
         }
-        self.pop_scope();
         Ok(result)
     }
 
@@ -5107,6 +5188,20 @@ impl JsContext {
                 .collect()
         };
         self.push_scope();
+        let r = self.eval_for_in_inner(decl_pat, target, body, is_of, label, items);
+        self.pop_scope();
+        r
+    }
+
+    fn eval_for_in_inner(
+        &mut self,
+        decl_pat: &Option<Pattern>,
+        target: &Option<Expr>,
+        body: &Statement,
+        _is_of: bool,
+        label: &Option<String>,
+        items: Vec<Value>,
+    ) -> Result<Flow, JsErr> {
         let mut result = Flow::Normal(Value::Undefined);
         for item in items {
             // Stage 63 (spread): the declaration can be a
@@ -5128,7 +5223,6 @@ impl JsContext {
                 }
             }
         }
-        self.pop_scope();
         Ok(result)
     }
 
@@ -5790,7 +5884,7 @@ impl JsContext {
                                 "TypeError: super() called outside a derived constructor",
                             )))
                         })?;
-                        let mut arg_values = self.eval_args(args)?;
+                        let arg_values = self.eval_args(args)?;
                         let this_val = self.get("this");
                         return self.call_value(&parent, this_val, arg_values);
                     }
@@ -6303,12 +6397,13 @@ impl JsContext {
             .vars
             .lock()
             .insert(String::from("arguments"), make_array(args.clone()));
+        let saved_scope_depth = self.scopes.len();
         self.scopes.push(call_scope.clone());
         // Stage 63 (spread): bind parameters (patterns, defaults,
         // rest). The call scope is already current, so a default
         // expression evaluates with earlier parameters visible.
         if let Err(e) = self.bind_params(&func.params, &args) {
-            self.scopes.pop();
+            self.scopes.truncate(saved_scope_depth);
             self.depth -= 1;
             self.gen_run = prev_gen;
             return Err(e);
@@ -6325,6 +6420,7 @@ impl JsContext {
             let (promise_val, async_promise) = self.new_promise();
             let body = func.body.clone();
             self.run_async_body(func, call_scope, &body, &async_promise, BTreeMap::new());
+            self.scopes.truncate(saved_scope_depth);
             if func.parent_ctor.is_some() {
                 self.super_stack.pop();
             }
@@ -6339,8 +6435,13 @@ impl JsContext {
         self.hoist_functions(&func.body);
         let mut result = Value::Undefined;
         let mut flow = Flow::Normal(Value::Undefined);
+        let mut body_err: Option<JsErr> = None;
         for stmt in func.body.iter() {
-            match self.eval_statement(stmt)? {
+            let stmt_result = match self.eval_statement(stmt) {
+                Ok(f) => f,
+                Err(e) => { body_err = Some(e); break; }
+            };
+            match stmt_result {
                 Flow::Normal(_) => {}
                 Flow::Return(v) => {
                     result = v;
@@ -6364,13 +6465,16 @@ impl JsContext {
                 | Flow::BreakLabel(_) | Flow::ContinueLabel(_) => break,
             }
         }
-        self.scopes.pop();
+        self.scopes.truncate(saved_scope_depth);
         if func.parent_ctor.is_some() {
             self.super_stack.pop();
         }
         self.depth -= 1;
         self.in_async_fn = prev_async;
         self.gen_run = prev_gen;
+        if let Some(e) = body_err {
+            return Err(e);
+        }
         match flow {
             Flow::Throw(v) => Err(JsErr::Throw(v)),
             Flow::GenReturn(v) => Err(JsErr::GenReturn(v)),
@@ -7882,6 +7986,8 @@ impl JsContext {
                 // Object.prototype methods.
                 match prop {
                     "hasOwnProperty" => Ok(native_fn("hasOwnProperty", 2, native_object_proto)),
+                    "isPrototypeOf" => Ok(native_fn("isPrototypeOf", 3, native_object_proto)),
+                    "propertyIsEnumerable" => Ok(native_fn("propertyIsEnumerable", 4, native_object_proto)),
                     "toString" => Ok(native_fn("toString", 0, native_object_proto)),
                     "valueOf" => Ok(native_fn("valueOf", 1, native_object_proto)),
                     _ => Ok(Value::Undefined),
@@ -7896,6 +8002,11 @@ impl JsContext {
                 }
                 match prop {
                     "toString" => Ok(native_fn("toString", 21, native_array_method)),
+                    // Object.prototype inheritance (WPT testharness
+                    // calls array.hasOwnProperty during setup).
+                    "hasOwnProperty" => Ok(native_fn("hasOwnProperty", 2, native_object_proto)),
+                    "isPrototypeOf" => Ok(native_fn("isPrototypeOf", 3, native_object_proto)),
+                    "propertyIsEnumerable" => Ok(native_fn("propertyIsEnumerable", 4, native_object_proto)),
                     _ => Ok(Value::Undefined),
                 }
             }
@@ -7908,6 +8019,9 @@ impl JsContext {
                 }
                 match prop {
                     "toString" | "valueOf" => Ok(Value::String(s.clone())),
+                    "hasOwnProperty" => Ok(native_fn("hasOwnProperty", 2, native_object_proto)),
+                    "isPrototypeOf" => Ok(native_fn("isPrototypeOf", 3, native_object_proto)),
+                    "propertyIsEnumerable" => Ok(native_fn("propertyIsEnumerable", 4, native_object_proto)),
                     _ => Ok(Value::Undefined),
                 }
             }
@@ -7918,11 +8032,17 @@ impl JsContext {
                 "toPrecision" => Ok(native_fn("toPrecision", 3, native_number_method)),
                 "toExponential" => Ok(native_fn("toExponential", 4, native_number_method)),
                 "toLocaleString" => Ok(native_fn("toLocaleString", 0, native_number_method)),
+                "hasOwnProperty" => Ok(native_fn("hasOwnProperty", 2, native_object_proto)),
+                "isPrototypeOf" => Ok(native_fn("isPrototypeOf", 3, native_object_proto)),
+                "propertyIsEnumerable" => Ok(native_fn("propertyIsEnumerable", 4, native_object_proto)),
                 _ => Ok(Value::Undefined),
             },
             Value::Boolean(_) => match prop {
                 "toString" => Ok(native_fn("toString", 0, native_bool_method)),
                 "valueOf" => Ok(native_fn("valueOf", 1, native_bool_method)),
+                "hasOwnProperty" => Ok(native_fn("hasOwnProperty", 2, native_object_proto)),
+                "isPrototypeOf" => Ok(native_fn("isPrototypeOf", 3, native_object_proto)),
+                "propertyIsEnumerable" => Ok(native_fn("propertyIsEnumerable", 4, native_object_proto)),
                 _ => Ok(Value::Undefined),
             },
             // Stage 61: Symbol methods / description.
@@ -7953,6 +8073,9 @@ impl JsContext {
                 "iterator" if f.name == "Symbol" => Ok(Value::Symbol(String::from("Symbol.iterator"), 0)),
                 "for" if f.name == "Symbol" => Ok(native_fn("for", 1, native_symbol)),
                 "keyFor" if f.name == "Symbol" => Ok(native_fn("keyFor", 2, native_symbol)),
+                "hasOwnProperty" => Ok(native_fn("hasOwnProperty", 2, native_object_proto)),
+                "isPrototypeOf" => Ok(native_fn("isPrototypeOf", 3, native_object_proto)),
+                "propertyIsEnumerable" => Ok(native_fn("propertyIsEnumerable", 4, native_object_proto)),
                 _ => Ok(Value::Undefined),
             },
             _ => Ok(Value::Undefined),
@@ -8137,8 +8260,10 @@ impl JsContext {
                     if i < borrowed.len() {
                         return Ok(borrowed[i].clone());
                     }
+                    return Ok(Value::Undefined);
                 }
-                Ok(Value::Undefined)
+                let key = idx.to_string();
+                self.get_member(obj, &key)
             }
             Value::String(s) => {
                 let n = idx.to_number();
@@ -8146,14 +8271,21 @@ impl JsContext {
                     if let Some(c) = s.chars().nth(n as usize) {
                         return Ok(Value::String(c.to_string()));
                     }
+                    return Ok(Value::Undefined);
                 }
-                Ok(Value::Undefined)
+                let key = idx.to_string();
+                self.get_member(obj, &key)
             }
             Value::Object(_) => {
                 let key = idx.to_string();
                 self.get_member(obj, &key)
             }
-            _ => Ok(Value::Undefined),
+            // Computed access on functions/primitives is member
+            // access with a string key (obj[p] where p is a name).
+            _ => {
+                let key = idx.to_string();
+                self.get_member(obj, &key)
+            }
         }
     }
 
@@ -9770,7 +9902,6 @@ fn css_prop_name(prop: &str) -> String {
 }
 
 /// ---- native builtin implementations ----
-
 fn arg_num(args: &[Value], i: usize, default: f64) -> f64 {
     args.get(i).map(|v| v.to_number()).unwrap_or(default)
 }
@@ -12130,7 +12261,6 @@ fn parse_float_js(s: &str) -> f64 {
     }
     // Longest leading numeric prefix.
     let bytes = t.as_bytes();
-    let mut end = 0usize;
     let mut i = 0usize;
     if i < bytes.len() && (bytes[i] == b'+' || bytes[i] == b'-') {
         i += 1;
@@ -12163,21 +12293,46 @@ fn parse_float_js(s: &str) -> f64 {
             i = j;
         }
     }
-    end = i;
-    t[..end].parse::<f64>().unwrap_or(f64::NAN)
+    t[..i].parse::<f64>().unwrap_or(f64::NAN)
 }
 
-/// Object.prototype: toString (0), valueOf (1), hasOwnProperty (2).
+/// Object.prototype: toString (0), valueOf (1), hasOwnProperty (2),
+/// isPrototypeOf (3), propertyIsEnumerable (4).
 fn native_object_proto(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     match kind {
         0 => Ok(Value::String(this.to_string())),
         1 => Ok(this),
-        2 => {
+        2 | 4 => {
             let key = arg_str(&args, 0);
-            Ok(Value::Boolean(match &this {
+            let own = match &this {
                 Value::Object(o) => o.lock().properties.contains_key(&key),
+                Value::Array(a) => key == "length"
+                    || key.parse::<usize>().map(|i| i < a.lock().len()).unwrap_or(false),
+                Value::String(s) => key == "length"
+                    || key.parse::<usize>()
+                        .map(|i| i < s.chars().count()).unwrap_or(false),
+                Value::Function(f) => f.props.lock().contains_key(&key)
+                    || matches!(key.as_str(), "name" | "length" | "prototype"),
                 _ => false,
-            }))
+            };
+            // propertyIsEnumerable: own and not length/name/prototype.
+            Ok(Value::Boolean(own && (kind == 2
+                || !matches!(key.as_str(), "length" | "name" | "prototype"))))
+        }
+        3 => {
+            // isPrototypeOf: walk the argument's prototype chain.
+            let mut cur = match args.first() {
+                Some(Value::Object(o)) => o.lock().proto.clone(),
+                _ => None,
+            };
+            let mut found = false;
+            while let Some(p) = cur {
+                if let Value::Object(this_o) = &this {
+                    if Arc::ptr_eq(&p, this_o) { found = true; break; }
+                }
+                cur = p.lock().proto.clone();
+            }
+            Ok(Value::Boolean(found))
         }
         _ => Ok(Value::Undefined),
     }
@@ -13363,7 +13518,6 @@ fn native_array_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Va
 }
 
 /// ---- DOM native methods ----
-
 enum DomScope {
     Doc,
     Elem(String),
@@ -14596,7 +14750,7 @@ fn b64_decode(s: &str) -> Vec<u8> {
 
 /// kind: 0 atob, 1 btoa, 2 encodeURIComponent, 3 decodeURIComponent,
 /// 4 encodeURI, 5 decodeURI, 6 matchMedia
-fn native_webapi(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
+fn native_webapi(_ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
     -> Result<Value, JsErr>
 {
     let s = arg_str(&args, 0);

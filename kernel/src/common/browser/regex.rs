@@ -92,6 +92,16 @@ enum Node {
     },
 }
 
+/// JS strings are UTF-16 code units, so patterns may name
+/// surrogate code points (\ud800-\udbff ranges are common in
+/// real code, e.g. WPT testharness). Our text is Unicode
+/// scalars, where surrogates never occur: map them to a
+/// noncharacter that matches nothing in practice, rather than
+/// rejecting the whole pattern.
+fn scalar_or_never(v: u32) -> char {
+    char::from_u32(v).unwrap_or('\u{10ffff}')
+}
+
 #[derive(Debug, Clone)]
 pub struct Regex {
     pub pattern: String,
@@ -867,14 +877,14 @@ impl Parser {
                         hex.push(c);
                     }
                     let v = u32::from_str_radix(&hex, 16).map_err(|_| ())?;
-                    Ok(Node::Char(char::from_u32(v).ok_or(())?))
+                    Ok(Node::Char(scalar_or_never(v)))
                 } else {
                     let mut hex = String::new();
                     for _ in 0..4 {
                         hex.push(self.next().ok_or(())?);
                     }
                     let v = u32::from_str_radix(&hex, 16).map_err(|_| ())?;
-                    Ok(Node::Char(char::from_u32(v).ok_or(())?))
+                    Ok(Node::Char(scalar_or_never(v)))
                 }
             }
             Some(c) if c.is_ascii_digit() => {
