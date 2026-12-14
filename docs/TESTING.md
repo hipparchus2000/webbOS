@@ -195,7 +195,7 @@ cargo fuzz run parser
 ## Cadence (Jeff, 14 Dec 2026)
 
 - **Every checkin (fast):** platformtest, office/daily apps+games pipeline
-  (27 apps/games, core action + screenshot each), settings-jobs,
+  (28 apps/games, core action + screenshot each), settings-jobs,
   entropy-knowledge and ai-eval unit legs, native-apps test.
 - **Intermittent / on-demand (not every checkin):** full Web Platform Tests
   and Test262 and other browser compliance suites (full, not curated —

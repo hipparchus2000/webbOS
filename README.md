@@ -218,6 +218,11 @@ image links resolve once uploaded.
 *Chicken Darts in LenaOS*
 ![Decision Fatigue in LenaOS](screenshots/lenaos-2026-12-14-decision.png)
 *Decision Fatigue in LenaOS*
+![Capybara Castle — first-person raycaster, fruit in the forest, in LenaOS](screenshots/lenaos-2026-12-14-capybara-castle.png)
+*Capybara Castle — first-person raycaster, fruit in the forest, in LenaOS*
+
+![Capy Kart — software-3D kart racer, the capybara seated and ready](screenshots/lenaos-2026-12-14-capy-kart.png)
+*Capy Kart — software-3D kart racer (no WebGL), the capybara seated and ready*
 
 ## Office apps and games
 
@@ -272,10 +277,19 @@ import/export.
   and the earlier games: **Solitaire**
   (Klondike with proven auto-complete), **Mahjongg** (3D-stacked
   tiles), Backgammon, Space Invaders, Platform, Chicken Darts and
-  Decision Fatigue. (The apps repo's Swans derby game is
+  Decision Fatigue, **Capybara Castle: Fruit of the Forest**
+  (first-person software raycaster on canvas — castle and forest,
+  fruit pickups, golden key and locked vault door, bee swarms and
+  thorns, timed levels, progress saved in localStorage with JSON
+  export/import), and **Capy Kart: The Unhurried Grand Prix**
+  (software-3D polygon kart racer on canvas, no WebGL — intro
+  animation of the capybara sauntering to his kart in helmet and
+  goggles and climbing in, then three laps against seven rivals,
+  orange boosts, minimap; a graphics test for the browser).
+  (The apps repo's Swans derby game is
   deliberately not vendored either: Jeff, 14 Dec 2026, it is not
   in keeping with LenaOS; `scripts/sync-apps.py` excludes it and
-  its three.min.js.) All 27 apps/games pass the pipeline test
+  its three.min.js.) All 29 apps/games pass the pipeline test
   clean, no exceptions.
 
 Screenshots of all of the above are in the gallery above.
@@ -487,7 +501,7 @@ From the original specification (`urs.md`):
 - **Regression gate (every checkin):** the 37-case AI eval seed set
   (`python3 scripts/eval-rag.py --baseline eval/baseline.json`, and
   `ai eval` in the guest; QEMU gate in `tests/ai_eval.py`), plus the
-  QEMU test drivers in `tests/` (27 apps/games pipeline,
+  QEMU test drivers in `tests/` (29 apps/games pipeline,
   platformtest, settings jobs, entropy/RAG). First eval run: 37/37,
   retrieval/answer/citation/hallucination-detection 1.0000.
 - **External LLM eval datasets (periodic / on-demand, not every

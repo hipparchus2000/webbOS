@@ -33,7 +33,9 @@ FILES = [("SHEET.HTM","apps/sheet.html"),("WRITE.HTM","apps/richtext-editor.html
          ("MUSIC.HTM","apps/music.html"),("EMAIL.HTM","apps/email.html"),
          ("CHESS.HTM","games/chess.html"),("SUDOK.HTM","games/sudoku.html"),
          ("MINES.HTM","games/minesweeper.html"),("BLOCK.HTM","games/blocks.html"),
-         ("SNAKE.HTM","games/snake.html"),("G2048.HTM","games/game2048.html")]
+         ("SNAKE.HTM","games/snake.html"),("G2048.HTM","games/game2048.html"),
+         ("CAPY.HTM","games/capybara-castle.html"),
+         ("KART.HTM","games/capy-kart.html")]
 
 ACTIONS = {
  "SHEET.HTM": [("browser click 200 300","click"),("browser type 42","type"),
@@ -80,6 +82,10 @@ ACTIONS = {
  "BLOCK.HTM": [("browser key ArrowLeft","key"),("browser key ArrowDown","key")],
  "SNAKE.HTM": [("browser key ArrowRight","key")],
  "G2048.HTM": [("browser key ArrowLeft","key"),("browser key ArrowUp","key")],
+ "KART.HTM": [("browser key Enter","key"),("browser key ArrowUp","key"),
+              ("browser eval document.title","eval =>")],
+ "CAPY.HTM": [("browser key ArrowUp","key"),
+              ("browser eval document.body.textContent.indexOf('Capybara Castle')","eval =>")],
 }
 
 def run(cmd):

@@ -1,0 +1,360 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Capybara Castle: Fruit of the Forest</title>
+<link rel="manifest" href="capybara-castle.manifest.json">
+<style>
+body{margin:0;background:#17251a;color:#f5ecd7;font-family:sans-serif;text-align:center}
+h1{font-size:22px;margin:8px 0 2px}.sub{font-size:13px;color:#cdbf9d;margin:0 0 8px}
+#wrap{max-width:760px;margin:0 auto;padding:0 8px 16px}
+canvas{background:#87b5d6;width:100%;max-width:720px;border:3px solid #5b4326;border-radius:8px;touch-action:none}
+#hud{display:flex;flex-wrap:wrap;gap:6px;justify-content:center;margin:8px 0;font-size:14px}
+.pill{background:#24361f;border:1px solid #6d8a4f;border-radius:14px;padding:3px 12px}
+button{background:#7a4d21;color:#fff;border:1px solid #c99a55;border-radius:6px;padding:6px 12px;margin:2px;cursor:pointer;font-size:14px}
+#msg{min-height:20px;font-size:15px;color:#ffe08a}
+textarea{width:96%;height:54px;background:#101a10;color:#d8e6c3;border:1px solid #6d8a4f;border-radius:6px}
+.touch button{width:58px;height:48px;font-size:20px}
+details{font-size:13px;color:#cdbf9d}
+</style>
+</head>
+<body>
+<div id="wrap">
+<h1>Capybara Castle: Fruit of the Forest</h1>
+<p class="sub">You are the capybara. Saunter the castle and the forest, eat the fruit, mind the bees.</p>
+<canvas id="game" width="640" height="400"></canvas>
+<div id="hud">
+<span class="pill" id="hScore">Score 0</span><span class="pill" id="hFruit">Fruit 0/0</span>
+<span class="pill" id="hHealth">Health 100</span><span class="pill" id="hLevel">Level 1</span>
+<span class="pill" id="hTime">Time 0:00</span><span class="pill" id="hKey">Key: no</span>
+</div>
+<div id="msg">WASD / arrows to move and turn. Find the golden key, open the vault door, eat fruit, reach the gate.</div>
+<div>
+<button id="btnSave">Save progress</button><button id="btnLoad">Load saved</button>
+<button id="btnNew">New game</button><button id="btnExport">Export JSON</button>
+<button id="btnImport">Import JSON</button>
+</div>
+<div class="touch">
+<button data-k="left">&#8592;</button><button data-k="up">&#8593;</button>
+<button data-k="down">&#8595;</button><button data-k="right">&#8594;</button>
+<button data-k="strafeL">&#8676;</button><button data-k="strafeR">&#8677;</button>
+</div>
+<details><summary>Save data (export / import)</summary>
+<textarea id="saveBox" placeholder="Exported progress JSON appears here; paste JSON here and press Import JSON."></textarea>
+</details>
+<p class="sub">Challenges: golden key and locked vault door, bee swarms and thorn patches (lose health), timed level bonus, three levels and beyond. Progress auto-saves in this browser.</p>
+</div>
+<script>
+(function(){
+"use strict";
+var cv=document.getElementById("game"),ctx=cv.getContext("2d"),W=640,H=400;
+var MAP=[
+"########################",
+"#......#.......#TTTTTTT#",
+"#.####.#.#####.#T.....T#",
+"#.#....#.....#.#..TTT..#",
+"#.#.####.###.#.#.T...T.#",
+"#.#......#...#.#...H...#",
+"#.######.#.###.###.###.#",
+"#......#.#...#...#...#.#",
+"#.####.#.#####.###.#.#.#",
+"#....#.#.....#.....#...#",
+"####.#.#####.#####.#####",
+"#....#.....D.....#.....#",
+"#.########.#####.#.###.#",
+"#.#......#.....#.#...#.#",
+"#.#.####.#####.#.###.#.#",
+"#.#....#.....#.#.....#.#",
+"#.####.#####.#.#####.#.#",
+"#....#.....#.#.....#...#",
+"#.##.#####.#.#####.#####",
+"#..#.....#.#.....#.....#",
+"#.######.#.#####.#####.#",
+"#......#.......#.......G",
+"#......#.......#.......#",
+"########################"];
+var MW=24,MH=24;
+function tile(x,y){if(x<0||y<0||x>=MW||y>=MH)return "#";return MAP[y].charAt(x);}
+var FRUITS=[["apple","#d63a2f",50],["orange","#f08a1d",60],["melon","#3f9e4d",100],
+["grapes","#7d3fa0",80],["pear","#b7c94e",50],["peach","#f2a65a",70]];
+var state=null,moving=false,hurtCooldown=0;
+function levelSetup(level){
+ var spots=[[2,1],[6,3],[9,1],[12,5],[17,2],[21,3],[18,7],[22,9],[3,9],[8,11],
+ [15,11],[20,13],[5,15],[11,15],[17,17],[22,19],[2,21],[9,21],[14,21],[19,21]];
+ var sprites=[],i;
+ for(i=0;i<spots.length;i++){var f=FRUITS[(i+level)%FRUITS.length];
+  sprites.push({kind:"fruit",name:f[0],color:f[1],points:f[2]+level*10,
+   x:spots[i][0]+0.5,y:spots[i][1]+0.5,taken:false});}
+ sprites.push({kind:"key",name:"golden key",color:"#ffd83d",points:250,x:13.5,y:1.5,taken:false});
+ sprites.push({kind:"chest",name:"treasure chest",color:"#b07a2a",points:500,x:12.5,y:11.5,taken:false});
+ var thorns=[[7,7],[16,9],[4,17],[12,19],[20,15]];
+ for(i=0;i<thorns.length;i++)sprites.push({kind:"thorn",name:"thorns",color:"#4a6b2f",
+  points:0,x:thorns[i][0]+0.5,y:thorns[i][1]+0.5,taken:false});
+ var bees=[];
+ for(i=0;i<2+level;i++)bees.push({x:17.5+i*2,y:5.5+i*4,phase:i*1.7,homeX:17.5+i*2,homeY:5.5+i*4});
+ return {level:level,score:state?state.score:0,health:100,hasKey:false,
+  x:1.5,y:21.5,dir:-Math.PI/2,fruitEaten:0,fruitTotal:spots.length,
+  sprites:sprites,bees:bees,time:0,levelTime:0,won:false,msg:""};
+}
+function setMsg(m){state.msg=m;document.getElementById("msg").textContent=m;}
+function exportData(){return {game:"capybara-castle",version:1,level:state.level,
+ score:state.score,health:state.health,hasKey:state.hasKey,x:state.x,y:state.y,
+ dir:state.dir,fruitEaten:state.fruitEaten,time:state.time,
+ taken:state.sprites.map(function(s){return s.taken?1:0;})};}
+function save(silent){try{localStorage.setItem("capybara-castle-save",
+ JSON.stringify(exportData()));}catch(e){} if(!silent)setMsg("Progress saved.");}
+function importData(d){
+ if(!d||d.game!=="capybara-castle"){setMsg("That is not a Capybara Castle save.");return false;}
+ var sc=d.score||0;state=levelSetup(d.level||1);state.score=sc;
+ state.health=d.health==null?100:d.health;state.hasKey=!!d.hasKey;
+ state.x=d.x||1.5;state.y=d.y||21.5;state.dir=d.dir||0;
+ state.fruitEaten=d.fruitEaten||0;state.time=d.time||0;
+ if(d.taken)for(var i=0;i<state.sprites.length&&i<d.taken.length;i++)
+  state.sprites[i].taken=!!d.taken[i];
+ setMsg("Progress loaded. Level "+state.level+", score "+state.score+".");return true;}
+function load(){try{var raw=localStorage.getItem("capybara-castle-save");
+ if(raw&&importData(JSON.parse(raw)))return;}catch(e){} setMsg("No saved progress found.");}
+function newGame(){state=levelSetup(1);state.score=0;
+ setMsg("Level 1. Find the golden key in the castle north-east room.");save(true);}
+function solid(x,y){var t=tile(Math.floor(x),Math.floor(y));
+ if(t==="."||t==="G")return false; if(t==="D")return !state.hasKey; return true;}
+function tryMove(nx,ny){var r=0.22;
+ if(!solid(nx+(nx>state.x?r:-r),state.y))state.x=nx;
+ if(!solid(state.x,ny+(ny>state.y?r:-r)))state.y=ny;}
+var keys={},touch={};
+document.addEventListener("keydown",function(e){keys[e.key.toLowerCase()]=true;
+ if(e.key.indexOf("Arrow")===0)e.preventDefault();});
+document.addEventListener("keyup",function(e){keys[e.key.toLowerCase()]=false;});
+var btns=document.querySelectorAll(".touch button");
+for(var bi=0;bi<btns.length;bi++)(function(b){var k=b.getAttribute("data-k");
+ b.addEventListener("mousedown",function(){touch[k]=true;});
+ b.addEventListener("mouseup",function(){touch[k]=false;});
+ b.addEventListener("touchstart",function(e){e.preventDefault();touch[k]=true;});
+ b.addEventListener("touchend",function(){touch[k]=false;});})(btns[bi]);
+var dragging=false,lastMX=0;
+cv.addEventListener("mousedown",function(e){dragging=true;lastMX=e.clientX;});
+document.addEventListener("mouseup",function(){dragging=false;});
+document.addEventListener("mousemove",function(e){
+ if(dragging){state.dir+=(e.clientX-lastMX)*0.005;lastMX=e.clientX;}});
+function castRay(angle){
+ var dx=Math.cos(angle),dy=Math.sin(angle);
+ var mapX=Math.floor(state.x),mapY=Math.floor(state.y);
+ var ddx=Math.abs(1/(dx||1e-9)),ddy=Math.abs(1/(dy||1e-9));
+ var stepX=dx<0?-1:1,stepY=dy<0?-1:1;
+ var sdx=dx<0?(state.x-mapX)*ddx:(mapX+1-state.x)*ddx;
+ var sdy=dy<0?(state.y-mapY)*ddy:(mapY+1-state.y)*ddy;
+ var side=0,t=".",guard=0;
+ while(guard++<64){
+  if(sdx<sdy){sdx+=ddx;mapX+=stepX;side=0;}else{sdy+=ddy;mapY+=stepY;side=1;}
+  t=tile(mapX,mapY);
+  if(t!=="."&&!(t==="D"&&state.hasKey))break;}
+ var dist=side===0?sdx-ddx:sdy-ddy;
+ var wallX=side===0?state.y+dist*dy:state.x+dist*dx;
+ wallX-=Math.floor(wallX);
+ return {dist:Math.max(dist,0.0001),side:side,t:t,wallX:wallX};}
+var WALL={"#":["#8d8578","#6f675a"],"B":["#a05a44","#7e4533"],
+ "T":["#5d4630","#46331f"],"H":["#3e6b34","#2e5226"],
+ "D":["#8a6420","#6b4d15"],"G":["#c9a227","#a07f1c"]};
+function project(x,y){
+ var dx=x-state.x,dy=y-state.y,dist=Math.sqrt(dx*dx+dy*dy);
+ var ang=Math.atan2(dy,dx)-state.dir;
+ while(ang>Math.PI)ang-=2*Math.PI;while(ang<-Math.PI)ang+=2*Math.PI;
+ return {dist:dist,ang:ang,sx:W/2+Math.tan(ang)*(W/2)/Math.tan(0.55)};}
+function drawSprite(s,zbuf){
+ var p=project(s.x,s.y);if(p.dist<0.15||Math.abs(p.ang)>1.1)return;
+ var col=Math.floor(p.sx/4);
+ if(col<0||col>=zbuf.length||zbuf[col]<p.dist-0.3)return;
+ var size=Math.min(H*0.9,(H*0.55)/p.dist),baseY=H/2+(H*0.5)/p.dist;
+ var cx=p.sx,cy=baseY-size*0.45;
+ ctx.fillStyle="rgba(0,0,0,0.25)";ctx.beginPath();
+ ctx.ellipse(cx,baseY,size*0.32,size*0.08,0,0,7);ctx.fill();
+ if(s.kind==="fruit"){
+  ctx.fillStyle=s.color;ctx.beginPath();ctx.arc(cx,cy,size*0.30,0,7);ctx.fill();
+  ctx.fillStyle="#3e6b34";ctx.beginPath();
+  ctx.ellipse(cx+size*0.12,cy-size*0.34,size*0.16,size*0.07,-0.6,0,7);ctx.fill();
+  ctx.strokeStyle="#5d4630";ctx.lineWidth=Math.max(1,size*0.04);ctx.beginPath();
+  ctx.moveTo(cx,cy-size*0.28);ctx.lineTo(cx+size*0.05,cy-size*0.42);ctx.stroke();
+ }else if(s.kind==="key"){
+  ctx.strokeStyle=s.color;ctx.lineWidth=Math.max(2,size*0.09);
+  ctx.beginPath();ctx.arc(cx-size*0.15,cy,size*0.20,0,7);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(cx,cy);ctx.lineTo(cx+size*0.38,cy);
+  ctx.moveTo(cx+size*0.26,cy);ctx.lineTo(cx+size*0.26,cy+size*0.18);
+  ctx.moveTo(cx+size*0.38,cy);ctx.lineTo(cx+size*0.38,cy+size*0.24);ctx.stroke();
+ }else if(s.kind==="chest"){
+  ctx.fillStyle=s.color;ctx.fillRect(cx-size*0.38,cy-size*0.10,size*0.76,size*0.42);
+  ctx.fillStyle="#8a5a1d";ctx.fillRect(cx-size*0.38,cy-size*0.30,size*0.76,size*0.22);
+  ctx.fillStyle="#ffd83d";ctx.fillRect(cx-size*0.07,cy-size*0.16,size*0.14,size*0.22);
+ }else if(s.kind==="thorn"){
+  ctx.strokeStyle=s.color;ctx.lineWidth=Math.max(1,size*0.05);
+  for(var i=-2;i<=2;i++){ctx.beginPath();ctx.moveTo(cx+i*size*0.14,baseY);
+   ctx.lineTo(cx+i*size*0.20,baseY-size*0.45);ctx.stroke();}}}
+function drawBee(b,zbuf,t){
+ var p=project(b.x,b.y);if(p.dist<0.2||Math.abs(p.ang)>1.1)return;
+ var col=Math.floor(p.sx/4);
+ if(col<0||col>=zbuf.length||zbuf[col]<p.dist-0.3)return;
+ var size=Math.min(H*0.5,(H*0.30)/p.dist);
+ var cy=H/2-size*0.2+Math.sin(t*9+b.phase)*size*0.15;
+ for(var i=0;i<5;i++){
+  var bx=p.sx+Math.sin(t*7+i*2.4+b.phase)*size*0.5;
+  var by=cy+Math.cos(t*8+i*1.9)*size*0.25;
+  ctx.fillStyle="#f2c531";ctx.beginPath();ctx.arc(bx,by,size*0.10,0,7);ctx.fill();
+  ctx.fillStyle="#222";ctx.fillRect(bx-size*0.03,by-size*0.09,size*0.06,size*0.18);
+  ctx.fillStyle="rgba(255,255,255,0.7)";ctx.beginPath();
+  ctx.ellipse(bx,by-size*0.13,size*0.11,size*0.05,0,0,7);ctx.fill();}}
+function drawSnout(bob){
+ var cx=W/2,cy=H+26+bob;
+ ctx.fillStyle="#8a6844";ctx.beginPath();ctx.ellipse(cx,cy,150,78,0,0,7);ctx.fill();
+ ctx.fillStyle="#a07a50";ctx.beginPath();ctx.ellipse(cx,cy-34,86,46,0,0,7);ctx.fill();
+ ctx.fillStyle="#4a3421";ctx.beginPath();ctx.ellipse(cx,cy-58,34,17,0,0,7);ctx.fill();
+ ctx.fillStyle="#2c1e12";
+ ctx.beginPath();ctx.ellipse(cx-15,cy-58,7,10,0,0,7);ctx.fill();
+ ctx.beginPath();ctx.ellipse(cx+15,cy-58,7,10,0,0,7);ctx.fill();
+ ctx.strokeStyle="rgba(245,236,215,0.85)";ctx.lineWidth=2;
+ for(var i=0;i<3;i++){
+  ctx.beginPath();ctx.moveTo(cx-40,cy-40+i*9);ctx.lineTo(cx-150,cy-52+i*14);ctx.stroke();
+  ctx.beginPath();ctx.moveTo(cx+40,cy-40+i*9);ctx.lineTo(cx+150,cy-52+i*14);ctx.stroke();}
+ var step=Math.sin(bob*0.55)*14;ctx.fillStyle="#75552f";
+ ctx.beginPath();ctx.ellipse(cx-150,H-8+Math.max(0,step),52,24,0,0,7);ctx.fill();
+ ctx.beginPath();ctx.ellipse(cx+150,H-8+Math.max(0,-step),52,24,0,0,7);ctx.fill();}
+function drawMinimap(){
+ var s=5,ox=W-MW*s-8,oy=8,x,y;
+ ctx.fillStyle="rgba(0,0,0,0.45)";ctx.fillRect(ox-3,oy-3,MW*s+6,MH*s+6);
+ for(y=0;y<MH;y++)for(x=0;x<MW;x++){var t=tile(x,y);if(t===".")continue;
+  ctx.fillStyle=t==="G"?"#ffd83d":t==="D"?"#c9862a":x>14?"#3e6b34":"#9a8f7a";
+  ctx.fillRect(ox+x*s,oy+y*s,s-1,s-1);}
+ ctx.fillStyle="#ff5a4e";ctx.beginPath();
+ ctx.arc(ox+state.x*s,oy+state.y*s,3.4,0,7);ctx.fill();
+ ctx.strokeStyle="#fff";ctx.beginPath();ctx.moveTo(ox+state.x*s,oy+state.y*s);
+ ctx.lineTo(ox+(state.x+Math.cos(state.dir))*s,oy+(state.y+Math.sin(state.dir))*s);ctx.stroke();}
+function render(t){
+ var forest=state.x>14;
+ var sky=ctx.createLinearGradient(0,0,0,H/2);
+ if(forest){sky.addColorStop(0,"#7fb6d9");sky.addColorStop(1,"#cfe8c8");}
+ else{sky.addColorStop(0,"#3a3f52");sky.addColorStop(1,"#6b5a44");}
+ ctx.fillStyle=sky;ctx.fillRect(0,0,W,H/2);
+ var fl=ctx.createLinearGradient(0,H/2,0,H);
+ if(forest){fl.addColorStop(0,"#5d7d3c");fl.addColorStop(1,"#33491f");}
+ else{fl.addColorStop(0,"#7a6a55");fl.addColorStop(1,"#453a2c");}
+ ctx.fillStyle=fl;ctx.fillRect(0,H/2,W,H/2);
+ var cols=Math.floor(W/4),zbuf=[],i;
+ for(i=0;i<cols;i++){
+  var angle=state.dir+Math.atan((2*i/cols-1)*Math.tan(0.55));
+  var hit=castRay(angle),dist=hit.dist*Math.cos(angle-state.dir);
+  zbuf.push(dist);
+  var wallH=Math.min(H*2.2,H/Math.max(dist,0.05)),y0=H/2-wallH/2;
+  ctx.fillStyle=(WALL[hit.t]||WALL["#"])[hit.side];
+  ctx.fillRect(i*4,y0,4,wallH);
+  var frac=hit.wallX*4-Math.floor(hit.wallX*4);
+  if(frac<0.09){ctx.fillStyle="rgba(0,0,0,0.28)";ctx.fillRect(i*4,y0,4,wallH);}
+  for(var r=1;r<6;r++){ctx.fillStyle="rgba(0,0,0,0.18)";
+   ctx.fillRect(i*4,y0+wallH*r/6,4,Math.max(1,wallH*0.012));}
+  if(hit.t==="T"){ctx.fillStyle=hit.side?"#2e5c26":"#386b2e";
+   ctx.fillRect(i*4,y0,4,wallH*0.48);}
+  if(hit.t==="H"||hit.t==="T"){ctx.fillStyle="rgba(20,50,15,0.35)";
+   var sp=Math.floor(hit.wallX*23+i)%5;
+   ctx.fillRect(i*4,y0+wallH*(0.15+sp*0.17),4,wallH*0.10);}
+  if((hit.t==="D"||hit.t==="G")&&frac>0.42&&frac<0.58){
+   ctx.fillStyle="rgba(255,216,61,0.5)";
+   ctx.fillRect(i*4,H/2-wallH*0.06,4,wallH*0.12);}
+  ctx.fillStyle="rgba(0,0,0,"+Math.min(0.65,dist/18)+")";
+  ctx.fillRect(i*4,y0,4,wallH);}
+ var sorted=state.sprites.filter(function(s){return !s.taken;}).slice();
+ sorted.sort(function(a,b){
+  return ((b.x-state.x)*(b.x-state.x)+(b.y-state.y)*(b.y-state.y))-
+         ((a.x-state.x)*(a.x-state.x)+(a.y-state.y)*(a.y-state.y));});
+ for(i=0;i<sorted.length;i++)drawSprite(sorted[i],zbuf);
+ for(i=0;i<state.bees.length;i++)drawBee(state.bees[i],zbuf,t);
+ drawSnout(moving?Math.sin(t*10)*5:Math.sin(t*2)*2);
+ drawMinimap();
+ if(state.won){
+  ctx.fillStyle="rgba(20,30,15,0.75)";ctx.fillRect(70,120,W-140,150);
+  ctx.fillStyle="#ffe08a";ctx.font="bold 30px sans-serif";ctx.textAlign="center";
+  ctx.fillText("Level complete!",W/2,175);
+  ctx.font="18px sans-serif";ctx.fillStyle="#f5ecd7";
+  ctx.fillText("Score "+state.score+" - next level starting...",W/2,215);}}
+function fmtTime(sec){var m=Math.floor(sec/60),s=Math.floor(sec%60);
+ return m+":"+(s<10?"0":"")+s;}
+function updateHud(){
+ document.getElementById("hScore").textContent="Score "+state.score;
+ document.getElementById("hFruit").textContent="Fruit "+state.fruitEaten+"/"+state.fruitTotal;
+ document.getElementById("hHealth").textContent="Health "+state.health;
+ document.getElementById("hLevel").textContent="Level "+state.level;
+ document.getElementById("hTime").textContent="Time "+fmtTime(state.levelTime);
+ document.getElementById("hKey").textContent="Key: "+(state.hasKey?"golden":"no");}
+function update(dt,t){
+ if(state.won)return;
+ state.time+=dt;state.levelTime+=dt;
+ var turn=0,fwd=0,strafe=0;
+ if(keys["arrowleft"]||keys["q"]||touch.left)turn-=1;
+ if(keys["arrowright"]||keys["e"]||touch.right)turn+=1;
+ if(keys["arrowup"]||keys["w"]||touch.up)fwd+=1;
+ if(keys["arrowdown"]||keys["s"]||touch.down)fwd-=1;
+ if(keys["a"]||touch.strafeL)strafe-=1;
+ if(keys["d"]||touch.strafeR)strafe+=1;
+ state.dir+=turn*2.4*dt;
+ var speed=(keys["shift"]?4.2:2.6)*dt;
+ moving=(fwd!==0||strafe!==0);
+ if(moving)tryMove(state.x+(Math.cos(state.dir)*fwd-Math.sin(state.dir)*strafe)*speed,
+                    state.y+(Math.sin(state.dir)*fwd+Math.cos(state.dir)*strafe)*speed);
+ hurtCooldown=Math.max(0,hurtCooldown-dt);
+ var i;
+ for(i=0;i<state.bees.length;i++){var b=state.bees[i];
+  b.x=b.homeX+Math.sin(t*0.55+b.phase)*1.6;
+  b.y=b.homeY+Math.cos(t*0.42+b.phase)*1.6;
+  if(Math.sqrt((b.x-state.x)*(b.x-state.x)+(b.y-state.y)*(b.y-state.y))<0.55&&hurtCooldown<=0){
+   state.health-=12;state.score=Math.max(0,state.score-40);hurtCooldown=1.2;
+   setMsg("Bee sting! Health "+state.health+". Saunter away!");}}
+ for(i=0;i<state.sprites.length;i++){var s=state.sprites[i];if(s.taken)continue;
+  var d=Math.sqrt((s.x-state.x)*(s.x-state.x)+(s.y-state.y)*(s.y-state.y));
+  if(s.kind==="thorn"){
+   if(d<0.45&&hurtCooldown<=0){state.health-=8;hurtCooldown=1.2;
+    setMsg("Thorns! Health "+state.health+".");}continue;}
+  if(d<0.62){s.taken=true;state.score+=s.points;
+   if(s.kind==="fruit"){state.fruitEaten++;state.health=Math.min(100,state.health+4);
+    setMsg("Ate a "+s.name+" (+"+s.points+"). Fruit "+state.fruitEaten+"/"+state.fruitTotal+".");}
+   else if(s.kind==="key"){state.hasKey=true;
+    setMsg("Golden key! (+"+s.points+") The vault door in the middle will open.");}
+   else if(s.kind==="chest"){setMsg("Treasure chest! (+"+s.points+")");}
+   save(true);}}
+ if(tile(Math.floor(state.x),Math.floor(state.y))==="G"){
+  if(!state.hasKey){setMsg("The gate is locked. You need the golden key.");}
+  else{var bonus=Math.max(0,600-Math.floor(state.levelTime)*2);
+   state.score+=bonus;state.won=true;
+   setMsg("Through the gate! Time bonus +"+bonus+".");save(true);
+   setTimeout(function(){var sc=state.score,tm=state.time,lv=state.level;
+    state=levelSetup(lv+1);state.score=sc;state.time=tm;
+    setMsg("Level "+state.level+". More fruit, more bees.");save(true);},2600);}}
+ if(state.health<=0){state.health=100;state.x=1.5;state.y=21.5;state.dir=-Math.PI/2;
+  state.score=Math.max(0,state.score-200);
+  setMsg("The capybara flops down for a rest (-200) and wakes at the castle door.");
+  save(true);}
+ updateHud();}
+document.getElementById("btnSave").addEventListener("click",function(){save(false);});
+document.getElementById("btnLoad").addEventListener("click",load);
+document.getElementById("btnNew").addEventListener("click",function(){newGame();updateHud();});
+document.getElementById("btnExport").addEventListener("click",function(){
+ document.getElementById("saveBox").value=JSON.stringify(exportData(),null,1);
+ setMsg("Progress exported to the save-data box below.");});
+document.getElementById("btnImport").addEventListener("click",function(){
+ try{if(importData(JSON.parse(document.getElementById("saveBox").value))){save(true);updateHud();}}
+ catch(e){setMsg("Could not read that JSON.");}});
+if("serviceWorker" in navigator){try{
+ navigator.serviceWorker.register("capybara-castle-sw.js");}catch(e){}}
+newGame();
+try{var raw=localStorage.getItem("capybara-castle-save");
+ if(raw)importData(JSON.parse(raw));}catch(e){}
+updateHud();
+window.__capybaraCastle={state:function(){return state;},
+ exportData:exportData,importData:importData};
+var last=0;
+function frame(ts){var t=ts/1000,dt=Math.min(0.05,last?t-last:0.016);last=t;
+ update(dt,t);render(t);
+ if(window.requestAnimationFrame)requestAnimationFrame(frame);
+ else setTimeout(function(){frame(Date.now());},33);}
+if(window.requestAnimationFrame)requestAnimationFrame(frame);
+else setTimeout(function(){frame(Date.now());},33);
+})();
+</script>
+</body>
+</html>
