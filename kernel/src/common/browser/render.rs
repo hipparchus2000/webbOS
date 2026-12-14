@@ -926,7 +926,10 @@ fn render_text(
         if bold {
             render_char(fb, clip, ch, char_x as i32 + 1, y, char_width, char_height, color, alpha, italic);
         }
-        char_x += crate::drivers::vesa::prop_advance(ch) as f32 * unit + letter_spacing;
+        char_x += match crate::drivers::vesa::font_aa::aa_glyph(ch) {
+            Some(g) => g.adv4 as f32 / 4.0 * font_size / 32.0,
+            None => crate::drivers::vesa::prop_advance(ch) as f32 * unit,
+        } + letter_spacing;
     }
 }
 
@@ -943,6 +946,37 @@ fn render_char(
     alpha: u32,
     italic: bool,
 ) {
+    // Anti-aliased proportional glyph (Noto Sans atlas) at
+    // readable sizes; metrics/advances unchanged. Chess pieces
+    // and other symbols live in the atlas too. Small text keeps
+    // the crisp 8x8 bitmap.
+    let font_size = height as f32 / 1.2;
+    if font_size >= 11.0 {
+        if let Some(g) = crate::drivers::vesa::font_aa::aa_glyph(ch) {
+            let unit = width as f32 / 8.0;
+            let adv = g.adv4 as f32 / 4.0 * font_size / 32.0;
+            let nat_w = (g.left as f32 + g.w as f32) * font_size / 32.0;
+            let squeeze = if nat_w > adv && nat_w > 0.0 {
+                (adv / nat_w).max(0.4)
+            } else { 1.0 };
+            let gw = g.w as f32 * font_size / 32.0 * squeeze;
+            let gh = g.h as f32 * font_size / 32.0;
+            let gx = x as f32 + g.left as f32 * font_size / 32.0 * squeeze;
+            let baseline = y as f32 + font_size * 0.92;
+            let gy = baseline + g.top as f32 * font_size / 32.0;
+            for py in (gy as i32 - 1)..((gy + gh) as i32 + 1) {
+                let shear = if italic { ((baseline - py as f32) * 0.18) as i32 } else { 0 };
+                for px in (gx as i32 - 1)..((gx + gw) as i32 + 1) {
+                    let a = crate::drivers::vesa::font_aa::aa_sample(
+                        g, (px as f32 + 0.5 - gx) / gw, (py as f32 + 0.5 - gy) / gh);
+                    if a > 0 && clip.contains(px + shear, py) {
+                        fb.blend_pixel(px + shear, py, color, alpha * a / 255);
+                    }
+                }
+            }
+            return;
+        }
+    }
     let bitmap = crate::drivers::vesa::get_char_bitmap(ch);
     let (left, ink_width) = crate::drivers::vesa::glyph_ink_bounds(ch);
     if ink_width == 0 {

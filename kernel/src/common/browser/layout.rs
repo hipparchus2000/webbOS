@@ -1721,8 +1721,14 @@ fn parse_shadow(v: &str) -> Option<Shadow> {
 /// (`font_size * 0.6` px, 8 advance units) stays the reference.
 /// The renderer uses exactly this sum.
 pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
-    let units: u32 = text.chars().map(crate::drivers::vesa::prop_advance).sum();
-    units as f32 * font_size * 0.6 / 8.0
+    // Natural proportional advances from the AA atlas (Noto Sans);
+    // fallback to the old 8x8-derived units for other glyphs.
+    text.chars().map(|ch| {
+        match crate::drivers::vesa::font_aa::aa_glyph(ch) {
+            Some(g) => g.adv4 as f32 / 4.0 * font_size / 32.0,
+            None => crate::drivers::vesa::prop_advance(ch) as f32 * font_size * 0.6 / 8.0,
+        }
+    }).sum()
 }
 
 fn text_width(b: &LayoutBox, text: &str) -> f32 {
@@ -3605,6 +3611,19 @@ fn layout_grid(
         }
     }
     if let Some(ch) = content_h_def {
+        // Implicit rows in a definite-height grid stretch to fill
+        // it (align-content: normal/stretch). Without this a
+        // chess/sudoku board (columns templated, rows implicit,
+        // fixed square height) collapsed to content-height rows
+        // at the top with blank space below.
+        if row_tracks.is_empty() && nrows > 0 {
+            let used: f32 = row_h.iter().sum::<f32>()
+                + row_gap * (nrows.saturating_sub(1)) as f32;
+            if ch > used {
+                let extra = (ch - used) / nrows as f32;
+                for h in row_h.iter_mut() { *h += extra; }
+            }
+        }
         let fr_rows: Vec<usize> = row_tracks
             .iter()
             .enumerate()
