@@ -312,6 +312,8 @@ pub struct ProcessInfo {
     pub name: String,
     pub state: String,
     pub threads: usize,
+    pub parent: Option<u64>,
+    pub children: usize,
 }
 
 /// Snapshot of the process table (all processes, in PID order).
@@ -332,6 +334,8 @@ pub fn list_processes() -> alloc::vec::Vec<ProcessInfo> {
                 name: String::from(process.name()),
                 state: String::from(state),
                 threads: process.threads.len(),
+                parent: process.parent.map(|p| p.as_u64()),
+                children: process.children.len(),
             }
         })
         .collect()

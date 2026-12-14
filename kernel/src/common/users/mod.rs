@@ -391,6 +391,20 @@ impl UserManager {
     }
     
     /// Set user active/inactive
+    pub fn set_user_admin(&mut self, user_id: UserId, admin: bool) -> Result<(), UserError> {
+        if !admin {
+            if let Some(user) = self.users.get(&user_id) {
+                if user.is_admin && self.users.values().filter(|u| u.is_admin).count() <= 1 {
+                    return Err(UserError::CannotDeleteLastAdmin);
+                }
+            }
+        }
+        match self.users.get_mut(&user_id) {
+            Some(user) => { user.is_admin = admin; self.save_to_disk(); Ok(()) }
+            None => Err(UserError::UserNotFound),
+        }
+    }
+
     pub fn set_user_active(&mut self, user_id: UserId, active: bool) -> Result<(), UserError> {
         if let Some(user) = self.users.get_mut(&user_id) {
             user.is_active = active;
@@ -497,6 +511,9 @@ pub fn delete_user(user_id: UserId) -> Result<(), UserError> {
 }
 
 /// Activate / deactivate a user (Stage 11, User Manager window)
+pub fn set_user_admin(user_id: UserId, admin: bool) -> Result<(), UserError> {
+    USER_MANAGER.lock().set_user_admin(user_id, admin)
+}
 pub fn set_user_active(user_id: UserId, active: bool) -> Result<(), UserError> {
     USER_MANAGER.lock().set_user_active(user_id, active)
 }

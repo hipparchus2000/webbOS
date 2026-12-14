@@ -977,8 +977,19 @@ impl DesktopUI {
         let content_h = h as i32 - 76;
         match app.kind {
             AppKind::Notepad => {
-                self.app_toolbar_button(driver, x, y, 0, "Save");
-                driver.draw_text_prop(&app.note_status, x + 110, y + 44, 0xFF666666, 1);
+                for (i,label) in ["Save","Open","Save As","Find","Replace"].iter().enumerate() {
+                    self.app_toolbar_button(driver, x, y, i as i32, label);
+                }
+                let (words,chars,lines_n) = app.note_counts();
+                driver.draw_text_prop(&format!("{} words {} chars {} lines{}",words,chars,lines_n,
+                    if app.note_dirty() {" *"} else {""}), x + 462, y + 44, 0xFF666666, 1);
+                if app.note_prompt > 0 {
+                    let label = match app.note_prompt {1=>"Open file: ",2=>"Save as: ",3=>"Find: ",4=>"Replace: ",_=>"Replace with: "};
+                    driver.draw_text_prop(&format!("{}{}_",label,app.note_prompt_text),
+                        x+12, y+h as i32-24, palette::text_black(), 1);
+                } else {
+                    driver.draw_text_prop(&app.note_status, x+12, y+h as i32-24, 0xFF666666, 1);
+                }
                 // Proportional wrap (#86): the width is in pixels,
                 // not characters — a proportional line fits more
                 // narrow glyphs than wide ones.
@@ -1028,10 +1039,10 @@ impl DesktopUI {
                 }
                 if scroll > 0 {
                     driver.draw_text(
-                        "^ scrolled back — PgDn to return to the prompt",
+                        "^ scrolled back - PgDn to return (Up/Down: history)",
                         x + 12, ly, 0xFF666666, 1);
                 } else {
-                    let prompt = format!("$ {}", app.term_input);
+                    let prompt = format!("{} $ {}", app.term_cwd, app.term_input);
                     driver.draw_text(&prompt, x + 12, ly, palette::text_black(), 1);
                     driver.draw_text("_", x + 12 + (prompt.len() as i32) * 8, ly, palette::text_black(), 1);
                 }
@@ -1048,8 +1059,9 @@ impl DesktopUI {
             AppKind::TaskManager => {
                 self.app_toolbar_button(driver, x, y, 0, "Refresh");
                 self.app_toolbar_button(driver, x, y, 1, "End Task");
-                driver.draw_text_prop(&app.task_status, x + 200, y + 44, 0xFF666666, 1);
-                let procs = crate::process::list_processes();
+                self.app_toolbar_button(driver, x, y, 2, "Sort");
+                driver.draw_text_prop(&app.task_status, x + 290, y + 44, 0xFF666666, 1);
+                let procs = app.sorted_processes();
                 driver.draw_text_prop(
                     &format!("Processes: {}   Heap: {} used / {} free",
                         procs.len(),
@@ -1058,14 +1070,22 @@ impl DesktopUI {
                     x + 12, content_y + 8, palette::text_black(), 1);
                 // Task table header/rows stay monospace (#86):
                 // the columns are aligned by character position.
-                driver.draw_text("PID  State  Name        Threads", x + 12, content_y + 28, palette::text_black(), 1);
+                // Heap bar
+                let used = crate::mm::allocator::used_heap() as u64;
+                let free = crate::mm::allocator::free_heap() as u64;
+                let frac = if used+free>0 { (used*300/(used+free)) as u32 } else {0};
+                driver.fill_rect(x+400, content_y+6, 300, 10, 0xFFE8E8E8);
+                driver.fill_rect(x+400, content_y+6, frac.min(300), 10, 0xFF4A90D9);
+                driver.draw_text("PID  PPID State Name        Thr Child", x + 12, content_y + 28, palette::text_black(), 1);
                 let mut ly = content_y + 48;
                 for p in procs.iter().take(((content_h - 56) / 20) as usize) {
                     if app.selected_pid == Some(p.pid) {
                         driver.fill_rect(x + 8, ly - 2, w - 16, 18, 0xFFCCE5FF);
                     }
                     driver.draw_text(
-                        &format!("{:>3}  {:<6} {:<11} {}", p.pid, p.state, p.name, p.threads),
+                        &format!("{:>3}  {:>4} {:<5} {:<11} {:>3} {:>5}", p.pid,
+                            p.parent.map(|v| format!("{}",v)).unwrap_or_else(|| String::from("-")),
+                            p.state, p.name, p.threads, p.children),
                         x + 12, ly, palette::text_black(), 1);
                     ly += 20;
                 }
@@ -1087,7 +1107,8 @@ impl DesktopUI {
                 self.app_toolbar_button(driver, x, y, 0, "Add User");
                 self.app_toolbar_button(driver, x, y, 1, "Activate");
                 self.app_toolbar_button(driver, x, y, 2, "Delete");
-                driver.draw_text_prop(&app.user_status, x + 290, y + 44, 0xFF666666, 1);
+                self.app_toolbar_button(driver, x, y, 3, "Admin");
+                driver.draw_text_prop(&app.user_status, x + 380, y + 44, 0xFF666666, 1);
                 let users = crate::users::list_users();
                 // User table header/rows stay monospace (#86),
                 // same reason as the task table.
@@ -1108,61 +1129,188 @@ impl DesktopUI {
                 }
                 if app.add_stage > 0 {
                     let label = if app.add_stage == 1 { "New username: " } else { "New password: " };
-                    let value = if app.add_stage == 1 { &app.add_username } else { &app.add_password };
+                    let masked;
+                    let value: &str = if app.add_stage == 1 { &app.add_username }
+                        else { masked = "*".repeat(app.add_password.len()); &masked };
                     driver.draw_text_prop(
                         &format!("{}{}_  (Enter when done, 4+ chars)", label, value),
                         x + 12, y + h as i32 - 24, palette::text_black(), 1);
                 }
             }
             AppKind::Paint => {
-                self.app_toolbar_button(driver, x, y, 0, "Clear");
-                self.app_toolbar_button(driver, x, y, 1, "Save");
-                // TK2-41: Open reloads /paint.ppm (button 2), so the
-                // toolbar is one button wider — swatches and the size
-                // controls shift right to match the hit-testing below.
-                self.app_toolbar_button(driver, x, y, 2, "Open");
-                // Colour swatches (buttons 2..5 are swatches, not text)
-                let swatches: [(u32, &str); 4] = [
-                    (0xFF000000, "Black"), (0xFFFF0000, "Red"),
-                    (0xFF0000FF, "Blue"), (0xFF00AA00, "Green"),
-                ];
-                for (i, (color, _)) in swatches.iter().enumerate() {
-                    let sx = x + 292 + (i as i32) * 28;
-                    let sy = y + 38;
-                    driver.fill_rect(sx, sy, 20, 24, *color);
-                    if app.paint_color == *color {
-                        driver.draw_rect(sx, sy, 20, 24, 0xFFFFFFFF);
+                use crate::desktop::apps::PaintTool;
+                for (i,label) in ["Clear","Save","Open","PNG","Undo","Redo"].iter().enumerate() {
+                    self.app_toolbar_button(driver, x, y, i as i32, label);
+                }
+                let swatches: [u32; 8] = [0xFF000000,0xFFFF0000,0xFF0000FF,0xFF00AA00,
+                    0xFFFFFF00,0xFFFF00FF,0xFF00CCCC,0xFFFFFFFF];
+                for (i,color) in swatches.iter().enumerate() {
+                    let sx=x+552+(i as i32)*24; let sy=y+38;
+                    driver.fill_rect(sx,sy,20,24,*color);
+                    if app.paint_color==*color { driver.draw_rect(sx,sy,20,24,0xFF000000); }
+                }
+                // Tool row
+                for (i,tool) in PaintTool::all().iter().enumerate() {
+                    let bx=x+8+(i as i32)*68; let by=y+68;
+                    let bg=if app.paint_tool==*tool {0xFFCCE5FF} else {0xFFE0E0E0};
+                    driver.fill_rounded_rect_border(bx,by,64,24,BUTTON_RADIUS,0xFFCCCCCC,bg);
+                    driver.draw_text_prop(tool.label(),bx+6,by+6,palette::text_black(),1);
+                }
+                driver.draw_text_prop("Size:",x+560,y+74,palette::text_black(),1);
+                for (bx,label) in [(x+604,"-"),(x+656,"+")] {
+                    driver.fill_rounded_rect_border(bx,y+68,24,24,BUTTON_RADIUS,0xFFCCCCCC,0xFFE0E0E0);
+                    driver.draw_text_prop(label,bx+8,y+74,palette::text_black(),1);
+                }
+                driver.draw_text_prop(&format!("{}",app.paint_size),x+632,y+74,palette::text_black(),1);
+                driver.fill_rounded_rect_border(x+688,y+68,64,24,BUTTON_RADIUS,0xFFCCCCCC,0xFFE0E0E0);
+                driver.draw_text_prop("Canvas",x+694,y+74,palette::text_black(),1);
+                // Canvas below tool row
+                let cx=x+8; let cy=y+98; let cw=w-16; let ch=(h as i32-106) as u32;
+                driver.fill_rect(cx,cy,cw,ch,0xFFFFFFFF);
+                driver.blit_scaled(&app.paint_pixels,app.paint_w as u32,app.paint_h as u32,cx,cy,cw,ch);
+                driver.draw_rect(cx,cy,cw,ch,0xFF888888);
+                if let (Some((sx,sy)),Some((ex,ey)))=(app.shape_start,app.shape_current) {
+                    let mx=|v:i32| cx+v*(cw as i32)/app.paint_w as i32;
+                    let my=|v:i32| cy+v*(ch as i32)/app.paint_h as i32;
+                    match app.paint_tool {
+                        PaintTool::Line => driver.draw_line(mx(sx),my(sy),mx(ex),my(ey),app.paint_color),
+                        _ => driver.draw_rect(mx(sx.min(ex)),my(sy.min(ey)),
+                            ((mx(ex)-mx(sx)).abs()).max(1) as u32,((my(ey)-my(sy)).abs()).max(1) as u32,app.paint_color),
                     }
                 }
-                // TK2-47: brush size was fixed at 5 px with no
-                // control. "-" / "+" step it by 2 (1..15); the
-                // status line moved into the canvas (below) to make
-                // room on this row.
-                driver.draw_text_prop("Size:", x + 404, y + 44, palette::text_black(), 1);
-                for (bx, label) in [(x + 448, "-"), (x + 500, "+")] {
-                    driver.fill_rounded_rect_border(bx, y + 38, 24, 24, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0);
-                    driver.draw_text_prop(label, bx + 8, y + 44, palette::text_black(), 1);
+                if let Some((tx,ty))=app.paint_text_pos {
+                    let sx=cx+tx*(cw as i32)/app.paint_w as i32;
+                    let sy=cy+ty*(ch as i32)/app.paint_h as i32;
+                    driver.draw_text_prop(&format!("{}_",app.paint_text),sx,sy,app.paint_color,2);
                 }
-                driver.draw_text_prop(&format!("{}", app.paint_size), x + 476, y + 44, palette::text_black(), 1);
-                // Canvas
-                let cx = x + 8;
-                let cy = content_y;
-                let cw = w - 16;
-                let ch = content_h as u32;
-                driver.fill_rect(cx, cy, cw, ch, 0xFFFFFFFF);
-                driver.draw_rect(cx, cy, cw, ch, 0xFF888888);
-                // TK2-41: the loaded painting, scaled onto the
-                // canvas, under the strokes.
-                if let Some(bg) = &app.paint_bg {
-                    driver.blit_scaled(bg, 200, 140, cx, cy, cw, ch);
+                driver.draw_text_prop(&app.paint_status,x+12,y+h as i32-20,0xFF666666,1);
+            }
+            AppKind::Settings => {
+                self.app_toolbar_button(driver, x, y, 0, "Jobs");
+                self.app_toolbar_button(driver, x, y, 1, "General");
+                driver.draw_text_prop(&crate::scheduler::clock_status(), x + 200, y + 44, 0xFF666666, 1);
+                let btn = |driver: &mut VesaDriver, bx: i32, by: i32, bw: i32, label: &str, active: bool| {
+                    let bg = if active { 0xFFCCE5FF } else { 0xFFE0E0E0 };
+                    driver.fill_rounded_rect_border(bx, by, bw as u32, 24, BUTTON_RADIUS, 0xFFCCCCCC, bg);
+                    driver.draw_text_prop(label, bx + 8, by + 6, palette::text_black(), 1);
+                };
+                if app.set_tab == 0 {
+                    driver.draw_text_prop(
+                        "Scheduled inference jobs - local model, allowlisted todo tools only, times in system clock",
+                        x + 12, y + 76, palette::text_black(), 1);
+                    let jobs = crate::scheduler::list_jobs();
+                    if jobs.is_empty() {
+                        driver.draw_text_prop("No jobs yet. Click New - e.g. schedule 'every 1h', prompt 'Check my todo list and summarise it'.",
+                            x + 12, y + 104, 0xFF666666, 1);
+                    }
+                    let mut ly = y + 98;
+                    for j in jobs.iter().take(8) {
+                        if app.set_selected_job == Some(j.id) {
+                            driver.fill_rect(x + 8, ly - 2, w - 16, 18, 0xFFCCE5FF);
+                        }
+                        driver.draw_text_prop(
+                            &format!("#{} {} [{}] {}  next {}  last {}  runs {}  {}",
+                                j.id, j.name, if j.enabled { "on" } else { "off" },
+                                j.schedule.describe(),
+                                crate::scheduler::fmt_time(j.next_run),
+                                crate::scheduler::fmt_time(j.last_run),
+                                j.runs, j.last_status),
+                            x + 12, ly, palette::text_black(), 1);
+                        ly += 20;
+                    }
+                    if jobs.len() > 8 {
+                        driver.draw_text_prop(&format!("... and {} more (jobs list on serial)", jobs.len() - 8),
+                            x + 12, ly, 0xFF666666, 1);
+                    }
+                    // Action buttons (geometry shared with click handler)
+                    for (i, label) in ["New", "Edit", "On/Off", "Run Now", "Delete"].iter().enumerate() {
+                        btn(driver, x + 12 + i as i32 * 120, y + 268, 110, label,
+                            *label == "Delete" && app.set_confirm_delete);
+                    }
+                    if app.set_edit_stage > 0 {
+                        let fields = [
+                            ("Name:", &app.set_name, 1u8),
+                            ("Schedule:", &app.set_spec, 2u8),
+                            ("Prompt:", &app.set_prompt, 3u8),
+                        ];
+                        let mut fy = y + 312;
+                        for (label, value, stage) in fields {
+                            driver.draw_text_prop(label, x + 12, fy + 4, palette::text_black(), 1);
+                            let bg = if app.set_edit_stage == stage { 0xFFFFFFFF } else { 0xFFF2F2F2 };
+                            driver.fill_rounded_rect_border(x + 110, fy, 630, 24, BUTTON_RADIUS, 0xFFCCCCCC, bg);
+                            let shown: String = value.chars().rev().take(95).collect::<String>().chars().rev().collect();
+                            driver.draw_text_prop(
+                                &format!("{}{}", shown, if app.set_edit_stage == stage { "_" } else { "" }),
+                                x + 118, fy + 6, palette::text_black(), 1);
+                            fy += 34;
+                        }
+                        driver.draw_text_prop("Schedules: every 30m / 1h / 2d - daily 07:30 - weekdays 07:30 - weekly mon 07:30 - mon,wed,fri 07:30 - once 2026-12-15 07:30 - once +2h",
+                            x + 12, fy + 6, 0xFF666666, 1);
+                        driver.draw_text_prop("Enter advances / saves, Esc cancels. Model: /QWEN.GGUF + /TOKENS.BIN unless set via serial 'jobs setmodel'.",
+                            x + 12, fy + 24, 0xFF666666, 1);
+                    } else if let Some(j) = jobs.iter().find(|j| Some(j.id) == app.set_selected_job) {
+                        let mut dy = y + 312;
+                        for line in [
+                            format!("Prompt: {}", j.prompt),
+                            format!("Model: {}  Table: {}", j.model, j.table),
+                            format!("Last result ({}): {}", j.last_status, j.last_result),
+                        ] {
+                            for wrapped in wrap_lines(&line, (w as i32 - 24) as usize).iter().take(3) {
+                                driver.draw_text_prop(wrapped, x + 12, dy, palette::text_black(), 1);
+                                dy += 16;
+                            }
+                            dy += 4;
+                        }
+                    }
+                } else {
+                    // General tab: real platform settings, persisted
+                    // by platform::save_settings on every change.
+                    let rows: [(&str, String); 6] = [
+                        ("High contrast", if crate::platform::high_contrast() { "on".into() } else { "off".into() }),
+                        ("Text scale", format!("{}", crate::platform::text_scale())),
+                        ("Screen reader", if crate::platform::screen_reader() { "on".into() } else { "off".into() }),
+                        ("Reader voice", if crate::platform::reader_voice_piper() { "Piper".into() } else { "formant".into() }),
+                        ("Locale", crate::platform::locale().name().into()),
+                        ("Keyboard layout", crate::platform::keyboard_layout().name().into()),
+                    ];
+                    let mut ry = y + 84;
+                    for (label, value) in &rows {
+                        driver.draw_text_prop(label, x + 12, ry + 6, palette::text_black(), 1);
+                        driver.draw_text_prop(value, x + 300, ry + 6, palette::text_black(), 1);
+                        btn(driver, x + 560, ry, 110, "Change", false);
+                        ry += 36;
+                    }
+                    let modes = crate::platform::display_modes();
+                    let cur = crate::platform::display_current_index();
+                    let disp = if (cur as usize) < modes.len() {
+                        format!("{}x{} (mode {} of {})", modes[cur as usize].width, modes[cur as usize].height, cur, modes.len())
+                    } else {
+                        format!("{} mode(s) enumerated", modes.len())
+                    };
+                    let know = if crate::fs::boot_disk::is_file(crate::ai::knowledge::STORE_PATH) {
+                        "indexed store present (/KNOWLEDG.LKB)"
+                    } else {
+                        "no indexed store (/KNOWLEDG.LKB absent)"
+                    };
+                    let model = if crate::fs::boot_disk::is_file(crate::scheduler::DEFAULT_MODEL) {
+                        "model present (/QWEN.GGUF)"
+                    } else {
+                        "no model file (/QWEN.GGUF absent) - jobs will log an error"
+                    };
+                    let mut iy = ry + 16;
+                    for line in [
+                        format!("Display: {}", disp),
+                        format!("Clock: {}", crate::scheduler::clock_status()),
+                        format!("Knowledge: {}", know),
+                        format!("Inference: {}", model),
+                        format!("Network: DHCP {}", if crate::net::dhcp::is_bound() { "bound" } else { "not bound" }),
+                    ] {
+                        driver.draw_text_prop(&line, x + 12, iy, 0xFF666666, 1);
+                        iy += 20;
+                    }
                 }
-                for s in &app.strokes {
-                    driver.draw_line(s.x0, s.y0, s.x1, s.y1, s.color);
-                    driver.fill_circle(s.x1, s.y1, (s.size / 2).max(1), s.color);
-                    driver.fill_circle(s.x0, s.y0, (s.size / 2).max(1), s.color);
-                }
-                // Status line at the foot of the canvas (TK2-47).
-                driver.draw_text_prop(&app.paint_status, x + 12, y + h as i32 - 20, 0xFF666666, 1);
+                let status: String = app.set_status.chars().take(118).collect();
+                driver.draw_text_prop(&status, x + 12, y + h as i32 - 24, 0xFF666666, 1);
             }
         }
     }
@@ -1512,8 +1660,20 @@ impl DesktopUI {
         let content_y = oy + 68;
         match app.kind {
             AppKind::Notepad => {
-                if Self::app_button_hit(x, y, 0, ox, oy) {
-                    app.save_note();
+                for i in 0..5 {
+                    if Self::app_button_hit(x, y, i, ox, oy) {
+                        match i {
+                            0 => app.save_note(),
+                            1 => { app.note_prompt=1; app.note_prompt_text.clear();
+                                   app.note_status=String::from("Open file: type path, Enter"); }
+                            2 => { app.note_prompt=2; app.note_prompt_text=app.note_file.clone();
+                                   app.note_status=String::from("Save as: type path, Enter"); }
+                            3 => { app.note_prompt=3; app.note_prompt_text.clear();
+                                   app.note_status=String::from("Find: type text, Enter"); }
+                            _ => { app.note_prompt=4; app.note_prompt_text.clear();
+                                   app.note_status=String::from("Replace: type search text, Enter"); }
+                        }
+                    }
                 }
                 true
             }
@@ -1545,11 +1705,15 @@ impl DesktopUI {
                     println!("[apps] Task Manager refreshed");
                 } else if Self::app_button_hit(x, y, 1, ox, oy) {
                     app.kill_selected();
+                } else if Self::app_button_hit(x, y, 2, ox, oy) {
+                    app.task_sort = (app.task_sort + 1) % 4;
+                    app.task_status = format!("Sorted by {}",
+                        ["PID","name","state","threads"][app.task_sort as usize]);
+                    println!("[apps] Task Manager sort {}", app.task_sort);
                 } else {
-                    // Row selection: rows start at content_y+48, 20px each
                     let row = (y - (content_y + 48)) / 20;
                     if row >= 0 {
-                        let procs = crate::process::list_processes();
+                        let procs = app.sorted_processes();
                         if let Some(p) = procs.get(row as usize) {
                             app.selected_pid = Some(p.pid);
                             app.task_status = format!("Selected PID {} ({})", p.pid, p.name);
@@ -1569,6 +1733,8 @@ impl DesktopUI {
                     app.toggle_selected_user();
                 } else if Self::app_button_hit(x, y, 2, ox, oy) {
                     app.delete_selected_user();
+                } else if Self::app_button_hit(x, y, 3, ox, oy) {
+                    app.toggle_selected_admin();
                 } else {
                     // Row selection: rows start at content_y+28, 20px each
                     let row = (y - (content_y + 28)) / 20;
@@ -1576,6 +1742,7 @@ impl DesktopUI {
                         let users = crate::users::list_users();
                         if let Some(u) = users.get(row as usize) {
                             app.selected_user = Some(u.id);
+                            app.user_confirm_delete = false;
                             app.user_status = format!("Selected user {}", u.username);
                             println!("[apps] User Manager selected user {}", u.username);
                         }
@@ -1584,63 +1751,115 @@ impl DesktopUI {
                 true
             }
             AppKind::Paint => {
+                use crate::desktop::apps::PaintTool;
+                let mut handled = true;
+                if Self::app_button_hit(x,y,0,ox,oy) { app.paint_clear(); }
+                else if Self::app_button_hit(x,y,1,ox,oy) { app.save_paint(); }
+                else if Self::app_button_hit(x,y,2,ox,oy) { app.load_paint(); }
+                else if Self::app_button_hit(x,y,3,ox,oy) { app.save_paint_png(); }
+                else if Self::app_button_hit(x,y,4,ox,oy) { app.paint_undo(); }
+                else if Self::app_button_hit(x,y,5,ox,oy) { app.paint_redo(); }
+                else if y>=oy+38 && y<oy+62 && x>=ox+552 {
+                    let swatches:[u32;8]=[0xFF000000,0xFFFF0000,0xFF0000FF,0xFF00AA00,0xFFFFFF00,0xFFFF00FF,0xFF00CCCC,0xFFFFFFFF];
+                    let i=((x-(ox+552))/24) as usize;
+                    if i<8 && x<ox+552+(i as i32)*24+20 {
+                        app.paint_color=swatches[i];
+                        app.paint_status=format!("Colour #{:06X}",swatches[i]&0xFFFFFF);
+                    }
+                }
+                else if y>=oy+68 && y<oy+92 {
+                    if x>=ox+604 && x<ox+628 { app.paint_size=(app.paint_size-2).max(1);
+                        app.paint_status=format!("Brush size {}",app.paint_size); }
+                    else if x>=ox+656 && x<ox+680 { app.paint_size=(app.paint_size+2).min(31);
+                        app.paint_status=format!("Brush size {}",app.paint_size); }
+                    else if x>=ox+688 && x<ox+752 { app.paint_resize_cycle(); }
+                    else {
+                        for (i,tool) in PaintTool::all().iter().enumerate() {
+                            let bx=ox+8+(i as i32)*68;
+                            if x>=bx && x<bx+64 {
+                                app.paint_tool=*tool; app.shape_start=None; app.last_paint=None;
+                                app.paint_status=format!("Tool: {}",tool.label());
+                                println!("[apps] Paint tool {}",tool.label());
+                            }
+                        }
+                    }
+                }
+                else if x>=ox+8 && x<ox+APP_W-8 && y>=oy+98 && y<oy+APP_H-8 {
+                    let cw=APP_W-16; let ch=APP_H-106;
+                    let px=(x-(ox+8))*app.paint_w as i32/cw;
+                    let py=(y-(oy+98))*app.paint_h as i32/ch;
+                    app.paint_click(px,py);
+                } else { handled=false; }
+                let _=handled;
+                true
+            }
+            AppKind::Settings => {
                 if Self::app_button_hit(x, y, 0, ox, oy) {
-                    app.strokes.clear();
-                    app.last_paint = None;
-                    // TK2-41: Clear empties the whole canvas,
-                    // including a loaded painting.
-                    app.paint_bg = None;
-                    app.paint_status = String::from("Canvas cleared");
-                    println!("[apps] Paint cleared");
+                    app.set_tab = 0;
+                    app.set_status = format!("{} scheduled job(s). {}", crate::scheduler::list_jobs().len(), crate::scheduler::clock_status());
                 } else if Self::app_button_hit(x, y, 1, ox, oy) {
-                    app.save_paint();
-                } else if Self::app_button_hit(x, y, 2, ox, oy) {
-                    // TK2-41: Open reloads /paint.ppm.
-                    app.load_paint();
-                } else if y >= oy + 38 && y < oy + 62 {
-                    // Colour swatches: 4 squares starting at ox+292
-                    // (TK2-41: shifted right for the Open button).
-                    let swatches: [u32; 4] = [0xFF000000, 0xFFFF0000, 0xFF0000FF, 0xFF00AA00];
-                    for (i, color) in swatches.iter().enumerate() {
-                        let sx = ox + 292 + (i as i32) * 28;
-                        if x >= sx && x < sx + 20 {
-                            app.paint_color = *color;
-                            app.paint_status = format!("Colour #{:06X}", color & 0xFFFFFF);
+                    app.set_tab = 1;
+                    app.set_status = String::from("General settings (saved immediately)");
+                } else if app.set_tab == 0 {
+                    // Job rows: y+98, 20px each, up to 8.
+                    let row = (y - (oy + 98)) / 20;
+                    if y >= oy + 96 && row >= 0 && row < 8 {
+                        let jobs = crate::scheduler::list_jobs();
+                        if let Some(j) = jobs.get(row as usize) {
+                            app.set_selected_job = Some(j.id);
+                            app.set_confirm_delete = false;
+                            app.set_status = format!("Selected #{} '{}' {}", j.id, j.name, j.schedule.describe());
+                            println!("[desktop] Settings selected job #{}", j.id);
                         }
                     }
-                    // TK2-47: brush size "-" / "+" (same geometry as
-                    // the draw above): step 2, clamped to 1..15.
-                    if x >= ox + 448 && x < ox + 472 {
-                        app.paint_size = (app.paint_size - 2).max(1);
-                        app.paint_status = format!("Brush size {}", app.paint_size);
-                        println!("[apps] Paint brush size {}", app.paint_size);
-                    } else if x >= ox + 500 && x < ox + 524 {
-                        app.paint_size = (app.paint_size + 2).min(15);
-                        app.paint_status = format!("Brush size {}", app.paint_size);
-                        println!("[apps] Paint brush size {}", app.paint_size);
-                    }
-                } else if x >= ox + 8 && x < ox + APP_W - 8
-                    && y >= content_y && y < oy + APP_H - 8
-                {
-                    // Canvas click: draw a segment from the last
-                    // point (click-to-draw polyline; dragging is
-                    // handled in update_mouse).
-                    let color = app.paint_color;
-                    let size = app.paint_size;
-                    match app.last_paint {
-                        Some((lx, ly)) => {
-                            app.strokes.push(crate::desktop::apps::Stroke {
-                                x0: lx, y0: ly, x1: x, y1: y, color, size,
-                            });
-                        }
-                        None => {
-                            app.strokes.push(crate::desktop::apps::Stroke {
-                                x0: x, y0: y, x1: x, y1: y, color, size,
-                            });
+                    // Action buttons: y+268, x+12+i*120, 110x24.
+                    if y >= oy + 268 && y < oy + 292 {
+                        for i in 0..5 {
+                            let bx = ox + 12 + i * 120;
+                            if x >= bx && x < bx + 110 {
+                                match i {
+                                    0 => app.settings_new_job(),
+                                    1 => app.settings_edit_job(),
+                                    2 => app.settings_toggle_job(),
+                                    3 => app.settings_run_job(),
+                                    _ => app.settings_delete_job(),
+                                }
+                            }
                         }
                     }
-                    app.last_paint = Some((x, y));
-                    app.paint_status = format!("{} strokes", app.strokes.len());
+                    // Edit-form fields: click to focus a field.
+                    if app.set_edit_stage > 0 {
+                        for stage in 1..=3i32 {
+                            let fy = oy + 312 + (stage - 1) * 34;
+                            if x >= ox + 110 && x < ox + 740 && y >= fy && y < fy + 24 {
+                                app.set_edit_stage = stage as u8;
+                            }
+                        }
+                    }
+                } else {
+                    // General rows: y+84, 36px each, Change at x+560.
+                    if x >= ox + 560 && x < ox + 670 {
+                        let row = (y - (oy + 84)) / 36;
+                        if y >= oy + 84 && (0..6).contains(&row) {
+                            match row {
+                                0 => crate::platform::set_high_contrast(!crate::platform::high_contrast()),
+                                1 => crate::platform::set_text_scale(if crate::platform::text_scale() == 1 { 2 } else { 1 }),
+                                2 => crate::platform::set_screen_reader(!crate::platform::screen_reader()),
+                                3 => crate::platform::set_reader_voice_piper(!crate::platform::reader_voice_piper()),
+                                4 => crate::platform::set_locale(match crate::platform::locale() {
+                                    crate::platform::Locale::EnGb => crate::platform::Locale::EnUs,
+                                    crate::platform::Locale::EnUs => crate::platform::Locale::DeDe,
+                                    crate::platform::Locale::DeDe => crate::platform::Locale::EnGb,
+                                }),
+                                _ => crate::platform::set_keyboard_layout(match crate::platform::keyboard_layout() {
+                                    crate::platform::KeyboardLayout::Uk => crate::platform::KeyboardLayout::Us,
+                                    crate::platform::KeyboardLayout::Us => crate::platform::KeyboardLayout::Uk,
+                                }),
+                            }
+                            app.set_status = String::from("Setting changed and saved");
+                            println!("[desktop] Settings general row {} changed", row);
+                        }
+                    }
                 }
                 true
             }
@@ -2068,10 +2287,70 @@ impl DesktopUI {
             Some(a) => a,
             None => return false,
         };
+        // Ctrl shortcuts (control codes from input driver)
+        match (app.kind, ascii) {
+            (AppKind::Notepad, 19) => { app.save_note(); return true; }
+            (AppKind::Notepad, 6) => { app.note_prompt=3; app.note_prompt_text.clear();
+                app.note_status=String::from("Find: type text, Enter"); return true; }
+            (AppKind::Paint, 26) => { app.paint_undo(); return true; }
+            (AppKind::Paint, 25) => { app.paint_redo(); return true; }
+            (AppKind::Paint, 19) => { app.save_paint(); return true; }
+            _ => {}
+        }
+        if app.kind == AppKind::Notepad && app.note_prompt > 0 {
+            match ascii {
+                b'\n' | b'\r' => app.note_prompt_enter(),
+                27 => { app.note_prompt=0; app.note_prompt_text.clear();
+                        app.note_status=String::from("Cancelled"); }
+                8 | 127 => { app.note_prompt_text.pop(); }
+                32..=126 => { if app.note_prompt_text.len()<128 { app.note_prompt_text.push(ascii as char); } }
+                _ => return false,
+            }
+            return true;
+        }
+        if app.kind == AppKind::Settings && app.set_edit_stage > 0 {
+            match ascii {
+                b'\n' | b'\r' => app.settings_edit_enter(),
+                27 => {
+                    app.set_edit_stage = 0;
+                    app.set_status = String::from("Edit cancelled");
+                }
+                8 | 127 => {
+                    match app.set_edit_stage {
+                        1 => { app.set_name.pop(); }
+                        2 => { app.set_spec.pop(); }
+                        _ => { app.set_prompt.pop(); }
+                    }
+                }
+                32..=126 => {
+                    let (field, cap) = match app.set_edit_stage {
+                        1 => (&mut app.set_name, 40usize),
+                        2 => (&mut app.set_spec, 60usize),
+                        _ => (&mut app.set_prompt, 500usize),
+                    };
+                    if field.len() < cap {
+                        field.push(ascii as char);
+                    }
+                }
+                _ => return false,
+            }
+            return true;
+        }
+        if app.kind == AppKind::Paint && app.paint_text_pos.is_some() {
+            match ascii {
+                b'\n' | b'\r' => app.paint_stamp_text(),
+                27 => { app.paint_text_pos=None; app.paint_text.clear();
+                        app.paint_status=String::from("Text cancelled"); }
+                8 | 127 => { app.paint_text.pop(); }
+                32..=126 => { if app.paint_text.len()<64 { app.paint_text.push(ascii as char); } }
+                _ => return false,
+            }
+            return true;
+        }
         match app.kind {
             AppKind::Notepad => match ascii {
                 b'\n' | b'\r' => {
-                    if app.note_text.len() < 4000 {
+                    if app.note_text.len() < 16000 {
                         app.note_text.push('\n');
                     }
                     true
@@ -2081,7 +2360,7 @@ impl DesktopUI {
                     true
                 }
                 32..=126 => {
-                    if app.note_text.len() < 4000 {
+                    if app.note_text.len() < 16000 {
                         app.note_text.push(ascii as char);
                     }
                     true
@@ -2154,7 +2433,7 @@ impl DesktopUI {
         if let Some(app) = &mut self.app_window {
             match app.kind {
                 AppKind::Notepad => {
-                    if app.note_text.len() < 4000 {
+                    if app.note_text.len() < 16000 {
                         app.note_text.push(ch);
                     }
                     return true;
@@ -2402,7 +2681,7 @@ impl DesktopUI {
                     match app.kind {
                         crate::desktop::apps::AppKind::Notepad => {
                             for ch in text.chars() {
-                                if app.note_text.len() >= 4000 {
+                                if app.note_text.len() >= 16000 {
                                     break;
                                 }
                                 if ch == '\n' || ((ch as u32) >= 0x20 && ch as u32 != 0x7F) {
@@ -2455,6 +2734,11 @@ impl DesktopUI {
                     }
                     None => return false,
                 }
+            }
+            9 if matches!(self.app_window.as_ref().map(|a| a.kind),
+                    Some(crate::desktop::apps::AppKind::Terminal)) => {
+                if let Some(app) = &mut self.app_window { app.term_complete(); }
+                return true;
             }
             9 => {
                 // Tab: cycle dock focus (keyboard-only navigation).
@@ -2517,9 +2801,9 @@ impl DesktopUI {
                 use crate::drivers::input as input;
                 let max_lines = crate::desktop::apps::AppWindow::term_max_lines() as isize;
                 let max_scroll = app.term_max_scroll() as isize;
+                if ascii == input::KEY_UP { app.term_history_move(-1); return true; }
+                if ascii == input::KEY_DOWN { app.term_history_move(1); return true; }
                 let delta: Option<isize> = match ascii {
-                    input::KEY_DOWN => Some(-1),
-                    input::KEY_UP => Some(1),
                     input::KEY_PGDN => Some(-max_lines),
                     input::KEY_PGUP => Some(max_lines),
                     input::KEY_HOME => Some(max_scroll - app.term_scroll as isize),
@@ -2940,32 +3224,22 @@ pub fn update_drag(buttons: u8, x: i32, y: i32) {
     // is deliberately NOT cleared on release, so click-to-draw
     // polylines keep working.
     if buttons & 0x01 != 0 {
-        use crate::desktop::apps::{AppKind, Stroke, APP_H, APP_W};
+        use crate::desktop::apps::{AppKind, APP_H, APP_W};
         let mut drew = false;
         if let Some(app) = desktop.app_window.as_mut() {
             if app.kind == AppKind::Paint {
                 let (ox, oy) = app.pos;
-                if x >= ox + 8 && x < ox + APP_W - 8 && y >= oy + 68 && y < oy + APP_H - 8 {
-                    let (color, size) = (app.paint_color, app.paint_size);
-                    let moved = match app.last_paint {
-                        Some((lx, ly)) => (lx, ly) != (x, y),
-                        None => true,
-                    };
-                    if moved {
-                        let (x0, y0) = app.last_paint.unwrap_or((x, y));
-                        app.strokes.push(Stroke { x0, y0, x1: x, y1: y, color, size });
-                        app.last_paint = Some((x, y));
-                        app.paint_status = format!("{} strokes", app.strokes.len());
-                        drew = true;
-                    }
+                if x >= ox + 8 && x < ox + APP_W - 8 && y >= oy + 98 && y < oy + APP_H - 8 {
+                    let px = (x-(ox+8))*app.paint_w as i32/(APP_W-16);
+                    let py = (y-(oy+98))*app.paint_h as i32/(APP_H-106);
+                    let before = (app.last_paint, app.shape_current);
+                    app.paint_drag(px, py);
+                    drew = before != (app.last_paint, app.shape_current);
                 }
             }
         }
-        if drew {
-            desktop.draw(&mut driver);
-        }
+        if drew { desktop.draw(&mut driver); }
     }
-
     let Some((win, dx, dy)) = desktop.drag else {
         return;
     };
