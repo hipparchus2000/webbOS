@@ -124,21 +124,104 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
 
 ## 📸 Screenshots
 
-The December 2026 build running in QEMU (1280×800). Windows have rounded corners (12 px) and buttons (6 px); the browser page is white with dark text so it stands out from the blue desktop.
+The December 2026 build running in QEMU. App and game screenshots
+are captured by the test pipeline (`tests/office_apps_games.py`)
+from LenaOS's own browser, 14 Dec 2026, unless captioned otherwise.
+Note: snapshot pushes are text-only, so PNG/JPG files are committed
+locally in `screenshots/` and uploaded via the GitHub web UI;
+image links resolve once uploaded.
 
-![Browser](screenshots/linkedin-2026-12-10-browser-rounded-corners.png)
-*Browser — white page, dark text, blue heading*
+### The device (concept)
 
-![Notepad](screenshots/linkedin-2026-12-10-notepad-rounded-corners.png)
-*Notepad*
+![LenaOS device concept mockup — hypothetical hardware, not a photograph of a real unit](screenshots/lenaos-device-mockup.jpg)
+*LenaOS device concept mockup — hypothetical hardware, not a photograph of a real unit*
 
-![File Manager](screenshots/linkedin-2026-12-10-file-manager-rounded-corners.png)
-*File Manager listing the boot disk (6 entries)*
+### Desktop and native apps
 
-![Desktop and dock](screenshots/linkedin-2026-12-10-desktop-dock-rounded-corners.png)
-*Desktop with the dock bar*
+![Desktop with the dock bar (10 Dec 2026)](screenshots/linkedin-2026-12-10-desktop-dock-rounded-corners.png)
+*Desktop with the dock bar (10 Dec 2026)*
+![Browser — white page, dark text, blue heading (10 Dec 2026)](screenshots/linkedin-2026-12-10-browser-rounded-corners.png)
+*Browser — white page, dark text, blue heading (10 Dec 2026)*
+![File Manager listing the boot disk (10 Dec 2026)](screenshots/linkedin-2026-12-10-file-manager-rounded-corners.png)
+*File Manager listing the boot disk (10 Dec 2026)*
+![Native Notepad (10 Dec 2026)](screenshots/linkedin-2026-12-10-notepad-rounded-corners.png)
+*Native Notepad (10 Dec 2026)*
+![Settings pane with scheduled inference jobs (hourly/daily/weekdays/weekly/once)](screenshots/lenaos-2026-12-14-settings.png)
+*Settings pane with scheduled inference jobs (hourly/daily/weekdays/weekly/once)*
+![Native Paint: fill bucket, shapes, undo, PNG export](screenshots/lenaos-2026-12-14-paint.png)
+*Native Paint: fill bucket, shapes, undo, PNG export*
+![Native Paint after the fill-bucket test](screenshots/lenaos-2026-12-14-paint-filled.png)
+*Native Paint after the fill-bucket test*
 
-More screenshots from the December 2026 tyre-kicking passes (including Terminal, Task Manager, User Manager, Paint and the login screen) are in `screenshots/`.
+### Office suite (in LenaOS's own browser)
+
+![Spreadsheet — typed 42 in a cell, in LenaOS](screenshots/lenaos-2026-12-14-spreadsheet.png)
+*Spreadsheet — typed 42 in a cell, in LenaOS*
+![Writer — rich text editor in LenaOS](screenshots/lenaos-2026-12-14-writer.png)
+*Writer — rich text editor in LenaOS*
+![Slides — presentation editor in LenaOS](screenshots/lenaos-2026-12-14-slides.png)
+*Slides — presentation editor in LenaOS*
+![Draw — SVG shapes and connectors in LenaOS](screenshots/lenaos-2026-12-14-draw.png)
+*Draw — SVG shapes and connectors in LenaOS*
+![Math — TeX-like formulae with live MathML preview in LenaOS](screenshots/lenaos-2026-12-14-math.png)
+*Math — TeX-like formulae with live MathML preview in LenaOS*
+![Base — typed tables and hand-rolled SQL in LenaOS](screenshots/lenaos-2026-12-14-base.png)
+*Base — typed tables and hand-rolled SQL in LenaOS*
+
+### Daily apps (in LenaOS's own browser)
+
+![Calendar daily app in LenaOS](screenshots/lenaos-2026-12-14-calendar.png)
+*Calendar daily app in LenaOS*
+![Notes in LenaOS](screenshots/lenaos-2026-12-14-notes.png)
+*Notes in LenaOS*
+![Weather — local-first, SAMPLE-labelled offline data, in LenaOS](screenshots/lenaos-2026-12-14-weather.png)
+*Weather — local-first, SAMPLE-labelled offline data, in LenaOS*
+![Clock — timer, stopwatch and alarms, in LenaOS](screenshots/lenaos-2026-12-14-clock.png)
+*Clock — timer, stopwatch and alarms, in LenaOS*
+![Photos — local viewer with SAMPLE placeholders, in LenaOS](screenshots/lenaos-2026-12-14-photos.png)
+*Photos — local viewer with SAMPLE placeholders, in LenaOS*
+![Music — local player with SAMPLE tones, in LenaOS](screenshots/lenaos-2026-12-14-music.png)
+*Music — local player with SAMPLE tones, in LenaOS*
+![Email — local mailbox shell, Send queues to Outbox, in LenaOS](screenshots/lenaos-2026-12-14-email.png)
+*Email — local mailbox shell, Send queues to Outbox, in LenaOS*
+![Calculator in LenaOS](screenshots/lenaos-2026-12-14-calculator.png)
+*Calculator in LenaOS*
+
+### Games (in LenaOS's own browser)
+
+![Chess — full board and pieces, alpha-beta engine, in LenaOS](screenshots/lenaos-2026-12-14-chess.png)
+*Chess — full board and pieces, alpha-beta engine, in LenaOS*
+![Sudoku — unique-solution generator, in LenaOS](screenshots/lenaos-2026-12-14-sudoku.png)
+*Sudoku — unique-solution generator, in LenaOS*
+![Minesweeper in LenaOS](screenshots/lenaos-2026-12-14-minesweeper.png)
+*Minesweeper in LenaOS*
+![Blocks — Tetris-style, in LenaOS](screenshots/lenaos-2026-12-14-blocks.png)
+*Blocks — Tetris-style, in LenaOS*
+![Snake in LenaOS](screenshots/lenaos-2026-12-14-snake.png)
+*Snake in LenaOS*
+![2048 in LenaOS](screenshots/lenaos-2026-12-14-2048.png)
+*2048 in LenaOS*
+![Solitaire dealt in LenaOS](screenshots/lenaos-2026-12-14-solitaire.png)
+*Solitaire dealt in LenaOS*
+![Mahjongg, 144 tiles stacked, in LenaOS](screenshots/lenaos-2026-12-14-mahjongg.png)
+*Mahjongg, 144 tiles stacked, in LenaOS*
+![Backgammon in LenaOS](screenshots/lenaos-2026-12-14-backgammon.png)
+*Backgammon in LenaOS*
+![Space Invaders in LenaOS](screenshots/lenaos-2026-12-14-invaders.png)
+*Space Invaders in LenaOS*
+![Platform game in LenaOS](screenshots/lenaos-2026-12-14-platform.png)
+*Platform game in LenaOS*
+![Chicken Darts in LenaOS](screenshots/lenaos-2026-12-14-chicken-darts.png)
+*Chicken Darts in LenaOS*
+![Decision Fatigue in LenaOS](screenshots/lenaos-2026-12-14-decision.png)
+*Decision Fatigue in LenaOS*
+
+Swans (the Swansea-vs-Cardiff derby game) needs WebGL, which
+LenaOS's browser does not provide, so in LenaOS it loads Three.js
+and shows a clear "needs WebGL" message instead of failing — that
+fallback is verified by the pipeline test, but the screenshot
+capture of it comes out black, so it is kept in `screenshots/`
+(`lenaos-2026-12-14-swans.png`) rather than embedded here.
 
 ## Office apps and games
 
@@ -198,31 +281,7 @@ import/export.
   rather than failing). All 28 apps/games pass the pipeline test
   clean, no exceptions.
 
-![Spreadsheet in LenaOS](screenshots/lenaos-2026-12-14-spreadsheet.png)
-*Spreadsheet running in LenaOS's own browser, QEMU (14 Dec 2026)*
-
-![Solitaire in LenaOS](screenshots/lenaos-2026-12-14-solitaire.png)
-*Solitaire dealt in LenaOS*
-
-![Mahjongg in LenaOS](screenshots/lenaos-2026-12-14-mahjongg.png)
-*Mahjongg, 144 tiles stacked, in LenaOS*
-
-![Settings in LenaOS](screenshots/lenaos-2026-12-14-settings.png)
-*Settings pane with scheduled inference jobs (hourly/daily/weekdays/weekly/once)*
-
-![Paint in LenaOS](screenshots/lenaos-2026-12-14-paint.png)
-*Native Paint: fill bucket, shapes, undo, PNG export*
-
-![Chess in LenaOS](screenshots/lenaos-2026-12-14-chess.png)
-*Chess with alpha-beta engine, in LenaOS's own browser*
-
-![Calendar in LenaOS](screenshots/lenaos-2026-12-14-calendar.png)
-*Calendar daily app in LenaOS*
-
-Writer, Slides and Base screenshots from the same run are in
-`screenshots/` (`lenaos-2026-12-14-*.png`). Note: snapshot pushes
-are text-only, so new PNGs are committed locally and uploaded via
-the GitHub web UI; image links resolve once uploaded.
+Screenshots of all of the above are in the gallery above.
 
 ## Current status (12 Dec 2026)
 
