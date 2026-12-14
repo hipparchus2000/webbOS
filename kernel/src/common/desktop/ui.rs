@@ -13,7 +13,7 @@ use alloc::vec;
 use spin::Mutex;
 use lazy_static::lazy_static;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use crate::drivers::vesa::{self, VesaDriver, colors};
+use crate::drivers::vesa::{self, VesaDriver};
 use crate::println;
 
 /// macOS-style color palette. Stage 75 accessibility: when high
@@ -1778,7 +1778,7 @@ impl DesktopUI {
                         for (i,tool) in PaintTool::all().iter().enumerate() {
                             let bx=ox+8+(i as i32)*68;
                             if x>=bx && x<bx+64 {
-                                app.paint_tool=*tool; app.shape_start=None; app.last_paint=None;
+                                app.paint_tool = *tool; app.shape_start=None; app.last_paint=None;
                                 app.paint_status=format!("Tool: {}",tool.label());
                                 println!("[apps] Paint tool {}",tool.label());
                             }
@@ -2039,7 +2039,7 @@ impl DesktopUI {
     /// TK2-30: double-click inside the File Manager window: a
     /// directory row navigates into that directory; a file row
     /// just stays selected (no viewer yet).
-    fn handle_fm_double_click(&mut self, x: i32, y: i32) -> bool {
+    fn handle_fm_double_click(&mut self, _x: i32, y: i32) -> bool {
         let Some(idx) = self.fm_row_at(y) else { return false };
         let Some(name) = self.fm_row_name(idx) else { return false };
         if name == ".." {
@@ -3044,7 +3044,7 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
     out
 }
 
-/// Global desktop UI instance
+// Global desktop UI instance
 lazy_static! {
     static ref DESKTOP_UI: Mutex<DesktopUI> = Mutex::new(DesktopUI::new());
 }
@@ -3244,7 +3244,7 @@ pub fn update_drag(buttons: u8, x: i32, y: i32) {
     let Some((win, dx, dy)) = desktop.drag else {
         return;
     };
-    let (w, h) = desktop.win_size(win);
+    let (w, _h) = desktop.win_size(win);
     // Screen is 1280x800 (VESA mode); keep the window reachable.
     let at = |px: i32, py: i32| -> (i32, i32) {
         (

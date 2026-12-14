@@ -20,3 +20,6 @@ opt-level = 2
 [profile.release]
 opt-level = "s"
 lto = true
+
+[lints]
+workspace = true

@@ -227,7 +227,7 @@ impl DmaPage {
     fn bytes(&self) -> &[u8] {
         unsafe { core::slice::from_raw_parts(self.virt as *const u8, 4096) }
     }
-    fn bytes_mut(&self) -> &mut [u8] {
+    fn bytes_mut(&mut self) -> &mut [u8] {
         unsafe { core::slice::from_raw_parts_mut(self.virt as *mut u8, 4096) }
     }
 }

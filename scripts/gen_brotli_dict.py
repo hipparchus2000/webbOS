@@ -147,7 +147,7 @@ def byte_string_literal(data, indent="    "):
         # A line must not start with a literal space/tab (it would
         # be eaten by the continuation). Escape it instead.
         if not cur and unit in (" ", "\t"):
-            unit = "\\x%02x" % ord(unit)
+            unit = "\\x%02x" % ord(unit)  # noqa: PLW2901 - intentional in-place transform
         cur += unit
     if cur:
         lines.append(cur)

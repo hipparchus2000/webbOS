@@ -284,7 +284,7 @@ fn fe_to_bytes(a: &Fe) -> [u8; 32] {
 
 /// Montgomery ladder for X25519
 fn x25519_ladder(scalar: &[u8; 32], point: &[u8; 32]) -> [u8; 32] {
-    let mut x1 = fe_from_bytes(point);
+    let x1 = fe_from_bytes(point);
     let mut x2 = [0u64; 4];
     x2[0] = 1; // 1
     let mut z2 = [0u64; 4];

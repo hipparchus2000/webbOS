@@ -5,7 +5,6 @@
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
-use alloc::boxed::Box;
 
 use crate::browser::BrowserError;
 use crate::println;
@@ -808,7 +807,6 @@ pub fn create_test_document() -> Document {
 /// `children` from the document root — `""` is the root `<html>`
 /// element, `"0/2"` is the third child of the first child, and so
 /// on. Paths are resolved fresh on every access.
-
 /// Navigate from an element by a relative path of child indices.
 pub fn element_at_in<'a>(elem: &'a Element, rel: &str) -> Option<&'a Element> {
     if rel.is_empty() {

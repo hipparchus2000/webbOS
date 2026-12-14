@@ -853,8 +853,8 @@ pub fn init() {
     
     // Also initialize the IRQ-specific drivers
     unsafe {
-        IRQ_KEYBOARD_DRIVER.init();
-        IRQ_MOUSE_DRIVER.init();
+        (*(&raw mut IRQ_KEYBOARD_DRIVER)).init();
+        (*(&raw mut IRQ_MOUSE_DRIVER)).init();
     }
     
     // Initialize last position from current position
@@ -876,7 +876,7 @@ static mut IRQ_MOUSE_DRIVER: MouseDriver = MouseDriver::new();
 pub fn handle_keyboard_interrupt() { 
     KEYBOARD_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
     unsafe {
-        if let Some(event) = IRQ_KEYBOARD_DRIVER.handle_interrupt() {
+        if let Some(event) = (*(&raw mut IRQ_KEYBOARD_DRIVER)).handle_interrupt() {
             // Push to main queue - this is safe because we use Mutex
             INPUT_MANAGER.lock().events.push_back(event);
         }
@@ -887,7 +887,7 @@ pub fn handle_keyboard_interrupt() {
 pub fn handle_mouse_interrupt() { 
     MOUSE_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
     unsafe {
-        IRQ_MOUSE_DRIVER.handle_interrupt();
+        (*(&raw mut IRQ_MOUSE_DRIVER)).handle_interrupt();
     }
 }
 
@@ -976,7 +976,7 @@ pub fn set_mouse_screen_dimensions(width: i32, height: i32) {
     LAST_MOUSE_Y.store(clamped_y, Ordering::Relaxed);
     
     unsafe { 
-        IRQ_MOUSE_DRIVER.set_screen_dimensions(width, height); 
+        (*(&raw mut IRQ_MOUSE_DRIVER)).set_screen_dimensions(width, height); 
     }
 }
 

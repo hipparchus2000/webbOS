@@ -47,7 +47,7 @@ fn cpuid_rdrand_supported() -> bool {
 #[cfg(target_arch = "x86_64")]
 fn rdrand64() -> Option<u64> {
     for _ in 0..10 {
-        let mut val: u64 = 0;
+        let mut val: u64;
         let ok: u8;
         unsafe {
             core::arch::asm!(

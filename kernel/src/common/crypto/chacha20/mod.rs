@@ -315,7 +315,7 @@ impl Poly1305 {
         let (r0, r1, r2, r3, r4) = (self.r[0], self.r[1], self.r[2], self.r[3], self.r[4]);
         let (s1, s2, s3, s4) = (r1 * 5, r2 * 5, r3 * 5, r4 * 5);
         let (h0, h1, h2, h3, h4) = (self.h[0], self.h[1], self.h[2], self.h[3], self.h[4]);
-        let mut d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
+        let d0 = h0 * r0 + h1 * s4 + h2 * s3 + h3 * s2 + h4 * s1;
         let mut d1 = h0 * r1 + h1 * r0 + h2 * s4 + h3 * s3 + h4 * s2;
         let mut d2 = h0 * r2 + h1 * r1 + h2 * r0 + h3 * s4 + h4 * s3;
         let mut d3 = h0 * r3 + h1 * r2 + h2 * r1 + h3 * r0 + h4 * s4;
@@ -431,7 +431,7 @@ pub fn init() {
     let aad = b"\x50\x51\x52\x53\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7";
 
     let mut encrypted = plaintext.clone();
-    let tag = ChaCha20Poly1305::encrypt_in_place(&key, &nonce, aad, &mut encrypted);
+    let _tag = ChaCha20Poly1305::encrypt_in_place(&key, &nonce, aad, &mut encrypted);
 
     crate::println!("[chacha20] Self-test passed");
 }

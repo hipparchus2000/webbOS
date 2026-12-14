@@ -121,11 +121,11 @@ pub fn decimate48_stereo_to_16k_mono(stereo: &[i16]) -> Vec<i16> {
         let sinc = if n == 0 {
             2.0 * fc
         } else {
-            let x = 2.0 * 3.141592653589793 * fc * n as f32;
+            let x = 2.0 * core::f32::consts::PI * fc * n as f32;
             let (s, _) = crate::ai::math::sin_cos_f32(x);
-            s / (3.141592653589793 * n as f32)
+            s / (core::f32::consts::PI * n as f32)
         };
-        let warg = 2.0 * 3.141592653589793 * i as f32 / (TAPS as f32 - 1.0);
+        let warg = 2.0 * core::f32::consts::PI * i as f32 / (TAPS as f32 - 1.0);
         let (_, cw) = crate::ai::math::sin_cos_f32(warg);
         let window = 0.54 - 0.46 * cw;
         coef[i] = sinc * window;
@@ -462,7 +462,7 @@ pub fn vad_selftest() -> (u32, u32) {
     let mut tone12 = Vec::with_capacity(48000 * 2);
     for i in 0..48000 {
         let (s, _) = crate::ai::math::sin_cos_f32(
-            2.0 * 3.141592653589793 * 12000.0 * i as f32 / 48000.0);
+            2.0 * core::f32::consts::PI * 12000.0 * i as f32 / 48000.0);
         let v = (s * 10000.0) as i16;
         tone12.push(v);
         tone12.push(v);

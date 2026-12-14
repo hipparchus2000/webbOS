@@ -266,7 +266,6 @@ var ChessLogic = (function () {
     return ms;
   }
   function search(state,depth,alpha,beta){
-    var st=null;
     if(depth===0)return (state.turn==='w'?1:-1)*evaluate(state);
     var ms=orderMoves(state,legalMoves(state));
     if(ms.length===0){
@@ -323,7 +322,7 @@ if(typeof document!=='undefined'&&document.getElementById&&document.getElementBy
       sideSel=document.getElementById('sideSel'),
       depthSel=document.getElementById('depthSel');
   var state=ChessLogic.startState(), history=[], names=[],
-      flipped=false, selected=-1, legal=[], lastMove=null, thinking=false, pendingPromo=null;
+      flipped=false, selected=-1, legal=[], lastMove=null, thinking=false;
 
   function humanTurn(){
     if(sideSel.value==='2')return true;
@@ -396,7 +395,7 @@ if(typeof document!=='undefined'&&document.getElementById&&document.getElementBy
     history.push(ChessLogic.clone(state));
     state=ChessLogic.makeMove(state,m);
     lastMove={from:m.from,to:m.to};
-    selected=-1;pendingPromo=null;promoEl.style.display='none';
+    selected=-1;promoEl.style.display='none';
     save();render();
     maybeEngine();
   }
@@ -419,7 +418,6 @@ if(typeof document!=='undefined'&&document.getElementById&&document.getElementBy
       var cands=legal.filter(function(m){return m.from===selected&&m.to===s;});
       if(cands.length){
         if(cands[0].promo){
-          pendingPromo=cands;
           promoEl.innerHTML='';
           promoEl.style.display='flex';
           cands.forEach(function(m){

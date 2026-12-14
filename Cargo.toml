@@ -8,6 +8,25 @@ edition = "2021"
 authors = ["WebbOS Team"]
 license = "MIT OR Apache-2.0"
 
+# Lint policy (14 Dec 2026, docs/QUALITY.md): gate on correctness,
+# not style. Clippy style/complexity/perf suggestions are allowed
+# wholesale -- many flag deliberate kernel patterns (index loops
+# over MMIO/parallel arrays, IDT fn-pointer casts, NVMe auto-deref
+# register reads, identity ops documenting register fields) and
+# chasing the rest is review noise. Correctness stays deny,
+# suspicious stays warn, so new real bugs still stand out.
+# dead_code is allowed: register maps and driver API surface are
+# deliberately complete even where a given build uses part of it.
+[workspace.lints.rust]
+dead_code = { level = "allow", reason = "register maps / driver API surface deliberately complete" }
+
+[workspace.lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -1 }
+style = { level = "allow", priority = -1 }
+complexity = { level = "allow", priority = -1 }
+perf = { level = "allow", priority = -1 }
+
 [profile.dev]
 panic = "abort"
 # Stage 67: opt-level 2 (kernel/Cargo.toml profile was ignored in

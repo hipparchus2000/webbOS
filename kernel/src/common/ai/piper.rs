@@ -1109,8 +1109,8 @@ fn ticks() -> u64 {
     crate::drivers::timer::ticks()
 }
 
-/// Synthesise text with the Piper model at `model_path`.
-/// Deterministic (mean path, see module docs).
+// Synthesise text with the Piper model at `model_path`.
+// Deterministic (mean path, see module docs).
 lazy_static::lazy_static! {
     /// Stage 77: the opened model (parsed GGUF + RAM-cached
     /// weights) kept across utterances. Reopening per

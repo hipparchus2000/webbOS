@@ -52,7 +52,6 @@ def parse_cert(der):
     if tbs[0][0] == 0xa0:
         i = 1
     # serial, sigalg, issuer, validity, subject, spki
-    issuer = tbs[i+2][1]
     validity = children(tbs[i+3][1])
     nb = parse_time(validity[0][0], validity[0][1])
     na = parse_time(validity[1][0], validity[1][1])
@@ -145,7 +144,7 @@ def main():
                     t, v, _ = read_tlv(subj_tlv, 0)
                     if v == subject:
                         da = val; break
-                except Exception:
+                except Exception:  # noqa: S110 - unparsable name extension, skip it
                     pass
         h = hashlib.sha256(subject).digest()[:16]
         records.append((h, nb, na, da, kind, path_len, key))

@@ -655,10 +655,7 @@ fn parse_set_cookie(
             domain,
             host_only,
             path,
-            expires: match expiry {
-                Some(e) => e,
-                None => None,
-            },
+            expires: expiry.unwrap_or_default(),
             secure,
             http_only,
             same_site,

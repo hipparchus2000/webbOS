@@ -82,12 +82,12 @@ pub fn exp_f32(x: f32) -> f32 {
         return f32::INFINITY;
     }
     // exp(x) = 2^(x*log2(e)); split into integer + fraction in [0,1).
-    let t = x * 1.4426950408889634;
+    let t = x * core::f32::consts::LOG2_E;
     let n = floor_f32(t);
     let f = t - n;
     // 2^f = e^(f*ln2), Taylor in f to degree 5.
     let p = 1.0
-        + f * (0.6931471805599453
+        + f * (core::f32::consts::LN_2
             + f * (0.2402265069591007
                 + f * (0.05550410866482158
                     + f * (0.009618129107628477 + f * 0.0013333558146428443))));
@@ -97,8 +97,8 @@ pub fn exp_f32(x: f32) -> f32 {
 /// `(sin(x), cos(x))` with `x` in radians, range-reduced to [-pi, pi].
 /// Taylor to degree 9 (sin) / 8 (cos); error ~1e-6 on the reduced range.
 pub fn sin_cos_f32(x: f32) -> (f32, f32) {
-    const TWO_PI: f32 = 6.283185307179586;
-    const PI: f32 = 3.141592653589793;
+    const TWO_PI: f32 = core::f32::consts::TAU;
+    const PI: f32 = core::f32::consts::PI;
     let mut a = x - floor_f32(x / TWO_PI) * TWO_PI;
     if a > PI {
         a -= TWO_PI;
@@ -136,7 +136,7 @@ pub fn ln_f32(x: f32) -> f32 {
     let y2 = y * y;
     // atanh(y) = y + y^3/3 + y^5/5 + y^7/7 + y^9/9
     let atanh = y * (1.0 + y2 * (0.33333334 + y2 * (0.2 + y2 * (0.14285714 + y2 * 0.11111111))));
-    2.0 * atanh + e as f32 * 0.6931471805599453
+    2.0 * atanh + e as f32 * core::f32::consts::LN_2
 }
 
 /// SwiGLU activation: `silu(x) = x / (1 + exp(-x))`.

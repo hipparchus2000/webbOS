@@ -270,7 +270,7 @@ if(typeof document!=='undefined'&&document.getElementById&&document.getElementBy
     var empties=[];
     for(var i=0;i<81;i++)if(values[i]!==solution[i])empties.push(i);
     if(!empties.length)return;
-    var i=(selected>=0&&values[selected]!==solution[selected]&&!given[selected])
+    i=(selected>=0&&values[selected]!==solution[selected]&&!given[selected])
       ?selected:empties[Math.floor(Math.random()*empties.length)];
     values[i]=solution[i];notes[i]=[];selected=i;delete checkedWrong[i];
     clearNotesAround(i,values[i]);

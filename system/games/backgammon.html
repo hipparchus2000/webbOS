@@ -905,7 +905,6 @@
         }
 
         function makeComputerMoves() {
-            const moves = [];
 
             function makeNextMove(index) {
                 if (usedDice.length >= dice.length) {
@@ -987,7 +986,6 @@
 
             // Show prominent game over message
             setTimeout(() => {
-                const winner = whiteOff === 15 ? 'You' : 'Computer';
                 const msg = whiteOff === 15
                     ? '🎉 Congratulations! You won! 🎉\n\nClick "New Game" to play again.'
                     : '😢 Computer wins!\n\nClick "New Game" to try again.';

@@ -78,7 +78,7 @@ pub fn dma_alloc(size: usize, align: usize) -> Option<(usize, u64)> {
             .compare_exchange(offset, aligned + size, core::sync::atomic::Ordering::SeqCst, core::sync::atomic::Ordering::SeqCst)
             .is_ok()
         {
-            let base = unsafe { DMA_POOL.0.as_mut_ptr() };
+            let base = unsafe { (&raw mut DMA_POOL.0).cast::<u8>() };
             let ptr = unsafe { base.add(aligned) };
             unsafe { core::ptr::write_bytes(ptr, 0, size) };
             let virt = ptr as usize;
@@ -432,7 +432,7 @@ fn play_tone(state: &mut AudioState, freq_hz: u32, dur_ms: u32, backend: &str) -
         const TABLE: usize = 1024;
         let mut table = [0i16; TABLE];
         for i in 0..TABLE {
-            let phase = (i as f32) * 6.283185307179586 / (TABLE as f32);
+            let phase = (i as f32) * core::f32::consts::TAU / (TABLE as f32);
             let (sv, _) = crate::ai::math::sin_cos_f32(phase);
             table[i] = (sv * 12000.0) as i16;
         }
@@ -684,9 +684,9 @@ pub fn thinking_blip() -> Result<&'static str, &'static str> {
     let mut mono = alloc::vec![0i16; n];
     for (i, m) in mono.iter_mut().enumerate() {
         let env = crate::ai::math::sin_cos_f32(
-            3.141592653589793 * i as f32 / n as f32).0;
+            core::f32::consts::PI * i as f32 / n as f32).0;
         let tone = crate::ai::math::sin_cos_f32(
-            2.0 * 3.141592653589793 * 520.0 * i as f32 / rate as f32).0;
+            2.0 * core::f32::consts::PI * 520.0 * i as f32 / rate as f32).0;
         *m = (32767.0 * 0.25 * env * tone) as i16;
     }
     let mut state = STATE.lock();

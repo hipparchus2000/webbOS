@@ -1023,6 +1023,7 @@ fn receive_extend(br: &mut JpegBits, n: u32) -> Result<i32, &'static str> {
 /// Separable float IDCT (direct form with a cosine table).
 /// Input is dequantised coefficients in raster order; output is
 /// level-shifted, clamped samples.
+#[allow(clippy::approx_constant)] // DCT cosine table coefficients, not named constants
 fn idct_block(coef: &[i32; 64], out: &mut [u8; 64]) {
     // cos((2x+1)*u*pi/16) for x,u in 0..8, precomputed.
     const COS: [[f32; 8]; 8] = [

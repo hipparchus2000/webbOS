@@ -279,7 +279,7 @@ def conv_mmlu(cache):
                     continue
                 correct = opts["ABCD".index(letter)]
                 query = q + " " + " ".join(
-                    f"{c}. {o}" for c, o in zip("ABCD", opts))
+                    f"{c}. {o}" for c, o in zip("ABCD", opts, strict=False))
                 answer = f"{letter}. {correct}"
                 wrong = [must(o) for o in opts
                          if o != correct and o.lower() not in answer.lower()]

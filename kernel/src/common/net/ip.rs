@@ -6,7 +6,6 @@ use alloc::vec;
 use alloc::vec::Vec;
 use spin::Mutex;
 use crate::net::{Ipv4Address, IpProtocol, MacAddress, arp};
-use crate::println;
 
 /// Last ICMP echo reply received: (identifier, sequence, arrival
 /// time in ms). Written by process_icmp_packet on the RX path, read
@@ -292,13 +291,13 @@ impl IcmpHeader {
 }
 
 /// Process ICMP packet
-fn process_icmp_packet(src: Ipv4Address, dst: Ipv4Address, data: &[u8]) {
+fn process_icmp_packet(src: Ipv4Address, _dst: Ipv4Address, data: &[u8]) {
     if data.len() < 8 {
         return;
     }
 
     let type_ = data[0];
-    let code = data[1];
+    let _code = data[1];
     // let checksum = u16::from_be_bytes([data[2], data[3]]);
     let id = u16::from_be_bytes([data[4], data[5]]);
     let seq = u16::from_be_bytes([data[6], data[7]]);

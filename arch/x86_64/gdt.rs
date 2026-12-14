@@ -195,7 +195,7 @@ pub fn init() {
         GDT[5] = 0x00AFFA000000FFFF;
 
         // TSS entry (indices 6 and 7) - Takes 16 bytes (2 u64s) in 64-bit mode
-        let tss_addr = &TSS as *const _ as u64;
+        let tss_addr = (&raw const TSS) as u64;
         let tss_limit = (size_of::<Tss>() - 1) as u64;
 
         // TSS low part (index 6)
@@ -216,7 +216,7 @@ pub fn init() {
         // Load GDT
         let gdt_ptr = GdtPointer {
             limit: (GDT_SIZE_BYTES - 1) as u16,
-            base: GDT.as_ptr() as u64,
+            base: (&raw const GDT) as u64,
         };
 
         core::arch::asm!(
@@ -255,6 +255,6 @@ pub fn init() {
 /// Set kernel stack in TSS
 pub fn set_kernel_stack(stack_top: u64) {
     unsafe {
-        TSS.set_rsp0(stack_top);
+        (*(&raw mut TSS)).set_rsp0(stack_top);
     }
 }

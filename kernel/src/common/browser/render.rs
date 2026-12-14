@@ -16,7 +16,6 @@
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
-use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -403,7 +402,7 @@ fn sqrt_f32(v: f32) -> f32 {
 
 fn sin_f32(x: f32) -> f32 {
     // Range-reduce to [-pi, pi], Taylor.
-    let pi = 3.14159265f32;
+    let pi = core::f32::consts::PI;
     let mut v = x % (2.0 * pi);
     if v > pi {
         v -= 2.0 * pi;
@@ -414,7 +413,7 @@ fn sin_f32(x: f32) -> f32 {
     v * (1.0 - v2 / 6.0 + v2 * v2 / 120.0 - v2 * v2 * v2 / 5040.0)
 }
 fn cos_f32(x: f32) -> f32 {
-    sin_f32(x + 1.5707963)
+    sin_f32(x + core::f32::consts::FRAC_PI_2)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -487,7 +486,7 @@ fn render_box(
         }
         // Background.
         if let Some(grad) = &b.styles.background_gradient {
-            let angle_rad = grad.angle * 3.14159265 / 180.0;
+            let angle_rad = grad.angle * core::f32::consts::PI / 180.0;
             // Direction vector of increasing t.
             let dx = sin_f32(angle_rad);
             let dy = -cos_f32(angle_rad);
@@ -953,7 +952,7 @@ fn render_char(
     let font_size = height as f32 / 1.2;
     if font_size >= 11.0 {
         if let Some(g) = crate::drivers::vesa::font_aa::aa_glyph(ch) {
-            let unit = width as f32 / 8.0;
+            let _unit = width as f32 / 8.0;
             let adv = g.adv4 as f32 / 4.0 * font_size / 32.0;
             let nat_w = (g.left as f32 + g.w as f32) * font_size / 32.0;
             let squeeze = if nat_w > adv && nat_w > 0.0 {
@@ -1682,7 +1681,7 @@ fn paint_canvas(
                         arg(op, 7, 0.0) != 0.0,
                     )
                 };
-                let two_pi = 2.0 * 3.14159265f32;
+                let two_pi = 2.0 * core::f32::consts::PI;
                 let mut sweep = end - start;
                 if !ccw {
                     while sweep < 0.0 {
@@ -2184,7 +2183,7 @@ fn parse_svg_transform(v: &str) -> Mat {
             },
             "rotate" => {
                 let deg = args.first().copied().unwrap_or(0.0);
-                let rad = deg * 3.14159265 / 180.0;
+                let rad = deg * core::f32::consts::PI / 180.0;
                 let rot = Mat {
                     a: cos_f32(rad),
                     b: sin_f32(rad),
@@ -2203,11 +2202,11 @@ fn parse_svg_transform(v: &str) -> Mat {
                 }
             }
             "skewx" => Mat {
-                c: tan_f32(args.first().copied().unwrap_or(0.0) * 3.14159265 / 180.0),
+                c: tan_f32(args.first().copied().unwrap_or(0.0) * core::f32::consts::PI / 180.0),
                 ..Mat::identity()
             },
             "skewy" => Mat {
-                b: tan_f32(args.first().copied().unwrap_or(0.0) * 3.14159265 / 180.0),
+                b: tan_f32(args.first().copied().unwrap_or(0.0) * core::f32::consts::PI / 180.0),
                 ..Mat::identity()
             },
             "matrix" if args.len() == 6 => Mat {
@@ -2468,7 +2467,7 @@ fn rounded_rect_points(x: f32, y: f32, w: f32, h: f32, r: f32) -> Vec<(f32, f32)
     ];
     for (cx, cy, start) in corners {
         for step in 0..=4 {
-            let ang = (start + step as f32 * 22.5) * 3.14159265 / 180.0;
+            let ang = (start + step as f32 * 22.5) * core::f32::consts::PI / 180.0;
             pts.push((cx + r * cos_f32(ang), cy + r * sin_f32(ang)));
         }
     }
@@ -2479,7 +2478,7 @@ fn ellipse_points(cx: f32, cy: f32, rx: f32, ry: f32) -> Vec<(f32, f32)> {
     let mut pts = Vec::new();
     let steps = 40;
     for i in 0..steps {
-        let ang = i as f32 / steps as f32 * 2.0 * 3.14159265;
+        let ang = i as f32 / steps as f32 * 2.0 * core::f32::consts::PI;
         pts.push((cx + rx * cos_f32(ang), cy + ry * sin_f32(ang)));
     }
     pts
@@ -2821,7 +2820,7 @@ fn flatten_arc(
     }
     // Endpoint-to-centre conversion (SVG spec F.6.5), rotation
     // handled by rotating into ellipse space.
-    let phi = rotation_deg * 3.14159265 / 180.0;
+    let phi = rotation_deg * core::f32::consts::PI / 180.0;
     let (sin_phi, cos_phi) = (sin_f32(phi), cos_f32(phi));
     let dx = (from.0 - to.0) / 2.0;
     let dy = (from.1 - to.1) / 2.0;
@@ -2859,7 +2858,7 @@ fn flatten_arc(
         (-x1p - cxp) / rx,
         (-y1p - cyp) / ry,
     );
-    let two_pi = 2.0 * 3.14159265;
+    let two_pi = 2.0 * core::f32::consts::PI;
     if !sweep && sweep_angle > 0.0 {
         sweep_angle -= two_pi;
     } else if sweep && sweep_angle < 0.0 {
@@ -2883,9 +2882,9 @@ fn acos_f32(x: f32) -> f32 {
 fn atan2_f32(y: f32, x: f32) -> f32 {
     if x == 0.0 {
         return if y > 0.0 {
-            1.5707963
+            core::f32::consts::FRAC_PI_2
         } else if y < 0.0 {
-            -1.5707963
+            -core::f32::consts::FRAC_PI_2
         } else {
             0.0
         };
@@ -2895,19 +2894,19 @@ fn atan2_f32(y: f32, x: f32) -> f32 {
     if x > 0.0 {
         atan
     } else if y >= 0.0 {
-        atan + 3.14159265
+        atan + core::f32::consts::PI
     } else {
-        atan - 3.14159265
+        atan - core::f32::consts::PI
     }
 }
 
 fn atan_f32(z: f32) -> f32 {
     // Reduce and use Taylor / identity.
     if z > 1.0 {
-        return 1.5707963 - atan_f32(1.0 / z);
+        return core::f32::consts::FRAC_PI_2 - atan_f32(1.0 / z);
     }
     if z < -1.0 {
-        return -1.5707963 - atan_f32(1.0 / z);
+        return -core::f32::consts::FRAC_PI_2 - atan_f32(1.0 / z);
     }
     let z2 = z * z;
     z * (1.0 - z2 / 3.0 + z2 * z2 / 5.0 - z2 * z2 * z2 / 7.0 + z2 * z2 * z2 * z2 / 9.0)

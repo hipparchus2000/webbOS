@@ -67,7 +67,7 @@ def query_terms(query):
 def parse_seed(path):
     articles, title, source, body = [], "", "", []
     for line in open(path, encoding="utf-8"):
-        line = line.rstrip("\n")
+        line = line.rstrip("\n")  # noqa: PLW2901 - intentional in-place transform
         if line.startswith("@title "):
             title, body = line[7:].strip(), []
         elif line.startswith("@source "):

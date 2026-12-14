@@ -396,7 +396,7 @@ impl DesktopManager {
     
     /// Login
     pub fn login(&mut self, username: &str, password: &str) -> bool {
-        if let Some(session_id) = users::login(username, password) {
+        if let Some(_session_id) = users::login(username, password) {
             self.current_user = users::current_user();
             self.show_login = false;
             self.show_desktop = true;
@@ -442,7 +442,7 @@ impl DesktopManager {
     }
 }
 
-/// Global desktop manager
+// Global desktop manager
 lazy_static! {
     static ref DESKTOP_MANAGER: Mutex<DesktopManager> = Mutex::new(DesktopManager::new());
 }

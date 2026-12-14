@@ -117,12 +117,12 @@ def main():
             soak.leg(cycle, "ai-asktoy", lambda: soak.cmd_wait(
                 "ai asktoy", "asktoy done:", 120))
             soak.leg(cycle, "audio-say", lambda: soak.cmd_wait(
-                "audio say soak cycle %d" % cycle, "[audio] say pcm:", 60))
+                "audio say soak cycle %d" % cycle, "[audio] say pcm:", 60))  # noqa: B023 - leg runs synchronously
 
             def fs_churn():
                 steps = [
-                    (f"write /SOAK.TXT cycle{cycle}", None),
-                    ("cat /SOAK.TXT", f"cycle{cycle}"),
+                    (f"write /SOAK.TXT cycle{cycle}", None),  # noqa: B023 - fs_churn runs synchronously
+                    ("cat /SOAK.TXT", f"cycle{cycle}"),  # noqa: B023 - fs_churn runs synchronously
                     ("writetest /SOAKBIG.TXT 60000", "Wrote 60000 pattern bytes"),
                     ("rename /SOAKBIG.TXT /SOAK2.TXT", None),
                     ("ls /", "soak2.txt"),  # list_dir lowercases 8.3 names
@@ -153,7 +153,7 @@ def finish(soak):
     total = len(soak.results)
     passed = sum(1 for _, _, ok, _ in soak.results if ok)
     print(f"SOAK SUMMARY: {passed}/{total} legs passed")
-    for cycle, name, ok, dt in soak.results:
+    for cycle, name, ok, _dt in soak.results:
         if not ok:
             print(f"  FAILED: cycle {cycle} {name}")
     return 0 if passed == total and total > 0 else 1

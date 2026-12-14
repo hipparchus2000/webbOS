@@ -1284,7 +1284,7 @@ pub enum BrowserError {
     Unknown = 255,
 }
 
-/// Global browser instance
+// Global browser instance
 lazy_static! {
     static ref BROWSER: Mutex<Option<Browser>> = Mutex::new(None);
 }

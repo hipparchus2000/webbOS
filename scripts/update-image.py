@@ -131,7 +131,6 @@ def read_fat(f, bpb):
 
 def write_fat(f, bpb, fat_data):
     """Write the FAT table to all FAT copies."""
-    fat_size = bpb['sectors_per_fat'] * bpb['bytes_per_sector']
     
     for fat_num in range(bpb['num_fats']):
         offset = bpb.get('partition_offset', 0) + (bpb['reserved_sectors'] + fat_num * bpb['sectors_per_fat']) * bpb['bytes_per_sector']

@@ -129,9 +129,9 @@ def clean_body(body):
     """
     lines = []
     for line in body.splitlines():
-        line = line.rstrip()
+        line = line.rstrip()  # noqa: PLW2901 - intentional in-place transform
         if line == "@@" or line.startswith(("@title ", "@source ")):
-            line = " " + line
+            line = " " + line  # noqa: PLW2901 - intentional in-place transform
         lines.append(line)
     while lines and not lines[0]:
         lines.pop(0)

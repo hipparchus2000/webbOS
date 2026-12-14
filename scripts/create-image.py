@@ -424,13 +424,6 @@ def add_directory_recursive(f, bpb, parent_cluster, source_dir, target_name):
                 with open(source_path, 'rb') as src:
                     file_data = src.read()
                 
-                # Convert filename to FAT32 8.3 format for display
-                if '.' in item:
-                    name, ext = item.rsplit('.', 1)
-                    fat_name = f"{name[:8].upper()}.{ext[:3].upper()}"
-                else:
-                    fat_name = item[:11].upper()
-                
                 add_file_to_image(f, bpb, dir_cluster, item, file_data)
                 print(f"    Added {target_name}/{item} ({len(file_data)} bytes)")
             except Exception as e:

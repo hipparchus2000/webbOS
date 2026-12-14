@@ -1,0 +1,11 @@
+# Lint policy (14 Dec 2026, docs/QUALITY.md): correctness only.
+# Style/modernisation/layout rules (SIM, UP, I, EXE, BLE, RUF style,
+# whitespace) are not selected -- chasing them is review noise.
+# What remains must be quiet: fix it or noqa it with a reason.
+[lint]
+select = ["E9", "F", "B", "PLW", "PLE", "S110", "S112"]
+
+[lint.per-file-ignores]
+# Test drivers inspect returncode/stderr themselves; check=True
+# would abort the harness instead of recording a failed leg.
+"tests/*.py" = ["PLW1510"]

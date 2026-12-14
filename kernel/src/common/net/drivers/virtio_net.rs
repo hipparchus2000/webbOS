@@ -153,12 +153,12 @@ impl VirtQueue {
         
         unsafe {
             for (i, (addr, len, write)) in buffers.iter().enumerate() {
-                let desc = &mut *self.descriptors.add(((start_idx as usize + i) % self.queue_size as usize));
+                let desc = &mut *self.descriptors.add((start_idx as usize + i) % self.queue_size as usize);
                 desc.addr = *addr;
                 desc.len = *len as u32;
                 desc.flags = if *write { 2 } else { 0 } | if i < num_bufs - 1 { 1 } else { 0 };
                 desc.next = if i < num_bufs - 1 {
-                    ((start_idx + i as u16 + 1) % self.queue_size)
+                    (start_idx + i as u16 + 1) % self.queue_size
                 } else {
                     0
                 };
@@ -270,7 +270,7 @@ fn alloc_dma_aligned(size: usize, align: usize) -> Option<*mut u8> {
         println!("[virtio-net] DMA pool exhausted (asked {} bytes at offset {})", size, offset);
         return None;
     }
-    let base = unsafe { DMA_POOL.0.as_mut_ptr() };
+    let base = unsafe { (&raw mut DMA_POOL.0).cast::<u8>() };
     let ptr = unsafe { base.add(offset) };
     unsafe { core::ptr::write_bytes(ptr, 0, size) };
     Some(ptr)
@@ -439,7 +439,7 @@ impl VirtioNetDevice {
         let tx_buf = alloc_dma_buffer(2048)?;
         let tx_phys = virt_to_phys_u64(tx_buf as u64);
 
-        let mut device = Self {
+        let device = Self {
             base_addr,
             mac,
             mtu: 1500,

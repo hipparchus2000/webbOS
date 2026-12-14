@@ -12,7 +12,6 @@
 
 extern crate alloc;
 
-use alloc::boxed::Box;
 use core::arch::naked_asm;
 use webbos_shared::bootinfo::BootInfo;
 
@@ -112,7 +111,6 @@ fn test_fat32_root() {
     println!("[fs] Testing FAT32 root directory...");
     
     // Try to read root directory entries
-    use crate::fs::{FileSystem, INode};
     
     // Get the root filesystem (should be FAT32 mounted at /)
     // For now just print a success message

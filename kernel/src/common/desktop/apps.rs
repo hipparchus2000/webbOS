@@ -1065,7 +1065,7 @@ pub fn encode_png(px:&[u32],w:usize,h:usize)->Vec<u8>{
     while let Some(c)=chunks.next(){idat.push(if chunks.peek().is_none(){1}else{0});let l=c.len() as u16;idat.extend(l.to_le_bytes());idat.extend((!l).to_le_bytes());idat.extend_from_slice(c);}
     idat.extend(adler32_png(&raw).to_be_bytes());
     let mut out=vec![137,80,78,71,13,10,26,10];
-    let mut chunk=|out:&mut Vec<u8>,name:&[u8;4],data:&[u8]|{
+    let chunk=|out:&mut Vec<u8>,name:&[u8;4],data:&[u8]|{
         out.extend((data.len() as u32).to_be_bytes());out.extend_from_slice(name);out.extend_from_slice(data);
         let mut crcdata=Vec::with_capacity(4+data.len());crcdata.extend_from_slice(name);crcdata.extend_from_slice(data);
         out.extend(crc32_png(&crcdata).to_be_bytes());};

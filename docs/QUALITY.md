@@ -157,3 +157,71 @@ the first run above:
   `#[allow]`/comment, not a rewrite.
 - Re-run intermittently (e.g. before a release or after a large
   sweep), same as WPT/Test262 and the full eval datasets.
+
+## Quiet-lint pass, 14 Dec 2026 (evening)
+
+Jeff: make it professional, quiet from a results point of view.
+Done — every tool now reports **zero** on its configured rules,
+so anything new stands out.
+
+### Configuration (the pragmas, in one place each)
+
+- **Rust:** `[workspace.lints]` in the root `Cargo.toml`, inherited
+  by kernel/bootloader/shared via `[lints] workspace = true`.
+  Clippy `correctness = deny`, `suspicious = warn`;
+  `style`/`complexity`/`perf = allow` wholesale — those groups flag
+  deliberate kernel patterns (index loops over MMIO/parallel
+  arrays, IDT fn-pointer casts, NVMe auto-deref register reads,
+  identity ops documenting register fields, too-many-arguments
+  hardware setup) and chasing the rest is review noise.
+  `dead_code = allow` with reason: register maps and driver API
+  surface are deliberately complete even where a build uses part
+  of it (e.g. the xHCI capability/operational/PORTSC offsets in
+  `kernel/src/common/drivers/usb/xhci.rs`).
+- **Python:** `ruff.toml` selects correctness only
+  (`E9,F,B,PLW,PLE,S110,S112`); style/modernisation/layout rules
+  are not selected. Per-file ignore: `tests/*.py` PLW1510 (drivers
+  inspect returncode themselves). Remaining intentional patterns
+  carry inline `# noqa: CODE - reason`.
+- **Apps JS:** `eslint.config.mjs` in the apps repo, correctness
+  rules on extracted inline JS, browser globals declared
+  (incl. CSS/NodeFilter/Highlight/compression streams; `status`
+  and `clipboard` deliberately not globals — apps define their
+  own). `no-empty` off: empty catch around localStorage/parse is
+  deliberate feature-detection.
+
+### Real fixes (not allowances)
+
+- `static_mut_refs` 13 → 0: all sites now go through
+  `&raw const`/`&raw mut` (IDT/GDT/TSS bases, IRQ keyboard/mouse
+  drivers, audio/virtio DMA pools, DHCP last-offer) instead of
+  creating references to `static mut`.
+- `mut_from_ref` 1 → 0: xHCI `DmaPage::bytes_mut` now takes
+  `&mut self` (all callers already held `&mut`).
+- `approx_constant` 41 → 0: literals replaced with
+  `core::f32::consts::{PI,TAU,FRAC_PI_2,LN_2,LOG2_E}` /
+  `core::f64::consts::LN_2`; the JPEG IDCT cosine table keeps a
+  local `#[allow(clippy::approx_constant)]` (coefficients, not
+  named constants).
+- `unused_imports` 34 → 0, plus all `unused_variables` (22,
+  `_`-prefixed), `unused_mut`, `unused_assignments`,
+  `unused_parens`, `unused_unsafe` (IRQ handlers), and
+  `unused_doc_comments` (16, `///` → `//` before macros/statics).
+- Python: dead assignments removed (`fat_name`, write-side
+  `fat_size`, `issuer`), explicit `strict=False`, `_dt` rename;
+  intentional loop transforms / synchronous closures / skipped
+  unparsable cert extension carry reasoned `noqa`.
+- Apps JS: two real `no-redeclare` fixed (capy-kart speed-line
+  angle, sudoku hint index), dead variables removed (calc,
+  richtext ctx, sheet seenHour/match var, backgammon, chess
+  pendingPromo/st). Edited apps re-vendored into `system/`.
+
+### Results
+
+- clippy kernel: **903 → 0**; bootloader: **14 → 0**.
+- ruff (tracked scripts/tests, configured rules): **16 → 0**,
+  "All checks passed".
+- ESLint (62 extracted files incl. capy-kart/capybara-castle,
+  judge/swans excluded): **34 → 0**; `node --check` clean.
+- Kernel and bootloader build clean under clippy (exit 0).
+  cargo audit still not installed in the VM, not run.

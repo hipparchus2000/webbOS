@@ -3,9 +3,8 @@
 //! Client for automatic IP configuration.
 
 use alloc::vec;
-use alloc::vec::Vec;
 
-use crate::net::{Ipv4Address, MacAddress, NetError, Port, IpProtocol, udp, NetworkConfig};
+use crate::net::{Ipv4Address, MacAddress, NetError, Port, udp, NetworkConfig};
 use crate::println;
 
 /// DHCP ports
@@ -162,7 +161,7 @@ pub fn start_dhcp() -> bool {
             match st {
                 DhcpState::Selecting => { let _ = send_discover(); }
                 DhcpState::Requesting => {
-                    if let Some(offer) = unsafe { LAST_OFFER.as_ref() } {
+                    if let Some(offer) = unsafe { (*(&raw const LAST_OFFER)).as_ref() } {
                         let o = DhcpOffer { ip: offer.ip, server: offer.server,
                             subnet_mask: offer.subnet_mask, gateway: offer.gateway,
                             dns: offer.dns, dns2: offer.dns2 };
@@ -618,7 +617,7 @@ pub fn tick() {
             println!("[dhcp] renewing lease (T1)");
             DHCP_RENEW_AT_MS = 0;
             DHCP_STATE = DhcpState::Requesting;
-            if let Some(offer) = LAST_OFFER.as_ref() {
+            if let Some(offer) = (*(&raw const LAST_OFFER)).as_ref() {
                 let o = DhcpOffer { ip: offer.ip, server: DHCP_SERVER,
                     subnet_mask: offer.subnet_mask, gateway: offer.gateway,
                     dns: offer.dns, dns2: offer.dns2 };

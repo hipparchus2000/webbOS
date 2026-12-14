@@ -701,7 +701,7 @@
         }
 
         function handleOperator(op) {
-            const inputValue = parseDisplayValue();
+            parseDisplayValue(); // resets exponent-entry mode
 
             if (pendingOperation && !waitingForOperand) {
                 calculateResult();
@@ -853,7 +853,7 @@
         }
 
         function handleBinaryFunction(func) {
-            const inputValue = parseDisplayValue();
+            parseDisplayValue(); // resets exponent-entry mode
 
             if (pendingOperation && !waitingForOperand) {
                 calculateResult();

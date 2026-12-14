@@ -698,8 +698,8 @@ impl Resonator {
         Resonator { a: 1.0, b: 0.0, c: 0.0, y1: 0.0, y2: 0.0 }
     }
     fn set(&mut self, freq: f32, bw: f32, fs: f32) {
-        let r = exp_f32(-3.141592653589793 * bw / fs);
-        let (_, cos) = sin_cos_f32(2.0 * 3.141592653589793 * freq / fs);
+        let r = exp_f32(-core::f32::consts::PI * bw / fs);
+        let (_, cos) = sin_cos_f32(2.0 * core::f32::consts::PI * freq / fs);
         self.b = 2.0 * r * cos;
         self.c = -r * r;
         self.a = 1.0 - self.b - self.c;
