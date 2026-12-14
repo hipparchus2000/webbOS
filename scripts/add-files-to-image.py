@@ -23,7 +23,6 @@ Note: For updating existing files (like kernel.elf or BOOTX64.EFI), use update-i
 
 import sys
 import struct
-import os
 
 
 ESP_TYPE_GUID = bytes([0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,

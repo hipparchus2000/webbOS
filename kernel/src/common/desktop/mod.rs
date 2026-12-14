@@ -280,7 +280,6 @@ impl DesktopManager {
             if app.singleton {
                 if let Some((id, _)) = self.windows.iter().find(|(_, w)| w.app_id == app_id) {
                     let existing_id = *id;
-                    drop(id);
                     self.focus_window(existing_id);
                     return Some(existing_id);
                 }

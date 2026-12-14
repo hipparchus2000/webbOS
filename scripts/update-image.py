@@ -347,7 +347,7 @@ def update_file(f, bpb, file_entry, entry_cluster, entry_offset, new_data):
     # Update file size in directory entry
     update_directory_entry(f, bpb, entry_cluster, entry_offset, new_size)
     
-    print(f"  Updated successfully!")
+    print("  Updated successfully!")
 
 
 def update_file_in_image(image_path, file_in_image, source_file):

@@ -4240,7 +4240,7 @@ fn layout_math(
             let radical_w = b.styles.font_size * 0.7;
             let mut x = content_x + radical_w;
             let mut h = 0.0f32;
-            let start = if b.tag == "mroot" && b.children.len() > 1 { 0 } else { 0 };
+            let start = 0; // mroot index child (i == 1) is skipped in the loop below
             for i in start..b.children.len() {
                 if b.tag == "mroot" && i == 1 {
                     continue; // index placed separately

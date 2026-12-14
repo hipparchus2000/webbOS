@@ -253,7 +253,7 @@ class RevocationHandler(http.server.BaseHTTPRequestHandler):
             ["openssl", "ocsp", "-index", "index.txt", "-CA", "ca.pem",
              "-rsigner", "responder.pem", "-rkey", "responder-key.pem",
              "-reqin", "ocsp-req.der", "-respout", "ocsp-resp.der"],
-            cwd=d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cwd=d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
         body = open(resp_path, "rb").read()
         self.send_response(200)
         self.send_header("Content-Type", "application/ocsp-response")
@@ -455,8 +455,11 @@ def main():
     data_first, data_last = struct.unpack_from("<QQ", entries, 128 + 32)
     basic_data = bytes([0xA2, 0xA0, 0xD0, 0xEB, 0xE5, 0xB9, 0x33, 0x44,
                         0x87, 0xC0, 0x68, 0xB6, 0xB7, 0x26, 0x99, 0xC7])
+    esp_guid = bytes([0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11,
+                      0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B])
     leg("B3 GPT: ESP + Microsoft Basic Data partitions",
-        data_type == basic_data and data_first == esp_last + 1 and data_last > data_first,
+        esp_type == esp_guid and data_type == basic_data
+        and data_first == esp_last + 1 and data_last > data_first,
         f"ESP {esp_first}..{esp_last}, data {data_first}..{data_last}")
     part = img[data_first * 512:(data_last + 1) * 512]
     boot_ok = part[3:11] == b"EXFAT   " and part[510:512] == b"\x55\xaa"

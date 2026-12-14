@@ -27,7 +27,6 @@ Pillow for fixtures.
 import os
 import re
 import select
-import struct
 import subprocess
 import sys
 import tempfile

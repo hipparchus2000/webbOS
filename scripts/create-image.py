@@ -475,7 +475,7 @@ def create_webbos_image(output_path, bootloader_path=None, kernel_path=None, siz
             print(f"  Warning: Bootloader not found at {bootloader_path}")
             # Create placeholder
             add_file_to_image(f, bpb, boot_cluster, 'BOOTX64.EFI', b'PLACEHOLDER')
-            print(f"  Created placeholder EFI/BOOT/BOOTX64.EFI")
+            print("  Created placeholder EFI/BOOT/BOOTX64.EFI")
         
         # Add kernel
         if kernel_path and os.path.exists(kernel_path):
@@ -487,7 +487,7 @@ def create_webbos_image(output_path, bootloader_path=None, kernel_path=None, siz
             print(f"  Warning: Kernel not found at {kernel_path}")
             # Create placeholder
             add_file_to_image(f, bpb, bpb['root_cluster'], 'KERNEL.ELF', b'PLACEHOLDER')
-            print(f"  Created placeholder KERNEL.ELF")
+            print("  Created placeholder KERNEL.ELF")
         
         # Add system files and directories
         if system_dir and os.path.exists(system_dir):

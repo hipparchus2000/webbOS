@@ -90,30 +90,6 @@ def parse_cert(der):
         return subject, nb, na, kind, path_len, bits
     raise ValueError(f"unknown SPKI oid {oid.hex()}")
 
-def distrust_map(certdata):
-    """subject DER contents -> distrust_after unix (server)."""
-    out = {}
-    blocks = certdata.split('\n\n')
-    for blk in blocks:
-        if 'CKA_NSS_SERVER_DISTRUST_AFTER' not in blk:
-            continue
-        subj = None; distrust = None
-        for line in blk.splitlines():
-            if line.startswith('CKA_SUBJECT MULTILINE_OCTAL'):
-                octal = []
-                continue
-            if line.startswith('CKA_NSS_SERVER_DISTRUST_AFTER'):
-                # format: CKA_NSS_SERVER_DISTRUST_AFTER MULTILINE_OCTAL
-                distrust = 'pending'
-                octal = []
-                continue
-            if line == 'END':
-                if subj is None and 'octal' in dir():
-                    pass
-                continue
-        # simpler: regex-free scan below
-    return out
-
 def parse_certdata(text):
     """Return {subject_bytes: distrust_after_unix} for server distrust."""
     result = {}

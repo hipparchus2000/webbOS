@@ -508,6 +508,28 @@ From the original specification (`urs.md`):
   TruthfulQA/HaluEval/FEVER; SQuAD/FEVER retrieval near zero until
   run against the Simple English Wikipedia store. Full table and
   honest caveats in [docs/EVAL.md](docs/EVAL.md).
+- **Browser compliance (periodic / on-demand, not every checkin):**
+  the full Web Platform Tests and Test262 suites — full, not
+  curated — plus the other standard browser checks, run against
+  LenaOS's own browser via the harness in
+  `tests/browser-compliance/`; failures are categorised (JS
+  language, DOM, CSS layout, HTML parsing, APIs) and then we
+  decide what we care about for an appliance browser. First full
+  run in progress at time of writing; results land here and in
+  [docs/TESTING.md](docs/TESTING.md) when known.
+- **Lint / static analysis (intermittent, same cadence):** clippy
+  and rustfmt-check for the Rust kernel/bootloader, ruff for the
+  Python scripts/tests, ESLint correctness rules + `node --check`
+  for the single-file apps (Prettier report-only). First run
+  14 Dec 2026: clippy 907 kernel diagnostics (429 dead code, much
+  of it deliberate register-map surface; 13 `static_mut_refs` and
+  one `mut_from_ref` queued as real fixes), ruff 126 findings with
+  no undefined names, ESLint 0 real errors once browser globals
+  are declared. Real bugs found were fixed (including three test
+  false-pass risks); mass reformatting was measured — rustfmt
+  48k changed lines, Prettier +56% app lines — and deliberately
+  not applied. Full report and policy in
+  [docs/QUALITY.md](docs/QUALITY.md).
 
 ## Documentation
 
@@ -517,6 +539,8 @@ From the original specification (`urs.md`):
 - [Running Guide](docs/RUNNING.md) — how to run LenaOS
 - [Architecture](docs/ARCHITECTURE.md) — system design and components
 - [Features](docs/FEATURES.md) — complete feature list
+- [AI evaluation](docs/EVAL.md) — RAG eval framework and datasets
+- [Code quality](docs/QUALITY.md) — lint/static-analysis choices, cadence, first-run results
 - [Agent notes](AGENTS.md) — quick reference for AI agents working on this repo
 - [Original spec](spec.md) — v0.1.0 specification, historical (design has diverged in places, e.g. the desktop is native Rust windows, not a single HTML file)
 - [Original requirements](urs.md) — Jeff's original requirements brief

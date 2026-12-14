@@ -124,9 +124,12 @@ def main():
         vm.kill()
     # PNG on disk image is a real PNG
     dest = os.path.join(WORK, "paint.png")
+    if os.path.exists(dest):
+        os.remove(dest)  # no stale PNG from a prior run
     r = subprocess.run(["mcopy","-o","-i",img,"::/PAINT.PNG",dest],
                        capture_output=True, text=True)
-    ok = os.path.exists(dest) and open(dest,'rb').read(8) == b'\x89PNG\r\n\x1a\n'
+    ok = (r.returncode == 0 and os.path.exists(dest)
+          and open(dest,'rb').read(8) == b'\x89PNG\r\n\x1a\n')
     check("paint.png on disk valid PNG", ok)
     if failures:
         print("FAIL:", ", ".join(failures)); return 1

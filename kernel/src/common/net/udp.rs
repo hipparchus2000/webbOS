@@ -101,7 +101,7 @@ lazy_static! {
 fn get_ephemeral_port() -> Port {
     let mut port = NEXT_EPHEMERAL_PORT.lock();
     let p = *port;
-    *port = if *port >= 65535 { 33434 } else { *port + 1 };
+    *port = if *port == 65535 { 33434 } else { *port + 1 };
     Port::new(p)
 }
 

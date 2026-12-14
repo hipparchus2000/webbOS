@@ -174,7 +174,7 @@ def main():
         download(url, zim_path)
         verify_sha256(zim_path, url)
     convert(zim_path, args.out)
-    print(f"""
+    print("""
 Done. Install (pluggable — pick one, no config needed):
   * copy KNOWLEDG.LKB and KNOWLEDG.IDX to the LenaOS boot disk root, or
   * copy them to the data partition root, or

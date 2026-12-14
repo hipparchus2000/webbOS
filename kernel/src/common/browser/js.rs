@@ -850,7 +850,7 @@ fn powi_approx(base: f64, exp: i32) -> f64 {
         return if exp > 0 { 0.0 } else { f64::INFINITY };
     }
     let neg = exp < 0;
-    let mut e = (exp as i64).abs() as u64;
+    let mut e = (exp as i64).unsigned_abs();
     let mut result = 1.0f64;
     let mut b = base;
     while e > 0 {
