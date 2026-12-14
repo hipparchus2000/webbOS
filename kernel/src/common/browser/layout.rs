@@ -1,77 +1,254 @@
 //! Layout Engine
 //!
 //! Performs CSS box model layout on the DOM tree.
+//!
+//! Slice B: display block/inline/inline-block/flex/grid/table/none,
+//! width/height/min/max with px/%/vh/vw/em/rem/calc/min/max/clamp,
+//! margin/padding/border, box-sizing, flex row/column + wrap + gap
+//! + justify/align + grow/shrink/basis/order, basic grid tracks,
+//! position static/relative/absolute/fixed/sticky + offsets +
+//! z-index (paint order in render), overflow clipping/scrollbars,
+//! floats (basic), inline line breaking with word wrap, text-align
+//! incl. justify, white-space, line-height, form-control sizing,
+//! SVG replaced-element sizing, MathML layout (mrow/mfrac/msup/
+//! msub/msubsup/msqrt/mroot/mtable), table colspan/rowspan and
+//! CSS column widths.
+//!
+//! Styles are re-cascaded from the current DOM on every layout
+//! (see css::Cascade), so JS-created/re-classed elements and
+//! `el.style` overrides are honoured on relayout without mod.rs
+//! having to re-apply stylesheets.
 
 use alloc::string::String;
+use alloc::string::ToString;
 use alloc::vec;
 use alloc::vec::Vec;
 
-use crate::browser::BrowserError;
+use crate::browser::css::{self, Cascade, ElemCtx, LengthCtx};
 use crate::browser::html::{Document, Element, Node};
+use crate::browser::BrowserError;
 use crate::println;
 
-/// Layout box
+/// Layout box. `x`/`y` are relative to the parent box's border-box
+/// origin; `width`/`height` are the border-box size (margins
+/// excluded — parents add them when flowing).
 #[derive(Debug)]
 pub struct LayoutBox {
-    /// Position (x, y)
     pub x: f32,
     pub y: f32,
-    /// Dimensions
     pub width: f32,
     pub height: f32,
-    /// Padding
     pub padding: Edge,
-    /// Border
     pub border: Edge,
-    /// Margin
     pub margin: Edge,
-    /// Content width
     pub content_width: f32,
-    /// Content height
     pub content_height: f32,
-    /// Box type
     pub box_type: BoxType,
-    /// Children
     pub children: Vec<LayoutBox>,
-    /// Text content
     pub text: Option<String>,
-    /// Styles
     pub styles: LayoutStyles,
-    /// Path of the DOM element this box renders (TK-22 click
-    /// hit-testing); text boxes carry their parent element's path.
-    /// None for the root box itself when it has no DOM path... the
-    /// root is the `<html>` element, so it is `Some("")`.
+    /// Path of the DOM element this box renders (click hit-testing);
+    /// text boxes carry their parent element's path.
     pub dom_path: Option<String>,
-    /// List marker for `<li>` boxes (TK2-24); None otherwise.
     pub list_marker: Option<ListMarker>,
-    /// True when this box — or, for a text box, its parent element —
-    /// is an `<a>` (TK2-25): the renderer draws it as a link.
     pub is_link: bool,
-    /// Tag of the DOM element this box renders (TK2-23): the table
-    /// layout needs to know which boxes are <table>/<tr>/<td>.
-    /// Text boxes carry their parent element's tag.
     pub tag: String,
-    /// Stage 72: decoded image for an <img> box; the renderer
-    /// blits it scaled to the box. None = alt-text fallback.
+    /// Decoded image for an <img> box.
     pub image: Option<alloc::sync::Arc<crate::browser::image::Image>>,
+    /// Element attributes snapshot (SVG geometry, colspan, …).
+    pub attrs: Vec<(String, String)>,
+    /// Form control state to paint, for input/select/textarea/button.
+    pub control: Option<Control>,
+    /// Parsed SVG subtree for an <svg> box.
+    pub svg: Option<SvgNode>,
+    /// Full content extent (for overflow scrollbars).
+    pub scroll_width: f32,
+    pub scroll_height: f32,
+    pub margin_auto_left: bool,
+    pub margin_auto_right: bool,
+    /// Visual offset from position:relative/sticky and
+    /// transform:translate. Kept separate from x/y so parent
+    /// placement (which sets x/y after laying out the child)
+    /// cannot clobber it; render adds it. Note: click
+    /// hit-testing in mod.rs uses x/y only, so a relatively
+    /// offset box's click target lags its paint by this amount.
+    pub visual_dx: f32,
+    pub visual_dy: f32,
 }
 
-/// Marker drawn before a list item (TK2-24)
+impl LayoutBox {
+    fn new(tag: &str, box_type: BoxType, styles: LayoutStyles, dom_path: &str) -> Self {
+        Self {
+            x: 0.0,
+            y: 0.0,
+            width: 0.0,
+            height: 0.0,
+            padding: Edge::new(),
+            border: Edge::new(),
+            margin: Edge::new(),
+            content_width: 0.0,
+            content_height: 0.0,
+            box_type,
+            children: Vec::new(),
+            text: None,
+            styles,
+            dom_path: Some(String::from(dom_path)),
+            list_marker: None,
+            is_link: false,
+            tag: String::from(tag),
+            image: None,
+            attrs: Vec::new(),
+            control: None,
+            svg: None,
+            scroll_width: 0.0,
+            scroll_height: 0.0,
+            margin_auto_left: false,
+            margin_auto_right: false,
+            visual_dx: 0.0,
+            visual_dy: 0.0,
+        }
+    }
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+    }
+    fn is_out_of_flow(&self) -> bool {
+        matches!(self.styles.position, Position::Absolute | Position::Fixed)
+    }
+    fn is_inline_level(&self) -> bool {
+        matches!(
+            self.box_type,
+            BoxType::Inline | BoxType::InlineBlock | BoxType::InlineFlex | BoxType::InlineGrid
+        ) || self.text.is_some()
+    }
+}
+
+/// Form control painting state.
+#[derive(Debug, Clone)]
+pub struct Control {
+    /// input type / "select" / "textarea" / "button".
+    pub kind: String,
+    pub value: String,
+    pub placeholder: String,
+    pub checked: bool,
+    pub disabled: bool,
+    pub options: Vec<String>,
+}
+
+/// Parsed SVG element subtree.
+#[derive(Debug, Clone)]
+pub struct SvgNode {
+    pub tag: String,
+    pub attrs: Vec<(String, String)>,
+    pub children: Vec<SvgNode>,
+    pub text: String,
+    /// Cascaded declarations for this SVG element (fill/stroke/…).
+    pub styles: Vec<(String, String)>,
+}
+
+impl SvgNode {
+    pub fn attr(&self, name: &str) -> Option<&str> {
+        self.attrs.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+    pub fn style(&self, name: &str) -> Option<&str> {
+        self.styles
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.as_str())
+            .or_else(|| self.attr(name))
+    }
+}
+
+/// Marker drawn before a list item
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ListMarker {
-    /// `<ul>` bullet
     Bullet,
-    /// `<ol>` number, 1-based
     Number(u32),
 }
 
-/// Box type
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoxType {
     Block,
     Inline,
     InlineBlock,
+    Flex,
+    InlineFlex,
+    Grid,
+    InlineGrid,
+    Table,
     None,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Position {
+    Static,
+    Relative,
+    Absolute,
+    Fixed,
+    Sticky,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overflow {
+    Visible,
+    Hidden,
+    Scroll,
+    Auto,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhiteSpace {
+    Normal,
+    Nowrap,
+    Pre,
+    PreWrap,
+    PreLine,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlexDirection {
+    Row,
+    RowReverse,
+    Column,
+    ColumnReverse,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Justify {
+    Start,
+    End,
+    Center,
+    SpaceBetween,
+    SpaceAround,
+    SpaceEvenly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Align {
+    Stretch,
+    Start,
+    End,
+    Center,
+    Baseline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerticalAlign {
+    Baseline,
+    Top,
+    Middle,
+    Bottom,
+    Sub,
+    Super,
+    TextTop,
+    TextBottom,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Float {
+    None,
+    Left,
+    Right,
 }
 
 /// Edge values (padding, border, margin)
@@ -85,86 +262,269 @@ pub struct Edge {
 
 impl Edge {
     pub fn new() -> Self {
-        Self {
-            top: 0.0,
-            right: 0.0,
-            bottom: 0.0,
-            left: 0.0,
-        }
+        Self { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
     }
-
     pub fn uniform(value: f32) -> Self {
-        Self {
-            top: value,
-            right: value,
-            bottom: value,
-            left: value,
-        }
+        Self { top: value, right: value, bottom: value, left: value }
     }
-
     pub fn horizontal(&self) -> f32 {
         self.left + self.right
     }
-
     pub fn vertical(&self) -> f32 {
         self.top + self.bottom
     }
 }
 
-/// Layout styles
+/// Color with alpha.
+#[derive(Debug, Clone, Copy)]
+pub struct Color {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+    pub a: u8,
+}
+
+impl Color {
+    pub fn black() -> Self {
+        Self { r: 0, g: 0, b: 0, a: 255 }
+    }
+    pub fn white() -> Self {
+        Self { r: 255, g: 255, b: 255, a: 255 }
+    }
+    pub fn gray() -> Self {
+        Self { r: 128, g: 128, b: 128, a: 255 }
+    }
+    pub fn from_css(c: css::Color) -> Self {
+        Self { r: c.r, g: c.g, b: c.b, a: c.a }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Gradient {
+    pub from: Color,
+    pub to: Color,
+    /// CSS angle: 0deg = to top, 90deg = to right, 180 = to bottom.
+    pub angle: f32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Shadow {
+    pub dx: f32,
+    pub dy: f32,
+    pub blur: f32,
+    pub color: Color,
+    pub inset: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Transform {
+    pub tx: Option<String>,
+    pub ty: Option<String>,
+    pub sx: f32,
+    pub sy: f32,
+    pub rotate: f32,
+    /// transform-origin as fractions of the border box
+    /// (CSS default 50% 50%; "top left" = (0,0)).
+    pub origin_x: f32,
+    pub origin_y: f32,
+}
+
+impl Transform {
+    fn identity() -> Self {
+        Self { tx: None, ty: None, sx: 1.0, sy: 1.0, rotate: 0.0, origin_x: 0.5, origin_y: 0.5 }
+    }
+    pub fn is_identity(&self) -> bool {
+        self.tx.is_none() && self.ty.is_none() && self.sx == 1.0 && self.sy == 1.0 && self.rotate == 0.0
+    }
+}
+
+/// Computed layout styles. Length-valued properties that depend on
+/// the containing block are kept as raw strings and resolved during
+/// layout via css::eval_length.
 #[derive(Debug, Clone)]
 pub struct LayoutStyles {
     pub display: BoxType,
+    pub position: Position,
+    pub top: Option<String>,
+    pub right: Option<String>,
+    pub bottom: Option<String>,
+    pub left: Option<String>,
+    pub width: Option<String>,
+    pub height: Option<String>,
+    pub min_width: Option<String>,
+    pub max_width: Option<String>,
+    pub min_height: Option<String>,
+    pub max_height: Option<String>,
+    /// [top, right, bottom, left] raw lengths ("auto" allowed for margin).
+    pub margin: [String; 4],
+    pub padding: [String; 4],
+    pub border_width: [String; 4],
+    pub border_color: [Option<Color>; 4],
+    pub border_style: [String; 4],
+    pub border_radius: Option<String>,
+    pub box_sizing_border: bool,
     pub background_color: Option<Color>,
+    pub background_gradient: Option<Gradient>,
     pub color: Option<Color>,
     pub font_size: f32,
     pub font_weight: FontWeight,
+    pub font_style_italic: bool,
+    pub font_family: String,
     pub text_align: TextAlign,
+    /// Line height: factor of font-size, or raw length.
+    pub line_height_factor: Option<f32>,
+    pub line_height_len: Option<String>,
+    pub white_space: WhiteSpace,
+    pub visibility_hidden: bool,
+    pub opacity: f32,
+    pub z_index: i32,
+    pub z_auto: bool,
+    pub overflow_x: Overflow,
+    pub overflow_y: Overflow,
+    pub flex_direction: FlexDirection,
+    pub flex_wrap: bool,
+    pub justify_content: Justify,
+    pub align_items: Align,
+    pub align_self: Option<Align>,
+    pub align_content: Justify,
+    pub row_gap: Option<String>,
+    pub column_gap: Option<String>,
+    pub flex_grow: f32,
+    pub flex_shrink: f32,
+    pub flex_basis: Option<String>,
+    pub order: i32,
+    pub grid_template_columns: Option<String>,
+    pub grid_template_rows: Option<String>,
+    pub grid_column: Option<String>,
+    pub grid_row: Option<String>,
+    pub transform: Transform,
+    pub text_underline: bool,
+    pub text_strike: bool,
+    pub vertical_align: VerticalAlign,
+    pub float: Float,
+    pub clear: String,
+    pub list_style_none: bool,
+    pub letter_spacing: f32,
+    pub text_overflow_ellipsis: bool,
+    pub break_word: bool,
+    pub aspect_ratio: Option<f32>,
+    pub box_shadow: Option<Shadow>,
+    pub border_collapse: bool,
+    pub border_spacing: f32,
+    pub object_fit_cover: bool,
+    /// table-layout: fixed (column widths from <col>/first row,
+    /// table width is the sum of columns, may overflow).
+    pub table_layout_fixed: bool,
 }
 
 impl LayoutStyles {
     pub fn default() -> Self {
         Self {
             display: BoxType::Block,
+            position: Position::Static,
+            top: None,
+            right: None,
+            bottom: None,
+            left: None,
+            width: None,
+            height: None,
+            min_width: None,
+            max_width: None,
+            min_height: None,
+            max_height: None,
+            margin: [String::from("0"), String::from("0"), String::from("0"), String::from("0")],
+            padding: [String::from("0"), String::from("0"), String::from("0"), String::from("0")],
+            border_width: [String::from("0"), String::from("0"), String::from("0"), String::from("0")],
+            border_color: [None, None, None, None],
+            border_style: [String::new(), String::new(), String::new(), String::new()],
+            border_radius: None,
+            box_sizing_border: false,
             background_color: None,
-            color: Some(Color { r: 0, g: 0, b: 0 }),
+            background_gradient: None,
+            color: Some(Color::black()),
             font_size: 16.0,
             font_weight: FontWeight::Normal,
+            font_style_italic: false,
+            font_family: String::new(),
             text_align: TextAlign::Left,
+            line_height_factor: None,
+            line_height_len: None,
+            white_space: WhiteSpace::Normal,
+            visibility_hidden: false,
+            opacity: 1.0,
+            z_index: 0,
+            z_auto: true,
+            overflow_x: Overflow::Visible,
+            overflow_y: Overflow::Visible,
+            flex_direction: FlexDirection::Row,
+            flex_wrap: false,
+            justify_content: Justify::Start,
+            align_items: Align::Stretch,
+            align_self: None,
+            align_content: Justify::Start,
+            row_gap: None,
+            column_gap: None,
+            flex_grow: 0.0,
+            flex_shrink: 1.0,
+            flex_basis: None,
+            order: 0,
+            grid_template_columns: None,
+            grid_template_rows: None,
+            grid_column: None,
+            grid_row: None,
+            transform: Transform::identity(),
+            text_underline: false,
+            text_strike: false,
+            vertical_align: VerticalAlign::Baseline,
+            float: Float::None,
+            clear: String::new(),
+            list_style_none: false,
+            letter_spacing: 0.0,
+            text_overflow_ellipsis: false,
+            break_word: false,
+            aspect_ratio: None,
+            box_shadow: None,
+            border_collapse: false,
+            border_spacing: 2.0,
+            object_fit_cover: false,
+            table_layout_fixed: false,
         }
     }
+    /// Inheritable properties from the parent; everything else fresh.
+    fn inherited_from(parent: &LayoutStyles) -> Self {
+        let mut s = Self::default();
+        s.color = parent.color;
+        s.font_size = parent.font_size;
+        s.font_weight = parent.font_weight;
+        s.font_style_italic = parent.font_style_italic;
+        s.font_family = parent.font_family.clone();
+        s.text_align = parent.text_align;
+        s.line_height_factor = parent.line_height_factor;
+        s.line_height_len = parent.line_height_len.clone();
+        s.white_space = parent.white_space;
+        s.visibility_hidden = parent.visibility_hidden;
+        s.letter_spacing = parent.letter_spacing;
+        s.list_style_none = parent.list_style_none;
+        s.border_collapse = parent.border_collapse;
+        s.border_spacing = parent.border_spacing;
+        s
+    }
+    pub fn line_height(&self, ctx: &Ctx) -> f32 {
+        if let Some(len) = &self.line_height_len {
+            if let Some(v) = eval(len, self.font_size, self.font_size, ctx) {
+                return v.max(self.font_size * 0.8);
+            }
+        }
+        self.font_size * self.line_height_factor.unwrap_or(1.2)
+    }
 }
 
-/// Color
-#[derive(Debug, Clone, Copy)]
-pub struct Color {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
-
-impl Color {
-    pub fn black() -> Self {
-        Self { r: 0, g: 0, b: 0 }
-    }
-
-    pub fn white() -> Self {
-        Self { r: 255, g: 255, b: 255 }
-    }
-
-    pub fn gray() -> Self {
-        Self { r: 128, g: 128, b: 128 }
-    }
-}
-
-/// Font weight
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FontWeight {
     Normal,
     Bold,
 }
 
-/// Text alignment
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TextAlign {
     Left,
@@ -173,646 +533,3745 @@ pub enum TextAlign {
     Justify,
 }
 
-/// Layout tree
 pub struct LayoutTree {
     pub root: LayoutBox,
     pub viewport_width: f32,
     pub viewport_height: f32,
 }
 
-/// Perform layout on document
-pub fn layout(document: &Document, viewport_width: u32, viewport_height: u32) -> Result<LayoutTree, BrowserError> {
-    // Stage 76 browser text scaling: the accessibility text scale
-    // (a11y text 2) scales the root font size here and every
-    // CSS-declared font-size in compute_styles, so page text —
-    // not just the desktop chrome — gets larger and reflows.
-    let mut root_styles = LayoutStyles::default();
-    root_styles.font_size *= crate::platform::text_scale() as f32;
-    let mut root_box = build_layout_tree(&document.root, &root_styles, "")?;
-    
-    // Calculate layout
-    let containing_block = Dimensions {
-        width: viewport_width as f32,
-        height: viewport_height as f32,
-    };
-    
-    calculate_layout(&mut root_box, &containing_block);
-    
-    Ok(LayoutTree {
-        root: root_box,
-        viewport_width: viewport_width as f32,
-        viewport_height: viewport_height as f32,
-    })
+/// Layout-wide context.
+#[derive(Clone, Copy)]
+pub struct Ctx {
+    pub vw: f32,
+    pub vh: f32,
+    pub root_font: f32,
 }
 
-/// Dimensions for containing block
+fn eval(value: &str, basis: f32, font_size: f32, ctx: &Ctx) -> Option<f32> {
+    css::eval_length(
+        value,
+        &LengthCtx {
+            percent_basis: basis,
+            font_size,
+            root_font_size: ctx.root_font,
+            viewport_width: ctx.vw,
+            viewport_height: ctx.vh,
+        },
+    )
+}
+
+/// Perform layout on document. Re-cascades styles from the current
+/// DOM every call (JS-created/re-classed elements, inline styles,
+/// el.style overrides all honoured).
+pub fn layout(
+    document: &Document,
+    viewport_width: u32,
+    viewport_height: u32,
+) -> Result<LayoutTree, BrowserError> {
+    let vw = viewport_width as f32;
+    let vh = viewport_height as f32;
+    let cascade = Cascade::from_document(document, vw, vh);
+    let mut root_styles = LayoutStyles::default();
+    root_styles.font_size *= crate::platform::text_scale() as f32;
+    let ctx = Ctx { vw, vh, root_font: root_styles.font_size };
+    let root_ctx = ElemCtx::root(&document.root);
+    let mut ancestors: Vec<ElemCtx> = Vec::new();
+    let mut vars: Vec<(String, String)> = Vec::new();
+    let mut root_box = build_layout_tree(
+        &document.root,
+        &root_styles,
+        "",
+        &cascade,
+        &mut ancestors,
+        root_ctx,
+        &mut vars,
+        &ctx,
+        false,
+    );
+    let containing = Dimensions {
+        width: vw,
+        height: Some(vh),
+        forced_width: None,
+        forced_height: None,
+        shrink: false,
+    };
+    let abs_cb = AbsCb { x: 0.0, y: 0.0, width: vw, height: vh };
+    root_box.x = 0.0;
+    root_box.y = 0.0;
+    calculate_layout(&mut root_box, &containing, &ctx, abs_cb, (0.0, 0.0));
+    Ok(LayoutTree { root: root_box, viewport_width: vw, viewport_height: vh })
+}
+
+#[derive(Clone, Copy)]
 struct Dimensions {
+    width: f32,
+    /// Definite containing height, if any (for % heights).
+    height: Option<f32>,
+    /// Forced border-box width (flex/grid/table/stretch).
+    forced_width: Option<f32>,
+    forced_height: Option<f32>,
+    /// Shrink-to-fit instead of filling the containing width.
+    shrink: bool,
+}
+
+impl Dimensions {
+    fn child(width: f32, height: Option<f32>) -> Self {
+        Self { width, height, forced_width: None, forced_height: None, shrink: false }
+    }
+    fn shrink(width: f32, height: Option<f32>) -> Self {
+        Self { width, height, forced_width: None, forced_height: None, shrink: true }
+    }
+}
+
+/// Containing block for absolutely positioned descendants
+/// (padding box of nearest positioned ancestor, absolute coords).
+#[derive(Clone, Copy)]
+struct AbsCb {
+    x: f32,
+    y: f32,
     width: f32,
     height: f32,
 }
 
-/// Build layout tree from DOM element. `inherited` carries the
-/// inheritable properties (color, font-size, font-weight, text-align)
-/// from the parent element (TK-05): without this, every element fell
-/// back to `LayoutStyles::default()` — black text — so `color: white`
-/// on <body> never reached <p>. `display` and `background-color` are
-/// NOT inherited (they start fresh per element, as in CSS).
-fn build_layout_tree(element: &Element, inherited: &LayoutStyles, dom_path: &str) -> Result<LayoutBox, BrowserError> {
-    let box_type = determine_box_type(element);
+// ---------------------------------------------------------------------
+// Tree building + style computation
+// ---------------------------------------------------------------------
 
-    let styles = compute_styles(element, inherited);
-
-    let mut layout_box = LayoutBox {
-        x: 0.0,
-        y: 0.0,
-        width: 0.0,
-        height: 0.0,
-        padding: Edge::new(),
-        border: Edge::new(),
-        margin: Edge::new(),
-        content_width: 0.0,
-        content_height: 0.0,
-        box_type,
-        children: Vec::new(),
-        text: None,
-        styles,
-        dom_path: Some(String::from(dom_path)),
-        list_marker: None,
-        is_link: element.tag == "a",
-        tag: element.tag.clone(),
-        image: element.image.clone(),
-    };
-    // Stage 72: an <img> with a decoded image gets its display
-    // size now (CSS width/height, else width/height attributes,
-    // else intrinsic; one dimension given scales the other).
-    if layout_box.tag == "img" {
-        if let Some(img) = &layout_box.image {
-            let css_len = |name: &str| {
-                element
-                    .computed_styles
-                    .iter()
-                    .find(|(k, _)| k == name)
-                    .and_then(|(_, v)| parse_length(v))
-            };
-            let attr_len = |name: &str| {
-                element.get_attr(name).and_then(|v| {
-                    v.trim().trim_end_matches("px").parse::<f32>().ok()
-                })
-            };
-            let w = css_len("width").or_else(|| attr_len("width"));
-            let h = css_len("height").or_else(|| attr_len("height"));
-            let (iw, ih) = (img.width as f32, img.height as f32);
-            let (dw, dh) = match (w, h) {
-                (Some(w), Some(h)) => (w, h),
-                (Some(w), None) => (w, ih * w / iw),
-                (None, Some(h)) => (iw * h / ih, h),
-                (None, None) => (iw, ih),
-            };
-            layout_box.width = dw.max(1.0);
-            layout_box.height = dh.max(1.0);
+#[allow(clippy::too_many_arguments)]
+fn build_layout_tree<'a>(
+    element: &'a Element,
+    inherited: &LayoutStyles,
+    dom_path: &str,
+    cascade: &Cascade,
+    ancestors: &mut Vec<ElemCtx<'a>>,
+    ctx_elem: ElemCtx<'a>,
+    vars: &mut Vec<(String, String)>,
+    ctx: &Ctx,
+    in_link: bool,
+) -> LayoutBox {
+    let decls = cascade.declarations_for(ancestors, &ctx_elem, vars);
+    // Custom properties declared here inherit to children.
+    let vars_mark = vars.len();
+    for (prop, value) in &decls {
+        if prop.starts_with("--") {
+            vars.push((prop.clone(), value.clone()));
         }
     }
+    let styles = compute_styles(element, inherited, &decls, ctx);
+    let box_type = styles.display;
+    let mut layout_box = LayoutBox::new(&element.tag, box_type, styles, dom_path);
+    layout_box.attrs = element.attributes.clone();
+    layout_box.image = element.image.clone();
+    layout_box.is_link = in_link || element.tag == "a";
 
-    // Build children
+    if box_type == BoxType::None {
+        vars.truncate(vars_mark);
+        return layout_box;
+    }
+
+    // Replaced / control elements: no laid-out children.
+    match element.tag.as_str() {
+        "svg" => {
+            layout_box.svg = Some(build_svg(element, cascade, ancestors, ctx_elem, vars));
+            vars.truncate(vars_mark);
+            return layout_box;
+        }
+        "input" => {
+            let kind = element.get_attr("type").unwrap_or("text").to_ascii_lowercase();
+            layout_box.control = Some(Control {
+                value: element.get_attr("value").unwrap_or("").to_string(),
+                placeholder: element.get_attr("placeholder").unwrap_or("").to_string(),
+                checked: element.get_attr("checked").is_some(),
+                disabled: element.get_attr("disabled").is_some(),
+                options: Vec::new(),
+                kind,
+            });
+            vars.truncate(vars_mark);
+            return layout_box;
+        }
+        "select" => {
+            let mut options = Vec::new();
+            let mut selected: Option<String> = None;
+            fn collect(elem: &Element, options: &mut Vec<String>, selected: &mut Option<String>) {
+                for child in &elem.children {
+                    if let Node::Element(e) = child {
+                        if e.tag == "option" {
+                            let text = text_content(e);
+                            let label = e.get_attr("label").map(|s| s.to_string()).unwrap_or(text);
+                            if e.get_attr("selected").is_some() {
+                                *selected = Some(label.clone());
+                            }
+                            options.push(label);
+                        } else {
+                            collect(e, options, selected);
+                        }
+                    }
+                }
+            }
+            collect(element, &mut options, &mut selected);
+            let value = selected
+                .or_else(|| element.get_attr("value").map(|s| s.to_string()))
+                .or_else(|| options.first().cloned())
+                .unwrap_or_default();
+            layout_box.control = Some(Control {
+                kind: String::from("select"),
+                value,
+                placeholder: String::new(),
+                checked: false,
+                disabled: element.get_attr("disabled").is_some(),
+                options,
+            });
+            vars.truncate(vars_mark);
+            return layout_box;
+        }
+        "textarea" => {
+            let value = element
+                .get_attr("value")
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| text_content(element));
+            layout_box.control = Some(Control {
+                kind: String::from("textarea"),
+                value,
+                placeholder: element.get_attr("placeholder").unwrap_or("").to_string(),
+                checked: false,
+                disabled: element.get_attr("disabled").is_some(),
+                options: Vec::new(),
+            });
+            vars.truncate(vars_mark);
+            return layout_box;
+        }
+        "button" => {
+            layout_box.control = Some(Control {
+                kind: String::from("button"),
+                value: element.get_attr("value").unwrap_or("").to_string(),
+                placeholder: String::new(),
+                checked: false,
+                disabled: element.get_attr("disabled").is_some(),
+                options: Vec::new(),
+            });
+            // Children (the label) are laid out normally below.
+        }
+        _ => {}
+    }
+
+    // Sibling contexts for element children.
+    let elem_children: Vec<&Element> = element
+        .children
+        .iter()
+        .filter_map(|c| match c {
+            Node::Element(e) => Some(e),
+            _ => None,
+        })
+        .collect();
+    let mut elem_index = 0usize;
+
+    ancestors.push(ctx_elem);
     for (i, child) in element.children.iter().enumerate() {
+        let child_path = if dom_path.is_empty() {
+            alloc::format!("{}", i)
+        } else {
+            alloc::format!("{}/{}", dom_path, i)
+        };
         match child {
             Node::Element(elem) => {
-                let child_path = if dom_path.is_empty() {
-                    alloc::format!("{}", i)
-                } else {
-                    alloc::format!("{}/{}", dom_path, i)
+                let type_index =
+                    elem_children[..elem_index].iter().filter(|s| s.tag == elem.tag).count();
+                let type_count = elem_children.iter().filter(|s| s.tag == elem.tag).count();
+                let child_ctx = ElemCtx {
+                    element: elem,
+                    index: elem_index,
+                    sibling_count: elem_children.len(),
+                    type_index,
+                    type_count,
+                    path: "",
                 };
-                let mut child_box = build_layout_tree(elem, &layout_box.styles, &child_path)?;
-                // TK2-22: `<img>` has no children and no text, so it
-                // laid out as an empty box and rendered nothing — not
-                // even the alt text. Give it a text child with the
-                // alt text (or a placeholder when there is none), so
-                // the line shows something. The renderer draws a text
-                // child's glyphs at its (relative) position regardless
-                // of the box's own size, and InlineBlock layout never
-                // sizes children, so no layout change is needed: the
-                // text lands at the img box's origin.
+                elem_index += 1;
+                // MathML script children render smaller.
+                let mut child_inherited = layout_box.styles.clone();
+                if matches!(element.tag.as_str(), "msup" | "msub" | "msubsup" | "mroot")
+                    && elem_index > 1
+                {
+                    child_inherited.font_size *= 0.72;
+                }
+                let mut child_box = build_layout_tree(
+                    elem,
+                    &child_inherited,
+                    &child_path,
+                    cascade,
+                    ancestors,
+                    child_ctx,
+                    vars,
+                    ctx,
+                    layout_box.is_link,
+                );
+                if child_box.box_type == BoxType::None && elem.tag != "col" {
+                    // <col> is display:none but carries the column
+                    // width for table-layout:fixed; keep its box
+                    // (render skips BoxType::None) for layout_table.
+                    continue;
+                }
+                // <img> without a decoded image: alt-text child.
                 if elem.tag == "img" && elem.image.is_none() {
                     let alt = elem.get_attr("alt").unwrap_or("[image]");
                     if !alt.is_empty() {
-                        child_box.children.push(LayoutBox {
-                            x: 0.0,
-                            y: 0.0,
-                            width: 0.0,
-                            height: 0.0,
-                            padding: Edge::new(),
-                            border: Edge::new(),
-                            margin: Edge::new(),
-                            content_width: 0.0,
-                            content_height: 0.0,
-                            box_type: BoxType::Inline,
-                            children: Vec::new(),
-                            text: Some(String::from(alt)),
-                            styles: child_box.styles.clone(),
-                            dom_path: Some(child_path.clone()),
-                            list_marker: None,
-                            is_link: false,
-                            tag: String::from("img"),
-                            image: None,
-                        });
+                        let mut text_box = LayoutBox::new(
+                            "img",
+                            BoxType::Inline,
+                            child_box.styles.clone(),
+                            &child_path,
+                        );
+                        text_box.text = Some(String::from(alt));
+                        text_box.is_link = layout_box.is_link;
+                        child_box.children.push(text_box);
                     }
                 }
-                if child_box.box_type != BoxType::None {
-                    // TK2-24: list markers. An <li> directly under a
-                    // <ul> gets a bullet, under an <ol> its 1-based
-                    // number (counting preceding <li> siblings). The
-                    // item text is indented 18px (left padding) so the
-                    // marker has somewhere to go; the renderer draws
-                    // it at the item's left edge.
-                    if elem.tag == "li" {
-                        let marker = match element.tag.as_str() {
-                            "ul" => Some(ListMarker::Bullet),
-                            "ol" => {
-                                let n = element.children[..i]
-                                    .iter()
-                                    .filter(|c| matches!(c, Node::Element(e) if e.tag == "li"))
-                                    .count() as u32
-                                    + 1;
-                                Some(ListMarker::Number(n))
-                            }
-                            _ => None,
-                        };
-                        if let Some(m) = marker {
-                            child_box.list_marker = Some(m);
-                            child_box.padding.left = 18.0;
+                // List markers.
+                if elem.tag == "li" && !child_box.styles.list_style_none {
+                    let marker = match element.tag.as_str() {
+                        "ul" => Some(ListMarker::Bullet),
+                        "ol" => {
+                            let start: u32 =
+                                element.get_attr("start").and_then(|s| s.parse().ok()).unwrap_or(1);
+                            let n = element.children[..i]
+                                .iter()
+                                .filter(|c| matches!(c, Node::Element(e) if e.tag == "li"))
+                                .count() as u32;
+                            Some(ListMarker::Number(start + n))
                         }
+                        _ => None,
+                    };
+                    if let Some(m) = marker {
+                        child_box.list_marker = Some(m);
+                        if child_box.styles.padding[3] == "0" {
+                            child_box.styles.padding[3] = String::from("18px");
+                        }
+                    }
+                }
+                // Flatten plain inline elements into the parent so
+                // their text participates in line breaking (styles
+                // already ride on the text boxes). Inline elements
+                // with their own background/border/padding/margin
+                // stay as atomic inline-block-ish boxes so the
+                // decoration paints.
+                let parent_is_flex_or_grid = matches!(
+                    layout_box.box_type,
+                    BoxType::Flex | BoxType::InlineFlex | BoxType::Grid | BoxType::InlineGrid
+                );
+                if child_box.box_type == BoxType::Inline
+                    && !parent_is_flex_or_grid
+                    && !is_math_tag(&element.tag)
+                    && !is_math_tag(&elem.tag)
+                    && !matches!(element.tag.as_str(), "table" | "thead" | "tbody" | "tfoot" | "tr" | "select")
+                    && child_box.control.is_none()
+                    && child_box.svg.is_none()
+                    && !has_box_decoration(&child_box.styles)
+                    && child_box
+                        .children
+                        .iter()
+                        .all(|c| c.is_inline_level() && !c.is_out_of_flow())
+                {
+                    for grand in child_box.children.drain(..) {
+                        layout_box.children.push(grand);
+                    }
+                } else {
+                    if child_box.box_type == BoxType::Inline && has_box_decoration(&child_box.styles) {
+                        child_box.box_type = BoxType::InlineBlock;
                     }
                     layout_box.children.push(child_box);
                 }
             }
             Node::Text(text) => {
-                if !text.trim().is_empty() {
-                    let text_box = LayoutBox {
-                        x: 0.0,
-                        y: 0.0,
-                        width: 0.0,
-                        height: 0.0,
-                        padding: Edge::new(),
-                        border: Edge::new(),
-                        margin: Edge::new(),
-                        content_width: 0.0,
-                        content_height: 0.0,
-                        box_type: BoxType::Inline,
-                        children: Vec::new(),
-                        text: Some(text.clone()),
-                        styles: layout_box.styles.clone(),
-                        // A text run belongs to its parent element
-                        // for click hit-testing.
-                        dom_path: Some(String::from(dom_path)),
-                        list_marker: None,
-                        image: None,
-                        // TK2-25: text directly inside an <a> is a
-                        // link. (Text inside an inline element nested
-                        // in an <a>, e.g. <a><b>x</b></a>, is not
-                        // flagged — the flag is set from the direct
-                        // parent element only.)
-                        is_link: element.tag == "a",
-                        tag: element.tag.clone(),
-                    };
-                    layout_box.children.push(text_box);
+                if text.is_empty() {
+                    continue;
                 }
+                let mut text_styles = layout_box.styles.clone();
+                sanitize_text_styles(&mut text_styles);
+                let mut text_box =
+                    LayoutBox::new(&element.tag, BoxType::Inline, text_styles, dom_path);
+                text_box.text = Some(text.clone());
+                text_box.is_link = layout_box.is_link;
+                layout_box.children.push(text_box);
             }
             _ => {}
         }
     }
-
-    Ok(layout_box)
+    ancestors.pop();
+    vars.truncate(vars_mark);
+    layout_box
 }
 
-/// Determine box type from element
-fn determine_box_type(element: &Element) -> BoxType {
-    match element.tag.as_str() {
-        "head" | "script" | "style" | "meta" | "link" => BoxType::None,
-        "span" | "a" | "em" | "strong" | "code" | "b" | "i" | "u" => BoxType::Inline,
-        "img" | "input" | "button" => BoxType::InlineBlock,
+fn has_box_decoration(styles: &LayoutStyles) -> bool {
+    styles.background_color.is_some()
+        || styles.background_gradient.is_some()
+        || styles.padding.iter().any(|p| p != "0")
+        || styles.margin.iter().any(|m| m != "0" && m != "auto")
+        || styles.border_width.iter().any(|w| w != "0")
+        || styles.position != Position::Static
+        || styles.width.is_some()
+        || styles.height.is_some()
+}
+
+pub fn text_content(elem: &Element) -> String {
+    let mut out = String::new();
+    for child in &elem.children {
+        match child {
+            Node::Text(t) => out.push_str(t),
+            Node::Element(e) => out.push_str(&text_content(e)),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn build_svg<'a>(
+    element: &'a Element,
+    cascade: &Cascade,
+    ancestors: &mut Vec<ElemCtx<'a>>,
+    ctx_elem: ElemCtx<'a>,
+    vars: &mut Vec<(String, String)>,
+) -> SvgNode {
+    let decls = cascade.declarations_for(ancestors, &ctx_elem, vars);
+    let mut node = SvgNode {
+        tag: element.tag.clone(),
+        attrs: element.attributes.clone(),
+        children: Vec::new(),
+        text: String::new(),
+        styles: decls,
+    };
+    let elem_children: Vec<&Element> = element
+        .children
+        .iter()
+        .filter_map(|c| match c {
+            Node::Element(e) => Some(e),
+            _ => None,
+        })
+        .collect();
+    let mut idx = 0usize;
+    ancestors.push(ctx_elem);
+    for child in &element.children {
+        match child {
+            Node::Element(e) => {
+                let child_ctx = ElemCtx {
+                    element: e,
+                    index: idx,
+                    sibling_count: elem_children.len(),
+                    type_index: elem_children[..idx].iter().filter(|s| s.tag == e.tag).count(),
+                    type_count: elem_children.iter().filter(|s| s.tag == e.tag).count(),
+                    path: "",
+                };
+                idx += 1;
+                node.children.push(build_svg(e, cascade, ancestors, child_ctx, vars));
+            }
+            Node::Text(t) => node.text.push_str(t),
+            _ => {}
+        }
+    }
+    ancestors.pop();
+    node
+}
+
+// ---------------------------------------------------------------------
+// Style computation (UA defaults + author cascade)
+// ---------------------------------------------------------------------
+
+fn default_display(tag: &str) -> BoxType {
+    match tag {
+        "head" | "script" | "style" | "meta" | "link" | "title" | "base" | "template"
+        | "noscript" | "param" | "source" | "track" | "col" | "area" | "map" | "datalist" => {
+            BoxType::None
+        }
+        "span" | "a" | "em" | "strong" | "code" | "b" | "i" | "u" | "s" | "small" | "sub"
+        | "sup" | "label" | "abbr" | "cite" | "q" | "kbd" | "samp" | "var" | "time" | "mark"
+        | "ins" | "del" | "dfn" | "data" | "wbr" | "bdo" | "bdi" | "ruby" | "rt" | "rp"
+        | "mi" | "mn" | "mo" | "mtext" | "mspace" | "annotation" => BoxType::Inline,
+        "img" | "input" | "button" | "select" | "textarea" | "svg" | "canvas" | "video"
+        | "audio" | "iframe" | "embed" | "object" | "math" | "progress" | "meter" => {
+            BoxType::InlineBlock
+        }
+        "table" => BoxType::Table,
         _ => BoxType::Block,
     }
 }
 
-/// Compute layout styles from element. Inheritable properties start
-/// from the parent's computed styles (TK-05) and are overridden only
-/// when the element itself declares them; `display` and
-/// `background-color` always start from their defaults.
-fn compute_styles(element: &Element, inherited: &LayoutStyles) -> LayoutStyles {
-    let mut styles = LayoutStyles {
-        display: BoxType::Block,
-        background_color: None,
-        color: inherited.color.clone(),
-        font_size: inherited.font_size,
-        font_weight: inherited.font_weight,
-        text_align: inherited.text_align,
-    };
-
-    // Check for display: none
-    for (prop, val) in &element.computed_styles {
-        match prop.as_str() {
-            "display" => {
-                styles.display = match val.as_str() {
-                    "none" => BoxType::None,
-                    "inline" => BoxType::Inline,
-                    "inline-block" => BoxType::InlineBlock,
-                    _ => BoxType::Block,
-                };
-            }
-            "background-color" => {
-                styles.background_color = parse_color(val);
-            }
-            "background" => {
-                // Shorthand: a plain colour is honoured as the
-                // background colour. An explicit background-color
-                // wins (later declaration or is_none guard).
-                if styles.background_color.is_none() {
-                    styles.background_color = parse_color(val);
-                }
-            }
-            "color" => {
-                styles.color = parse_color(val);
-            }
-            "font-size" => {
-                if let Some(size) = parse_length(val) {
-                    // Declared sizes scale once (inherited sizes
-                    // arrive already scaled from the parent, so
-                    // they must not be scaled again here).
-                    styles.font_size = size * crate::platform::text_scale() as f32;
-                }
-            }
-            "font-weight" => {
-                if val == "bold" || val == "700" {
-                    styles.font_weight = FontWeight::Bold;
-                }
-            }
-            "text-align" => {
-                styles.text_align = match val.as_str() {
-                    "center" => TextAlign::Center,
-                    "right" => TextAlign::Right,
-                    "justify" => TextAlign::Justify,
-                    _ => TextAlign::Left,
-                };
-            }
-            _ => {}
+fn compute_styles(
+    element: &Element,
+    inherited: &LayoutStyles,
+    decls: &[(String, String)],
+    ctx: &Ctx,
+) -> LayoutStyles {
+    let mut styles = LayoutStyles::inherited_from(inherited);
+    styles.display = default_display(&element.tag);
+    apply_ua_defaults(element, inherited, &mut styles);
+    // Presentational attributes (below author CSS).
+    if element.get_attr("hidden").is_some() {
+        styles.display = BoxType::None;
+    }
+    if element.tag == "input"
+        && element.get_attr("type").map(|t| t.eq_ignore_ascii_case("hidden")).unwrap_or(false)
+    {
+        styles.display = BoxType::None;
+    }
+    if let Some(bg) = element.get_attr("bgcolor") {
+        styles.background_color = parse_color(bg);
+    }
+    if let Some(c) = element.get_attr("color") {
+        if let Some(col) = parse_color(c) {
+            styles.color = Some(col);
         }
     }
+    if let Some(align) = element.get_attr("align") {
+        styles.text_align = parse_text_align(align, styles.text_align);
+    }
+    if matches!(element.tag.as_str(), "img" | "canvas" | "svg" | "video" | "iframe" | "table" | "td" | "th" | "col") {
+        if let Some(w) = element.get_attr("width") {
+            styles.width = Some(attr_length(w));
+        }
+        if let Some(h) = element.get_attr("height") {
+            styles.height = Some(attr_length(h));
+        }
+    }
+    if element.tag == "font" {
+        if let Some(size) = element.get_attr("size") {
+            let px = match size.trim() {
+                "1" => 10.0, "2" => 13.0, "3" => 16.0, "4" => 18.0,
+                "5" => 24.0, "6" => 32.0, "7" => 48.0,
+                _ => 16.0,
+            };
+            styles.font_size = px;
+        }
+        if let Some(face) = element.get_attr("face") {
+            styles.font_family = String::from(face);
+        }
+    }
+    if element.tag == "center" {
+        styles.text_align = TextAlign::Center;
+    }
 
+    for (prop, val) in decls {
+        apply_declaration(&mut styles, prop, val, inherited, ctx);
+    }
+    // position:absolute/fixed blockifies; float blockifies.
+    if matches!(styles.position, Position::Absolute | Position::Fixed)
+        && matches!(styles.display, BoxType::Inline | BoxType::InlineBlock)
+    {
+        styles.display = BoxType::Block;
+    }
+    if styles.float != Float::None && styles.display == BoxType::Inline {
+        styles.display = BoxType::Block;
+    }
     styles
 }
 
-/// Parse color value
-fn parse_color(s: &str) -> Option<Color> {
-    // Named colors. TK2-19: this table used to know only six names,
-    // so `.inheritbox { color: teal }` (and `.named { color: orange }`)
-    // parsed to None here and the text fell back to black — it looked
-    // like a div→child inheritance gap, but inheritance was fine; the
-    // colour itself was being dropped. The table now mirrors the CSS
-    // engine's (css.rs Color::parse) so every name the stylesheet can
-    // produce is honoured. ("transparent" has no alpha in this Color
-    // type, so it is left unmapped and inherits, as before.)
-    match s.to_ascii_lowercase().as_str() {
-        "black" => return Some(Color::black()),
-        "white" => return Some(Color::white()),
-        "gray" | "grey" => return Some(Color::gray()),
-        "red" => return Some(Color { r: 255, g: 0, b: 0 }),
-        "green" => return Some(Color { r: 0, g: 128, b: 0 }),
-        "blue" => return Some(Color { r: 0, g: 0, b: 255 }),
-        "yellow" => return Some(Color { r: 255, g: 255, b: 0 }),
-        "cyan" | "aqua" => return Some(Color { r: 0, g: 255, b: 255 }),
-        "magenta" | "fuchsia" => return Some(Color { r: 255, g: 0, b: 255 }),
-        "silver" => return Some(Color { r: 192, g: 192, b: 192 }),
-        "maroon" => return Some(Color { r: 128, g: 0, b: 0 }),
-        "olive" => return Some(Color { r: 128, g: 128, b: 0 }),
-        "lime" => return Some(Color { r: 0, g: 255, b: 0 }),
-        "teal" => return Some(Color { r: 0, g: 128, b: 128 }),
-        "navy" => return Some(Color { r: 0, g: 0, b: 128 }),
-        "purple" => return Some(Color { r: 128, g: 0, b: 128 }),
-        "orange" => return Some(Color { r: 255, g: 165, b: 0 }),
+fn attr_length(v: &str) -> String {
+    let v = v.trim();
+    if v.ends_with('%') || v.ends_with("px") {
+        String::from(v)
+    } else {
+        alloc::format!("{}px", v)
+    }
+}
+
+fn apply_ua_defaults(element: &Element, inherited: &LayoutStyles, styles: &mut LayoutStyles) {
+    let tag = element.tag.as_str();
+    let set_margin = |styles: &mut LayoutStyles, v: &str| {
+        styles.margin = [String::from(v), String::from("0"), String::from(v), String::from("0")];
+    };
+    match tag {
+        "body" => styles.margin = [String::from("8px"), String::from("8px"), String::from("8px"), String::from("8px")],
+        "p" | "ul" | "ol" | "dl" | "blockquote" | "figure" | "pre" | "fieldset" | "form"
+        | "address" | "details" => set_margin(styles, "1em"),
+        "h1" => {
+            styles.font_size = inherited.font_size * 2.0;
+            styles.font_weight = FontWeight::Bold;
+            set_margin(styles, "0.67em");
+        }
+        "h2" => {
+            styles.font_size = inherited.font_size * 1.5;
+            styles.font_weight = FontWeight::Bold;
+            set_margin(styles, "0.83em");
+        }
+        "h3" => {
+            styles.font_size = inherited.font_size * 1.17;
+            styles.font_weight = FontWeight::Bold;
+            set_margin(styles, "1em");
+        }
+        "h4" => {
+            styles.font_weight = FontWeight::Bold;
+            set_margin(styles, "1.33em");
+        }
+        "h5" => {
+            styles.font_size = inherited.font_size * 0.83;
+            styles.font_weight = FontWeight::Bold;
+            set_margin(styles, "1.67em");
+        }
+        "h6" => {
+            styles.font_size = inherited.font_size * 0.67;
+            styles.font_weight = FontWeight::Bold;
+            set_margin(styles, "2.33em");
+        }
+        "dd" => styles.margin[3] = String::from("40px"),
+        "hr" => {
+            set_margin(styles, "0.5em");
+            styles.border_width[0] = String::from("1px");
+            styles.border_style[0] = String::from("solid");
+            styles.border_color[0] = Some(Color::gray());
+            styles.height = Some(String::from("0px"));
+        }
+        "code" | "kbd" | "samp" => {
+            styles.font_family = String::from("monospace");
+        }
+        "b" | "strong" | "th" => styles.font_weight = FontWeight::Bold,
+        "i" | "em" | "cite" | "dfn" | "var" | "mi" => styles.font_style_italic = true,
+        "u" | "ins" => styles.text_underline = true,
+        "s" | "del" | "strike" => styles.text_strike = true,
+        "a" => {
+            if element.get_attr("href").is_some() {
+                styles.color = Some(Color { r: 0, g: 0, b: 238, a: 255 });
+                styles.text_underline = true;
+            }
+        }
+        "small" | "sub" | "sup" => {
+            styles.font_size = inherited.font_size * 0.83;
+            if tag == "sub" {
+                styles.vertical_align = VerticalAlign::Sub;
+            }
+            if tag == "sup" {
+                styles.vertical_align = VerticalAlign::Super;
+            }
+        }
+        "mark" => {
+            styles.background_color = Some(Color { r: 255, g: 255, b: 0, a: 255 });
+            styles.color = Some(Color::black());
+        }
+        "caption" => styles.text_align = TextAlign::Center,
+        "button" => {
+            styles.background_color = Some(Color { r: 239, g: 239, b: 239, a: 255 });
+            styles.border_width = core::array::from_fn(|_| String::from("1px"));
+            styles.border_style = core::array::from_fn(|_| String::from("solid"));
+            styles.border_color = [Some(Color { r: 118, g: 118, b: 118, a: 255 }); 4];
+            styles.padding = [String::from("1px"), String::from("6px"), String::from("1px"), String::from("6px")];
+            styles.text_align = TextAlign::Center;
+            styles.border_radius = Some(String::from("3px"));
+        }
+        "input" | "select" | "textarea" => {
+            let kind = element.get_attr("type").unwrap_or("text");
+            if !(tag == "input" && matches!(kind, "checkbox" | "radio" | "range" | "color")) {
+                styles.background_color = Some(Color::white());
+                styles.border_width = core::array::from_fn(|_| String::from("1px"));
+                styles.border_style = core::array::from_fn(|_| String::from("solid"));
+                styles.border_color = [Some(Color { r: 118, g: 118, b: 118, a: 255 }); 4];
+                styles.padding = [String::from("2px"), String::from("4px"), String::from("2px"), String::from("4px")];
+            }
+            if tag == "select" {
+                styles.padding[1] = String::from("2px");
+            }
+        }
+        "mo" => {
+            styles.padding[1] = String::from("0.22em");
+            styles.padding[3] = String::from("0.22em");
+        }
         _ => {}
     }
-
-    // Hex colors
-    if s.starts_with('#') {
-        let hex = &s[1..];
-        if hex.len() == 6 {
-            if let (Ok(r), Ok(g), Ok(b)) = (
-                u8::from_str_radix(&hex[0..2], 16),
-                u8::from_str_radix(&hex[2..4], 16),
-                u8::from_str_radix(&hex[4..6], 16),
-            ) {
-                return Some(Color { r, g, b });
-            }
+    // Overlapping UA rules (a tag can need several).
+    match tag {
+        "ul" | "ol" => styles.padding[3] = String::from("40px"),
+        "blockquote" | "figure" => {
+            styles.margin[1] = String::from("40px");
+            styles.margin[3] = String::from("40px");
         }
-    }
-
-    None
-}
-
-/// Parse length value
-fn parse_length(s: &str) -> Option<f32> {
-    if s.ends_with("px") {
-        s[..s.len()-2].parse().ok()
-    } else if s.ends_with("em") {
-        s[..s.len()-2].parse::<f32>().map(|v| v * 16.0).ok()
-    } else if s.ends_with("rem") {
-        s[..s.len()-3].parse::<f32>().map(|v| v * 16.0).ok()
-    } else if s.ends_with("pt") {
-        s[..s.len()-2].parse::<f32>().map(|v| v * 1.33).ok()
-    } else {
-        s.parse().ok()
-    }
-}
-
-/// Calculate layout dimensions
-fn calculate_layout(layout_box: &mut LayoutBox, containing_block: &Dimensions) {
-    // TK2-23: <table> is laid out as a grid, not as stacked blocks.
-    if layout_box.tag == "table" {
-        calculate_table_layout(layout_box, containing_block);
-        return;
-    }
-    match layout_box.box_type {
-        BoxType::Block => calculate_block_layout(layout_box, containing_block),
-        BoxType::Inline => calculate_inline_layout(layout_box, containing_block),
-        BoxType::InlineBlock => calculate_inline_block_layout(layout_box, containing_block),
-        BoxType::None => {}
-    }
-}
-
-/// TK2-23: grid layout for <table>.
-///
-/// Rows are the <tr> children (or the <tr> children of a
-/// <thead>/<tbody>/<tfoot> wrapper, which is positioned as the row
-/// group and its <tr> at 0,0 inside it, so the render offsets still
-/// accumulate correctly). Cells are <td>/<th> children of a row.
-/// Column widths come from the widest cell in each column, row
-/// heights from the tallest cell in each row; cells in a row sit side
-/// by side, rows stack vertically. colspan/rowspan are not supported
-/// (cells are placed by index) — a cell that spans is simply laid out
-/// in its own column.
-fn calculate_table_layout(layout_box: &mut LayoutBox, containing_block: &Dimensions) {
-    layout_box.width = containing_block.width;
-    layout_box.content_width = layout_box.width
-        - layout_box.padding.horizontal()
-        - layout_box.border.horizontal()
-        - layout_box.margin.horizontal();
-
-    // Collect rows as (section_index_or_None, tr_index_within_parent).
-    // A section index of None means the row is a direct child.
-    let mut row_refs: Vec<(Option<usize>, usize)> = Vec::new();
-    for (i, child) in layout_box.children.iter().enumerate() {
-        if child.tag == "tr" {
-            row_refs.push((None, i));
-        } else if child.tag == "thead" || child.tag == "tbody" || child.tag == "tfoot" {
-            for (j, grand) in child.children.iter().enumerate() {
-                if grand.tag == "tr" {
-                    row_refs.push((Some(i), j));
-                }
-            }
+        "pre" => {
+            styles.font_family = String::from("monospace");
+            styles.white_space = WhiteSpace::Pre;
         }
+        "th" => {
+            styles.text_align = TextAlign::Center;
+            styles.padding = core::array::from_fn(|_| String::from("1px"));
+        }
+        "td" => {
+            styles.padding = core::array::from_fn(|_| String::from("1px"));
+        }
+        "fieldset" => {
+            styles.padding = [String::from("0.35em"), String::from("0.75em"), String::from("0.625em"), String::from("0.75em")];
+            styles.border_width = core::array::from_fn(|_| String::from("2px"));
+            styles.border_style = core::array::from_fn(|_| String::from("groove"));
+            styles.border_color = [Some(Color::gray()); 4];
+        }
+        _ => {}
     }
-    // Measure: column widths and row heights from natural sizes.
-    let cell_pad = 4.0f32;
-    let mut col_widths: Vec<f32> = Vec::new();
-    let mut row_heights: Vec<f32> = Vec::new();
-    for (section, tr_idx) in &row_refs {
-        let tr = match section {
-            None => &layout_box.children[*tr_idx],
-            Some(s) => &layout_box.children[*s].children[*tr_idx],
-        };
-        let mut row_h = 0.0f32;
-        for (ci, cell) in tr.children.iter().enumerate() {
-            if cell.tag != "td" && cell.tag != "th" {
+}
+
+fn parse_text_align(v: &str, fallback: TextAlign) -> TextAlign {
+    match v.trim().to_ascii_lowercase().as_str() {
+        "center" | "-webkit-center" => TextAlign::Center,
+        "right" | "end" => TextAlign::Right,
+        "justify" => TextAlign::Justify,
+        "left" | "start" => TextAlign::Left,
+        _ => fallback,
+    }
+}
+
+pub fn parse_color(s: &str) -> Option<Color> {
+    css::Color::parse(s).map(Color::from_css)
+}
+
+fn parse_gradient(value: &str) -> Option<Gradient> {
+    let low = value.to_ascii_lowercase();
+    let start = low.find("linear-gradient(")?;
+    let inner = &value[start + "linear-gradient(".len()..];
+    let inner = inner.strip_suffix(')').unwrap_or(inner);
+    let parts = css::split_top_level(inner, ',');
+    let mut angle = 180.0f32;
+    let mut stops: Vec<Color> = Vec::new();
+    for (i, part) in parts.iter().enumerate() {
+        let part = part.trim();
+        let plow = part.to_ascii_lowercase();
+        if i == 0 {
+            if let Some(rest) = plow.strip_prefix("to ") {
+                angle = match rest.trim() {
+                    "top" => 0.0,
+                    "right" => 90.0,
+                    "bottom" => 180.0,
+                    "left" => 270.0,
+                    "top right" | "right top" => 45.0,
+                    "bottom right" | "right bottom" => 135.0,
+                    "bottom left" | "left bottom" => 225.0,
+                    "top left" | "left top" => 315.0,
+                    _ => 180.0,
+                };
                 continue;
             }
-            let w = natural_width(cell) + 2.0 * cell_pad;
-            let h = natural_height(cell) + 2.0 * cell_pad;
-            if ci >= col_widths.len() {
-                col_widths.push(w);
-            } else if w > col_widths[ci] {
-                col_widths[ci] = w;
-            }
-            if h > row_h {
-                row_h = h;
-            }
-        }
-        row_heights.push(row_h);
-    }
-
-    // Assign positions and lay out each cell's contents.
-    let mut y = layout_box.padding.top + layout_box.border.top + layout_box.margin.top;
-    for (ri, (section, tr_idx)) in row_refs.iter().enumerate() {
-        let row_h = row_heights[ri];
-        // Column x offsets.
-        let mut col_x: Vec<f32> = Vec::new();
-        let mut acc = layout_box.padding.left + layout_box.border.left;
-        for w in &col_widths {
-            col_x.push(acc);
-            acc += *w;
-        }
-        match section {
-            None => {
-                let tr = &mut layout_box.children[*tr_idx];
-                tr.x = layout_box.padding.left + layout_box.border.left;
-                tr.y = y;
-                tr.width = layout_box.content_width;
-                tr.height = row_h;
-                let mut ci = 0usize;
-                for cell in tr.children.iter_mut() {
-                    if cell.tag != "td" && cell.tag != "th" {
-                        continue;
-                    }
-                    cell.x = col_x[ci];
-                    cell.y = 0.0;
-                    cell.padding.left = cell_pad;
-                    cell.padding.top = cell_pad;
-                    let cw = col_widths[ci];
-                    let dims = Dimensions { width: cw, height: row_h };
-                    calculate_layout(cell, &dims);
-                    // calculate_layout (block) sets width from the
-                    // containing width and height from content; pin
-                    // the cell to its column/row so every cell in a
-                    // row shares the row height.
-                    cell.width = cw;
-                    cell.height = row_h;
-                    ci += 1;
+            if plow.ends_with("deg") {
+                if let Ok(a) = plow.trim_end_matches("deg").trim().parse::<f32>() {
+                    angle = a;
+                    continue;
                 }
             }
-            Some(s) => {
-                let section_box = &mut layout_box.children[*s];
-                section_box.x = layout_box.padding.left + layout_box.border.left;
-                section_box.y = y;
-                section_box.width = layout_box.content_width;
-                section_box.height = row_h;
-                let tr = &mut section_box.children[*tr_idx];
-                tr.x = 0.0;
-                tr.y = 0.0;
-                tr.width = layout_box.content_width;
-                tr.height = row_h;
-                let mut ci = 0usize;
-                for cell in tr.children.iter_mut() {
-                    if cell.tag != "td" && cell.tag != "th" {
-                        continue;
-                    }
-                    cell.x = col_x[ci];
-                    cell.y = 0.0;
-                    cell.padding.left = cell_pad;
-                    cell.padding.top = cell_pad;
-                    let cw = col_widths[ci];
-                    let dims = Dimensions { width: cw, height: row_h };
-                    calculate_layout(cell, &dims);
-                    cell.width = cw;
-                    cell.height = row_h;
-                    ci += 1;
+            if plow.ends_with("turn") {
+                if let Ok(a) = plow.trim_end_matches("turn").trim().parse::<f32>() {
+                    angle = a * 360.0;
+                    continue;
+                }
+            }
+            if plow.ends_with("rad") {
+                if let Ok(a) = plow.trim_end_matches("rad").trim().parse::<f32>() {
+                    angle = a * 57.29578;
+                    continue;
                 }
             }
         }
-        y += row_h;
+        // Stop: colour token first (may be rgb()/hsl()/#hex/name).
+        for tok in css::split_value_tokens(part) {
+            if let Some(c) = parse_color(&tok) {
+                stops.push(c);
+                break;
+            }
+        }
     }
-
-    layout_box.content_height = y;
-    layout_box.height = layout_box.content_height
-        + layout_box.padding.vertical()
-        + layout_box.border.vertical()
-        + layout_box.margin.vertical();
+    if stops.is_empty() {
+        return None;
+    }
+    let from = stops[0];
+    let to = *stops.last().unwrap();
+    Some(Gradient { from, to, angle })
 }
 
-/// Width of `text` at `font_size` in the proportional font (#86):
-/// the sum of the per-glyph advances from the VESA driver, scaled
-/// so one monospace cell (`font_size * 0.6` px, 8 advance units)
-/// stays the reference. The renderer uses exactly this sum, so
-/// layout and rendering cannot disagree about a text run's width.
+fn apply_declaration(
+    styles: &mut LayoutStyles,
+    prop: &str,
+    val: &str,
+    inherited: &LayoutStyles,
+    ctx: &Ctx,
+) {
+    let v = val.trim();
+    let low = v.to_ascii_lowercase();
+    match prop {
+        "display" => {
+            styles.display = match low.as_str() {
+                "none" => BoxType::None,
+                "inline" => BoxType::Inline,
+                "inline-block" => BoxType::InlineBlock,
+                "flex" => BoxType::Flex,
+                "inline-flex" => BoxType::InlineFlex,
+                "grid" => BoxType::Grid,
+                "inline-grid" => BoxType::InlineGrid,
+                "table" | "inline-table" => BoxType::Table,
+                "contents" => BoxType::Block, // approx: box remains
+                _ => BoxType::Block, // block, list-item, table-row/cell, flow-root…
+            };
+        }
+        "position" => {
+            styles.position = match low.as_str() {
+                "relative" => Position::Relative,
+                "absolute" => Position::Absolute,
+                "fixed" => Position::Fixed,
+                "sticky" => Position::Sticky,
+                _ => Position::Static,
+            };
+        }
+        "top" => styles.top = opt_len(v),
+        "right" => styles.right = opt_len(v),
+        "bottom" => styles.bottom = opt_len(v),
+        "left" => styles.left = opt_len(v),
+        "width" => styles.width = opt_len(v),
+        "height" => styles.height = opt_len(v),
+        "min-width" => styles.min_width = opt_len(v),
+        "max-width" => styles.max_width = opt_len(v),
+        "min-height" => styles.min_height = opt_len(v),
+        "max-height" => styles.max_height = opt_len(v),
+        "margin-top" => styles.margin[0] = String::from(v),
+        "margin-right" => styles.margin[1] = String::from(v),
+        "margin-bottom" => styles.margin[2] = String::from(v),
+        "margin-left" => styles.margin[3] = String::from(v),
+        "padding-top" => styles.padding[0] = String::from(v),
+        "padding-right" => styles.padding[1] = String::from(v),
+        "padding-bottom" => styles.padding[2] = String::from(v),
+        "padding-left" => styles.padding[3] = String::from(v),
+        "border-top-width" => styles.border_width[0] = String::from(v),
+        "border-right-width" => styles.border_width[1] = String::from(v),
+        "border-bottom-width" => styles.border_width[2] = String::from(v),
+        "border-left-width" => styles.border_width[3] = String::from(v),
+        "border-top-color" => styles.border_color[0] = parse_color(v).or(styles.border_color[0]),
+        "border-right-color" => styles.border_color[1] = parse_color(v).or(styles.border_color[1]),
+        "border-bottom-color" => styles.border_color[2] = parse_color(v).or(styles.border_color[2]),
+        "border-left-color" => styles.border_color[3] = parse_color(v).or(styles.border_color[3]),
+        "border-top-style" => styles.border_style[0] = low.clone(),
+        "border-right-style" => styles.border_style[1] = low.clone(),
+        "border-bottom-style" => styles.border_style[2] = low.clone(),
+        "border-left-style" => styles.border_style[3] = low.clone(),
+        "border-radius" => styles.border_radius = Some(String::from(v)),
+        "box-sizing" => styles.box_sizing_border = low == "border-box",
+        "background-color" => {
+            if low == "transparent" {
+                styles.background_color = Some(Color { r: 0, g: 0, b: 0, a: 0 });
+                styles.background_gradient = None;
+            } else if let Some(c) = parse_color(v) {
+                styles.background_color = Some(c);
+                styles.background_gradient = None;
+            }
+        }
+        "background" | "background-image" => {
+            if low == "none" {
+                styles.background_gradient = None;
+                if prop == "background" {
+                    styles.background_color = None;
+                }
+            } else if let Some(g) = parse_gradient(v) {
+                styles.background_gradient = Some(g);
+                styles.background_color = Some(g.from);
+            } else if low.contains("radial-gradient") || low.contains("conic-gradient") {
+                // Approx: first colour stop as solid.
+                for tok in css::split_value_tokens(v) {
+                    if let Some(c) = parse_color(&tok) {
+                        styles.background_color = Some(c);
+                        break;
+                    }
+                }
+            }
+            // url(...) backgrounds: not painted (no fetch in layout).
+        }
+        "color" => {
+            if low == "currentcolor" || low == "inherit" {
+                styles.color = inherited.color;
+            } else if let Some(c) = parse_color(v) {
+                styles.color = Some(c);
+            }
+        }
+        "font-size" => {
+            let scale = crate::platform::text_scale() as f32;
+            let size = match low.as_str() {
+                "xx-small" => Some(9.0),
+                "x-small" => Some(10.0),
+                "small" => Some(13.0),
+                "medium" => Some(16.0),
+                "large" => Some(18.0),
+                "x-large" => Some(24.0),
+                "xx-large" => Some(32.0),
+                "xxx-large" => Some(48.0),
+                "larger" => Some(inherited.font_size * 1.2),
+                "smaller" => Some(inherited.font_size / 1.2),
+                _ => eval(v, inherited.font_size, inherited.font_size, ctx),
+            };
+            if let Some(size) = size {
+                // Declared sizes scale once; inherited arrive scaled.
+                // em/% already relative to (scaled) parent, so only
+                // scale absolute-ish values: px/pt/vw keywords.
+                let relative = low.ends_with("em") || low.ends_with('%') || low == "larger" || low == "smaller";
+                styles.font_size = if relative { size } else { size * scale };
+                styles.font_size = styles.font_size.clamp(6.0, 200.0);
+            }
+        }
+        "font-weight" => {
+            styles.font_weight = match low.as_str() {
+                "bold" | "bolder" | "600" | "700" | "800" | "900" => FontWeight::Bold,
+                _ => FontWeight::Normal,
+            };
+        }
+        "font-style" => {
+            styles.font_style_italic = low.starts_with("italic") || low.starts_with("oblique");
+        }
+        "font-family" => styles.font_family = String::from(v),
+        "text-align" => styles.text_align = parse_text_align(v, styles.text_align),
+        "line-height" => {
+            if low == "normal" {
+                styles.line_height_factor = None;
+                styles.line_height_len = None;
+            } else if let Ok(f) = v.parse::<f32>() {
+                styles.line_height_factor = Some(f);
+                styles.line_height_len = None;
+            } else {
+                styles.line_height_len = Some(String::from(v));
+                styles.line_height_factor = None;
+            }
+        }
+        "white-space" => {
+            styles.white_space = match low.as_str() {
+                "nowrap" => WhiteSpace::Nowrap,
+                "pre" => WhiteSpace::Pre,
+                "pre-wrap" | "break-spaces" => WhiteSpace::PreWrap,
+                "pre-line" => WhiteSpace::PreLine,
+                _ => WhiteSpace::Normal,
+            };
+        }
+        "visibility" => {
+            styles.visibility_hidden = low == "hidden" || low == "collapse";
+        }
+        "opacity" => {
+            if let Ok(o) = v.trim_end_matches('%').parse::<f32>() {
+                let o = if v.ends_with('%') { o / 100.0 } else { o };
+                styles.opacity = o.clamp(0.0, 1.0);
+            }
+        }
+        "z-index" => {
+            if low == "auto" {
+                styles.z_auto = true;
+                styles.z_index = 0;
+            } else if let Ok(z) = v.parse::<i32>() {
+                styles.z_auto = false;
+                styles.z_index = z;
+            }
+        }
+        "overflow-x" => styles.overflow_x = parse_overflow(&low),
+        "overflow-y" => styles.overflow_y = parse_overflow(&low),
+        "flex-direction" => {
+            styles.flex_direction = match low.as_str() {
+                "row-reverse" => FlexDirection::RowReverse,
+                "column" => FlexDirection::Column,
+                "column-reverse" => FlexDirection::ColumnReverse,
+                _ => FlexDirection::Row,
+            };
+        }
+        "flex-wrap" => styles.flex_wrap = low == "wrap" || low == "wrap-reverse",
+        "justify-content" | "justify-items" => styles.justify_content = parse_justify(&low),
+        "align-items" => styles.align_items = parse_align(&low),
+        "align-self" => {
+            styles.align_self = if low == "auto" { None } else { Some(parse_align(&low)) }
+        }
+        "align-content" => styles.align_content = parse_justify(&low),
+        "row-gap" => styles.row_gap = opt_len(v),
+        "column-gap" => styles.column_gap = opt_len(v),
+        "flex-grow" => styles.flex_grow = v.parse().unwrap_or(0.0),
+        "flex-shrink" => styles.flex_shrink = v.parse().unwrap_or(1.0),
+        "flex-basis" => styles.flex_basis = opt_len(v),
+        "order" => styles.order = v.parse().unwrap_or(0),
+        "grid-template-columns" => styles.grid_template_columns = Some(String::from(v)),
+        "grid-template-rows" => styles.grid_template_rows = Some(String::from(v)),
+        "grid-column" | "grid-column-start" => styles.grid_column = Some(String::from(v)),
+        "grid-row" | "grid-row-start" => styles.grid_row = Some(String::from(v)),
+        "transform" => styles.transform = parse_transform(v),
+        "text-decoration-line" | "text-decoration" => {
+            styles.text_underline = low.contains("underline");
+            styles.text_strike = low.contains("line-through");
+        }
+        "vertical-align" => {
+            styles.vertical_align = match low.as_str() {
+                "top" => VerticalAlign::Top,
+                "middle" => VerticalAlign::Middle,
+                "bottom" => VerticalAlign::Bottom,
+                "sub" => VerticalAlign::Sub,
+                "super" => VerticalAlign::Super,
+                "text-top" => VerticalAlign::TextTop,
+                "text-bottom" => VerticalAlign::TextBottom,
+                _ => VerticalAlign::Baseline,
+            };
+        }
+        "float" => {
+            styles.float = match low.as_str() {
+                "left" => Float::Left,
+                "right" => Float::Right,
+                _ => Float::None,
+            };
+        }
+        "clear" => styles.clear = low.clone(),
+        "list-style-type" => styles.list_style_none = low == "none",
+        "letter-spacing" => {
+            styles.letter_spacing =
+                if low == "normal" { 0.0 } else { eval(v, styles.font_size, styles.font_size, ctx).unwrap_or(0.0) };
+        }
+        "text-overflow" => styles.text_overflow_ellipsis = low == "ellipsis",
+        "overflow-wrap" | "word-wrap" | "word-break" => {
+            styles.break_word = low.contains("break") || low == "anywhere";
+        }
+        "aspect-ratio" => {
+            if let Some((a, b)) = v.split_once('/') {
+                if let (Ok(a), Ok(b)) = (a.trim().parse::<f32>(), b.trim().parse::<f32>()) {
+                    if b != 0.0 {
+                        styles.aspect_ratio = Some(a / b);
+                    }
+                }
+            } else if let Ok(r) = v.parse::<f32>() {
+                styles.aspect_ratio = Some(r);
+            }
+        }
+        "box-shadow" => styles.box_shadow = parse_shadow(v),
+        "border-collapse" => styles.border_collapse = low == "collapse",
+        "border-spacing" => {
+            styles.border_spacing = eval(v, 0.0, styles.font_size, ctx).unwrap_or(0.0);
+        }
+        "object-fit" => styles.object_fit_cover = low == "cover",
+        "table-layout" => styles.table_layout_fixed = low == "fixed",
+        "transform-origin" => {
+            // Keywords / percentages; lengths approximated as
+            // fractions only when % (px origins are rare here).
+            let mut ox: Option<f32> = None;
+            let mut oy: Option<f32> = None;
+            for tok in low.split_whitespace() {
+                match tok {
+                    "left" => ox = Some(0.0),
+                    "right" => ox = Some(1.0),
+                    "top" => oy = Some(0.0),
+                    "bottom" => oy = Some(1.0),
+                    "center" => {
+                        if ox.is_none() { ox = Some(0.5); } else if oy.is_none() { oy = Some(0.5); }
+                    }
+                    _ => {
+                        if let Some(pc) = tok.strip_suffix('%') {
+                            if let Ok(v) = pc.parse::<f32>() {
+                                if ox.is_none() { ox = Some(v / 100.0); }
+                                else if oy.is_none() { oy = Some(v / 100.0); }
+                            }
+                        }
+                    }
+                }
+            }
+            styles.transform.origin_x = ox.unwrap_or(0.5);
+            styles.transform.origin_y = oy.unwrap_or(0.5);
+        }
+        _ => {}
+    }
+}
+
+fn opt_len(v: &str) -> Option<String> {
+    let low = v.trim().to_ascii_lowercase();
+    if matches!(low.as_str(), "auto" | "none" | "normal" | "inherit" | "initial" | "unset") {
+        None
+    } else {
+        Some(String::from(v.trim()))
+    }
+}
+
+fn parse_overflow(low: &str) -> Overflow {
+    match low {
+        "hidden" | "clip" => Overflow::Hidden,
+        "scroll" => Overflow::Scroll,
+        "auto" => Overflow::Auto,
+        _ => Overflow::Visible,
+    }
+}
+
+fn parse_justify(low: &str) -> Justify {
+    match low {
+        "flex-end" | "end" | "right" => Justify::End,
+        "center" => Justify::Center,
+        "space-between" => Justify::SpaceBetween,
+        "space-around" => Justify::SpaceAround,
+        "space-evenly" => Justify::SpaceEvenly,
+        "stretch" => Justify::Start,
+        _ => Justify::Start,
+    }
+}
+
+fn parse_align(low: &str) -> Align {
+    match low {
+        "flex-start" | "start" | "self-start" => Align::Start,
+        "flex-end" | "end" | "self-end" => Align::End,
+        "center" => Align::Center,
+        "baseline" => Align::Baseline,
+        _ => Align::Stretch,
+    }
+}
+
+fn parse_transform(v: &str) -> Transform {
+    let mut t = Transform::identity();
+    let low = v.to_ascii_lowercase();
+    if low == "none" {
+        return t;
+    }
+    // Scan function calls.
+    let mut rest = v;
+    while let Some(open) = rest.find('(') {
+        let name = rest[..open].trim().rsplit(|c: char| c.is_whitespace()).next().unwrap_or("").to_ascii_lowercase();
+        let Some(close) = rest[open..].find(')') else { break };
+        let args = &rest[open + 1..open + close];
+        let parts: Vec<String> = css::split_top_level(args, ',')
+            .iter()
+            .flat_map(|p| css::split_value_tokens(p))
+            .collect();
+        match name.as_str() {
+            "translate" => {
+                if !parts.is_empty() {
+                    t.tx = Some(parts[0].clone());
+                }
+                if parts.len() > 1 {
+                    t.ty = Some(parts[1].clone());
+                }
+            }
+            "translatex" => t.tx = parts.first().cloned(),
+            "translatey" => t.ty = parts.first().cloned(),
+            "scale" => {
+                if let Some(s) = parts.first().and_then(|p| p.parse::<f32>().ok()) {
+                    t.sx = s;
+                    t.sy = s;
+                }
+                if let Some(s) = parts.get(1).and_then(|p| p.parse::<f32>().ok()) {
+                    t.sy = s;
+                }
+            }
+            "scalex" => {
+                if let Some(s) = parts.first().and_then(|p| p.parse::<f32>().ok()) {
+                    t.sx = s;
+                }
+            }
+            "scaley" => {
+                if let Some(s) = parts.first().and_then(|p| p.parse::<f32>().ok()) {
+                    t.sy = s;
+                }
+            }
+            "rotate" => {
+                if let Some(a) = parts.first() {
+                    t.rotate = parse_angle(a);
+                }
+            }
+            "matrix" => {
+                // matrix(a,b,c,d,e,f): take scale + translate approx.
+                let nums: Vec<f32> = parts.iter().filter_map(|p| p.parse().ok()).collect();
+                if nums.len() == 6 {
+                    t.sx = nums[0];
+                    t.sy = nums[3];
+                    t.tx = Some(alloc::format!("{}px", nums[4]));
+                    t.ty = Some(alloc::format!("{}px", nums[5]));
+                }
+            }
+            _ => {}
+        }
+        rest = &rest[open + close + 1..];
+    }
+    t
+}
+
+pub fn parse_angle(s: &str) -> f32 {
+    let s = s.trim().to_ascii_lowercase();
+    if let Some(v) = s.strip_suffix("deg") {
+        v.parse().unwrap_or(0.0)
+    } else if let Some(v) = s.strip_suffix("rad") {
+        v.parse::<f32>().unwrap_or(0.0) * 57.29578
+    } else if let Some(v) = s.strip_suffix("turn") {
+        v.parse::<f32>().unwrap_or(0.0) * 360.0
+    } else if let Some(v) = s.strip_suffix("grad") {
+        v.parse::<f32>().unwrap_or(0.0) * 0.9
+    } else {
+        s.parse().unwrap_or(0.0)
+    }
+}
+
+fn parse_shadow(v: &str) -> Option<Shadow> {
+    if v.trim().eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let first = css::split_top_level(v, ',').into_iter().next()?;
+    let mut lengths: Vec<f32> = Vec::new();
+    let mut color = Color { r: 0, g: 0, b: 0, a: 128 };
+    let mut inset = false;
+    for tok in css::split_value_tokens(&first) {
+        if tok.eq_ignore_ascii_case("inset") {
+            inset = true;
+        } else if let Some(c) = parse_color(&tok) {
+            color = c;
+        } else if let Some((n, _)) = css::parse_length_token(&tok) {
+            lengths.push(n);
+        }
+    }
+    if lengths.len() < 2 {
+        return None;
+    }
+    Some(Shadow {
+        dx: lengths[0],
+        dy: lengths[1],
+        blur: lengths.get(2).copied().unwrap_or(0.0),
+        color,
+        inset,
+    })
+}
+
+// ---------------------------------------------------------------------
+// Measurement
+// ---------------------------------------------------------------------
+
+/// Width of `text` at `font_size` in the proportional font: sum of
+/// per-glyph advances scaled so one monospace cell
+/// (`font_size * 0.6` px, 8 advance units) stays the reference.
+/// The renderer uses exactly this sum.
 pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
     let units: u32 = text.chars().map(crate::drivers::vesa::prop_advance).sum();
     units as f32 * font_size * 0.6 / 8.0
 }
 
-/// Natural (unconstrained) width of a box: text runs by their glyph
-/// estimate, blocks by their widest child. Used by the table layout
-/// to size columns from content, without laying anything out.
-fn natural_width(layout_box: &LayoutBox) -> f32 {
-    if layout_box.image.is_some() {
-        return layout_box.width;
+fn text_width(b: &LayoutBox, text: &str) -> f32 {
+    measure_text_width(text, b.styles.font_size)
+        + b.styles.letter_spacing * text.chars().count() as f32
+}
+
+/// Resolve padding/border/margin edges against containing width.
+fn resolve_edges(b: &mut LayoutBox, containing_width: f32, ctx: &Ctx) {
+    let fs = b.styles.font_size;
+    let edge = |raw: &[String; 4], allow_auto: bool, b: &LayoutBox| -> (Edge, [bool; 4]) {
+        let mut vals = [0.0f32; 4];
+        let mut autos = [false; 4];
+        for i in 0..4 {
+            if allow_auto && raw[i].trim().eq_ignore_ascii_case("auto") {
+                autos[i] = true;
+            } else {
+                vals[i] = eval(&raw[i], containing_width, fs, ctx).unwrap_or(0.0);
+            }
+        }
+        let _ = b;
+        (Edge { top: vals[0], right: vals[1], bottom: vals[2], left: vals[3] }, autos)
+    };
+    let (margin, autos) = edge(&b.styles.margin.clone(), true, b);
+    b.margin = margin;
+    b.margin_auto_left = autos[3];
+    b.margin_auto_right = autos[1];
+    b.padding = edge(&b.styles.padding.clone(), false, b).0;
+    // Border widths count only when the style is not none/hidden
+    // (an author `border: 1px solid` sets both; width alone with
+    // no style paints nothing in CSS).
+    let mut border = edge(&b.styles.border_width.clone(), false, b).0;
+    let widths = [border.top, border.right, border.bottom, border.left];
+    let mut out = [0.0f32; 4];
+    for i in 0..4 {
+        let style = &b.styles.border_style[i];
+        out[i] = if style == "none" || style == "hidden" {
+            0.0
+        } else if style.is_empty() && widths[i] > 0.0 {
+            // Width set without style (e.g. table border attr path):
+            // keep it — several UA defaults rely on this.
+            widths[i]
+        } else {
+            widths[i]
+        };
     }
-    if let Some(ref text) = layout_box.text {
-        return measure_text_width(text, layout_box.styles.font_size);
+    border = Edge { top: out[0], right: out[1], bottom: out[2], left: out[3] };
+    b.border = border;
+    if b.padding.left < 0.0 { b.padding.left = 0.0; }
+    if b.padding.right < 0.0 { b.padding.right = 0.0; }
+    if b.padding.top < 0.0 { b.padding.top = 0.0; }
+    if b.padding.bottom < 0.0 { b.padding.bottom = 0.0; }
+}
+
+fn extras_w(b: &LayoutBox) -> f32 {
+    b.padding.horizontal() + b.border.horizontal()
+}
+fn extras_h(b: &LayoutBox) -> f32 {
+    b.padding.vertical() + b.border.vertical()
+}
+
+/// Specified width as border-box width, if resolvable.
+fn specified_width(b: &LayoutBox, containing_width: f32, ctx: &Ctx) -> Option<f32> {
+    let raw = b.styles.width.as_ref()?;
+    let v = eval(raw, containing_width, b.styles.font_size, ctx)?;
+    Some(if b.styles.box_sizing_border { v } else { v + extras_w(b) })
+}
+fn specified_height(b: &LayoutBox, containing: &Dimensions, ctx: &Ctx) -> Option<f32> {
+    let raw = b.styles.height.as_ref()?;
+    if raw.contains('%') && containing.height.is_none() {
+        return None;
     }
-    let mut w = 0.0f32;
-    for child in &layout_box.children {
-        let cw = natural_width(child);
-        if cw > w {
-            w = cw;
+    let v = eval(raw, containing.height.unwrap_or(0.0), b.styles.font_size, ctx)?;
+    Some(if b.styles.box_sizing_border { v } else { v + extras_h(b) })
+}
+
+fn clamp_width(b: &LayoutBox, mut w: f32, containing_width: f32, ctx: &Ctx) -> f32 {
+    let conv = |v: f32| if b.styles.box_sizing_border { v } else { v + extras_w(b) };
+    if let Some(min) = &b.styles.min_width {
+        if let Some(v) = eval(min, containing_width, b.styles.font_size, ctx) {
+            w = w.max(conv(v));
         }
     }
-    w + layout_box.padding.horizontal() + layout_box.border.horizontal()
+    if let Some(max) = &b.styles.max_width {
+        if let Some(v) = eval(max, containing_width, b.styles.font_size, ctx) {
+            w = w.min(conv(v));
+        }
+    }
+    w.max(0.0)
+}
+fn clamp_height(b: &LayoutBox, mut h: f32, containing: &Dimensions, ctx: &Ctx) -> f32 {
+    let conv = |v: f32| if b.styles.box_sizing_border { v } else { v + extras_h(b) };
+    if let Some(min) = &b.styles.min_height {
+        if !(min.contains('%') && containing.height.is_none()) {
+            if let Some(v) = eval(min, containing.height.unwrap_or(0.0), b.styles.font_size, ctx) {
+                h = h.max(conv(v));
+            }
+        }
+    }
+    if let Some(max) = &b.styles.max_height {
+        if !(max.contains('%') && containing.height.is_none()) {
+            if let Some(v) = eval(max, containing.height.unwrap_or(0.0), b.styles.font_size, ctx) {
+                h = h.min(conv(v));
+            }
+        }
+    }
+    h.max(0.0)
 }
 
-/// Natural height of a box: text runs one line tall, blocks the sum
-/// of their children (they stack vertically).
-fn natural_height(layout_box: &LayoutBox) -> f32 {
-    if layout_box.image.is_some() {
-        return layout_box.height;
+/// Natural (max-content) border-box width, margins excluded.
+fn natural_width(b: &LayoutBox, ctx: &Ctx) -> f32 {
+    // Specified non-% width wins.
+    if let Some(raw) = &b.styles.width {
+        if !raw.contains('%') {
+            if let Some(v) = eval(raw, 0.0, b.styles.font_size, ctx) {
+                let w = if b.styles.box_sizing_border {
+                    v
+                } else {
+                    v + edge_estimate(&b.styles.padding, b, ctx) + edge_estimate(&b.styles.border_width, b, ctx)
+                };
+                return w.max(0.0);
+            }
+        }
     }
-    if layout_box.text.is_some() {
-        return layout_box.styles.font_size * 1.2;
-    }
-    let mut h = 0.0f32;
-    for child in &layout_box.children {
-        h += natural_height(child);
-    }
-    if h == 0.0 {
-        h = layout_box.styles.font_size * 1.2;
-    }
-    h + layout_box.padding.vertical() + layout_box.border.vertical()
+    let pad = edge_estimate(&b.styles.padding, b, ctx);
+    let bor = edge_estimate(&b.styles.border_width, b, ctx);
+    let content = natural_content_width(b, ctx);
+    content + pad + bor
 }
 
-/// Calculate block-level layout
-fn calculate_block_layout(layout_box: &mut LayoutBox, containing_block: &Dimensions) {
-    // Calculate width
-    layout_box.width = containing_block.width;
-    layout_box.content_width = layout_box.width - layout_box.padding.horizontal() - layout_box.border.horizontal() - layout_box.margin.horizontal();
+fn edge_estimate(raw: &[String; 4], b: &LayoutBox, ctx: &Ctx) -> f32 {
+    let l = eval(&raw[3], 0.0, b.styles.font_size, ctx).unwrap_or(0.0);
+    let r = eval(&raw[1], 0.0, b.styles.font_size, ctx).unwrap_or(0.0);
+    (l + r).max(0.0)
+}
 
-    // Calculate children
-    let mut current_y = layout_box.padding.top + layout_box.border.top + layout_box.margin.top;
-    
-    for child in &mut layout_box.children {
-        child.x = layout_box.padding.left + layout_box.border.left;
-        child.y = current_y;
-
-        let child_containing = Dimensions {
-            width: layout_box.content_width,
-            height: containing_block.height,
+fn natural_content_width(b: &LayoutBox, ctx: &Ctx) -> f32 {
+    if let Some(text) = &b.text {
+        return match b.styles.white_space {
+            WhiteSpace::Pre | WhiteSpace::PreWrap => text
+                .split('\n')
+                .map(|line| text_width(b, line))
+                .fold(0.0f32, f32::max),
+            _ => {
+                let collapsed = collapse_ws(text);
+                if collapsed.is_empty() && !text.is_empty() {
+                    // A lone space atom between words: collapse_ws
+                    // trims it to "", but it must still advance.
+                    text_width(b, " ")
+                } else {
+                    // Edge spaces next to inline siblings count
+                    // toward shrink-to-fit width, or the container
+                    // is sized too narrow and the line wraps.
+                    let mut w = text_width(b, &collapsed);
+                    if text.starts_with(|c: char| c.is_whitespace()) {
+                        w += text_width(b, " ");
+                    }
+                    if text.ends_with(|c: char| c.is_whitespace()) {
+                        w += text_width(b, " ");
+                    }
+                    w
+                }
+            }
         };
-        calculate_layout(child, &child_containing);
+    }
+    if b.image.is_some() {
+        if let Some(img) = &b.image {
+            return img.width as f32;
+        }
+    }
+    if let Some(control) = &b.control {
+        return control_natural_width(b, control, ctx);
+    }
+    match b.tag.as_str() {
+        "svg" => return svg_intrinsic(b, ctx).0,
+        "canvas" | "video" | "iframe" | "embed" | "object" => {
+            return b.attr("width").and_then(|w| w.parse().ok()).unwrap_or(300.0);
+        }
+        "img" => {
+            return b.attr("width").and_then(|w| w.trim_end_matches("px").parse().ok()).unwrap_or(0.0);
+        }
+        "br" => return 0.0,
+        "input" => return 170.0,
+        _ => {}
+    }
+    if b.children.is_empty() {
+        return 0.0;
+    }
+    if is_math_tag(&b.tag) {
+        return math_natural_width(b, ctx);
+    }
+    match b.box_type {
+        BoxType::Flex | BoxType::InlineFlex => {
+            let gap = gap_value(&b.styles.column_gap, b, ctx);
+            let items: Vec<&LayoutBox> = b.children.iter().filter(|c| !c.is_out_of_flow()).collect();
+            if matches!(b.styles.flex_direction, FlexDirection::Row | FlexDirection::RowReverse) {
+                let mut total = 0.0;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        total += gap;
+                    }
+                    total += natural_width(item, ctx) + margin_estimate(item, ctx);
+                }
+                total
+            } else {
+                items.iter().map(|i| natural_width(i, ctx) + margin_estimate(i, ctx)).fold(0.0, f32::max)
+            }
+        }
+        BoxType::Grid | BoxType::InlineGrid => {
+            let cols = grid_tracks(b.styles.grid_template_columns.as_deref(), b, ctx);
+            if cols.is_empty() {
+                return b.children.iter().map(|c| natural_width(c, ctx)).fold(0.0, f32::max);
+            }
+            let gap = gap_value(&b.styles.column_gap, b, ctx);
+            let mut total = gap * (cols.len().saturating_sub(1)) as f32;
+            for (ci, track) in cols.iter().enumerate() {
+                total += match track {
+                    Track::Fixed(v) => *v,
+                    _ => b
+                        .children
+                        .iter()
+                        .skip(ci)
+                        .step_by(cols.len())
+                        .map(|c| natural_width(c, ctx))
+                        .fold(0.0, f32::max),
+                };
+            }
+            total
+        }
+        BoxType::Table => table_natural_width(b, ctx),
+        _ => {
+            // Block: widest block child, or widest inline run.
+            let mut widest = 0.0f32;
+            let mut run = 0.0f32;
+            for child in &b.children {
+                if child.is_out_of_flow() || child.box_type == BoxType::None {
+                    continue;
+                }
+                if child.is_inline_level() {
+                    run += natural_width(child, ctx) + margin_estimate(child, ctx);
+                } else {
+                    widest = widest.max(run);
+                    run = 0.0;
+                    widest = widest.max(natural_width(child, ctx) + margin_estimate(child, ctx));
+                }
+            }
+            widest.max(run)
+        }
+    }
+}
 
-        // TK2-18: apply text-align. A text run's box is only as wide
-        // as the text itself, so the stored alignment (which the
-        // renderer never used) offsets it within the parent's content
-        // width — all the leftover space for right, half for center.
-        // The text box carries its parent element's styles (cloned in
-        // build_layout_tree), so this is the element's alignment.
-        // Justify behaves as left: there is no line wrapping, so a
-        // single line has nothing to stretch.
-        if child.text.is_some() {
-            let leftover = layout_box.content_width - child.width;
-            if leftover > 0.0 {
-                match child.styles.text_align {
-                    TextAlign::Center => child.x += leftover / 2.0,
-                    TextAlign::Right => child.x += leftover,
-                    _ => {}
+fn margin_estimate(b: &LayoutBox, ctx: &Ctx) -> f32 {
+    edge_estimate(&b.styles.margin, b, ctx)
+}
+
+fn gap_value(raw: &Option<String>, b: &LayoutBox, ctx: &Ctx) -> f32 {
+    raw.as_ref()
+        .and_then(|g| eval(g, 0.0, b.styles.font_size, ctx))
+        .unwrap_or(0.0)
+        .max(0.0)
+}
+
+fn collapse_ws(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = true;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    String::from(out.trim())
+}
+
+fn control_natural_width(b: &LayoutBox, control: &Control, ctx: &Ctx) -> f32 {
+    let fs = b.styles.font_size;
+    let char_w = fs * 0.6;
+    match control.kind.as_str() {
+        "checkbox" | "radio" => 13.0,
+        "range" => 129.0,
+        "color" => 44.0,
+        "hidden" => 0.0,
+        "submit" | "reset" | "button" if b.tag == "input" => {
+            let label = if control.value.is_empty() {
+                match control.kind.as_str() {
+                    "submit" => "Submit",
+                    "reset" => "Reset",
+                    _ => "",
+                }
+            } else {
+                &control.value
+            };
+            measure_text_width(label, fs) + 12.0
+        }
+        "file" => 220.0,
+        "select" => {
+            let widest = control
+                .options
+                .iter()
+                .map(|o| measure_text_width(o, fs))
+                .fold(0.0f32, f32::max);
+            widest + 28.0
+        }
+        "textarea" => {
+            let cols: f32 = b.attr("cols").and_then(|c| c.parse().ok()).unwrap_or(20.0);
+            cols * char_w + 8.0
+        }
+        "button" => {
+            // Label children measured by caller path (children exist);
+            // value fallback here.
+            if b.children.is_empty() {
+                measure_text_width(&control.value, fs) + 12.0
+            } else {
+                b.children.iter().map(|c| natural_width(c, ctx)).sum::<f32>() + 4.0
+            }
+        }
+        _ => {
+            let size: f32 = b.attr("size").and_then(|s| s.parse().ok()).unwrap_or(20.0);
+            (size * char_w + 8.0).min(320.0)
+        }
+    }
+}
+
+fn svg_intrinsic(b: &LayoutBox, ctx: &Ctx) -> (f32, f32) {
+    let viewbox = b.attr("viewBox").or_else(|| b.attr("viewbox"));
+    let (mut vb_w, mut vb_h) = (0.0f32, 0.0f32);
+    if let Some(vb) = viewbox {
+        let nums: Vec<f32> = vb
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|p| !p.is_empty())
+            .filter_map(|p| p.parse().ok())
+            .collect();
+        if nums.len() == 4 {
+            vb_w = nums[2];
+            vb_h = nums[3];
+        }
+    }
+    let attr_w = b.attr("width").and_then(|w| eval(w, ctx.vw, b.styles.font_size, ctx));
+    let attr_h = b.attr("height").and_then(|h| eval(h, ctx.vh, b.styles.font_size, ctx));
+    match (attr_w, attr_h) {
+        (Some(w), Some(h)) => (w, h),
+        (Some(w), None) => {
+            if vb_w > 0.0 && vb_h > 0.0 {
+                (w, w * vb_h / vb_w)
+            } else {
+                (w, 150.0)
+            }
+        }
+        (None, Some(h)) => {
+            if vb_w > 0.0 && vb_h > 0.0 {
+                (h * vb_w / vb_h, h)
+            } else {
+                (300.0, h)
+            }
+        }
+        (None, None) => {
+            if vb_w > 0.0 && vb_h > 0.0 {
+                (vb_w, vb_h)
+            } else {
+                (300.0, 150.0)
+            }
+        }
+    }
+}
+
+fn is_math_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "math" | "mrow" | "mfrac" | "msup" | "msub" | "msubsup" | "msqrt" | "mroot" | "mtable"
+            | "mtr" | "mtd" | "mstyle" | "mfenced" | "menclose" | "mover" | "munder"
+            | "munderover" | "mpadded" | "mphantom" | "msemantics"
+    )
+}
+
+fn math_natural_width(b: &LayoutBox, ctx: &Ctx) -> f32 {
+    match b.tag.as_str() {
+        "mfrac" => {
+            b.children.iter().map(|c| natural_width(c, ctx)).fold(0.0, f32::max) + 8.0
+        }
+        "msqrt" => {
+            b.children.iter().map(|c| natural_width(c, ctx)).sum::<f32>()
+                + b.styles.font_size * 0.7
+        }
+        "mroot" => {
+            let base = b.children.first().map(|c| natural_width(c, ctx)).unwrap_or(0.0);
+            base + b.styles.font_size * 0.9
+        }
+        "mtable" => {
+            let mut cols: Vec<f32> = Vec::new();
+            for row in &b.children {
+                for (ci, cell) in row.children.iter().enumerate() {
+                    let w = natural_width(cell, ctx) + 8.0;
+                    if ci >= cols.len() {
+                        cols.push(w);
+                    } else {
+                        cols[ci] = cols[ci].max(w);
+                    }
+                }
+            }
+            cols.iter().sum()
+        }
+        _ => b.children.iter().map(|c| natural_width(c, ctx)).sum(),
+    }
+}
+
+// ---------------------------------------------------------------------
+// Core layout dispatch
+// ---------------------------------------------------------------------
+
+fn calculate_layout(
+    b: &mut LayoutBox,
+    containing: &Dimensions,
+    ctx: &Ctx,
+    abs_cb: AbsCb,
+    abs_pos: (f32, f32),
+) {
+    if b.box_type == BoxType::None {
+        b.width = 0.0;
+        b.height = 0.0;
+        return;
+    }
+    resolve_edges(b, containing.width, ctx);
+
+    // Relative/sticky offset (visual; flow position kept by parent).
+    let mut rel_dx = 0.0f32;
+    let mut rel_dy = 0.0f32;
+    if matches!(b.styles.position, Position::Relative | Position::Sticky) {
+        if let Some(l) = &b.styles.left {
+            rel_dx = eval(l, containing.width, b.styles.font_size, ctx).unwrap_or(0.0);
+        } else if let Some(r) = &b.styles.right {
+            rel_dx = -eval(r, containing.width, b.styles.font_size, ctx).unwrap_or(0.0);
+        }
+        if let Some(t) = &b.styles.top {
+            rel_dy = eval(t, containing.height.unwrap_or(0.0), b.styles.font_size, ctx).unwrap_or(0.0);
+        } else if let Some(bot) = &b.styles.bottom {
+            rel_dy = -eval(bot, containing.height.unwrap_or(0.0), b.styles.font_size, ctx).unwrap_or(0.0);
+        }
+    }
+    b.visual_dx = rel_dx;
+    b.visual_dy = rel_dy;
+    let abs_pos = (abs_pos.0 + rel_dx, abs_pos.1 + rel_dy);
+
+    // Width.
+    let shrink = containing.shrink
+        || b.is_out_of_flow()
+        || b.styles.float != Float::None
+        || matches!(b.box_type, BoxType::InlineBlock | BoxType::InlineFlex | BoxType::InlineGrid)
+        || b.control.is_some()
+        || b.svg.is_some()
+        || matches!(b.tag.as_str(), "img" | "canvas" | "video" | "iframe" | "math");
+    let mut width = if let Some(forced) = containing.forced_width {
+        forced
+    } else if let Some(spec) = specified_width(b, containing.width, ctx) {
+        spec
+    } else if b.box_type == BoxType::Table && b.styles.table_layout_fixed {
+        natural_width(b, ctx)
+    } else if b.text.is_some() {
+        natural_width(b, ctx)
+    } else if shrink {
+        natural_width(b, ctx).min(containing.width - b.margin.horizontal())
+    } else {
+        containing.width - b.margin.horizontal()
+    };
+    // Replaced-element aspect handling for img.
+    if b.tag == "img" {
+        if let Some(img) = &b.image {
+            let (iw, ih) = (img.width as f32, img.height as f32);
+            if b.styles.width.is_none() && containing.forced_width.is_none() {
+                width = iw + extras_w(b);
+                if width > containing.width && containing.width > 0.0 {
+                    width = containing.width;
+                }
+            }
+            let _ = ih;
+        }
+    }
+    width = clamp_width(b, width, containing.width, ctx);
+    if width < extras_w(b) {
+        width = extras_w(b);
+    }
+    b.width = width;
+    b.content_width = (width - extras_w(b)).max(0.0);
+
+    // Definite height, if any.
+    let mut definite_height = containing.forced_height.or_else(|| specified_height(b, containing, ctx));
+    if definite_height.is_none() {
+        if let Some(ratio) = b.styles.aspect_ratio {
+            if ratio > 0.0 {
+                definite_height = Some(b.content_width / ratio + extras_h(b));
+            }
+        }
+    }
+    if definite_height.is_none() && b.tag == "img" {
+        if let Some(img) = &b.image {
+            let (iw, ih) = (img.width as f32, img.height as f32);
+            if iw > 0.0 {
+                definite_height = Some(b.content_width * ih / iw + extras_h(b));
+            }
+        }
+    }
+    if definite_height.is_none() && b.svg.is_some() {
+        let (iw, ih) = svg_intrinsic(b, ctx);
+        if iw > 0.0 {
+            definite_height = Some(b.content_width * ih / iw + extras_h(b));
+        }
+    }
+    if definite_height.is_none()
+        && matches!(b.tag.as_str(), "canvas" | "video" | "iframe" | "embed" | "object")
+    {
+        definite_height = Some(
+            b.attr("height").and_then(|h| h.parse().ok()).unwrap_or(150.0) + extras_h(b),
+        );
+    }
+
+    // Containing block for absolute descendants: this box's padding
+    // box if positioned/transformed, else inherited.
+    let positioned = b.styles.position != Position::Static || !b.styles.transform.is_identity();
+    let child_abs_cb = if positioned {
+        AbsCb {
+            x: abs_pos.0 + b.border.left,
+            y: abs_pos.1 + b.border.top,
+            width: (b.width - b.border.horizontal()).max(0.0),
+            height: definite_height
+                .map(|h| (h - b.border.vertical()).max(0.0))
+                .unwrap_or(0.0),
+        }
+    } else {
+        abs_cb
+    };
+
+    let content_height = if b.text.is_some() {
+        b.styles.line_height(ctx)
+    } else if b.control.is_some() && b.tag != "button" {
+        control_content_height(b, ctx)
+    } else if b.svg.is_some() || matches!(b.tag.as_str(), "img" | "canvas" | "video" | "iframe") {
+        definite_height.map(|h| (h - extras_h(b)).max(0.0)).unwrap_or(0.0)
+    } else if is_math_tag(&b.tag) {
+        layout_math(b, definite_height, ctx, child_abs_cb, abs_pos)
+    } else {
+        match b.box_type {
+            BoxType::Flex | BoxType::InlineFlex => {
+                layout_flex(b, definite_height, ctx, child_abs_cb, abs_pos)
+            }
+            BoxType::Grid | BoxType::InlineGrid => {
+                layout_grid(b, definite_height, ctx, child_abs_cb, abs_pos)
+            }
+            BoxType::Table => layout_table(b, definite_height, ctx, child_abs_cb, abs_pos),
+            _ => layout_block_children(b, definite_height, ctx, child_abs_cb, abs_pos),
+        }
+    };
+
+    let mut height = definite_height.unwrap_or(content_height + extras_h(b));
+    height = clamp_height(b, height, containing, ctx);
+    b.height = height.max(0.0);
+    b.content_height = (b.height - extras_h(b)).max(0.0);
+    // Keep any wider scroll extent layout_block_children found
+    // (e.g. a fixed-layout table overflowing its container).
+    b.scroll_width = b.scroll_width.max(b.content_width);
+    b.scroll_height = content_height.max(b.content_height);
+
+    // Out-of-flow children (need final height for bottom offsets).
+    let final_abs_cb = if positioned {
+        AbsCb { height: (b.height - b.border.vertical()).max(0.0), ..child_abs_cb }
+    } else {
+        abs_cb
+    };
+    layout_out_of_flow(b, ctx, final_abs_cb, abs_pos);
+
+    // Transform translate (visual offset; % of own border box).
+    if !b.styles.transform.is_identity() {
+        if let Some(tx) = &b.styles.transform.tx {
+            b.visual_dx += eval(tx, b.width, b.styles.font_size, ctx).unwrap_or(0.0);
+        }
+        if let Some(ty) = &b.styles.transform.ty {
+            b.visual_dy += eval(ty, b.height, b.styles.font_size, ctx).unwrap_or(0.0);
+        }
+    }
+}
+
+fn control_content_height(b: &LayoutBox, ctx: &Ctx) -> f32 {
+    let Some(control) = &b.control else { return 0.0 };
+    match control.kind.as_str() {
+        "checkbox" | "radio" => 13.0,
+        "range" => 21.0,
+        "color" => 23.0,
+        "textarea" => {
+            let rows: f32 = b.attr("rows").and_then(|r| r.parse().ok()).unwrap_or(2.0);
+            rows * b.styles.line_height(ctx)
+        }
+        _ => b.styles.line_height(ctx),
+    }
+}
+
+fn layout_out_of_flow(b: &mut LayoutBox, ctx: &Ctx, abs_cb: AbsCb, abs_pos: (f32, f32)) {
+    for i in 0..b.children.len() {
+        if !b.children[i].is_out_of_flow() || b.children[i].box_type == BoxType::None {
+            continue;
+        }
+        let fixed = b.children[i].styles.position == Position::Fixed;
+        let cb = if fixed {
+            AbsCb { x: 0.0, y: 0.0, width: ctx.vw, height: ctx.vh }
+        } else {
+            abs_cb
+        };
+        // Provisional layout to learn size (shrink-to-fit).
+        let dims = Dimensions::shrink(cb.width, Some(cb.height));
+        // Position relative to parent border-box origin.
+        let parent_abs = abs_pos;
+        let child = &mut b.children[i];
+        child.x = cb.x - parent_abs.0;
+        child.y = cb.y - parent_abs.1;
+        calculate_layout(child, &dims, ctx, cb, (cb.x, cb.y));
+        // Now place by offsets. Both left+right with auto width
+        // stretches (re-layout forced).
+        let fs = child.styles.font_size;
+        let left = child.styles.left.as_ref().and_then(|v| eval(v, cb.width, fs, ctx));
+        let right = child.styles.right.as_ref().and_then(|v| eval(v, cb.width, fs, ctx));
+        let top = child.styles.top.as_ref().and_then(|v| eval(v, cb.height, fs, ctx));
+        let bottom = child.styles.bottom.as_ref().and_then(|v| eval(v, cb.height, fs, ctx));
+        if let (Some(l), Some(r)) = (left, right) {
+            if child.styles.width.is_none() {
+                let target = (cb.width - l - r - child.margin.horizontal()).max(0.0);
+                if (target - child.width).abs() > 0.5 {
+                    let dims2 = Dimensions {
+                        width: cb.width,
+                        height: Some(cb.height),
+                        forced_width: Some(target),
+                        forced_height: None,
+                        shrink: true,
+                    };
+                    calculate_layout(child, &dims2, ctx, cb, (cb.x, cb.y));
                 }
             }
         }
-
-        current_y += child.height;
-    }
-
-    // Calculate height
-    layout_box.content_height = current_y;
-    layout_box.height = layout_box.content_height + layout_box.padding.vertical() + layout_box.border.vertical() + layout_box.margin.vertical();
-}
-
-/// Calculate inline layout
-fn calculate_inline_layout(layout_box: &mut LayoutBox, containing_block: &Dimensions) {
-    // Simple inline layout - text size from the proportional font
-    // (#86; this used `text.len()` — byte length, not chars — times
-    // a fixed per-char width, so it also miscounted non-ASCII text).
-    if let Some(ref text) = layout_box.text {
-        let char_height = layout_box.styles.font_size * 1.2;
-
-        layout_box.content_width = measure_text_width(text, layout_box.styles.font_size);
-        layout_box.content_height = char_height;
-    } else {
-        layout_box.content_width = 0.0;
-        layout_box.content_height = layout_box.styles.font_size;
-    }
-
-    layout_box.width = layout_box.content_width + layout_box.padding.horizontal() + layout_box.border.horizontal();
-    layout_box.height = layout_box.content_height + layout_box.padding.vertical() + layout_box.border.vertical();
-}
-
-/// Calculate inline-block layout
-fn calculate_inline_block_layout(layout_box: &mut LayoutBox, containing_block: &Dimensions) {
-    // Stage 72: an <img> box already carries its display size;
-    // scale it down (keeping aspect) if wider than the container.
-    if layout_box.image.is_some() {
-        if layout_box.width > containing_block.width && containing_block.width > 0.0 {
-            let scale = containing_block.width / layout_box.width;
-            layout_box.width *= scale;
-            layout_box.height *= scale;
+        if let (Some(t), Some(bot)) = (top, bottom) {
+            if child.styles.height.is_none() {
+                let target = (cb.height - t - bot - child.margin.vertical()).max(0.0);
+                if (target - child.height).abs() > 0.5 {
+                    let dims2 = Dimensions {
+                        width: cb.width,
+                        height: Some(cb.height),
+                        forced_width: Some(child.width),
+                        forced_height: Some(target),
+                        shrink: true,
+                    };
+                    calculate_layout(child, &dims2, ctx, cb, (cb.x, cb.y));
+                }
+            }
         }
-        layout_box.content_width = layout_box.width;
-        layout_box.content_height = layout_box.height;
-        return;
+        let margin_left = if child.margin_auto_left && left.is_some() && right.is_some() {
+            ((cb.width - left.unwrap() - right.unwrap() - child.width) / 2.0).max(0.0)
+        } else {
+            child.margin.left
+        };
+        child.x = cb.x - parent_abs.0
+            + match (left, right) {
+                (Some(l), _) => l + margin_left,
+                (None, Some(r)) => cb.width - r - child.margin.right - child.width,
+                (None, None) => b.border.left + b.padding.left + child.margin.left,
+            };
+        child.y = cb.y - parent_abs.1
+            + match (top, bottom) {
+                (Some(t), _) => t + child.margin.top,
+                (None, Some(bot)) => cb.height - bot - child.margin.bottom - child.height,
+                (None, None) => b.border.top + b.padding.top + child.margin.top,
+            };
     }
-    // Similar to block but with natural width
-    if layout_box.width == 0.0 {
-        layout_box.width = 100.0; // Default width
+}
+
+// ---------------------------------------------------------------------
+// Block + inline layout
+// ---------------------------------------------------------------------
+
+struct FloatBox {
+    side: Float,
+    width: f32,
+    y_start: f32,
+    y_end: f32,
+}
+
+/// Lay out children of a block container; returns content height.
+fn layout_block_children(
+    b: &mut LayoutBox,
+    definite_height: Option<f32>,
+    ctx: &Ctx,
+    abs_cb: AbsCb,
+    abs_pos: (f32, f32),
+) -> f32 {
+    split_text_children(b);
+    let content_x = b.border.left + b.padding.left;
+    let content_y = b.border.top + b.padding.top;
+    let content_w = b.content_width;
+    let child_height_basis = definite_height.map(|h| (h - extras_h(b)).max(0.0));
+    let mut cursor = content_y;
+    let mut prev_bottom_margin: Option<f32> = None;
+    let mut floats: Vec<FloatBox> = Vec::new();
+    let mut i = 0usize;
+    while i < b.children.len() {
+        if b.children[i].box_type == BoxType::None || b.children[i].is_out_of_flow() {
+            i += 1;
+            continue;
+        }
+        // Floats: out of flow, anchored at the current cursor.
+        if b.children[i].styles.float != Float::None {
+            let side = b.children[i].styles.float;
+            let dims = Dimensions::shrink(content_w, child_height_basis);
+            let child_abs = (abs_pos.0 + content_x, abs_pos.1 + cursor);
+            let child = &mut b.children[i];
+            child.x = content_x;
+            child.y = cursor;
+            calculate_layout(child, &dims, ctx, abs_cb, child_abs);
+            let fw = child.width + child.margin.horizontal();
+            // Stack below earlier floats on the same side if needed.
+            let mut fy = cursor;
+            for f in &floats {
+                if f.side == side && fy < f.y_end && content_w - fw < f.width {
+                    fy = f.y_end;
+                }
+            }
+            child.y = fy + child.margin.top;
+            child.x = if side == Float::Left {
+                content_x + child.margin.left
+            } else {
+                content_x + content_w - child.margin.right - child.width
+            };
+            floats.push(FloatBox {
+                side,
+                width: fw,
+                y_start: fy,
+                y_end: fy + child.height + child.margin.vertical(),
+            });
+            i += 1;
+            continue;
+        }
+        if b.children[i].is_inline_level() {
+            // Inline run: consecutive inline-level children.
+            let start = i;
+            while i < b.children.len()
+                && b.children[i].box_type != BoxType::None
+                && !b.children[i].is_out_of_flow()
+                && b.children[i].styles.float == Float::None
+                && b.children[i].is_inline_level()
+            {
+                i += 1;
+            }
+            let run_height = layout_inline_run(
+                b,
+                start,
+                i,
+                content_x,
+                cursor,
+                content_w,
+                child_height_basis,
+                ctx,
+                abs_cb,
+                abs_pos,
+                &floats,
+            );
+            if run_height > 0.0 {
+                cursor += run_height;
+                prev_bottom_margin = Some(0.0);
+            }
+            continue;
+        }
+        // Block-level child.
+        if !b.children[i].styles.clear.is_empty() && b.children[i].styles.clear != "none" {
+            let clear = b.children[i].styles.clear.clone();
+            for f in &floats {
+                if clear == "both"
+                    || (clear == "left" && f.side == Float::Left)
+                    || (clear == "right" && f.side == Float::Right)
+                {
+                    cursor = cursor.max(f.y_end);
+                }
+            }
+        }
+        let dims = Dimensions::child(content_w, child_height_basis);
+        let child = &mut b.children[i];
+        // Margin collapsing between block siblings.
+        let gap = match prev_bottom_margin {
+            Some(prev) => prev.max(child_margin_top_estimate(child, content_w, ctx)),
+            None => child_margin_top_estimate(child, content_w, ctx),
+        };
+        child.y = cursor + gap;
+        child.x = content_x;
+        let child_abs = (abs_pos.0 + child.x, abs_pos.1 + child.y);
+        calculate_layout(child, &dims, ctx, abs_cb, child_abs);
+        // Horizontal placement incl. auto margins / specified width.
+        let leftover = content_w - child.width - child.margin.horizontal();
+        let mut x = content_x + child.margin.left;
+        if leftover > 0.0 {
+            if child.margin_auto_left && child.margin_auto_right {
+                x += leftover / 2.0;
+            } else if child.margin_auto_left {
+                x += leftover;
+            }
+        }
+        child.x = x;
+        cursor = child.y + child.height;
+        prev_bottom_margin = Some(child.margin.bottom);
+        i += 1;
+    }
+    let mut content_height = cursor - content_y + prev_bottom_margin.unwrap_or(0.0);
+    // Floats contribute if the container establishes containment
+    // (overflow != visible) — approx for clearfix-less pages too
+    // when the box would otherwise be empty.
+    if b.styles.overflow_y != Overflow::Visible || content_height <= 0.0 {
+        for f in &floats {
+            content_height = content_height.max(f.y_end - content_y);
+        }
+    }
+    // Track scroll extent.
+    let mut scroll_w = content_w;
+    for child in &b.children {
+        if child.box_type != BoxType::None {
+            scroll_w = scroll_w.max(child.x - content_x + child.width);
+        }
+    }
+    b.scroll_width = scroll_w;
+    content_height.max(0.0)
+}
+
+fn child_margin_top_estimate(child: &LayoutBox, containing_width: f32, ctx: &Ctx) -> f32 {
+    if child.styles.margin[0].trim().eq_ignore_ascii_case("auto") {
+        0.0
+    } else {
+        eval(&child.styles.margin[0], containing_width, child.styles.font_size, ctx).unwrap_or(0.0)
+    }
+}
+
+/// Split text children into word atoms (normal wrapping), line
+/// atoms (pre), or leave whole (nowrap). Idempotent: word atoms
+/// contain no spaces; pre lines contain no '\n'.
+fn split_text_children(b: &mut LayoutBox) {
+    let mut out: Vec<LayoutBox> = Vec::with_capacity(b.children.len());
+    for child in b.children.drain(..) {
+        if child.text.is_none() || child.tag == "textarea" {
+            out.push(child);
+            continue;
+        }
+        let text = child.text.clone().unwrap();
+        match child.styles.white_space {
+            WhiteSpace::Pre | WhiteSpace::PreWrap | WhiteSpace::PreLine => {
+                let lines: Vec<&str> = text.split('\n').collect();
+                for (li, line) in lines.iter().enumerate() {
+                    if li > 0 {
+                        out.push(br_box(&child));
+                    }
+                    if !line.is_empty() {
+                        let mut atom = clone_text_box(&child, line);
+                        if child.styles.white_space == WhiteSpace::PreLine {
+                            atom.text = Some(collapse_ws(line));
+                        }
+                        out.push(atom);
+                    }
+                }
+            }
+            WhiteSpace::Nowrap => {
+                let collapsed = collapse_ws_preserve_edges(&text);
+                if !collapsed.is_empty() {
+                    out.push(clone_text_box(&child, &collapsed));
+                }
+            }
+            WhiteSpace::Normal => {
+                // Words and single-space separators. Edge spaces
+                // matter when the text node sits next to an inline
+                // element ("Score: <span>0</span> | Reach"): emit
+                // them as space atoms; line layout trims them at
+                // line edges.
+                if text.starts_with(|c: char| c.is_whitespace())
+                    && text.chars().any(|c| !c.is_whitespace())
+                {
+                    out.push(clone_text_box(&child, " "));
+                }
+                let mut word = String::new();
+                let mut pending_space = false;
+                let mut first = true;
+                for ch in text.chars() {
+                    if ch.is_whitespace() {
+                        if !word.is_empty() {
+                            if pending_space && !first {
+                                out.push(clone_text_box(&child, " "));
+                            }
+                            out.push(clone_text_box(&child, &word));
+                            word.clear();
+                            first = false;
+                        }
+                        pending_space = true;
+                    } else {
+                        word.push(ch);
+                    }
+                }
+                if !word.is_empty() {
+                    if pending_space && !first {
+                        out.push(clone_text_box(&child, " "));
+                    }
+                    out.push(clone_text_box(&child, &word));
+                } else if pending_space && !first {
+                    // Trailing space before an inline sibling.
+                    out.push(clone_text_box(&child, " "));
+                } else if pending_space && first {
+                    // Whitespace-only: a single space atom (trimmed
+                    // at line edges; gives spacing between inlines).
+                    out.push(clone_text_box(&child, " "));
+                }
+            }
+        }
+    }
+    b.children = out;
+}
+
+fn collapse_ws_preserve_edges(text: &str) -> String {
+    let mut out = String::new();
+    let mut last_space = false;
+    for ch in text.chars() {
+        if ch.is_whitespace() {
+            if !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    out
+}
+
+/// Text atoms carry font/colour/decoration from their parent
+/// element, but NOT its box model (width/padding/background/…):
+/// copying those made every word as wide as its container.
+fn sanitize_text_styles(styles: &mut LayoutStyles) {
+    styles.display = BoxType::Inline;
+    styles.position = Position::Static;
+    styles.top = None;
+    styles.right = None;
+    styles.bottom = None;
+    styles.left = None;
+    styles.width = None;
+    styles.height = None;
+    styles.min_width = None;
+    styles.max_width = None;
+    styles.min_height = None;
+    styles.max_height = None;
+    styles.margin = core::array::from_fn(|_| String::from("0"));
+    styles.padding = core::array::from_fn(|_| String::from("0"));
+    styles.border_width = core::array::from_fn(|_| String::from("0"));
+    styles.border_color = [None; 4];
+    styles.background_color = None;
+    styles.background_gradient = None;
+    styles.opacity = 1.0;
+    styles.z_auto = true;
+    styles.z_index = 0;
+    styles.overflow_x = Overflow::Visible;
+    styles.overflow_y = Overflow::Visible;
+    styles.float = Float::None;
+    styles.transform = Transform::identity();
+    styles.box_shadow = None;
+    styles.flex_grow = 0.0;
+    styles.flex_basis = None;
+}
+
+fn clone_text_box(src: &LayoutBox, text: &str) -> LayoutBox {
+    let mut styles = src.styles.clone();
+    sanitize_text_styles(&mut styles);
+    let mut atom = LayoutBox::new(&src.tag, BoxType::Inline, styles, "");
+    atom.dom_path = src.dom_path.clone();
+    atom.is_link = src.is_link;
+    atom.text = Some(String::from(text));
+    atom
+}
+
+fn br_box(src: &LayoutBox) -> LayoutBox {
+    let mut styles = src.styles.clone();
+    sanitize_text_styles(&mut styles);
+    let mut atom = LayoutBox::new("br", BoxType::Inline, styles, "");
+    atom.dom_path = src.dom_path.clone();
+    atom
+}
+
+/// Lay out an inline run b.children[start..end]; returns height.
+#[allow(clippy::too_many_arguments)]
+fn layout_inline_run(
+    b: &mut LayoutBox,
+    start: usize,
+    end: usize,
+    content_x: f32,
+    top: f32,
+    content_w: f32,
+    height_basis: Option<f32>,
+    ctx: &Ctx,
+    abs_cb: AbsCb,
+    abs_pos: (f32, f32),
+    floats: &[FloatBox],
+) -> f32 {
+    // First lay out every atom (shrink-to-fit).
+    for i in start..end {
+        let child = &mut b.children[i];
+        if child.tag == "br" {
+            child.width = 0.0;
+            child.height = child.styles.line_height(ctx);
+            child.content_width = 0.0;
+            child.content_height = child.height;
+            continue;
+        }
+        let dims = Dimensions::shrink(content_w, height_basis);
+        child.x = content_x;
+        child.y = top;
+        calculate_layout(child, &dims, ctx, abs_cb, (abs_pos.0 + content_x, abs_pos.1 + top));
+    }
+    let align = b.styles.text_align;
+    let nowrap = matches!(b.styles.white_space, WhiteSpace::Nowrap | WhiteSpace::Pre);
+    // Build lines: Vec of (atom indices, width, height).
+    let mut lines: Vec<(Vec<usize>, f32, f32)> = Vec::new();
+    let mut line: Vec<usize> = Vec::new();
+    let mut line_w = 0.0f32;
+    let mut line_h = 0.0f32;
+    let mut y = top;
+    let avail = |y: f32, floats: &[FloatBox]| -> (f32, f32) {
+        let mut left = 0.0f32;
+        let mut right = 0.0f32;
+        for f in floats {
+            if y >= f.y_start && y < f.y_end {
+                match f.side {
+                    Float::Left => left = left.max(f.width),
+                    Float::Right => right = right.max(f.width),
+                    Float::None => {}
+                }
+            }
+        }
+        (left, (content_w - left - right).max(10.0))
+    };
+    let mut i = start;
+    while i < end {
+        let child = &b.children[i];
+        if child.tag == "br" {
+            lines.push((core::mem::take(&mut line), line_w, line_h.max(child.height)));
+            line_w = 0.0;
+            line_h = 0.0;
+            y += lines.last().map(|l| l.2).unwrap_or(0.0);
+            i += 1;
+            continue;
+        }
+        let is_space = child.text.as_deref() == Some(" ");
+        let atom_w = child.width + child.margin.horizontal();
+        let (_, avail_w) = avail(y, floats);
+        if !nowrap
+            && !line.is_empty()
+            && !is_space
+            && line_w + atom_w > avail_w + 0.5
+        {
+            // Wrap before this atom.
+            lines.push((core::mem::take(&mut line), line_w, line_h));
+            y += line_h;
+            line_w = 0.0;
+            line_h = 0.0;
+            continue; // retry atom on the new line
+        }
+        if line.is_empty() && is_space {
+            // Trim leading space.
+            b.children[i].width = 0.0;
+            i += 1;
+            continue;
+        }
+        line_w += atom_w;
+        line_h = line_h.max(child.height + child.margin.vertical());
+        line.push(i);
+        i += 1;
+    }
+    if !line.is_empty() || lines.is_empty() {
+        lines.push((line, line_w, line_h));
+    }
+    // Place lines.
+    let mut cursor_y = top;
+    let mut total_h = 0.0f32;
+    let line_count = lines.len();
+    for (li, (atoms, width, height)) in lines.into_iter().enumerate() {
+        // Trim trailing space width.
+        let mut width = width;
+        if let Some(&last) = atoms.last() {
+            if b.children[last].text.as_deref() == Some(" ") {
+                width -= b.children[last].width;
+            }
+        }
+        let has_content = atoms.iter().any(|&a| {
+            b.children[a].text.as_deref() != Some(" ") && b.children[a].tag != "br"
+        });
+        let height = if has_content { height } else { 0.0 };
+        let (float_left, avail_w) = avail(cursor_y, floats);
+        let leftover = (avail_w - width).max(0.0);
+        let mut x = content_x + float_left
+            + match align {
+                TextAlign::Center => leftover / 2.0,
+                TextAlign::Right => leftover,
+                _ => 0.0,
+            };
+        // Justify: spread leftover over spaces (not last line).
+        let space_count = atoms
+            .iter()
+            .filter(|&&a| b.children[a].text.as_deref() == Some(" "))
+            .count();
+        let justify_extra = if align == TextAlign::Justify && li + 1 < line_count && space_count > 0 {
+            leftover / space_count as f32
+        } else {
+            0.0
+        };
+        for &a in &atoms {
+            let child = &mut b.children[a];
+            let atom_w = child.width + child.margin.horizontal();
+            child.x = x + child.margin.left;
+            // Vertical alignment within the line.
+            let child_h = child.height + child.margin.vertical();
+            child.y = cursor_y
+                + match child.styles.vertical_align {
+                    VerticalAlign::Top | VerticalAlign::TextTop => 0.0,
+                    VerticalAlign::Bottom | VerticalAlign::TextBottom => height - child_h,
+                    VerticalAlign::Middle => (height - child_h) / 2.0,
+                    VerticalAlign::Sub => (height - child_h).max(0.0) + child.styles.font_size * 0.15,
+                    VerticalAlign::Super => -child.styles.font_size * 0.35,
+                    VerticalAlign::Baseline => height - child_h,
+                }
+                + child.margin.top;
+            x += atom_w;
+            if child.text.as_deref() == Some(" ") {
+                x += justify_extra;
+            }
+        }
+        cursor_y += height;
+        total_h += height;
+    }
+    total_h
+}
+
+// ---------------------------------------------------------------------
+// Flex layout
+// ---------------------------------------------------------------------
+
+fn layout_flex(
+    b: &mut LayoutBox,
+    definite_height: Option<f32>,
+    ctx: &Ctx,
+    abs_cb: AbsCb,
+    abs_pos: (f32, f32),
+) -> f32 {
+    split_text_children(b);
+    // Anonymous text runs become flex items: merge consecutive text
+    // atoms into one item box so words don't become separate items.
+    merge_text_items(b);
+    let content_x = b.border.left + b.padding.left;
+    let content_y = b.border.top + b.padding.top;
+    let content_w = b.content_width;
+    let content_h_def = definite_height.map(|h| (h - extras_h(b)).max(0.0));
+    let row = matches!(b.styles.flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
+    let reverse = matches!(
+        b.styles.flex_direction,
+        FlexDirection::RowReverse | FlexDirection::ColumnReverse
+    );
+    let main_gap = if row {
+        gap_value(&b.styles.column_gap, b, ctx)
+    } else {
+        gap_value(&b.styles.row_gap, b, ctx)
+    };
+    let cross_gap = if row {
+        gap_value(&b.styles.row_gap, b, ctx)
+    } else {
+        gap_value(&b.styles.column_gap, b, ctx)
+    };
+    // Item indices in order-modified document order.
+    let mut items: Vec<usize> = (0..b.children.len())
+        .filter(|&i| b.children[i].box_type != BoxType::None && !b.children[i].is_out_of_flow())
+        .collect();
+    items.sort_by_key(|&i| b.children[i].styles.order);
+    if items.is_empty() {
+        return 0.0;
+    }
+    let container_main = if row { content_w } else { content_h_def.unwrap_or(f32::INFINITY) };
+    let container_cross = if row { content_h_def } else { Some(content_w) };
+
+    // Hypothetical main sizes.
+    let mut hypo: Vec<f32> = Vec::new(); // border-box main size
+    for &i in &items {
+        let child = &b.children[i];
+        let basis = flex_basis_size(child, row, container_main, content_w, ctx);
+        hypo.push(basis);
+    }
+    // Break into lines (wrap only when main size is definite).
+    let mut lines: Vec<Vec<usize>> = Vec::new(); // positions into items
+    let mut cur: Vec<usize> = Vec::new();
+    let mut cur_main = 0.0f32;
+    for (pos, &i) in items.iter().enumerate() {
+        let m = hypo[pos] + main_margins(&b.children[i], row, ctx);
+        let added = if cur.is_empty() { m } else { m + main_gap };
+        if b.styles.flex_wrap
+            && container_main.is_finite()
+            && !cur.is_empty()
+            && cur_main + added > container_main + 0.5
+        {
+            lines.push(core::mem::take(&mut cur));
+            cur_main = m;
+            cur.push(pos);
+        } else {
+            cur_main += added;
+            cur.push(pos);
+        }
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
     }
 
-    layout_box.content_width = layout_box.width - layout_box.padding.horizontal() - layout_box.border.horizontal();
-    layout_box.content_height = layout_box.styles.font_size * 1.2;
-    layout_box.height = layout_box.content_height + layout_box.padding.vertical() + layout_box.border.vertical();
+    // Resolve flexible lengths + lay out items; collect line cross.
+    let mut line_cross: Vec<f32> = Vec::new();
+    let mut line_main_used: Vec<f32> = Vec::new();
+    for line in &lines {
+        let gaps = main_gap * (line.len().saturating_sub(1)) as f32;
+        let margins: f32 = line.iter().map(|&p| main_margins(&b.children[items[p]], row, ctx)).sum();
+        let base: f32 = line.iter().map(|&p| hypo[p]).sum();
+        let mut sizes: Vec<f32> = line.iter().map(|&p| hypo[p]).collect();
+        if container_main.is_finite() {
+            let free = container_main - gaps - margins - base;
+            if free > 0.0 {
+                let total_grow: f32 =
+                    line.iter().map(|&p| b.children[items[p]].styles.flex_grow).sum();
+                if total_grow > 0.0 {
+                    for (k, &p) in line.iter().enumerate() {
+                        let g = b.children[items[p]].styles.flex_grow;
+                        sizes[k] += free * g / total_grow;
+                    }
+                }
+            } else if free < 0.0 {
+                let total_shrink: f32 = line
+                    .iter()
+                    .map(|&p| b.children[items[p]].styles.flex_shrink * hypo[p])
+                    .sum();
+                if total_shrink > 0.0 {
+                    for (k, &p) in line.iter().enumerate() {
+                        let s = b.children[items[p]].styles.flex_shrink * hypo[p];
+                        sizes[k] = (sizes[k] + free * s / total_shrink).max(0.0);
+                    }
+                }
+            }
+        }
+        // Lay out each item at its final main size.
+        let mut cross = 0.0f32;
+        let mut used = gaps + margins;
+        for (k, &p) in line.iter().enumerate() {
+            let i = items[p];
+            let size = clamp_main(&b.children[i], sizes[k], row, content_w, content_h_def, ctx);
+            used += size;
+            let dims = if row {
+                Dimensions {
+                    width: content_w,
+                    height: content_h_def,
+                    forced_width: Some(size),
+                    forced_height: None,
+                    shrink: true,
+                }
+            } else {
+                // Column: cross = width. Stretch/align handled by
+                // forcing width when stretch or specified.
+                let align = b.children[i].styles.align_self.unwrap_or(b.styles.align_items);
+                let forced_w = if align == Align::Stretch && b.children[i].styles.width.is_none() {
+                    Some((content_w - b.children[i].margin.horizontal()).max(0.0))
+                } else {
+                    None
+                };
+                Dimensions {
+                    width: content_w,
+                    height: content_h_def,
+                    forced_width: forced_w,
+                    forced_height: if container_main.is_finite() || b.children[i].styles.height.is_some() || b.children[i].styles.flex_basis.is_some() {
+                        Some(size)
+                    } else {
+                        None
+                    },
+                    shrink: true,
+                }
+            };
+            let child = &mut b.children[i];
+            child.x = content_x;
+            child.y = content_y;
+            calculate_layout(child, &dims, ctx, abs_cb, (abs_pos.0 + content_x, abs_pos.1 + content_y));
+            let child_cross = if row {
+                child.height + child.margin.vertical()
+            } else {
+                child.width + child.margin.horizontal()
+            };
+            cross = cross.max(child_cross);
+        }
+        line_cross.push(cross);
+        line_main_used.push(used);
+    }
+
+    // Cross-axis distribution of lines (align-content) when the
+    // container cross size is definite and there are several lines,
+    // or a single line that should stretch to the container.
+    let total_cross: f32 =
+        line_cross.iter().sum::<f32>() + cross_gap * (lines.len().saturating_sub(1)) as f32;
+    let mut cross_offset = 0.0f32;
+    let mut cross_extra_gap = 0.0f32;
+    if let Some(cc) = container_cross {
+        if lines.len() == 1 {
+            line_cross[0] = line_cross[0].max(cc);
+        } else if cc > total_cross {
+            let (off, extra) = distribute(b.styles.align_content, cc - total_cross, lines.len());
+            cross_offset = off;
+            cross_extra_gap = extra;
+        }
+    }
+
+    // Place items.
+    let mut cross_pos = cross_offset;
+    for (li, line) in lines.iter().enumerate() {
+        let used = line_main_used[li];
+        let (mut main_pos, extra_gap) = if container_main.is_finite() {
+            distribute(b.styles.justify_content, (container_main - used).max(0.0), line.len())
+        } else {
+            (0.0, 0.0)
+        };
+        // Auto margins absorb free space (row direction).
+        let auto_count = if row {
+            line.iter()
+                .map(|&p| {
+                    let c = &b.children[items[p]];
+                    (c.margin_auto_left as usize) + (c.margin_auto_right as usize)
+                })
+                .sum::<usize>()
+        } else {
+            0
+        };
+        let auto_share = if auto_count > 0 && container_main.is_finite() {
+            main_pos = 0.0;
+            (container_main - used).max(0.0) / auto_count as f32
+        } else {
+            0.0
+        };
+        let extra_gap = if auto_count > 0 { 0.0 } else { extra_gap };
+        for &p in line {
+            let i = items[p];
+            let align = b.children[i].styles.align_self.unwrap_or(b.styles.align_items);
+            // Stretch on the cross axis (row flex): re-layout with
+            // forced height when the item has no specified height.
+            if row && align == Align::Stretch && b.children[i].styles.height.is_none() {
+                let target = (line_cross[li] - b.children[i].margin.vertical()).max(0.0);
+                if (target - b.children[i].height).abs() > 0.5 {
+                    let dims = Dimensions {
+                        width: content_w,
+                        height: content_h_def,
+                        forced_width: Some(b.children[i].width),
+                        forced_height: Some(target),
+                        shrink: true,
+                    };
+                    let child = &mut b.children[i];
+                    calculate_layout(child, &dims, ctx, abs_cb, (abs_pos.0 + content_x, abs_pos.1 + content_y));
+                }
+            }
+            let child = &mut b.children[i];
+            if row {
+                if child.margin_auto_left {
+                    main_pos += auto_share;
+                }
+                let mut x = content_x + main_pos + child.margin.left;
+                if reverse {
+                    x = content_x + content_w - (main_pos + child.margin.left + child.width);
+                }
+                child.x = x;
+                let child_cross = child.height + child.margin.vertical();
+                child.y = content_y
+                    + cross_pos
+                    + match align {
+                        Align::Center => (line_cross[li] - child_cross) / 2.0,
+                        Align::End => line_cross[li] - child_cross,
+                        _ => 0.0,
+                    }
+                    + child.margin.top;
+                main_pos += child.width + child.margin.horizontal() + main_gap + extra_gap;
+                if child.margin_auto_right {
+                    main_pos += auto_share;
+                }
+            } else {
+                let mut y = content_y + main_pos + child.margin.top;
+                if reverse {
+                    if let Some(ch) = content_h_def {
+                        y = content_y + ch - (main_pos + child.margin.top + child.height);
+                    }
+                }
+                child.y = y;
+                let child_cross = child.width + child.margin.horizontal();
+                child.x = content_x
+                    + cross_pos
+                    + match align {
+                        Align::Center => (line_cross[li] - child_cross) / 2.0,
+                        Align::End => line_cross[li] - child_cross,
+                        _ => 0.0,
+                    }
+                    + child.margin.left;
+                main_pos += child.height + child.margin.vertical() + main_gap + extra_gap;
+            }
+        }
+        cross_pos += line_cross[li] + cross_gap + cross_extra_gap;
+    }
+
+    if row {
+        total_cross.max(container_cross.unwrap_or(0.0).min(total_cross))
+    } else if let Some(ch) = content_h_def {
+        ch
+    } else {
+        line_main_used.iter().copied().fold(0.0, f32::max)
+    }
+}
+
+fn main_margins(child: &LayoutBox, row: bool, ctx: &Ctx) -> f32 {
+    if row {
+        margin_estimate(child, ctx)
+    } else {
+        edge_estimate_v(&child.styles.margin, child, ctx)
+    }
+}
+
+fn flex_basis_size(
+    child: &LayoutBox,
+    row: bool,
+    container_main: f32,
+    content_w: f32,
+    ctx: &Ctx,
+) -> f32 {
+    let basis_raw = child.styles.flex_basis.as_ref().filter(|v| {
+        !v.eq_ignore_ascii_case("auto") && !v.eq_ignore_ascii_case("content")
+    });
+    if let Some(raw) = basis_raw {
+        let basis = if container_main.is_finite() { container_main } else { content_w };
+        if let Some(v) = eval(raw, basis, child.styles.font_size, ctx) {
+            let pad = if row {
+                edge_estimate(&child.styles.padding, child, ctx)
+                    + edge_estimate(&child.styles.border_width, child, ctx)
+            } else {
+                edge_estimate_v(&child.styles.padding, child, ctx)
+                    + edge_estimate_v(&child.styles.border_width, child, ctx)
+            };
+            return if child.styles.box_sizing_border { v } else { v + pad };
+        }
+    }
+    if row {
+        // width spec or max-content.
+        if let Some(raw) = &child.styles.width {
+            if let Some(v) = eval(raw, content_w, child.styles.font_size, ctx) {
+                let pad = edge_estimate(&child.styles.padding, child, ctx)
+                    + edge_estimate(&child.styles.border_width, child, ctx);
+                return if child.styles.box_sizing_border { v } else { v + pad };
+            }
+        }
+        natural_width(child, ctx).min(content_w.max(0.0))
+    } else {
+        // Column main = height: spec or natural height estimate.
+        if let Some(raw) = &child.styles.height {
+            if !raw.contains('%') {
+                if let Some(v) = eval(raw, 0.0, child.styles.font_size, ctx) {
+                    let pad = edge_estimate_v(&child.styles.padding, child, ctx)
+                        + edge_estimate_v(&child.styles.border_width, child, ctx);
+                    return if child.styles.box_sizing_border { v } else { v + pad };
+                }
+            }
+        }
+        natural_height(child, content_w, ctx)
+    }
+}
+
+fn edge_estimate_v(raw: &[String; 4], b: &LayoutBox, ctx: &Ctx) -> f32 {
+    let t = eval(&raw[0], 0.0, b.styles.font_size, ctx).unwrap_or(0.0);
+    let bot = eval(&raw[2], 0.0, b.styles.font_size, ctx).unwrap_or(0.0);
+    (t + bot).max(0.0)
+}
+
+fn clamp_main(
+    child: &LayoutBox,
+    size: f32,
+    row: bool,
+    content_w: f32,
+    content_h_def: Option<f32>,
+    ctx: &Ctx,
+) -> f32 {
+    if row {
+        let mut probe = LayoutBox::new(&child.tag, child.box_type, child.styles.clone(), "");
+        probe.padding = Edge {
+            top: 0.0,
+            right: eval(&child.styles.padding[1], content_w, child.styles.font_size, ctx).unwrap_or(0.0),
+            bottom: 0.0,
+            left: eval(&child.styles.padding[3], content_w, child.styles.font_size, ctx).unwrap_or(0.0),
+        };
+        probe.border = Edge {
+            top: 0.0,
+            right: eval(&child.styles.border_width[1], content_w, child.styles.font_size, ctx).unwrap_or(0.0),
+            bottom: 0.0,
+            left: eval(&child.styles.border_width[3], content_w, child.styles.font_size, ctx).unwrap_or(0.0),
+        };
+        clamp_width(&probe, size, content_w, ctx)
+    } else {
+        let dims = Dimensions::child(content_w, content_h_def);
+        let mut probe = LayoutBox::new(&child.tag, child.box_type, child.styles.clone(), "");
+        probe.padding = Edge {
+            top: eval(&child.styles.padding[0], content_w, child.styles.font_size, ctx).unwrap_or(0.0),
+            right: 0.0,
+            bottom: eval(&child.styles.padding[2], content_w, child.styles.font_size, ctx).unwrap_or(0.0),
+            left: 0.0,
+        };
+        probe.border = Edge {
+            top: eval(&child.styles.border_width[0], content_w, child.styles.font_size, ctx).unwrap_or(0.0),
+            right: 0.0,
+            bottom: eval(&child.styles.border_width[2], content_w, child.styles.font_size, ctx).unwrap_or(0.0),
+            left: 0.0,
+        };
+        clamp_height(&probe, size, &dims, ctx)
+    }
+}
+
+/// (start offset, extra gap between items) for justify/align-content.
+fn distribute(kind: Justify, free: f32, count: usize) -> (f32, f32) {
+    if count == 0 || free <= 0.0 {
+        return (0.0, 0.0);
+    }
+    match kind {
+        Justify::Start => (0.0, 0.0),
+        Justify::End => (free, 0.0),
+        Justify::Center => (free / 2.0, 0.0),
+        Justify::SpaceBetween => {
+            if count > 1 {
+                (0.0, free / (count - 1) as f32)
+            } else {
+                (0.0, 0.0)
+            }
+        }
+        Justify::SpaceAround => {
+            let gap = free / count as f32;
+            (gap / 2.0, gap)
+        }
+        Justify::SpaceEvenly => {
+            let gap = free / (count + 1) as f32;
+            (gap, gap)
+        }
+    }
+}
+
+/// Merge consecutive text atoms into a single anonymous flex/grid
+/// item (words joined with spaces).
+fn merge_text_items(b: &mut LayoutBox) {
+    let mut out: Vec<LayoutBox> = Vec::with_capacity(b.children.len());
+    for child in b.children.drain(..) {
+        if child.text.is_some() {
+            if let Some(last) = out.last_mut() {
+                if last.text.is_some() && last.tag == "#text-item" {
+                    let t = child.text.clone().unwrap();
+                    let cur = last.text.clone().unwrap();
+                    last.text = Some(if t == " " || cur.ends_with(' ') {
+                        alloc::format!("{}{}", cur, t)
+                    } else {
+                        alloc::format!("{} {}", cur, t)
+                    });
+                    continue;
+                }
+            }
+            let mut item_styles = child.styles.clone();
+            sanitize_text_styles(&mut item_styles);
+            item_styles.display = BoxType::Block;
+            let mut item = LayoutBox::new("#text-item", BoxType::Block, item_styles, "");
+            item.dom_path = child.dom_path.clone();
+            item.is_link = child.is_link;
+            item.text = child.text.clone();
+            out.push(item);
+        } else {
+            out.push(child);
+        }
+    }
+    // Trim anonymous items that are pure whitespace.
+    out.retain(|c| !(c.tag == "#text-item" && c.text.as_deref().map(|t| t.trim().is_empty()).unwrap_or(false)));
+    b.children = out;
+}
+
+/// Natural height estimate (for column-flex hypothetical sizes and
+/// table row measurement): lays out a clone? No — estimates from
+/// content: text lines at the given width, block children stacked,
+/// flex row = tallest item, etc.
+fn natural_height(b: &LayoutBox, avail_width: f32, ctx: &Ctx) -> f32 {
+    if let Some(raw) = &b.styles.height {
+        if !raw.contains('%') {
+            if let Some(v) = eval(raw, 0.0, b.styles.font_size, ctx) {
+                let pad = edge_estimate_v(&b.styles.padding, b, ctx)
+                    + edge_estimate_v(&b.styles.border_width, b, ctx);
+                return if b.styles.box_sizing_border { v } else { v + pad };
+            }
+        }
+    }
+    let pad = edge_estimate_v(&b.styles.padding, b, ctx)
+        + edge_estimate_v(&b.styles.border_width, b, ctx);
+    let content_w = (avail_width - edge_estimate(&b.styles.padding, b, ctx)).max(10.0);
+    let content = if let Some(text) = &b.text {
+        let lh = b.styles.line_height(ctx);
+        match b.styles.white_space {
+            WhiteSpace::Pre | WhiteSpace::PreWrap => {
+                text.split('\n').count() as f32 * lh
+            }
+            WhiteSpace::Nowrap => lh,
+            _ => {
+                let w = text_width(b, &collapse_ws(text));
+                let ratio = w / content_w;
+                let lines = (ratio as i32 as f32 + if ratio > ratio as i32 as f32 { 1.0 } else { 0.0 }).max(1.0);
+                lines * lh
+            }
+        }
+    } else if b.image.is_some() {
+        b.image.as_ref().map(|i| i.height as f32).unwrap_or(0.0)
+    } else if b.control.is_some() {
+        if b.tag == "button" && !b.children.is_empty() {
+            b.children.iter().map(|c| natural_height(c, content_w, ctx)).fold(0.0, f32::max)
+        } else {
+            control_content_height(b, ctx)
+        }
+    } else if b.svg.is_some() {
+        svg_intrinsic(b, ctx).1
+    } else if b.children.is_empty() {
+        0.0
+    } else if is_math_tag(&b.tag) {
+        match b.tag.as_str() {
+            "mfrac" => {
+                b.children.iter().map(|c| natural_height(c, content_w, ctx)).sum::<f32>() + 6.0
+            }
+            "mtable" => b
+                .children
+                .iter()
+                .map(|r| r.children.iter().map(|c| natural_height(c, content_w, ctx)).fold(0.0, f32::max))
+                .sum(),
+            _ => b.children.iter().map(|c| natural_height(c, content_w, ctx)).fold(0.0, f32::max),
+        }
+    } else {
+        match b.box_type {
+            BoxType::Flex | BoxType::InlineFlex => {
+                let items: Vec<&LayoutBox> =
+                    b.children.iter().filter(|c| !c.is_out_of_flow()).collect();
+                if matches!(b.styles.flex_direction, FlexDirection::Row | FlexDirection::RowReverse) {
+                    items.iter().map(|c| natural_height(c, content_w, ctx)).fold(0.0, f32::max)
+                } else {
+                    items.iter().map(|c| natural_height(c, content_w, ctx)).sum()
+                }
+            }
+            BoxType::Table => {
+                // Sum of row heights (rough).
+                let mut total = 0.0;
+                fn rows<'a>(b: &'a LayoutBox, out: &mut Vec<&'a LayoutBox>) {
+                    for c in &b.children {
+                        if c.tag == "tr" {
+                            out.push(c);
+                        } else if matches!(c.tag.as_str(), "thead" | "tbody" | "tfoot") {
+                            rows(c, out);
+                        }
+                    }
+                }
+                let mut rs = Vec::new();
+                rows(b, &mut rs);
+                for r in rs {
+                    total += r
+                        .children
+                        .iter()
+                        .map(|c| natural_height(c, content_w, ctx))
+                        .fold(0.0, f32::max);
+                }
+                total
+            }
+            _ => {
+                let mut total = 0.0f32;
+                let mut run_h = 0.0f32;
+                let mut run_w = 0.0f32;
+                for child in &b.children {
+                    if child.is_out_of_flow() || child.box_type == BoxType::None {
+                        continue;
+                    }
+                    if child.is_inline_level() {
+                        run_w += natural_width(child, ctx);
+                        run_h = run_h.max(natural_height(child, content_w, ctx));
+                        if run_w > content_w && run_h > 0.0 {
+                            total += run_h;
+                            run_w = natural_width(child, ctx);
+                            run_h = natural_height(child, content_w, ctx);
+                        }
+                    } else {
+                        total += run_h;
+                        run_h = 0.0;
+                        run_w = 0.0;
+                        total += natural_height(child, content_w, ctx)
+                            + edge_estimate_v(&child.styles.margin, child, ctx);
+                    }
+                }
+                total + run_h
+            }
+        }
+    };
+    content + pad
+}
+
+// ---------------------------------------------------------------------
+// Grid layout (basic tracks)
+// ---------------------------------------------------------------------
+
+#[derive(Clone, Copy)]
+enum Track {
+    Fixed(f32),
+    Fr(f32),
+    Auto,
+}
+
+fn grid_tracks(raw: Option<&str>, b: &LayoutBox, ctx: &Ctx) -> Vec<Track> {
+    let Some(raw) = raw else { return Vec::new() };
+    let mut out = Vec::new();
+    for tok in css::split_value_tokens(raw) {
+        let low = tok.to_ascii_lowercase();
+        if let Some(inner) = low.strip_prefix("repeat(").and_then(|s| s.strip_suffix(')')) {
+            let parts = css::split_top_level(inner, ',');
+            if parts.len() >= 2 {
+                if let Ok(n) = parts[0].trim().parse::<usize>() {
+                    let sub = grid_tracks(Some(&parts[1..].join(",")), b, ctx);
+                    for _ in 0..n.min(64) {
+                        out.extend(sub.iter().copied());
+                    }
+                    continue;
+                }
+            }
+        }
+        if low.starts_with("minmax(") {
+            // minmax(min, max): prefer max if fixed/fr, else min.
+            let inner = &tok[7..tok.len().saturating_sub(1)];
+            let parts = css::split_top_level(inner, ',');
+            let pick = if parts.len() >= 2 { parts[1].trim() } else { parts[0].trim() };
+            out.extend(grid_tracks(Some(pick), b, ctx));
+            continue;
+        }
+        if let Some(fr) = low.strip_suffix("fr") {
+            out.push(Track::Fr(fr.parse().unwrap_or(1.0)));
+        } else if low == "auto" || low.contains("content") {
+            out.push(Track::Auto);
+        } else if let Some(v) = eval(&tok, b.content_width.max(ctx.vw), b.styles.font_size, ctx) {
+            out.push(Track::Fixed(v));
+        } else {
+            out.push(Track::Auto);
+        }
+    }
+    out
+}
+
+fn grid_span(raw: &Option<String>) -> usize {
+    let Some(raw) = raw else { return 1 };
+    let low = raw.to_ascii_lowercase();
+    if let Some(pos) = low.find("span") {
+        let rest = low[pos + 4..].trim();
+        if let Ok(n) = rest.split_whitespace().next().unwrap_or("1").parse::<usize>() {
+            return n.clamp(1, 32);
+        }
+    }
+    if let Some((a, b)) = low.split_once('/') {
+        if let (Ok(a), Ok(b)) = (a.trim().parse::<i32>(), b.trim().parse::<i32>()) {
+            if b > a {
+                return (b - a) as usize;
+            }
+        }
+    }
+    1
+}
+
+fn layout_grid(
+    b: &mut LayoutBox,
+    definite_height: Option<f32>,
+    ctx: &Ctx,
+    abs_cb: AbsCb,
+    abs_pos: (f32, f32),
+) -> f32 {
+    split_text_children(b);
+    merge_text_items(b);
+    let content_x = b.border.left + b.padding.left;
+    let content_y = b.border.top + b.padding.top;
+    let content_w = b.content_width;
+    let content_h_def = definite_height.map(|h| (h - extras_h(b)).max(0.0));
+    let col_gap = gap_value(&b.styles.column_gap, b, ctx);
+    let row_gap = gap_value(&b.styles.row_gap, b, ctx);
+    let mut items: Vec<usize> = (0..b.children.len())
+        .filter(|&i| b.children[i].box_type != BoxType::None && !b.children[i].is_out_of_flow())
+        .collect();
+    items.sort_by_key(|&i| b.children[i].styles.order);
+    if items.is_empty() {
+        return 0.0;
+    }
+    let mut tracks = grid_tracks(b.styles.grid_template_columns.as_deref(), b, ctx);
+    if tracks.is_empty() {
+        tracks.push(Track::Fr(1.0));
+    }
+    let ncols = tracks.len();
+    // Placement: row-major with column spans.
+    let mut placement: Vec<(usize, usize, usize)> = Vec::new(); // (item pos, row, col)
+    let mut row = 0usize;
+    let mut col = 0usize;
+    for (pos, &i) in items.iter().enumerate() {
+        let span = grid_span(&b.children[i].styles.grid_column).min(ncols);
+        if col + span > ncols {
+            row += 1;
+            col = 0;
+        }
+        placement.push((pos, row, col));
+        col += span;
+        if col >= ncols {
+            col = 0;
+            row += 1;
+        }
+    }
+    let nrows = placement.iter().map(|p| p.1).max().unwrap_or(0) + 1;
+    // Column widths.
+    let mut col_w: Vec<f32> = vec![0.0; ncols];
+    let mut fr_total = 0.0f32;
+    let mut fixed_total = col_gap * (ncols.saturating_sub(1)) as f32;
+    for (ci, track) in tracks.iter().enumerate() {
+        match track {
+            Track::Fixed(v) => {
+                col_w[ci] = *v;
+                fixed_total += *v;
+            }
+            Track::Fr(f) => fr_total += *f,
+            Track::Auto => {
+                let mut w = 0.0f32;
+                for &(pos, _, c) in &placement {
+                    if c == ci {
+                        w = w.max(natural_width(&b.children[items[pos]], ctx));
+                    }
+                }
+                col_w[ci] = w;
+                fixed_total += w;
+            }
+        }
+    }
+    if fr_total > 0.0 {
+        let remaining = (content_w - fixed_total).max(0.0);
+        for (ci, track) in tracks.iter().enumerate() {
+            if let Track::Fr(f) = track {
+                col_w[ci] = remaining * f / fr_total;
+            }
+        }
+    }
+    let row_tracks = grid_tracks(b.styles.grid_template_rows.as_deref(), b, ctx);
+    // Lay out items at cell width; row heights from tallest.
+    let mut row_h: Vec<f32> = vec![0.0; nrows];
+    for &(pos, r, c) in &placement {
+        let i = items[pos];
+        let span = grid_span(&b.children[i].styles.grid_column).min(ncols - c);
+        let cell_w: f32 = col_w[c..c + span].iter().sum::<f32>()
+            + col_gap * (span.saturating_sub(1)) as f32;
+        let align = b.children[i].styles.align_self.unwrap_or(b.styles.align_items);
+        let forced_w = if b.children[i].styles.width.is_none() {
+            Some((cell_w - margin_estimate(&b.children[i], ctx)).max(0.0))
+        } else {
+            None
+        };
+        let _ = align;
+        let dims = Dimensions {
+            width: cell_w,
+            height: content_h_def,
+            forced_width: forced_w,
+            forced_height: None,
+            shrink: true,
+        };
+        let child = &mut b.children[i];
+        child.x = content_x;
+        child.y = content_y;
+        calculate_layout(child, &dims, ctx, abs_cb, (abs_pos.0 + content_x, abs_pos.1 + content_y));
+        row_h[r] = row_h[r].max(child.height + child.margin.vertical());
+    }
+    for (ri, track) in row_tracks.iter().enumerate() {
+        if ri >= nrows {
+            break;
+        }
+        if let Track::Fixed(v) = track {
+            row_h[ri] = row_h[ri].max(*v);
+        }
+    }
+    if let Some(ch) = content_h_def {
+        let fr_rows: Vec<usize> = row_tracks
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| matches!(t, Track::Fr(_)))
+            .map(|(i, _)| i)
+            .filter(|&i| i < nrows)
+            .collect();
+        if !fr_rows.is_empty() {
+            let used: f32 = row_h.iter().sum::<f32>() + row_gap * (nrows.saturating_sub(1)) as f32;
+            let extra = (ch - used).max(0.0);
+            let fr_sum: f32 = fr_rows
+                .iter()
+                .map(|&i| match row_tracks[i] {
+                    Track::Fr(f) => f,
+                    _ => 0.0,
+                })
+                .sum();
+            for &i in &fr_rows {
+                if let Track::Fr(f) = row_tracks[i] {
+                    row_h[i] += extra * f / fr_sum.max(0.001);
+                }
+            }
+        }
+    }
+    // Place.
+    let mut col_x: Vec<f32> = Vec::new();
+    let mut acc = content_x;
+    for w in &col_w {
+        col_x.push(acc);
+        acc += w + col_gap;
+    }
+    let mut row_y: Vec<f32> = Vec::new();
+    let mut acc = content_y;
+    for h in &row_h {
+        row_y.push(acc);
+        acc += h + row_gap;
+    }
+    for &(pos, r, c) in &placement {
+        let i = items[pos];
+        // Stretch height to row if auto.
+        if b.children[i].styles.height.is_none()
+            && b.styles.align_items == Align::Stretch
+            && (row_h[r] - b.children[i].margin.vertical() - b.children[i].height).abs() > 0.5
+        {
+            let dims = Dimensions {
+                width: col_w[c],
+                height: content_h_def,
+                forced_width: Some(b.children[i].width),
+                forced_height: Some((row_h[r] - b.children[i].margin.vertical()).max(0.0)),
+                shrink: true,
+            };
+            let child = &mut b.children[i];
+            calculate_layout(child, &dims, ctx, abs_cb, (abs_pos.0 + content_x, abs_pos.1 + content_y));
+        }
+        let child = &mut b.children[i];
+        child.x = col_x[c] + child.margin.left;
+        child.y = row_y[r] + child.margin.top;
+    }
+    row_h.iter().sum::<f32>() + row_gap * (nrows.saturating_sub(1)) as f32
+}
+
+// ---------------------------------------------------------------------
+// Table layout (colspan/rowspan, CSS column widths)
+// ---------------------------------------------------------------------
+
+fn table_rows(b: &LayoutBox) -> Vec<(Option<usize>, usize)> {
+    let mut rows = Vec::new();
+    for (i, child) in b.children.iter().enumerate() {
+        if child.tag == "tr" {
+            rows.push((None, i));
+        } else if matches!(child.tag.as_str(), "thead" | "tbody" | "tfoot") {
+            for (j, grand) in child.children.iter().enumerate() {
+                if grand.tag == "tr" {
+                    rows.push((Some(i), j));
+                }
+            }
+        }
+    }
+    rows
+}
+
+fn span_attr(b: &LayoutBox, name: &str) -> usize {
+    b.attr(name)
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(1)
+        .clamp(1, 64)
+}
+
+fn table_natural_width(b: &LayoutBox, ctx: &Ctx) -> f32 {
+    let rows = table_rows(b);
+    let mut col_w: Vec<f32> = Vec::new();
+    // <col> width hints seed the columns (table-layout:fixed
+    // takes its width from these; sheet.html sets 46px + 26x100px).
+    for child in &b.children {
+        let cols: Vec<&LayoutBox> = if child.tag == "colgroup" {
+            child.children.iter().filter(|c| c.tag == "col").collect()
+        } else if child.tag == "col" {
+            vec![child]
+        } else {
+            Vec::new()
+        };
+        for col in cols {
+            let span = span_attr(col, "span");
+            let w = col
+                .styles
+                .width
+                .as_ref()
+                .and_then(|v| eval(v, 0.0, col.styles.font_size, ctx))
+                .or_else(|| col.attr("width").and_then(|v| eval(&attr_length(v), 0.0, col.styles.font_size, ctx)))
+                .unwrap_or(0.0);
+            for _ in 0..span {
+                col_w.push(w);
+            }
+        }
+    }
+    let hinted = col_w.len();
+    for (section, tr_idx) in &rows {
+        let tr = match section {
+            None => &b.children[*tr_idx],
+            Some(s) => &b.children[*s].children[*tr_idx],
+        };
+        let mut col = 0usize;
+        for cell in tr.children.iter().filter(|c| c.tag == "td" || c.tag == "th") {
+            let span = span_attr(cell, "colspan");
+            let w = natural_width(cell, ctx) / span as f32;
+            for k in 0..span {
+                if col + k >= col_w.len() {
+                    col_w.push(w);
+                } else if !(b.styles.table_layout_fixed && col + k < hinted && col_w[col + k] > 0.0) {
+                    col_w[col + k] = col_w[col + k].max(w);
+                }
+            }
+            col += span;
+        }
+    }
+    let spacing = if b.styles.border_collapse { 0.0 } else { b.styles.border_spacing };
+    col_w.iter().sum::<f32>() + spacing * (col_w.len() + 1) as f32
+}
+
+fn layout_table(
+    b: &mut LayoutBox,
+    definite_height: Option<f32>,
+    ctx: &Ctx,
+    abs_cb: AbsCb,
+    abs_pos: (f32, f32),
+) -> f32 {
+    let content_x = b.border.left + b.padding.left;
+    let mut content_y = b.border.top + b.padding.top;
+    let content_w = b.content_width;
+    let spacing = if b.styles.border_collapse { 0.0 } else { b.styles.border_spacing };
+    // Caption above the grid.
+    for i in 0..b.children.len() {
+        if b.children[i].tag == "caption" {
+            let dims = Dimensions::child(content_w, None);
+            let child = &mut b.children[i];
+            child.x = content_x;
+            child.y = content_y;
+            calculate_layout(child, &dims, ctx, abs_cb, (abs_pos.0 + content_x, abs_pos.1 + content_y));
+            content_y += child.height;
+        }
+    }
+    let rows = table_rows(b);
+    if rows.is_empty() {
+        return content_y - (b.border.top + b.padding.top);
+    }
+    // Column width hints from <col> elements.
+    let mut col_hints: Vec<Option<f32>> = Vec::new();
+    for child in &b.children {
+        if child.tag == "colgroup" {
+            for col in &child.children {
+                if col.tag == "col" {
+                    let span = span_attr(col, "span");
+                    let w = col
+                        .styles
+                        .width
+                        .as_ref()
+                        .and_then(|v| eval(v, content_w, col.styles.font_size, ctx))
+                        .or_else(|| col.attr("width").and_then(|v| eval(&attr_length(v), content_w, col.styles.font_size, ctx)));
+                    for _ in 0..span {
+                        col_hints.push(w);
+                    }
+                }
+            }
+        } else if child.tag == "col" {
+            let span = span_attr(child, "span");
+            let w = child
+                .styles
+                .width
+                .as_ref()
+                .and_then(|v| eval(v, content_w, child.styles.font_size, ctx))
+                .or_else(|| child.attr("width").and_then(|v| eval(&attr_length(v), content_w, child.styles.font_size, ctx)));
+            for _ in 0..span {
+                col_hints.push(w);
+            }
+        }
+    }
+    // Placement with rowspan occupancy.
+    // placed[row] = Vec of (section, tr_idx, cell_idx, col, colspan, rowspan)
+    #[derive(Clone, Copy)]
+    struct Placed {
+        section: Option<usize>,
+        tr_idx: usize,
+        cell_idx: usize,
+        col: usize,
+        colspan: usize,
+        rowspan: usize,
+    }
+    let mut placed: Vec<Vec<Placed>> = Vec::new();
+    let mut occupied: Vec<Vec<bool>> = Vec::new();
+    let mut ncols = col_hints.len();
+    for (ri, (section, tr_idx)) in rows.iter().enumerate() {
+        while occupied.len() <= ri {
+            occupied.push(Vec::new());
+        }
+        let tr = match section {
+            None => &b.children[*tr_idx],
+            Some(s) => &b.children[*s].children[*tr_idx],
+        };
+        let mut row_placed: Vec<Placed> = Vec::new();
+        let mut col = 0usize;
+        for (ci, cell) in tr.children.iter().enumerate() {
+            if cell.tag != "td" && cell.tag != "th" {
+                continue;
+            }
+            while occupied[ri].get(col).copied().unwrap_or(false) {
+                col += 1;
+            }
+            let colspan = span_attr(cell, "colspan");
+            let rowspan = span_attr(cell, "rowspan");
+            for r in 0..rowspan {
+                while occupied.len() <= ri + r {
+                    occupied.push(Vec::new());
+                }
+                for c in 0..colspan {
+                    while occupied[ri + r].len() <= col + c {
+                        occupied[ri + r].push(false);
+                    }
+                    occupied[ri + r][col + c] = true;
+                }
+            }
+            ncols = ncols.max(col + colspan);
+            row_placed.push(Placed {
+                section: *section,
+                tr_idx: *tr_idx,
+                cell_idx: ci,
+                col,
+                colspan,
+                rowspan,
+            });
+            col += colspan;
+        }
+        placed.push(row_placed);
+    }
+    if ncols == 0 {
+        return 0.0;
+    }
+    // Column widths: specified (cell/col) > natural; then fit to
+    // the table content width by distributing/shrinking.
+    let mut col_w: Vec<f32> = vec![0.0; ncols];
+    let mut col_fixed: Vec<bool> = vec![false; ncols];
+    for ci in 0..ncols {
+        if let Some(Some(w)) = col_hints.get(ci) {
+            col_w[ci] = *w;
+            col_fixed[ci] = true;
+        }
+    }
+    for row_placed in &placed {
+        for p in row_placed {
+            let cell = get_cell(b, p.section, p.tr_idx, p.cell_idx);
+            if let Some(raw) = &cell.styles.width {
+                if let Some(v) = eval(raw, content_w, cell.styles.font_size, ctx) {
+                    let w = if cell.styles.box_sizing_border {
+                        v
+                    } else {
+                        v + edge_estimate(&cell.styles.padding, cell, ctx)
+                    };
+                    let share = w / p.colspan as f32;
+                    for k in 0..p.colspan {
+                        col_w[p.col + k] = col_w[p.col + k].max(share);
+                        col_fixed[p.col + k] = true;
+                    }
+                    continue;
+                }
+            }
+            let natural = natural_width(cell, ctx) / p.colspan as f32;
+            for k in 0..p.colspan {
+                if !col_fixed[p.col + k] {
+                    col_w[p.col + k] = col_w[p.col + k].max(natural);
+                }
+            }
+        }
+    }
+    let spacing_total = spacing * (ncols + 1) as f32;
+    let total: f32 = col_w.iter().sum();
+    let avail = (content_w - spacing_total).max(0.0);
+    if total > 0.0 && (total - avail).abs() > 0.5 {
+        if total < avail {
+            // Distribute extra to non-fixed columns (or all).
+            let flexible: Vec<usize> = (0..ncols).filter(|&i| !col_fixed[i]).collect();
+            let targets = if flexible.is_empty() { (0..ncols).collect::<Vec<_>>() } else { flexible };
+            let extra = (avail - total) / targets.len() as f32;
+            for i in targets {
+                col_w[i] += extra;
+            }
+        } else if !b.styles.table_layout_fixed {
+            let scale = avail / total;
+            for w in col_w.iter_mut() {
+                *w = (*w * scale).max(8.0);
+            }
+        }
+    }
+    // Lay out cells at column widths; row heights.
+    let nrows = rows.len();
+    let mut row_h: Vec<f32> = vec![0.0; nrows];
+    for (ri, row_placed) in placed.iter().enumerate() {
+        for p in row_placed {
+            let cell_w: f32 = col_w[p.col..p.col + p.colspan].iter().sum::<f32>()
+                + spacing * (p.colspan.saturating_sub(1)) as f32;
+            let dims = Dimensions {
+                width: cell_w,
+                height: definite_height,
+                forced_width: Some(cell_w),
+                forced_height: None,
+                shrink: false,
+            };
+            let cell = get_cell_mut(b, p.section, p.tr_idx, p.cell_idx);
+            cell.x = 0.0;
+            cell.y = 0.0;
+            calculate_layout(cell, &dims, ctx, abs_cb, abs_pos);
+            if p.rowspan == 1 {
+                row_h[ri] = row_h[ri].max(cell.height);
+            }
+        }
+        // Row specified height.
+        let (section, tr_idx) = rows[ri];
+        let tr = match section {
+            None => &b.children[tr_idx],
+            Some(s) => &b.children[s].children[tr_idx],
+        };
+        if let Some(raw) = &tr.styles.height {
+            if let Some(v) = eval(raw, definite_height.unwrap_or(0.0), tr.styles.font_size, ctx) {
+                row_h[ri] = row_h[ri].max(v);
+            }
+        }
+        if row_h[ri] == 0.0 {
+            row_h[ri] = b.styles.line_height(ctx);
+        }
+    }
+    // Rowspan cells: grow spanned rows if the cell is taller.
+    for (ri, row_placed) in placed.iter().enumerate() {
+        for p in row_placed {
+            if p.rowspan > 1 {
+                let cell_h = get_cell(b, p.section, p.tr_idx, p.cell_idx).height;
+                let spanned: f32 = row_h[ri..(ri + p.rowspan).min(nrows)].iter().sum::<f32>()
+                    + spacing * (p.rowspan.saturating_sub(1)) as f32;
+                if cell_h > spanned {
+                    let extra = (cell_h - spanned) / p.rowspan as f32;
+                    for r in ri..(ri + p.rowspan).min(nrows) {
+                        row_h[r] += extra;
+                    }
+                }
+            }
+        }
+    }
+    // Positions.
+    let mut col_x: Vec<f32> = Vec::new();
+    let mut acc = content_x + spacing;
+    for w in &col_w {
+        col_x.push(acc);
+        acc += w + spacing;
+    }
+    let mut row_y: Vec<f32> = Vec::new();
+    let mut acc = content_y + spacing;
+    for h in &row_h {
+        row_y.push(acc);
+        acc += h + spacing;
+    }
+    // Section/tr boxes. A section spans the full extent of its
+    // rows; each tr is offset within its section.
+    let table_w = col_x.last().copied().unwrap_or(content_x)
+        + col_w.last().copied().unwrap_or(0.0)
+        - content_x;
+    for (ri, (section, tr_idx)) in rows.iter().enumerate() {
+        match section {
+            None => {
+                let tr = &mut b.children[*tr_idx];
+                tr.x = content_x;
+                tr.y = row_y[ri];
+                tr.width = table_w.max(content_w);
+                tr.height = row_h[ri];
+                tr.content_width = tr.width;
+                tr.content_height = row_h[ri];
+            }
+            Some(s) => {
+                // Section extent = first..last row belonging to it.
+                let mut sec_top = row_y[ri];
+                let mut sec_bottom = row_y[ri] + row_h[ri];
+                for (rj, (sec2, _)) in rows.iter().enumerate() {
+                    if *sec2 == Some(*s) {
+                        sec_top = sec_top.min(row_y[rj]);
+                        sec_bottom = sec_bottom.max(row_y[rj] + row_h[rj]);
+                    }
+                }
+                let section_box = &mut b.children[*s];
+                section_box.x = content_x;
+                section_box.y = sec_top;
+                section_box.width = table_w.max(content_w);
+                section_box.height = sec_bottom - sec_top;
+                section_box.content_width = section_box.width;
+                section_box.content_height = section_box.height;
+                let tr = &mut section_box.children[*tr_idx];
+                tr.x = 0.0;
+                tr.y = row_y[ri] - sec_top;
+                tr.width = table_w.max(content_w);
+                tr.height = row_h[ri];
+                tr.content_width = tr.width;
+                tr.content_height = row_h[ri];
+            }
+        }
+    }
+    for (ri, row_placed) in placed.iter().enumerate() {
+        for p in row_placed {
+            let cell_w: f32 = col_w[p.col..p.col + p.colspan].iter().sum::<f32>()
+                + spacing * (p.colspan.saturating_sub(1)) as f32;
+            let cell_h: f32 = row_h[ri..(ri + p.rowspan).min(nrows)].iter().sum::<f32>()
+                + spacing * (p.rowspan.saturating_sub(1)) as f32;
+            let cell = get_cell_mut(b, p.section, p.tr_idx, p.cell_idx);
+            // Coordinates are relative to the tr (which sits at
+            // content_x,row_y) or section box at same origin.
+            cell.x = col_x[p.col] - content_x;
+            cell.y = 0.0;
+            let content_h = cell.content_height;
+            cell.width = cell_w;
+            cell.height = cell_h;
+            cell.content_width = (cell_w - extras_w(cell)).max(0.0);
+            cell.content_height = (cell_h - extras_h(cell)).max(0.0);
+            // Vertical alignment of cell content.
+            let valign = cell
+                .attr("valign")
+                .map(|v| v.to_ascii_lowercase())
+                .unwrap_or_default();
+            let extra = (cell.content_height - content_h).max(0.0);
+            let dy = match (valign.as_str(), cell.styles.vertical_align) {
+                ("top", _) | (_, VerticalAlign::Top) => 0.0,
+                ("bottom", _) | (_, VerticalAlign::Bottom) => extra,
+                _ => extra / 2.0, // middle default for cells
+            };
+            if dy > 0.5 {
+                for child in cell.children.iter_mut() {
+                    child.y += dy;
+                }
+            }
+        }
+    }
+    let total_h = row_h.iter().sum::<f32>() + spacing * (nrows + 1) as f32;
+    (content_y - (b.border.top + b.padding.top)) + total_h
+}
+
+fn get_cell<'a>(b: &'a LayoutBox, section: Option<usize>, tr_idx: usize, cell_idx: usize) -> &'a LayoutBox {
+    match section {
+        None => &b.children[tr_idx].children[cell_idx],
+        Some(s) => &b.children[s].children[tr_idx].children[cell_idx],
+    }
+}
+fn get_cell_mut<'a>(
+    b: &'a mut LayoutBox,
+    section: Option<usize>,
+    tr_idx: usize,
+    cell_idx: usize,
+) -> &'a mut LayoutBox {
+    match section {
+        None => &mut b.children[tr_idx].children[cell_idx],
+        Some(s) => &mut b.children[s].children[tr_idx].children[cell_idx],
+    }
+}
+
+// ---------------------------------------------------------------------
+// MathML layout (recognisable approximation)
+// ---------------------------------------------------------------------
+
+fn layout_math(
+    b: &mut LayoutBox,
+    definite_height: Option<f32>,
+    ctx: &Ctx,
+    abs_cb: AbsCb,
+    abs_pos: (f32, f32),
+) -> f32 {
+    let content_x = b.border.left + b.padding.left;
+    let content_y = b.border.top + b.padding.top;
+    let content_w = b.content_width;
+    let _ = definite_height;
+    match b.tag.as_str() {
+        "mfrac" => {
+            // Numerator over denominator with a rule between.
+            let mut widths = Vec::new();
+            for i in 0..b.children.len() {
+                let dims = Dimensions::shrink(content_w, None);
+                let child = &mut b.children[i];
+                child.x = content_x;
+                child.y = content_y;
+                calculate_layout(child, &dims, ctx, abs_cb, abs_pos);
+                widths.push(child.width);
+            }
+            let w = widths.iter().copied().fold(0.0, f32::max);
+            let mut y = content_y;
+            for i in 0..b.children.len() {
+                let child = &mut b.children[i];
+                child.x = content_x + (w - child.width) / 2.0;
+                child.y = y;
+                y += child.height;
+                if i == 0 && b.children.len() > 1 {
+                    // Fraction rule: top border on denominator.
+                    y += 2.0;
+                }
+            }
+            if b.children.len() > 1 {
+                let den = &mut b.children[1];
+                den.border.top = 1.0;
+                den.styles.border_color[0] = den.styles.color;
+                den.styles.border_style[0] = String::from("solid");
+                den.y += 1.0;
+                y += 1.0;
+            }
+            y - content_y
+        }
+        "msup" | "msub" | "msubsup" => {
+            if b.children.is_empty() {
+                return b.styles.line_height(ctx);
+            }
+            for i in 0..b.children.len() {
+                let dims = Dimensions::shrink(content_w, None);
+                let child = &mut b.children[i];
+                child.x = content_x;
+                child.y = content_y;
+                calculate_layout(child, &dims, ctx, abs_cb, abs_pos);
+            }
+            let base_w = b.children[0].width;
+            let base_h = b.children[0].height;
+            let fs = b.styles.font_size;
+            let mut total_h = base_h;
+            match b.tag.as_str() {
+                "msup" => {
+                    if b.children.len() > 1 {
+                        b.children[1].x = content_x + base_w;
+                        b.children[1].y = content_y;
+                        b.children[0].y = content_y + fs * 0.35;
+                        total_h = base_h + fs * 0.35;
+                    }
+                }
+                "msub" => {
+                    if b.children.len() > 1 {
+                        b.children[1].x = content_x + base_w;
+                        b.children[1].y = content_y + base_h - b.children[1].height + fs * 0.2;
+                        total_h = base_h + fs * 0.2;
+                    }
+                }
+                _ => {
+                    if b.children.len() > 2 {
+                        b.children[1].x = content_x + base_w;
+                        b.children[1].y = content_y + base_h - b.children[1].height + fs * 0.2;
+                        b.children[2].x = content_x + base_w;
+                        b.children[2].y = content_y;
+                        b.children[0].y = content_y + fs * 0.35;
+                        total_h = base_h + fs * 0.55;
+                    }
+                }
+            }
+            total_h
+        }
+        "msqrt" | "mroot" => {
+            // Radical sign is painted by render (tag check); here
+            // reserve its width and add an overline via top border
+            // on the radicand wrapper children.
+            let radical_w = b.styles.font_size * 0.7;
+            let mut x = content_x + radical_w;
+            let mut h = 0.0f32;
+            let start = if b.tag == "mroot" && b.children.len() > 1 { 0 } else { 0 };
+            for i in start..b.children.len() {
+                if b.tag == "mroot" && i == 1 {
+                    continue; // index placed separately
+                }
+                let dims = Dimensions::shrink(content_w, None);
+                let child = &mut b.children[i];
+                child.x = x;
+                child.y = content_y + 3.0;
+                calculate_layout(child, &dims, ctx, abs_cb, abs_pos);
+                x += child.width;
+                h = h.max(child.height);
+            }
+            if b.tag == "mroot" && b.children.len() > 1 {
+                let dims = Dimensions::shrink(content_w, None);
+                let index = &mut b.children[1];
+                index.x = content_x;
+                index.y = content_y;
+                calculate_layout(index, &dims, ctx, abs_cb, abs_pos);
+            }
+            // Overline.
+            b.border.top = 1.0;
+            b.styles.border_color[0] = b.styles.color;
+            b.styles.border_style[0] = String::from("solid");
+            h + 4.0
+        }
+        "mtable" => {
+            let mut col_w: Vec<f32> = Vec::new();
+            for row in &b.children {
+                for (ci, cell) in row.children.iter().enumerate() {
+                    let w = natural_width(cell, ctx) + 8.0;
+                    if ci >= col_w.len() {
+                        col_w.push(w);
+                    } else {
+                        col_w[ci] = col_w[ci].max(w);
+                    }
+                }
+            }
+            let mut y = content_y;
+            for ri in 0..b.children.len() {
+                let mut x = content_x;
+                let mut row_h = 0.0f32;
+                for ci in 0..b.children[ri].children.len() {
+                    let dims = Dimensions::shrink(col_w.get(ci).copied().unwrap_or(content_w), None);
+                    let cell = &mut b.children[ri].children[ci];
+                    cell.x = x;
+                    cell.y = 0.0;
+                    calculate_layout(cell, &dims, ctx, abs_cb, abs_pos);
+                    cell.x = x;
+                    row_h = row_h.max(cell.height);
+                    x += col_w.get(ci).copied().unwrap_or(cell.width);
+                }
+                let row = &mut b.children[ri];
+                row.x = content_x;
+                row.y = y;
+                row.width = col_w.iter().sum();
+                row.height = row_h;
+                row.content_width = row.width;
+                row.content_height = row_h;
+                y += row_h;
+            }
+            y - content_y
+        }
+        _ => {
+            // mrow/math/mstyle/mfenced/…: horizontal row, centred
+            // on a common midline. mfenced adds parentheses in
+            // render via tag check.
+            split_text_children(b);
+            let mut x = content_x;
+            let mut h = 0.0f32;
+            for i in 0..b.children.len() {
+                if b.children[i].is_out_of_flow() {
+                    continue;
+                }
+                let dims = Dimensions::shrink(content_w, None);
+                let child = &mut b.children[i];
+                child.x = x;
+                child.y = content_y;
+                calculate_layout(child, &dims, ctx, abs_cb, abs_pos);
+                x += child.width + child.margin.horizontal();
+                h = h.max(child.height);
+            }
+            for child in b.children.iter_mut() {
+                child.y = content_y + (h - child.height) / 2.0;
+            }
+            if h == 0.0 {
+                h = b.styles.line_height(ctx);
+            }
+            h
+        }
+    }
 }
 
 /// Initialize layout engine

@@ -107,6 +107,32 @@ pub struct Browser {
     img_pixels: usize,
     /// Stage 76 screen-reader focus index into a11y_items().
     pub a11y_focus: Option<usize>,
+    /// Slice C (input/events): DOM path of the focused element
+    /// (document.activeElement backing store), caret/selection
+    /// in chars within its value/text, and whether the value
+    /// changed since focus (for the `change` event).
+    pub focus_path: Option<String>,
+    caret: usize,
+    sel_anchor: Option<usize>,
+    edit_dirty: bool,
+    hover_path: Option<String>,
+    /// (path, button, x, y) of the current pointer press.
+    pressed: Option<(String, u8, f32, f32)>,
+    mouse_buttons: u8,
+    mouse_pos: (f32, f32),
+    /// (path, tick, detail) of the last click, for dblclick.
+    last_click: Option<(String, u64, u32)>,
+    /// Fullscreen present mode (element.requestFullscreen).
+    pub fullscreen: bool,
+    fullscreen_path: Option<String>,
+    /// Page framebuffer changed since the desktop last drew it.
+    page_dirty: bool,
+    undo_stack: Vec<(String, String, String, usize, usize)>,
+    redo_stack: Vec<(String, String, String, usize, usize)>,
+    drag_path: Option<String>,
+    dragging: bool,
+    in_scroll_event: bool,
+    request_depth: usize,
 }
 
 /// One screen-reader stop on the page (Stage 76): role + spoken
@@ -149,6 +175,24 @@ impl Browser {
             img_count: 0,
             img_pixels: 0,
             a11y_focus: None,
+            focus_path: None,
+            caret: 0,
+            sel_anchor: None,
+            edit_dirty: false,
+            hover_path: None,
+            pressed: None,
+            mouse_buttons: 0,
+            mouse_pos: (0.0, 0.0),
+            last_click: None,
+            fullscreen: false,
+            fullscreen_path: None,
+            page_dirty: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            drag_path: None,
+            dragging: false,
+            in_scroll_event: false,
+            request_depth: 0,
         }
     }
 
@@ -160,6 +204,19 @@ impl Browser {
         self.render_context.scroll_y = 0.0;
         self.a11y_focus = None;
         self.render_context.focus_path = None;
+        self.focus_path = None;
+        self.caret = 0;
+        self.sel_anchor = None;
+        self.edit_dirty = false;
+        self.hover_path = None;
+        self.pressed = None;
+        self.last_click = None;
+        self.fullscreen = false;
+        self.fullscreen_path = None;
+        self.undo_stack.clear();
+        self.redo_stack.clear();
+        self.drag_path = None;
+        self.dragging = false;
         
         // Parse URL
         let parsed_url = Url::parse(url)?;
@@ -208,6 +265,8 @@ impl Browser {
                 // for relative fetch() / XHR URLs.
                 if let Some(js) = self.js.as_mut() {
                     js.base_url = String::from(url);
+                    js.viewport_width = self.config.viewport_width as f64;
+                    js.viewport_height = self.config.viewport_height as f64;
                 }
                 
                 // Apply CSS if enabled
@@ -217,6 +276,11 @@ impl Browser {
                     println!("[browser] navigate: stylesheets OK");
                 }
                 
+                // Slice C: install input/event hooks (focus,
+                // requestFullscreen, activeElement, innerWidth,
+                // dispatch machinery) before page scripts run,
+                // so load-time calls work.
+                self.install_hooks();
                 // Execute JavaScript if enabled
                 if self.config.js_enabled {
                     println!("[browser] navigate: executing scripts...");
@@ -233,6 +297,10 @@ impl Browser {
                 if self.config.images_enabled {
                     self.load_new_images();
                 }
+                // Elements scripts created need hooks too, and
+                // the window title follows <title>.
+                self.install_hooks();
+                self.sync_title();
 
                 // Layout and render
                 println!("[browser] navigate: layout...");
@@ -460,6 +528,9 @@ impl Browser {
             return Ok(());
         };
         for (script, is_module, url) in &bodies {
+            crate::drivers::timer::watchdog_kick();
+            let t0 = crate::drivers::timer::elapsed_ms();
+            println!("[browser] script run: {} bytes ({})", script.len(), url);
             if *is_module {
                 if let Err(e) = ctx.run_as_module(script, url) {
                     println!("[browser] module script failed: {:?} ({})", e, url);
@@ -467,8 +538,15 @@ impl Browser {
             } else if let Err(e) = ctx.run(script) {
                 println!("[browser] script failed: {:?}", e);
             }
+            println!("[browser] script done: {} ms",
+                     crate::drivers::timer::elapsed_ms() - t0);
+            crate::drivers::timer::watchdog_kick();
         }
+        let t0 = crate::drivers::timer::elapsed_ms();
         ctx.fire_load();
+        println!("[browser] load handlers done: {} ms",
+                 crate::drivers::timer::elapsed_ms() - t0);
+        crate::drivers::timer::watchdog_kick();
         Ok(())
     }
 
@@ -879,39 +957,19 @@ impl Browser {
         }
         let path = item.dom_path.clone();
         println!("[a11y] activating {}: {}", item.role, item.text);
-        let handled = match self.js.as_mut() {
-            Some(ctx) => ctx.dispatch_click(&path),
-            None => false,
-        };
-        // Stage 77: click handlers may add/change imgs.
-        self.load_new_images();
-        let _ = self.layout();
-        let _ = self.render();
+        self.set_focus(Some(path.clone()), false);
+        let handled = self.dispatch_click_path(&path, 0.0, 0.0, 1).handled;
         handled
     }
 
     /// Dispatch a click at page coordinates (x, y) in the rendered
-    /// viewport (TK-22): find the deepest layout box containing the
-    /// point, run its click handlers, then re-layout and re-render
-    /// so DOM changes show up. Returns whether a handler ran.
+    /// viewport: full pointerdown/mousedown/focus/pointerup/
+    /// mouseup/click sequence (slice C), with hit-testing in
+    /// page coordinates (viewport y + scroll offset).
     pub fn dispatch_click_at(&mut self, x: f32, y: f32) -> bool {
-        let path = self
-            .render_context
-            .layout_tree
-            .as_ref()
-            .and_then(|tree| find_click_path(&tree.root, x, y, 0.0, 0.0));
-        let Some(path) = path else {
-            return false;
-        };
-        let handled = match self.js.as_mut() {
-            Some(ctx) => ctx.dispatch_click(&path),
-            None => false,
-        };
-        // Stage 77: click handlers may add/change imgs.
-        self.load_new_images();
-        let _ = self.layout();
-        let _ = self.render();
-        handled
+        let down = self.pointer_down(x, y, 0, 0);
+        let up = self.pointer_up(x, y, 0, 0);
+        down.handled || up.handled
     }
 
     /// TK2-06: scroll the current page by `dy` px (positive = down),
@@ -939,6 +997,12 @@ impl Browser {
         self.render_context.scroll_y = new;
         println!("[browser] scroll to {:.0} / {:.0}", new, max);
         let _ = self.render();
+        self.sync_window_props();
+        if !self.in_scroll_event {
+            self.in_scroll_event = true;
+            self.dispatch_rich(Target::Document, "scroll", Vec::new(), true);
+            self.in_scroll_event = false;
+        }
         true
     }
 
@@ -963,6 +1027,25 @@ impl Browser {
             println!("[browser] render: framebuffer ready");
         }
 
+        // Slice C: the focus outline follows keyboard focus
+        // unless the screen reader has its own stop outlined.
+        if self.render_context.focus_path.is_none() {
+            self.render_context.focus_path = self.focus_path.clone();
+        }
+        // Recorded canvas 2D ops by element path, replayed by
+        // render at each <canvas> box.
+        let canvas_ops: alloc::collections::BTreeMap<String, Vec<js::CanvasOp>> =
+            match &self.js {
+                Some(js) => js
+                    .canvas_paths()
+                    .into_iter()
+                    .map(|path| {
+                        let ops = js.canvas_ops(&path);
+                        (path, ops)
+                    })
+                    .collect(),
+                None => alloc::collections::BTreeMap::new(),
+            };
         if let Some(ref tree) = self.render_context.layout_tree {
             if let Some(ref mut fb) = self.render_context.framebuffer {
                 render::render_focus(
@@ -970,9 +1053,13 @@ impl Browser {
                     fb,
                     self.render_context.scroll_y,
                     self.render_context.focus_path.as_deref(),
+                    &canvas_ops,
                 )?;
             }
         }
+        self.draw_caret();
+        self.sync_rects();
+        self.page_dirty = true;
         Ok(())
     }
 }
@@ -1240,9 +1327,10 @@ pub fn navigate(url: &str) -> Result<(), BrowserError> {
 
 /// Stage 61 — fire due JS timers on the current page (setTimeout /
 /// setInterval). Called from the desktop and serial event loops; a
-/// callback that ran re-layouts and re-renders the page. No-op when
+/// callback that ran re-layouts and re-renders the page. Returns
+/// whether the page changed (desktop should repaint). No-op when
 /// there is no page or no timer is due.
-pub fn poll_timers() {
+pub fn poll_timers() -> bool {
     if let Some(ref mut browser) = *BROWSER.lock() {
         let mut dirty = false;
         if let Some(ctx) = browser.js.as_mut() {
@@ -1261,9 +1349,16 @@ pub fn poll_timers() {
             dirty = true;
         }
         if dirty {
+            // New elements need input hooks; scripts may have
+            // called focus()/requestFullscreen() from a timer.
+            browser.install_hooks();
+            browser.process_js_requests();
             let _ = browser.layout();
             let _ = browser.render();
         }
+        dirty
+    } else {
+        false
     }
 }
 
@@ -1367,6 +1462,7 @@ pub fn print_stats() {
         println!("  Title: {}", browser.title);
         println!("  Viewport: {}x{}", browser.config.viewport_width, browser.config.viewport_height);
         println!("  JavaScript: {}", if browser.config.js_enabled { "enabled" } else { "disabled" });
+        println!("  {}", browser.state_line());
         println!("  WebAssembly: {}", if browser.config.wasm_enabled { "enabled" } else { "disabled" });
         
         if let Some(ref doc) = browser.document {
@@ -1407,4 +1503,2704 @@ fn base64_decode(s: &str) -> Vec<u8> {
         }
     }
     out
+}
+
+// =====================================================================
+// Slice C: input / events / desktop integration.
+//
+// The JS engine (js.rs) currently exposes only
+// `JsContext::dispatch_event(target, type)` with an event object of
+// {type, target} and no bubbling. Rather than wait for a richer
+// native API, dispatch is implemented here on top of the existing
+// listener storage (`__listeners_<type>` arrays + `on<type>`
+// properties on the cached element/document/window wrappers):
+// a small dispatcher function is installed once per page
+// (`__lena_dispatch`) and invoked with a fully-populated event
+// object built in Rust. It implements capture/target/bubble,
+// stopPropagation/stopImmediatePropagation/preventDefault,
+// listener entries that are functions, {fn|listener|handler,
+// capture, once} objects, or handleEvent objects, and `on<type>`
+// handlers returning false. Inline `on<type>="..."` attributes are
+// compiled into property handlers on first dispatch.
+//
+// If js.rs later grows a native rich dispatch (e.g.
+// `dispatch_event_rich(target, event_value, bubbles)`), swap
+// `dispatch_rich` to call it and delete the snippet; the public
+// API below is the contract the desktop and serial hooks use.
+// =====================================================================
+
+pub const MOD_SHIFT: u8 = 0x01;
+pub const MOD_CTRL: u8 = 0x02;
+pub const MOD_ALT: u8 = 0x04;
+pub const MOD_META: u8 = 0x08;
+
+/// Outcome of one dispatched event.
+#[derive(Debug, Clone, Default)]
+pub struct EventResult {
+    pub handled: bool,
+    pub default_prevented: bool,
+    pub target: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Target {
+    Element(String),
+    Document,
+    Window,
+}
+
+fn ancestor_paths(path: &str) -> Vec<String> {
+    let mut out = vec![String::from(path)];
+    let mut cur = String::from(path);
+    while let Some(i) = cur.rfind('/') {
+        cur.truncate(i);
+        out.push(cur.clone());
+    }
+    if !path.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
+fn char_count(s: &str) -> usize {
+    s.chars().count()
+}
+fn slice_chars(s: &str, a: usize, b: usize) -> String {
+    s.chars().skip(a).take(b.saturating_sub(a)).collect()
+}
+fn byte_at_char(s: &str, n: usize) -> usize {
+    s.char_indices().nth(n).map(|(i, _)| i).unwrap_or(s.len())
+}
+
+/// The dispatcher + hook functions installed once per page.
+/// ES5-ish on purpose (the engine's sweet spot).
+const INSTALL_JS: &str = r#"
+window.__lena_dispatch = function(path, ev, bubbles) {
+  ev.__handled = 0;
+  if (!ev.preventDefault) {
+    ev.preventDefault = function() { if (ev.cancelable) { ev.defaultPrevented = true; } };
+    ev.stopPropagation = function() { ev.__stop = true; };
+    ev.stopImmediatePropagation = function() { ev.__stop = true; ev.__stopImm = true; };
+  }
+  function entryFn(e) {
+    if (typeof e === 'function') { return e; }
+    if (e && typeof e === 'object') {
+      if (typeof e.fn === 'function') { return e.fn; }
+      if (typeof e.listener === 'function') { return e.listener; }
+      if (typeof e.handler === 'function') { return e.handler; }
+      if (typeof e.callback === 'function') { return e.callback; }
+      if (typeof e.handleEvent === 'function') { return e.handleEvent; }
+    }
+    return null;
+  }
+  function entryCapture(e) {
+    if (e && typeof e === 'object') {
+      if (e.capture) { return true; }
+      if (e.options && e.options.capture) { return true; }
+    }
+    return false;
+  }
+  function fire(node, phase) {
+    ev.currentTarget = node;
+    ev.eventPhase = phase;
+    var key = '__listeners_' + ev.type;
+    var list = node[key];
+    if (list && list.length) {
+      var copy = [];
+      for (var i = 0; i < list.length; i++) { copy.push(list[i]); }
+      for (var j = 0; j < copy.length; j++) {
+        if (ev.__stopImm) { break; }
+        var entry = copy[j];
+        var cap = entryCapture(entry);
+        if (phase === 1 && !cap) { continue; }
+        if (phase === 3 && cap) { continue; }
+        var fn = entryFn(entry);
+        if (!fn) { continue; }
+        ev.__handled = ev.__handled + 1;
+        try {
+          var r = fn.call(node, ev);
+          if (r === false) { ev.preventDefault(); }
+        } catch (err) {
+          console.log('Uncaught in ' + ev.type + ' handler: ' + err);
+        }
+        if (entry && typeof entry === 'object' && entry.once) {
+          var kept = [];
+          for (var k = 0; k < list.length; k++) {
+            if (list[k] !== entry) { kept.push(list[k]); }
+          }
+          node[key] = kept;
+          list = kept;
+        }
+      }
+    }
+    if (phase !== 1 && !ev.__stopImm) {
+      var prop = node['on' + ev.type];
+      if (typeof prop === 'function') {
+        ev.__handled = ev.__handled + 1;
+        try {
+          var r2 = prop.call(node, ev);
+          if (r2 === false) { ev.preventDefault(); }
+        } catch (err2) {
+          console.log('Uncaught in on' + ev.type + ' handler: ' + err2);
+        }
+      }
+    }
+  }
+  var n = path.length;
+  if (bubbles) {
+    for (var a = n - 1; a >= 1; a--) {
+      fire(path[a], 1);
+      if (ev.__stop) { ev.currentTarget = null; ev.eventPhase = 0; return ev.__handled; }
+    }
+  }
+  fire(path[0], 2);
+  if (bubbles && !ev.__stop) {
+    for (var b = 1; b < n; b++) {
+      fire(path[b], 3);
+      if (ev.__stop) { break; }
+    }
+  }
+  ev.currentTarget = null;
+  ev.eventPhase = 0;
+  return ev.__handled;
+};
+window.__lena_req_push = function(kind, el, a, b) {
+  if (!window.__lena_req) { window.__lena_req = []; }
+  window.__lena_req.push({kind: kind, el: el, a: a, b: b});
+};
+window.__lena_fn_focus = function() { window.__lena_req_push('focus', this, null, null); };
+window.__lena_fn_blur = function() { window.__lena_req_push('blur', this, null, null); };
+window.__lena_fn_click = function() { window.__lena_req_push('click', this, null, null); };
+window.__lena_fn_fullscreen = function() { window.__lena_req_push('fullscreen', this, null, null); return (typeof Promise !== 'undefined') ? Promise.resolve() : undefined; };
+window.__lena_fn_scroll_into_view = function() { window.__lena_req_push('scrollIntoView', this, null, null); };
+window.__lena_fn_set_selection = function(a, b) { window.__lena_req_push('setSelectionRange', this, a, b); };
+window.__lena_fn_select = function() { window.__lena_req_push('select', this, null, null); };
+window.__lena_fn_dispatch_event = function(ev) {
+  window.__lena_req_push('dispatch', this, ev, null);
+  return true;
+};
+window.__lena_fn_rect = function() {
+  if (this.__lena_rect) { return this.__lena_rect; }
+  return {x:0, y:0, width:0, height:0, top:0, left:0, right:0, bottom:0};
+};
+window.__lena_fn_submit = function() { window.__lena_req_push('submit', this, null, null); };
+window.__lena_fn_reset = function() { window.__lena_req_push('reset', this, null, null); };
+window.__lena_fn_exit_fullscreen = function() { window.__lena_req_push('exitFullscreen', null, null, null); return (typeof Promise !== 'undefined') ? Promise.resolve() : undefined; };
+window.__lena_fn_has_focus = function() { return true; };
+window.__lena_fn_scroll_to = function(x, y) { window.__lena_req_push('scrollTo', null, x, y); };
+window.__lena_fn_scroll_by = function(x, y) { window.__lena_req_push('scrollBy', null, x, y); };
+if (typeof window.requestAnimationFrame !== 'function') {
+  window.requestAnimationFrame = function(cb) {
+    return setTimeout(function() { cb(Date.now()); }, 16);
+  };
+  window.cancelAnimationFrame = function(id) { clearTimeout(id); };
+}
+if (typeof window.performance === 'undefined') {
+  window.performance = { now: function() { return Date.now(); } };
+}
+"#;
+
+impl Browser {
+    // ---- DOM snapshots -------------------------------------------------
+    fn elem_snapshot(&self, path: &str) -> Option<(String, Vec<(String, String)>, String)> {
+        let doc_rc = self.document.as_ref()?;
+        let doc = doc_rc.lock();
+        let e = html::element_at(&doc, path)?;
+        Some((e.tag.clone(), e.attributes.clone(), html::text_content(e)))
+    }
+    fn tag_of(&self, path: &str) -> Option<String> {
+        self.elem_snapshot(path).map(|(t, _, _)| t)
+    }
+    fn attr_of(&self, path: &str, name: &str) -> Option<String> {
+        let (_, attrs, _) = self.elem_snapshot(path)?;
+        attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+    }
+    fn has_attr(&self, path: &str, name: &str) -> bool {
+        self.attr_of(path, name).is_some()
+    }
+    fn is_disabled(&self, path: &str) -> bool {
+        self.has_attr(path, "disabled")
+    }
+    fn input_type(&self, path: &str) -> String {
+        self.attr_of(path, "type")
+            .unwrap_or_else(|| String::from("text"))
+            .to_ascii_lowercase()
+    }
+    fn is_content_editable(&self, path: &str) -> bool {
+        for p in ancestor_paths(path) {
+            if let Some(v) = self.attr_of(&p, "contenteditable") {
+                let v = v.to_ascii_lowercase();
+                return v.is_empty() || v == "true" || v == "plaintext-only";
+            }
+        }
+        false
+    }
+    /// Text-editable kind: "input" | "textarea" | "contenteditable".
+    fn text_edit_kind(&self, path: &str) -> Option<&'static str> {
+        if self.is_disabled(path) || self.has_attr(path, "readonly") {
+            return None;
+        }
+        match self.tag_of(path).as_deref() {
+            Some("textarea") => Some("textarea"),
+            Some("input") => match self.input_type(path).as_str() {
+                "text" | "search" | "password" | "email" | "url" | "tel"
+                | "number" | "date" | "time" | "month" | "week" | "color" => Some("input"),
+                _ => None,
+            },
+            _ if self.is_content_editable(path) => Some("contenteditable"),
+            _ => None,
+        }
+    }
+    fn is_focusable(&self, path: &str) -> bool {
+        if self.is_disabled(path) {
+            return false;
+        }
+        if let Some(ti) = self.attr_of(path, "tabindex") {
+            if let Ok(n) = ti.trim().parse::<i32>() {
+                return n >= 0;
+            }
+        }
+        match self.tag_of(path).as_deref() {
+            Some("a") | Some("area") => self.has_attr(path, "href"),
+            Some("button") | Some("select") | Some("textarea") => true,
+            Some("input") => self.input_type(path) != "hidden",
+            _ => self.is_content_editable(path),
+        }
+    }
+    fn all_paths(&self) -> Vec<String> {
+        fn walk(e: &html::Element, path: &str, out: &mut Vec<String>) {
+            out.push(String::from(path));
+            for (i, c) in e.children.iter().enumerate() {
+                if let html::Node::Element(ce) = c {
+                    let cp = if path.is_empty() {
+                        alloc::format!("{}", i)
+                    } else {
+                        alloc::format!("{}/{}", path, i)
+                    };
+                    walk(ce, &cp, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        if let Some(doc_rc) = &self.document {
+            walk(&doc_rc.lock().root, "", &mut out);
+        }
+        out
+    }
+    fn focusable_paths(&self) -> Vec<String> {
+        let mut positive: Vec<(i32, usize, String)> = Vec::new();
+        let mut normal: Vec<String> = Vec::new();
+        for (idx, p) in self.all_paths().into_iter().enumerate() {
+            if !self.is_focusable(&p) {
+                continue;
+            }
+            match self.attr_of(&p, "tabindex").and_then(|t| t.trim().parse::<i32>().ok()) {
+                Some(n) if n > 0 => positive.push((n, idx, p)),
+                _ => normal.push(p),
+            }
+        }
+        positive.sort_by_key(|(n, idx, _)| (*n, *idx));
+        positive.into_iter().map(|(_, _, p)| p).chain(normal).collect()
+    }
+    fn body_path(&self) -> Option<String> {
+        let doc_rc = self.document.as_ref()?;
+        html::find_first_tag(&doc_rc.lock(), "body")
+    }
+    fn value_of(&self, path: &str) -> String {
+        match self.tag_of(path).as_deref() {
+            Some("textarea") => self
+                .attr_of(path, "value")
+                .unwrap_or_else(|| self.elem_snapshot(path).map(|(_, _, t)| t).unwrap_or_default()),
+            Some("select") => self.attr_of(path, "value").unwrap_or_else(|| {
+                self.select_options(path)
+                    .first()
+                    .map(|(v, _)| v.clone())
+                    .unwrap_or_default()
+            }),
+            Some("input") => self.attr_of(path, "value").unwrap_or_default(),
+            _ => self.elem_snapshot(path).map(|(_, _, t)| t).unwrap_or_default(),
+        }
+    }
+    fn set_value(&mut self, path: &str, value: &str) {
+        let tag = self.tag_of(path).unwrap_or_default();
+        if let Some(doc_rc) = self.document.clone() {
+            let mut doc = doc_rc.lock();
+            if let Some(e) = html::element_at_mut(&mut doc, path) {
+                match tag.as_str() {
+                    "textarea" => {
+                        html::set_attr(e, "value", value);
+                        html::set_text_content(e, value);
+                    }
+                    "input" | "select" => html::set_attr(e, "value", value),
+                    _ => html::set_text_content(e, value),
+                }
+            }
+        }
+        self.sync_selection_props();
+    }
+    fn select_options(&self, path: &str) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        if let Some(doc_rc) = &self.document {
+            let doc = doc_rc.lock();
+            if let Some(e) = html::element_at(&doc, path) {
+                for c in &e.children {
+                    if let html::Node::Element(ce) = c {
+                        if ce.tag == "option" {
+                            let text = html::text_content(ce);
+                            let v = ce.get_attr("value").map(String::from).unwrap_or_else(|| text.clone());
+                            out.push((v, text));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+    fn checked_of(&mut self, path: &str) -> bool {
+        // Attr-backed, matching the native `checked` getter;
+        // JS writes to el.checked update the attribute too.
+        self.has_attr(path, "checked")
+    }
+    fn set_checked(&mut self, path: &str, on: bool) {
+        if let Some(doc_rc) = self.document.clone() {
+            let mut doc = doc_rc.lock();
+            if let Some(e) = html::element_at_mut(&mut doc, path) {
+                if on {
+                    html::set_attr(e, "checked", "");
+                } else {
+                    e.attributes.retain(|(k, _)| k != "checked");
+                }
+            }
+        }
+    }
+
+    fn sync_title(&mut self) {
+        if let Some(doc_rc) = &self.document {
+            let doc = doc_rc.lock();
+            if let Some(p) = html::find_first_tag(&doc, "title") {
+                if let Some(e) = html::element_at(&doc, &p) {
+                    let t = html::text_content(e);
+                    if !t.trim().is_empty() {
+                        self.title = String::from(t.trim());
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- hook installation ---------------------------------------------
+    fn wrapper_prop(&mut self, path: &str, name: &str) -> js::Value {
+        match self.js.as_mut() {
+            Some(ctx) => match ctx.element_wrapper(path) {
+                js::Value::Object(o) => o.lock().get(name),
+                _ => js::Value::Undefined,
+            },
+            None => js::Value::Undefined,
+        }
+    }
+    fn set_wrapper_prop(&mut self, path: &str, name: &str, v: js::Value) {
+        if let Some(ctx) = self.js.as_mut() {
+            if let js::Value::Object(o) = ctx.element_wrapper(path) {
+                o.lock().set(name, v);
+            }
+        }
+    }
+    fn global_value(&mut self, name: &str) -> js::Value {
+        match self.js.as_mut() {
+            Some(ctx) => ctx.get(name),
+            None => js::Value::Undefined,
+        }
+    }
+    fn document_value(&mut self) -> js::Value {
+        self.global_value("document")
+    }
+    fn window_value(&mut self) -> js::Value {
+        self.global_value("window")
+    }
+    fn set_obj_prop(v: &js::Value, name: &str, val: js::Value) {
+        if let js::Value::Object(o) = v {
+            o.lock().set(name, val);
+        }
+    }
+
+    /// Install the dispatcher and per-element/document/window hook
+    /// properties (focus/blur/click/requestFullscreen/
+    /// getBoundingClientRect/dispatchEvent, activeElement,
+    /// innerWidth/scrollY, form submit/reset, initial form-control
+    /// properties). Idempotent; called on navigate, after scripts,
+    /// after timer/dispatch DOM changes.
+    pub fn install_hooks(&mut self) {
+        if self.js.is_none() {
+            return;
+        }
+        if !matches!(self.global_value("__lena_dispatch"), js::Value::Function(_)) {
+            if let Some(ctx) = self.js.as_mut() {
+                let _ = ctx.run(INSTALL_JS.as_bytes());
+            }
+        }
+        // Hook function values created by INSTALL_JS.
+        let fns: Vec<(&str, js::Value)> = [
+            ("requestFullscreen", "__lena_fn_fullscreen"),
+            ("focus", "__lena_fn_focus"),
+            ("blur", "__lena_fn_blur"),
+            ("click", "__lena_fn_click"),
+            ("scrollIntoView", "__lena_fn_scroll_into_view"),
+            ("setSelectionRange", "__lena_fn_set_selection"),
+            ("select", "__lena_fn_select"),
+            ("getBoundingClientRect", "__lena_fn_rect"),
+        ]
+        .iter()
+        .map(|(name, g)| (*name, self.global_value(g)))
+        .collect();
+        let submit_fn = self.global_value("__lena_fn_submit");
+        let reset_fn = self.global_value("__lena_fn_reset");
+        for path in self.all_paths() {
+            for (name, f) in &fns {
+                if matches!(self.wrapper_prop(&path, name), js::Value::Undefined) {
+                    self.set_wrapper_prop(&path, name, f.clone());
+                }
+            }
+            let tag = self.tag_of(&path).unwrap_or_default();
+            if tag == "form" {
+                for (name, f) in [("submit", &submit_fn), ("requestSubmit", &submit_fn), ("reset", &reset_fn)] {
+                    if matches!(self.wrapper_prop(&path, name), js::Value::Undefined) {
+                        self.set_wrapper_prop(&path, name, f.clone());
+                    }
+                }
+            }
+            // Record the initial value once per element (form
+            // reset). checked/disabled/type/name/selection are
+            // native attr-backed getters in js.rs — do not shadow
+            // them with stored properties.
+            if matches!(tag.as_str(), "input" | "textarea" | "select" | "button")
+                && matches!(self.wrapper_prop(&path, "__lena_synced"), js::Value::Undefined)
+            {
+                let initial = self.value_of(&path);
+                self.set_wrapper_prop(&path, "__lena_initial_value", js::Value::String(initial.clone()));
+                let len = char_count(&initial) as f64;
+                self.set_wrapper_prop(&path, "__sel_start", js::Value::Number(len));
+                self.set_wrapper_prop(&path, "__sel_end", js::Value::Number(len));
+                self.set_wrapper_prop(&path, "__lena_synced", js::Value::Boolean(true));
+            }
+        }
+        // document / window hooks.
+        let doc = self.document_value();
+        let exit_fs = self.global_value("__lena_fn_exit_fullscreen");
+        let has_focus = self.global_value("__lena_fn_has_focus");
+        if let js::Value::Object(o) = &doc {
+            let mut o = o.lock();
+            if matches!(o.get("exitFullscreen"), js::Value::Undefined) {
+                o.set("exitFullscreen", exit_fs);
+            }
+            if matches!(o.get("hasFocus"), js::Value::Undefined) {
+                o.set("hasFocus", has_focus);
+            }
+            if matches!(o.get("fullscreenElement"), js::Value::Undefined) {
+                o.set("fullscreenElement", js::Value::Null);
+            }
+        }
+        let win = self.window_value();
+        let scroll_to = self.global_value("__lena_fn_scroll_to");
+        let scroll_by = self.global_value("__lena_fn_scroll_by");
+        if let js::Value::Object(o) = &win {
+            let mut o = o.lock();
+            if matches!(o.get("scrollTo"), js::Value::Undefined) {
+                o.set("scrollTo", scroll_to);
+            }
+            if matches!(o.get("scrollBy"), js::Value::Undefined) {
+                o.set("scrollBy", scroll_by);
+            }
+            o.set("devicePixelRatio", js::Value::Number(1.0));
+        }
+        self.sync_window_props();
+        self.sync_active_element();
+    }
+
+    fn sync_window_props(&mut self) {
+        let win = self.window_value();
+        Self::set_obj_prop(&win, "innerWidth", js::Value::Number(self.config.viewport_width as f64));
+        Self::set_obj_prop(&win, "innerHeight", js::Value::Number(self.config.viewport_height as f64));
+        Self::set_obj_prop(&win, "scrollX", js::Value::Number(0.0));
+        Self::set_obj_prop(&win, "scrollY", js::Value::Number(self.scroll_y as f64));
+        Self::set_obj_prop(&win, "pageXOffset", js::Value::Number(0.0));
+        Self::set_obj_prop(&win, "pageYOffset", js::Value::Number(self.scroll_y as f64));
+    }
+    fn sync_active_element(&mut self) {
+        // document.activeElement is synthesized in js.rs from
+        // its active_path, which set_focus keeps in sync via
+        // JsContext::set_focus_path. Nothing stored here (a
+        // stored property would shadow the native getter).
+    }
+    /// Adopt a focus change made JS-side through the native
+    /// el.focus()/blur() (elements created since the last hook
+    /// install, or native dispatchEvent handlers), so keyboard
+    /// input follows document.activeElement.
+    fn sync_focus_from_js(&mut self) {
+        let doc = self.document_value();
+        let active = match self.js.as_mut() {
+            Some(ctx) => ctx.get_member(&doc, "activeElement").unwrap_or(js::Value::Null),
+            None => return,
+        };
+        let path = self.path_of_wrapper(&active);
+        let path = path.filter(|p| Some(p) != self.body_path().as_ref());
+        if path != self.focus_path {
+            if let Some(p) = &path {
+                if self.is_focusable(p) || self.text_edit_kind(p).is_some() {
+                    self.focus_path = path.clone();
+                    self.caret = char_count(&self.value_of(p));
+                    self.sel_anchor = None;
+                    self.edit_dirty = false;
+                    self.render_context.focus_path = path.clone();
+                    self.sync_selection_props();
+                }
+            } else if self.focus_path.is_some() {
+                self.focus_path = None;
+                self.render_context.focus_path = self.a11y_focus_path();
+            }
+        }
+    }
+    fn sync_selection_props(&mut self) {
+        if let Some(p) = self.focus_path.clone() {
+            let (a, b) = self.selection_range();
+            self.set_wrapper_prop(&p, "__sel_start", js::Value::Number(a as f64));
+            self.set_wrapper_prop(&p, "__sel_end", js::Value::Number(b as f64));
+        }
+    }
+    fn selection_range(&self) -> (usize, usize) {
+        match self.sel_anchor {
+            Some(a) => (a.min(self.caret), a.max(self.caret)),
+            None => (self.caret, self.caret),
+        }
+    }
+
+    /// Refresh getBoundingClientRect/offset*/client* backing
+    /// values from the layout tree (viewport coordinates).
+    fn sync_rects(&mut self) {
+        if self.js.is_none() {
+            return;
+        }
+        fn walk(
+            b: &layout::LayoutBox,
+            ox: f32,
+            oy: f32,
+            out: &mut Vec<(String, f32, f32, f32, f32)>,
+        ) {
+            let ax = b.x + ox;
+            let ay = b.y + oy;
+            if let Some(p) = &b.dom_path {
+                if b.width > 0.0 || b.height > 0.0 {
+                    out.push((p.clone(), ax, ay, b.width, b.height));
+                }
+            }
+            for c in &b.children {
+                walk(c, ax, ay, out);
+            }
+        }
+        let mut rects = Vec::new();
+        if let Some(tree) = &self.render_context.layout_tree {
+            walk(&tree.root, 0.0, -self.scroll_y, &mut rects);
+        }
+        // Deepest/last box for a path wins (text boxes share the
+        // parent path and come after it).
+        for (path, x, y, w, h) in rects {
+            let rect = js::Value::Object(Arc::new(Mutex::new(js::JsObject::new())));
+            for (k, v) in [
+                ("x", x), ("y", y), ("width", w), ("height", h),
+                ("left", x), ("top", y), ("right", x + w), ("bottom", y + h),
+            ] {
+                Self::set_obj_prop(&rect, k, js::Value::Number(v as f64));
+            }
+            self.set_wrapper_prop(&path, "__lena_rect", rect);
+            self.set_wrapper_prop(&path, "offsetWidth", js::Value::Number(w as f64));
+            self.set_wrapper_prop(&path, "offsetHeight", js::Value::Number(h as f64));
+            self.set_wrapper_prop(&path, "clientWidth", js::Value::Number(w as f64));
+            self.set_wrapper_prop(&path, "clientHeight", js::Value::Number(h as f64));
+            self.set_wrapper_prop(&path, "offsetLeft", js::Value::Number(x as f64));
+            self.set_wrapper_prop(&path, "offsetTop", js::Value::Number((y + self.scroll_y) as f64));
+        }
+    }
+
+    /// Draw the text caret (and selection) over the rendered page
+    /// for the focused editable element. Layout/render slices own
+    /// the control chrome; this only adds the caret line.
+    fn draw_caret(&mut self) {
+        let Some(path) = self.focus_path.clone() else { return };
+        if self.text_edit_kind(&path).is_none() {
+            return;
+        }
+        let Some((bx, by, bw, bh, pad_l, font)) = self.box_geometry(&path) else { return };
+        let value = self.value_of(&path);
+        let (sel_a, sel_b) = self.selection_range();
+        // Line containing the caret (textarea/contentEditable).
+        let upto = slice_chars(&value, 0, self.caret.min(char_count(&value)));
+        let line = upto.matches('\n').count();
+        let line_start = upto.rfind('\n').map(|i| char_count(&upto[..i]) + 1).unwrap_or(0);
+        let prefix = slice_chars(&value, line_start, self.caret.min(char_count(&value)));
+        let masked = if self.tag_of(&path).as_deref() == Some("input")
+            && self.input_type(&path) == "password"
+        {
+            "*".repeat(char_count(&prefix))
+        } else {
+            prefix
+        };
+        let text_w = layout::measure_text_width(&masked, font);
+        let line_h = (font * 1.2).max(12.0);
+        let cx = (bx + pad_l + text_w).min(bx + bw - 2.0);
+        let cy = by + 2.0 + line as f32 * line_h;
+        if cy > by + bh {
+            return;
+        }
+        if let Some(fb) = self.render_context.framebuffer.as_mut() {
+            if sel_b > sel_a {
+                // Selection highlight on the caret line (approx).
+                let sel_prefix = slice_chars(&value, line_start, sel_a.max(line_start));
+                let sx = bx + pad_l + layout::measure_text_width(&sel_prefix, font);
+                let sel_text = slice_chars(&value, sel_a, sel_b);
+                let sw = layout::measure_text_width(&sel_text, font);
+                fb.fill_rect(sx as i32, cy as i32, sw.max(2.0) as u32, line_h as u32, 0xFFBDD7FF);
+            }
+            fb.fill_rect(cx as i32, cy as i32, 2, line_h as u32, 0xFF000000);
+        }
+    }
+    /// (x, y viewport, w, h, padding-left, font-size) of an element box.
+    fn box_geometry(&self, path: &str) -> Option<(f32, f32, f32, f32, f32, f32)> {
+        fn find(
+            b: &layout::LayoutBox,
+            path: &str,
+            ox: f32,
+            oy: f32,
+        ) -> Option<(f32, f32, f32, f32, f32, f32)> {
+            let ax = b.x + ox;
+            let ay = b.y + oy;
+            for c in b.children.iter().rev() {
+                if let Some(r) = find(c, path, ax, ay) {
+                    return Some(r);
+                }
+            }
+            if b.dom_path.as_deref() == Some(path) && (b.width > 0.0 || b.height > 0.0) && b.text.is_none() {
+                return Some((ax, ay, b.width, b.height, b.padding.left, b.styles.font_size));
+            }
+            None
+        }
+        let tree = self.render_context.layout_tree.as_ref()?;
+        find(&tree.root, path, 0.0, -self.scroll_y)
+    }
+    fn scroll_into_view(&mut self, path: &str) {
+        if let Some((_, y, _, h, _, _)) = self.box_geometry(path) {
+            let vh = self.config.viewport_height as f32;
+            if y < 0.0 {
+                self.scroll_by(y as i32 - 4, self.config.viewport_height);
+            } else if y + h > vh {
+                self.scroll_by((y + h - vh) as i32 + 4, self.config.viewport_height);
+            }
+        }
+    }
+}
+
+impl Browser {
+    // ---- rich event dispatch -------------------------------------------
+    fn convert_inline_handler(&mut self, path: &str, type_: &str) {
+        let attr = alloc::format!("on{}", type_);
+        let Some(code) = self.attr_of(path, &attr) else { return };
+        if code.trim().is_empty() {
+            return;
+        }
+        let marker = alloc::format!("__lena_inline_{}", type_);
+        if let js::Value::String(prev) = self.wrapper_prop(path, &marker) {
+            if prev == code {
+                return;
+            }
+        }
+        // Only compile when there is no property handler already
+        // (a JS assignment wins over the attribute, as in browsers
+        // once the attribute handler has been replaced).
+        if matches!(self.wrapper_prop(path, &attr), js::Value::Function(_))
+            && matches!(self.wrapper_prop(path, &marker), js::Value::Undefined)
+        {
+            return;
+        }
+        let wrapper = match self.js.as_mut() {
+            Some(ctx) => ctx.element_wrapper(path),
+            None => return,
+        };
+        if let Some(ctx) = self.js.as_mut() {
+            ctx.define("__lena_node", wrapper);
+            let src = alloc::format!(
+                "__lena_node.{} = function(event) {{ {} }};",
+                attr, code
+            );
+            if ctx.run(src.as_bytes()).is_ok() {
+                // marker set below via wrapper prop
+            } else {
+                println!("[browser] inline {} handler failed to compile at {}", attr, path);
+            }
+            ctx.define("__lena_node", js::Value::Undefined);
+        }
+        self.set_wrapper_prop(path, &marker, js::Value::String(code));
+    }
+
+    fn dispatch_rich(
+        &mut self,
+        target: Target,
+        type_: &str,
+        props: Vec<(&str, js::Value)>,
+        bubbles: bool,
+    ) -> EventResult {
+        self.dispatch_rich_event(target, type_, props, bubbles, None)
+    }
+
+    fn dispatch_rich_event(
+        &mut self,
+        target: Target,
+        type_: &str,
+        props: Vec<(&str, js::Value)>,
+        bubbles: bool,
+        existing_event: Option<js::Value>,
+    ) -> EventResult {
+        let target_path = match &target {
+            Target::Element(p) => Some(p.clone()),
+            _ => None,
+        };
+        if self.js.is_none() {
+            return EventResult { handled: false, default_prevented: false, target: target_path };
+        }
+        if !matches!(self.global_value("__lena_dispatch"), js::Value::Function(_)) {
+            self.install_hooks();
+        }
+        // Propagation path: target .. root, document, window.
+        let mut nodes: Vec<js::Value> = Vec::new();
+        match &target {
+            Target::Element(p) => {
+                for anc in ancestor_paths(p) {
+                    self.convert_inline_handler(&anc, type_);
+                    if let Some(ctx) = self.js.as_mut() {
+                        nodes.push(ctx.element_wrapper(&anc));
+                    }
+                }
+                nodes.push(self.document_value());
+                nodes.push(self.window_value());
+            }
+            Target::Document => {
+                nodes.push(self.document_value());
+                nodes.push(self.window_value());
+            }
+            Target::Window => nodes.push(self.window_value()),
+        }
+        let event = existing_event.unwrap_or_else(|| {
+            js::Value::Object(Arc::new(Mutex::new(js::JsObject::new())))
+        });
+        Self::set_obj_prop(&event, "type", js::Value::String(String::from(type_)));
+        Self::set_obj_prop(&event, "target", nodes[0].clone());
+        Self::set_obj_prop(&event, "srcElement", nodes[0].clone());
+        Self::set_obj_prop(&event, "currentTarget", js::Value::Null);
+        Self::set_obj_prop(&event, "bubbles", js::Value::Boolean(bubbles));
+        Self::set_obj_prop(&event, "cancelable", js::Value::Boolean(true));
+        Self::set_obj_prop(&event, "defaultPrevented", js::Value::Boolean(false));
+        Self::set_obj_prop(&event, "isTrusted", js::Value::Boolean(true));
+        Self::set_obj_prop(
+            &event,
+            "timeStamp",
+            js::Value::Number(crate::drivers::timer::ticks() as f64),
+        );
+        for (k, v) in props {
+            Self::set_obj_prop(&event, k, v);
+        }
+        let path_arr = js::Value::Array(Arc::new(Mutex::new(nodes)));
+        if let Some(ctx) = self.js.as_mut() {
+            ctx.needs_rerender = false;
+            ctx.define("__lena_path", path_arr);
+            ctx.define("__lena_ev", event.clone());
+            ctx.define("__lena_bubbles", js::Value::Boolean(bubbles));
+            let _ = ctx.run(b"window.__lena_dispatch(__lena_path, __lena_ev, __lena_bubbles);");
+            ctx.define("__lena_path", js::Value::Undefined);
+            ctx.define("__lena_ev", js::Value::Undefined);
+            ctx.define("__lena_bubbles", js::Value::Undefined);
+        }
+        let (handled, prevented) = match &event {
+            js::Value::Object(o) => {
+                let o = o.lock();
+                (
+                    matches!(o.get("__handled"), js::Value::Number(n) if n > 0.0),
+                    matches!(o.get("defaultPrevented"), js::Value::Boolean(true)),
+                )
+            }
+            _ => (false, false),
+        };
+        // DOM mutations from handlers repaint; new elements get
+        // hooks; focus()/requestFullscreen()/dispatchEvent()
+        // requests queued by handlers are honoured now.
+        let dirty = self.js.as_ref().map(|c| c.needs_rerender).unwrap_or(false);
+        if dirty {
+            self.load_new_images();
+            self.install_hooks();
+            let _ = self.layout();
+            let _ = self.render();
+        }
+        self.process_js_requests();
+        EventResult { handled, default_prevented: prevented, target: target_path }
+    }
+
+    fn path_of_wrapper(&mut self, v: &js::Value) -> Option<String> {
+        let target = match v {
+            js::Value::Object(o) => o.clone(),
+            _ => return None,
+        };
+        for p in self.all_paths() {
+            if let Some(ctx) = self.js.as_mut() {
+                if let js::Value::Object(o) = ctx.element_wrapper(&p) {
+                    if Arc::ptr_eq(&o, &target) {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Honour queued JS-side requests (focus/blur/click/
+    /// requestFullscreen/scrollIntoView/setSelectionRange/select/
+    /// dispatchEvent/form submit+reset/window scroll). These are
+    /// deferred to just after the current handler/timer returns,
+    /// so e.g. dispatchEvent is not re-entrant.
+    pub fn process_js_requests(&mut self) {
+        if self.request_depth > 8 {
+            return;
+        }
+        let reqs = match self.window_value() {
+            js::Value::Object(o) => {
+                let mut o = o.lock();
+                let r = o.get("__lena_req");
+                o.set("__lena_req", js::Value::Array(Arc::new(Mutex::new(Vec::new()))));
+                match r {
+                    js::Value::Array(a) => a.lock().clone(),
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        if reqs.is_empty() {
+            return;
+        }
+        self.request_depth += 1;
+        for req in reqs {
+            let (kind, el, a, b) = match &req {
+                js::Value::Object(o) => {
+                    let o = o.lock();
+                    (
+                        o.get("kind").to_string(),
+                        o.get("el"),
+                        o.get("a"),
+                        o.get("b"),
+                    )
+                }
+                _ => continue,
+            };
+            let path = self.path_of_wrapper(&el);
+            match kind.as_str() {
+                "focus" => {
+                    if let Some(p) = path {
+                        self.set_focus(Some(p), false);
+                    }
+                }
+                "blur" => {
+                    if path.is_some() && path == self.focus_path {
+                        self.set_focus(None, false);
+                    }
+                }
+                "click" => {
+                    if let Some(p) = path {
+                        self.dispatch_click_path(&p, 0.0, 0.0, 1);
+                    }
+                }
+                "fullscreen" => self.set_fullscreen(true, path),
+                "exitFullscreen" => self.set_fullscreen(false, None),
+                "scrollIntoView" => {
+                    if let Some(p) = path {
+                        self.scroll_into_view(&p);
+                    }
+                }
+                "setSelectionRange" => {
+                    if path.is_some() && path == self.focus_path {
+                        let start = a.to_number().max(0.0) as usize;
+                        let end = b.to_number().max(0.0) as usize;
+                        self.sel_anchor = Some(start);
+                        self.caret = end;
+                        self.sync_selection_props();
+                        let _ = self.render();
+                    }
+                }
+                "select" => {
+                    if let Some(p) = path {
+                        self.set_focus(Some(p.clone()), false);
+                        let len = char_count(&self.value_of(&p));
+                        self.sel_anchor = Some(0);
+                        self.caret = len;
+                        self.sync_selection_props();
+                        let _ = self.render();
+                    }
+                }
+                "dispatch" => {
+                    if let Some(p) = path {
+                        let (ty, bubbles) = match &a {
+                            js::Value::Object(o) => {
+                                let o = o.lock();
+                                (
+                                    o.get("type").to_string(),
+                                    matches!(o.get("bubbles"), js::Value::Boolean(true)),
+                                )
+                            }
+                            _ => (String::new(), true),
+                        };
+                        if !ty.is_empty() && ty != "undefined" {
+                            self.dispatch_rich_event(
+                                Target::Element(p),
+                                &ty,
+                                Vec::new(),
+                                bubbles,
+                                Some(a),
+                            );
+                        }
+                    }
+                }
+                "submit" => {
+                    if let Some(p) = path {
+                        self.submit_form(&p);
+                    }
+                }
+                "reset" => {
+                    if let Some(p) = path {
+                        self.reset_form(&p);
+                    }
+                }
+                "scrollTo" => {
+                    let y = b.to_number();
+                    if y.is_finite() {
+                        let dy = y as i32 - self.scroll_y as i32;
+                        self.scroll_by(dy, self.config.viewport_height);
+                    }
+                }
+                "scrollBy" => {
+                    let y = b.to_number();
+                    if y.is_finite() {
+                        self.scroll_by(y as i32, self.config.viewport_height);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.request_depth -= 1;
+    }
+
+    // ---- focus ----------------------------------------------------------
+    /// Move keyboard focus (None = body). Fires change (if the
+    /// value was edited), blur/focusout, focus/focusin.
+    pub fn set_focus(&mut self, path: Option<String>, _caret_to_end: bool) -> bool {
+        let path = path.filter(|p| self.is_focusable(p) || self.text_edit_kind(p).is_some());
+        if path == self.focus_path {
+            return false;
+        }
+        let old = self.focus_path.clone();
+        if let Some(old_p) = &old {
+            if self.edit_dirty && self.text_edit_kind(old_p).is_some() {
+                self.dispatch_rich(Target::Element(old_p.clone()), "change", Vec::new(), true);
+            }
+        }
+        // Blur/focus events + document.activeElement backing are
+        // native in js.rs (set_focus_path); relatedTarget is the
+        // one field it does not fill.
+        if let Some(ctx) = self.js.as_mut() {
+            ctx.set_focus_path(path.as_deref());
+        }
+        self.focus_path = path.clone();
+        self.edit_dirty = false;
+        self.sel_anchor = None;
+        self.caret = match &path {
+            Some(p) if self.text_edit_kind(p).is_some() => char_count(&self.value_of(p)),
+            _ => 0,
+        };
+        self.render_context.focus_path = path.clone().or_else(|| self.a11y_focus_path());
+        self.sync_selection_props();
+        // A focus handler may have moved focus again JS-side.
+        self.sync_focus_from_js();
+        if let Some(p) = &self.focus_path.clone() {
+            self.scroll_into_view(p);
+            println!(
+                "[browser] focus {} <{}>",
+                p,
+                self.tag_of(p).unwrap_or_default()
+            );
+        }
+        let _ = self.render();
+        true
+    }
+    fn a11y_focus_path(&self) -> Option<String> {
+        let idx = self.a11y_focus?;
+        self.a11y_items().get(idx).map(|i| i.dom_path.clone())
+    }
+    /// Tab / Shift+Tab traversal. Returns true if focus moved.
+    pub fn focus_next(&mut self, reverse: bool) -> bool {
+        let list = self.focusable_paths();
+        if list.is_empty() {
+            return false;
+        }
+        let next = match &self.focus_path {
+            Some(cur) => match list.iter().position(|p| p == cur) {
+                Some(i) => {
+                    if reverse {
+                        list[(i + list.len() - 1) % list.len()].clone()
+                    } else {
+                        list[(i + 1) % list.len()].clone()
+                    }
+                }
+                None => list[0].clone(),
+            },
+            None => {
+                if reverse {
+                    list[list.len() - 1].clone()
+                } else {
+                    list[0].clone()
+                }
+            }
+        };
+        self.set_focus(Some(next), false);
+        true
+    }
+    pub fn focused_path(&self) -> Option<String> {
+        self.focus_path.clone()
+    }
+    pub fn is_editing(&self) -> bool {
+        match &self.focus_path {
+            Some(p) => self.text_edit_kind(p).is_some(),
+            None => false,
+        }
+    }
+
+    // ---- text editing ---------------------------------------------------
+    fn push_undo(&mut self, path: &str, before: &str, after: &str, caret_before: usize) {
+        self.undo_stack.push((
+            String::from(path),
+            String::from(before),
+            String::from(after),
+            caret_before,
+            self.caret,
+        ));
+        if self.undo_stack.len() > 50 {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+    /// Insert text at the caret (replacing any selection) in the
+    /// focused editable element. Fires beforeinput/input.
+    pub fn insert_text(&mut self, text: &str, input_type: &str) -> bool {
+        let Some(path) = self.focus_path.clone() else { return false };
+        if self.text_edit_kind(&path).is_none() {
+            return false;
+        }
+        let single_line = self.text_edit_kind(&path) == Some("input");
+        let text: String = if single_line {
+            text.chars().filter(|c| *c != '\n' && *c != '\r').collect()
+        } else {
+            String::from(text)
+        };
+        if text.is_empty() && input_type == "insertText" {
+            return false;
+        }
+        let before_ev = self.dispatch_rich(
+            Target::Element(path.clone()),
+            "beforeinput",
+            vec![
+                ("data", js::Value::String(text.clone())),
+                ("inputType", js::Value::String(String::from(input_type))),
+            ],
+            true,
+        );
+        if before_ev.default_prevented {
+            return false;
+        }
+        let value = self.value_of(&path);
+        let (a, b) = self.selection_range();
+        let caret_before = self.caret;
+        let mut new = slice_chars(&value, 0, a);
+        new.push_str(&text);
+        new.push_str(&slice_chars(&value, b, char_count(&value)));
+        // maxlength
+        if let Some(max) = self.attr_of(&path, "maxlength").and_then(|m| m.trim().parse::<usize>().ok()) {
+            if char_count(&new) > max {
+                new = slice_chars(&new, 0, max);
+            }
+        }
+        self.caret = (a + char_count(&text)).min(char_count(&new));
+        self.sel_anchor = None;
+        self.set_value(&path, &new);
+        self.edit_dirty = true;
+        self.push_undo(&path, &value, &new, caret_before);
+        self.dispatch_rich(
+            Target::Element(path),
+            "input",
+            vec![
+                ("data", js::Value::String(text)),
+                ("inputType", js::Value::String(String::from(input_type))),
+            ],
+            true,
+        );
+        let _ = self.layout();
+        let _ = self.render();
+        true
+    }
+    fn delete_range(&mut self, a: usize, b: usize, input_type: &str) -> bool {
+        let Some(path) = self.focus_path.clone() else { return false };
+        if self.text_edit_kind(&path).is_none() || a >= b {
+            return false;
+        }
+        let before_ev = self.dispatch_rich(
+            Target::Element(path.clone()),
+            "beforeinput",
+            vec![
+                ("data", js::Value::Null),
+                ("inputType", js::Value::String(String::from(input_type))),
+            ],
+            true,
+        );
+        if before_ev.default_prevented {
+            return false;
+        }
+        let value = self.value_of(&path);
+        let caret_before = self.caret;
+        let mut new = slice_chars(&value, 0, a);
+        new.push_str(&slice_chars(&value, b, char_count(&value)));
+        self.caret = a;
+        self.sel_anchor = None;
+        self.set_value(&path, &new);
+        self.edit_dirty = true;
+        self.push_undo(&path, &value, &new, caret_before);
+        self.dispatch_rich(
+            Target::Element(path),
+            "input",
+            vec![
+                ("data", js::Value::Null),
+                ("inputType", js::Value::String(String::from(input_type))),
+            ],
+            true,
+        );
+        let _ = self.layout();
+        let _ = self.render();
+        true
+    }
+    fn undo(&mut self, redo: bool) -> bool {
+        let entry = if redo { self.redo_stack.pop() } else { self.undo_stack.pop() };
+        let Some((path, before, after, caret_before, caret_after)) = entry else {
+            return false;
+        };
+        if redo {
+            self.set_value(&path, &after);
+            self.caret = caret_after;
+            self.undo_stack.push((path.clone(), before, after, caret_before, caret_after));
+        } else {
+            self.set_value(&path, &before);
+            self.caret = caret_before;
+            self.redo_stack.push((path.clone(), before, after, caret_before, caret_after));
+        }
+        self.focus_path = Some(path.clone());
+        self.sel_anchor = None;
+        self.edit_dirty = true;
+        self.dispatch_rich(
+            Target::Element(path),
+            "input",
+            vec![("inputType", js::Value::String(String::from(if redo { "historyRedo" } else { "historyUndo" })))],
+            true,
+        );
+        let _ = self.layout();
+        let _ = self.render();
+        true
+    }
+    fn selected_text(&self) -> String {
+        let Some(path) = &self.focus_path else { return String::new() };
+        let (a, b) = self.selection_range();
+        if a >= b {
+            return String::new();
+        }
+        slice_chars(&self.value_of(path), a, b)
+    }
+    /// Copy (or cut) the focused editable selection to the system
+    /// clipboard, firing copy/cut. Returns the text, if any.
+    pub fn copy_selection(&mut self, cut: bool) -> Option<String> {
+        let path = self.focus_path.clone()?;
+        if self.text_edit_kind(&path).is_none() {
+            return None;
+        }
+        let text = self.selected_text();
+        if text.is_empty() {
+            return None;
+        }
+        let data = self.clipboard_data_value(&text);
+        let ev = self.dispatch_rich(
+            Target::Element(path.clone()),
+            if cut { "cut" } else { "copy" },
+            vec![("clipboardData", data)],
+            true,
+        );
+        if ev.default_prevented {
+            return Some(text);
+        }
+        crate::platform::clipboard_set(&text);
+        if cut {
+            let (a, b) = self.selection_range();
+            self.delete_range(a, b, "deleteByCut");
+        }
+        Some(text)
+    }
+    fn clipboard_data_value(&mut self, text: &str) -> js::Value {
+        // {getData(type)->text, setData(type,data), types:[...]}
+        // via a tiny snippet so the methods are real JS functions.
+        if let Some(ctx) = self.js.as_mut() {
+            ctx.define("__lena_clip_text", js::Value::String(String::from(text)));
+            let _ = ctx.run(
+                b"window.__lena_clip = { types: ['text/plain'], \
+                  getData: function(t) { return window.__lena_clip_text; }, \
+                  setData: function(t, d) { window.__lena_clip_text = d; } };",
+            );
+        }
+        self.global_value("__lena_clip")
+    }
+    /// Paste text into the focused editable element (paste event
+    /// first; a handler may preventDefault or rewrite the data).
+    pub fn paste_text(&mut self, text: &str) -> bool {
+        let Some(path) = self.focus_path.clone() else { return false };
+        let data = self.clipboard_data_value(text);
+        let ev = self.dispatch_rich(
+            Target::Element(path),
+            "paste",
+            vec![("clipboardData", data)],
+            true,
+        );
+        if ev.default_prevented {
+            return ev.handled;
+        }
+        let final_text = match self.global_value("__lena_clip_text") {
+            js::Value::String(s) => s,
+            _ => String::from(text),
+        };
+        self.insert_text(&final_text, "insertFromPaste")
+    }
+}
+
+impl Browser {
+    // ---- pointer ---------------------------------------------------------
+    fn hit_test(&self, x: f32, y: f32) -> Option<String> {
+        let tree = self.render_context.layout_tree.as_ref()?;
+        find_click_path(&tree.root, x, y + self.scroll_y, 0.0, 0.0)
+            .or_else(|| self.body_path())
+    }
+    fn pointer_props(
+        &self,
+        x: f32,
+        y: f32,
+        button: i32,
+        buttons: u8,
+        detail: u32,
+        mods: u8,
+        related: Option<String>,
+    ) -> Vec<(&'static str, js::Value)> {
+        let mut props = vec![
+            ("clientX", js::Value::Number(x as f64)),
+            ("clientY", js::Value::Number(y as f64)),
+            ("pageX", js::Value::Number(x as f64)),
+            ("pageY", js::Value::Number((y + self.scroll_y) as f64)),
+            ("screenX", js::Value::Number(x as f64)),
+            ("screenY", js::Value::Number(y as f64)),
+            ("offsetX", js::Value::Number(x as f64)),
+            ("offsetY", js::Value::Number(y as f64)),
+            ("button", js::Value::Number(button as f64)),
+            ("buttons", js::Value::Number(buttons as f64)),
+            ("detail", js::Value::Number(detail as f64)),
+            ("shiftKey", js::Value::Boolean(mods & MOD_SHIFT != 0)),
+            ("ctrlKey", js::Value::Boolean(mods & MOD_CTRL != 0)),
+            ("altKey", js::Value::Boolean(mods & MOD_ALT != 0)),
+            ("metaKey", js::Value::Boolean(mods & MOD_META != 0)),
+            ("pointerId", js::Value::Number(1.0)),
+            ("pointerType", js::Value::String(String::from("mouse"))),
+            ("isPrimary", js::Value::Boolean(true)),
+        ];
+        if let Some(r) = related {
+            // relatedTarget wrapper filled by caller via a second
+            // dispatch prop replacement is awkward; store path and
+            // let dispatch resolve it below.
+            props.push(("__related_path", js::Value::String(r)));
+        }
+        props
+    }
+    fn resolve_related(&mut self, props: &mut Vec<(&'static str, js::Value)>) {
+        for (k, v) in props.iter_mut() {
+            if *k == "__related_path" {
+                if let js::Value::String(p) = v.clone() {
+                    *k = "relatedTarget";
+                    *v = match self.js.as_mut() {
+                        Some(ctx) => ctx.element_wrapper(&p),
+                        None => js::Value::Null,
+                    };
+                }
+            }
+        }
+    }
+    fn dispatch_pointer(
+        &mut self,
+        type_: &str,
+        path: &str,
+        x: f32,
+        y: f32,
+        button: i32,
+        buttons: u8,
+        detail: u32,
+        mods: u8,
+        related: Option<String>,
+    ) -> EventResult {
+        let bubbles = !matches!(type_, "mouseenter" | "mouseleave" | "pointerenter" | "pointerleave");
+        let mut props = self.pointer_props(x, y, button, buttons, detail, mods, related);
+        self.resolve_related(&mut props);
+        self.dispatch_rich(Target::Element(String::from(path)), type_, props, bubbles)
+    }
+
+    fn update_hover(&mut self, x: f32, y: f32, mods: u8) -> Option<String> {
+        let hit = self.hit_test(x, y);
+        if hit != self.hover_path {
+            let old = self.hover_path.take();
+            if let Some(old_p) = &old {
+                self.dispatch_pointer("pointerout", old_p, x, y, -1, self.mouse_buttons, 0, mods, hit.clone());
+                self.dispatch_pointer("mouseout", old_p, x, y, -1, self.mouse_buttons, 0, mods, hit.clone());
+                // mouseleave on ancestors of old not containing hit
+                for anc in ancestor_paths(old_p) {
+                    let still = hit
+                        .as_ref()
+                        .map(|h| ancestor_paths(h).contains(&anc))
+                        .unwrap_or(false);
+                    if !still {
+                        self.dispatch_pointer("pointerleave", &anc, x, y, -1, self.mouse_buttons, 0, mods, hit.clone());
+                        self.dispatch_pointer("mouseleave", &anc, x, y, -1, self.mouse_buttons, 0, mods, hit.clone());
+                    }
+                }
+            }
+            if let Some(new_p) = &hit {
+                self.dispatch_pointer("pointerover", new_p, x, y, -1, self.mouse_buttons, 0, mods, old.clone());
+                self.dispatch_pointer("mouseover", new_p, x, y, -1, self.mouse_buttons, 0, mods, old.clone());
+                for anc in ancestor_paths(new_p).into_iter().rev() {
+                    let was = old
+                        .as_ref()
+                        .map(|o| ancestor_paths(o).contains(&anc))
+                        .unwrap_or(false);
+                    if !was {
+                        self.dispatch_pointer("pointerenter", &anc, x, y, -1, self.mouse_buttons, 0, mods, old.clone());
+                        self.dispatch_pointer("mouseenter", &anc, x, y, -1, self.mouse_buttons, 0, mods, old.clone());
+                    }
+                }
+            }
+            self.hover_path = hit.clone();
+        }
+        hit
+    }
+
+    /// Pointer press at viewport coords. button: 0 left, 1 middle,
+    /// 2 right (DOM numbering). Fires pointerdown/mousedown, then
+    /// the focus/caret default action unless prevented.
+    pub fn pointer_down(&mut self, x: f32, y: f32, button: u8, mods: u8) -> EventResult {
+        self.sync_focus_from_js();
+        self.mouse_pos = (x, y);
+        self.mouse_buttons |= 1 << button;
+        let Some(hit) = self.update_hover(x, y, mods) else {
+            return EventResult::default();
+        };
+        let detail = self.click_detail(&hit);
+        let r1 = self.dispatch_pointer("pointerdown", &hit, x, y, button as i32, self.mouse_buttons, detail, mods, None);
+        let r2 = self.dispatch_pointer("mousedown", &hit, x, y, button as i32, self.mouse_buttons, detail, mods, None);
+        self.pressed = Some((hit.clone(), button, x, y));
+        if button == 0 && !r1.default_prevented && !r2.default_prevented {
+            // Focus the nearest focusable ancestor-or-self; a press
+            // on plain content blurs.
+            let focus_target = ancestor_paths(&hit)
+                .into_iter()
+                .find(|p| self.is_focusable(p) || self.text_edit_kind(p).is_some());
+            match focus_target {
+                Some(p) => {
+                    if self.focus_path.as_deref() != Some(p.as_str()) {
+                        self.set_focus(Some(p.clone()), false);
+                    }
+                    if self.text_edit_kind(&p).is_some() {
+                        self.caret_from_click(&p, x, y);
+                        self.sel_anchor = Some(self.caret);
+                        self.sync_selection_props();
+                        let _ = self.render();
+                    }
+                }
+                None => {
+                    if self.focus_path.is_some() {
+                        self.set_focus(None, false);
+                    }
+                }
+            }
+        }
+        EventResult {
+            handled: r1.handled || r2.handled,
+            default_prevented: r1.default_prevented || r2.default_prevented,
+            target: Some(hit),
+        }
+    }
+    fn caret_from_click(&mut self, path: &str, x: f32, _y: f32) {
+        let Some((bx, _, _, _, pad_l, font)) = self.box_geometry(path) else { return };
+        let value = self.value_of(path);
+        let rel = (x - bx - pad_l).max(0.0);
+        let mut best = char_count(&value);
+        for i in 0..=char_count(&value) {
+            let w = layout::measure_text_width(&slice_chars(&value, 0, i), font);
+            if w >= rel {
+                best = i;
+                break;
+            }
+        }
+        self.caret = best;
+    }
+    fn click_detail(&self, path: &str) -> u32 {
+        let now = crate::drivers::timer::ticks();
+        match &self.last_click {
+            Some((p, t, d)) if p == path && now.saturating_sub(*t) < 500 => (*d % 3) + 1,
+            _ => 1,
+        }
+    }
+
+    /// Pointer move: hover enter/leave, pointermove/mousemove,
+    /// HTML5 drag (draggable elements), text-selection drag.
+    pub fn pointer_move(&mut self, x: f32, y: f32, buttons: u8, mods: u8) -> EventResult {
+        let moved = (x - self.mouse_pos.0).abs() >= 1.0 || (y - self.mouse_pos.1).abs() >= 1.0;
+        self.mouse_pos = (x, y);
+        self.mouse_buttons = buttons;
+        let Some(hit) = self.update_hover(x, y, mods) else {
+            return EventResult::default();
+        };
+        if !moved {
+            return EventResult { target: Some(hit), ..Default::default() };
+        }
+        // HTML5 drag start / dragover.
+        if let Some((pressed_path, 0, px, py)) = self.pressed.clone() {
+            if !self.dragging
+                && ((x - px).abs() > 4.0 || (y - py).abs() > 4.0)
+                && self.attr_of(&pressed_path, "draggable").map(|v| v == "true").unwrap_or(false)
+            {
+                self.dragging = true;
+                self.drag_path = Some(pressed_path.clone());
+                let dt = self.data_transfer_value();
+                self.dispatch_rich(
+                    Target::Element(pressed_path),
+                    "dragstart",
+                    vec![("dataTransfer", dt)],
+                    true,
+                );
+            }
+            if self.dragging {
+                let dt = self.data_transfer_value();
+                self.dispatch_rich(
+                    Target::Element(hit.clone()),
+                    "dragover",
+                    vec![
+                        ("dataTransfer", dt),
+                        ("clientX", js::Value::Number(x as f64)),
+                        ("clientY", js::Value::Number(y as f64)),
+                    ],
+                    true,
+                );
+            } else if buttons & 1 != 0 {
+                // Text selection drag in the focused editable.
+                if let Some(fp) = self.focus_path.clone() {
+                    if self.text_edit_kind(&fp).is_some() && self.sel_anchor.is_some() {
+                        self.caret_from_click(&fp, x, y);
+                        self.sync_selection_props();
+                        let _ = self.render();
+                    }
+                }
+            }
+        }
+        let r1 = self.dispatch_pointer("pointermove", &hit, x, y, -1, buttons, 0, mods, None);
+        let r2 = self.dispatch_pointer("mousemove", &hit, x, y, -1, buttons, 0, mods, None);
+        EventResult {
+            handled: r1.handled || r2.handled,
+            default_prevented: r1.default_prevented || r2.default_prevented,
+            target: Some(hit),
+        }
+    }
+    fn data_transfer_value(&mut self) -> js::Value {
+        if let Some(ctx) = self.js.as_mut() {
+            let _ = ctx.run(
+                b"if (!window.__lena_dt) { window.__lena_dt = { data: {}, types: [], \
+                  dropEffect: 'none', effectAllowed: 'all', \
+                  setData: function(t, d) { this.data[t] = d; }, \
+                  getData: function(t) { return this.data[t] || ''; }, \
+                  clearData: function() { this.data = {}; } }; }",
+            );
+        }
+        self.global_value("__lena_dt")
+    }
+
+    /// Pointer release: pointerup/mouseup, then click (left,
+    /// on the common ancestor of press/release targets),
+    /// dblclick, contextmenu (right), drop/dragend.
+    pub fn pointer_up(&mut self, x: f32, y: f32, button: u8, mods: u8) -> EventResult {
+        self.mouse_pos = (x, y);
+        self.mouse_buttons &= !(1 << button);
+        let hit = self.hit_test(x, y);
+        let pressed = self.pressed.take();
+        let Some(hit) = hit else {
+            return EventResult::default();
+        };
+        let detail = self.click_detail(&hit);
+        let r1 = self.dispatch_pointer("pointerup", &hit, x, y, button as i32, self.mouse_buttons, detail, mods, None);
+        let r2 = self.dispatch_pointer("mouseup", &hit, x, y, button as i32, self.mouse_buttons, detail, mods, None);
+        let mut handled = r1.handled || r2.handled;
+        let mut prevented = r1.default_prevented || r2.default_prevented;
+        if self.dragging {
+            let dt = self.data_transfer_value();
+            let drop = self.dispatch_rich(
+                Target::Element(hit.clone()),
+                "drop",
+                vec![
+                    ("dataTransfer", dt.clone()),
+                    ("clientX", js::Value::Number(x as f64)),
+                    ("clientY", js::Value::Number(y as f64)),
+                ],
+                true,
+            );
+            handled |= drop.handled;
+            if let Some(dp) = self.drag_path.take() {
+                self.dispatch_rich(
+                    Target::Element(dp),
+                    "dragend",
+                    vec![("dataTransfer", dt)],
+                    true,
+                );
+            }
+            self.dragging = false;
+            return EventResult { handled, default_prevented: prevented, target: Some(hit) };
+        }
+        if button == 2 {
+            let r = self.dispatch_pointer("contextmenu", &hit, x, y, 2, self.mouse_buttons, detail, mods, None);
+            handled |= r.handled;
+            prevented |= r.default_prevented;
+        }
+        if button == 0 {
+            if let Some((pressed_path, 0, _, _)) = pressed {
+                // Click target: deepest common ancestor.
+                let hit_anc = ancestor_paths(&hit);
+                let click_path = ancestor_paths(&pressed_path)
+                    .into_iter()
+                    .find(|p| hit_anc.contains(p))
+                    .unwrap_or_else(|| hit.clone());
+                let r = self.dispatch_click_path(&click_path, x, y, detail);
+                handled |= r.handled;
+                prevented |= r.default_prevented;
+                self.last_click = Some((click_path.clone(), crate::drivers::timer::ticks(), detail));
+                if detail == 2 {
+                    let r = self.dispatch_pointer("dblclick", &click_path, x, y, 0, self.mouse_buttons, detail, mods, None);
+                    handled |= r.handled;
+                }
+            }
+        }
+        if button == 1 {
+            // Middle click: auxclick.
+            let r = self.dispatch_pointer("auxclick", &hit, x, y, 1, self.mouse_buttons, detail, mods, None);
+            handled |= r.handled;
+        }
+        EventResult { handled, default_prevented: prevented, target: Some(hit) }
+    }
+
+    /// Dispatch `click` on an element and run its default action
+    /// (checkbox/radio toggle, label activation, link navigation,
+    /// form submit/reset) unless preventDefault was called.
+    pub fn dispatch_click_path(&mut self, path: &str, x: f32, y: f32, detail: u32) -> EventResult {
+        let r = self.dispatch_pointer("click", path, x, y, 0, self.mouse_buttons, detail, 0, None);
+        if !r.default_prevented {
+            self.click_default_action(path);
+        }
+        r
+    }
+    fn click_default_action(&mut self, path: &str) {
+        // Walk up: the clicked node may be inside a button/link/label.
+        for anc in ancestor_paths(path) {
+            let tag = self.tag_of(&anc).unwrap_or_default();
+            match tag.as_str() {
+                "input" => {
+                    match self.input_type(&anc).as_str() {
+                        "checkbox" => {
+                            let on = !self.checked_of(&anc);
+                            self.set_checked(&anc, on);
+                            self.dispatch_rich(Target::Element(anc.clone()), "input", Vec::new(), true);
+                            self.dispatch_rich(Target::Element(anc), "change", Vec::new(), true);
+                            let _ = self.layout();
+                            let _ = self.render();
+                        }
+                        "radio" => {
+                            // Uncheck same-name radios in the page.
+                            let name = self.attr_of(&anc, "name").unwrap_or_default();
+                            for p in self.all_paths() {
+                                if p != anc
+                                    && self.tag_of(&p).as_deref() == Some("input")
+                                    && self.input_type(&p) == "radio"
+                                    && self.attr_of(&p, "name").unwrap_or_default() == name
+                                    && !name.is_empty()
+                                {
+                                    self.set_checked(&p, false);
+                                }
+                            }
+                            self.set_checked(&anc, true);
+                            self.dispatch_rich(Target::Element(anc.clone()), "input", Vec::new(), true);
+                            self.dispatch_rich(Target::Element(anc), "change", Vec::new(), true);
+                            let _ = self.layout();
+                            let _ = self.render();
+                        }
+                        "submit" | "image" => {
+                            if let Some(form) = self.form_of(&anc) {
+                                self.submit_form(&form);
+                            }
+                        }
+                        "reset" => {
+                            if let Some(form) = self.form_of(&anc) {
+                                self.reset_form(&form);
+                            }
+                        }
+                        "button" => {}
+                        _ => {}
+                    }
+                    return;
+                }
+                "button" => {
+                    let ty = self
+                        .attr_of(&anc, "type")
+                        .unwrap_or_else(|| String::from("submit"))
+                        .to_ascii_lowercase();
+                    if ty == "submit" {
+                        if let Some(form) = self.form_of(&anc) {
+                            self.submit_form(&form);
+                        }
+                    } else if ty == "reset" {
+                        if let Some(form) = self.form_of(&anc) {
+                            self.reset_form(&form);
+                        }
+                    }
+                    return;
+                }
+                "a" => {
+                    if let Some(href) = self.attr_of(&anc, "href") {
+                        self.follow_link(&href);
+                    }
+                    return;
+                }
+                "label" => {
+                    let control = match self.attr_of(&anc, "for") {
+                        Some(id) => {
+                            let doc_rc = self.document.clone();
+                            doc_rc.and_then(|d| html::find_by_id(&d.lock(), &id))
+                        }
+                        None => self
+                            .all_paths()
+                            .into_iter()
+                            .find(|p| {
+                                p.starts_with(&alloc::format!("{}/", anc))
+                                    && matches!(self.tag_of(p).as_deref(), Some("input") | Some("select") | Some("textarea") | Some("button"))
+                            }),
+                    };
+                    if let Some(c) = control {
+                        self.set_focus(Some(c.clone()), false);
+                        self.dispatch_click_path(&c, 0.0, 0.0, 1);
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+    fn form_of(&self, path: &str) -> Option<String> {
+        ancestor_paths(path)
+            .into_iter()
+            .find(|p| self.tag_of(p).as_deref() == Some("form"))
+    }
+    fn follow_link(&mut self, href: &str) {
+        let href = href.trim();
+        if href.is_empty() || href.starts_with('#') {
+            return; // fragment: no navigation (anchor scroll TODO)
+        }
+        if let Some(code) = href.strip_prefix("javascript:") {
+            if let Some(ctx) = self.js.as_mut() {
+                let _ = ctx.run(code.as_bytes());
+            }
+            self.install_hooks();
+            let _ = self.layout();
+            let _ = self.render();
+            return;
+        }
+        if href.starts_with("mailto:") || href.starts_with("tel:") {
+            println!("[browser] link not followed: {}", href);
+            return;
+        }
+        let url = resolve_url(&self.current_url, href);
+        println!("[browser] following link: {}", url);
+        if let Err(e) = self.navigate(&url) {
+            println!("[browser] link navigation failed: {:?}", e);
+        }
+    }
+    /// Fire `submit` on a form; unless prevented, navigate to its
+    /// action with a GET query built from named controls (POST is
+    /// logged and treated as GET — no form POST in the engine yet).
+    pub fn submit_form(&mut self, form: &str) {
+        let r = self.dispatch_rich(Target::Element(String::from(form)), "submit", Vec::new(), true);
+        if r.default_prevented {
+            return;
+        }
+        let action = self.attr_of(form, "action").unwrap_or_default();
+        if action.is_empty() {
+            println!("[browser] form submit with no action (staying on page)");
+            return;
+        }
+        let mut pairs: Vec<String> = Vec::new();
+        for p in self.all_paths() {
+            if !p.starts_with(&alloc::format!("{}/", form)) {
+                continue;
+            }
+            let tag = self.tag_of(&p).unwrap_or_default();
+            if !matches!(tag.as_str(), "input" | "select" | "textarea") {
+                continue;
+            }
+            let Some(name) = self.attr_of(&p, "name") else { continue };
+            if tag == "input" {
+                match self.input_type(&p).as_str() {
+                    "checkbox" | "radio" => {
+                        if !self.checked_of(&p) {
+                            continue;
+                        }
+                    }
+                    "submit" | "button" | "reset" | "image" | "file" => continue,
+                    _ => {}
+                }
+            }
+            pairs.push(alloc::format!(
+                "{}={}",
+                js::pct_encode(&name),
+                js::pct_encode(&self.value_of(&p))
+            ));
+        }
+        let base = resolve_url(&self.current_url, &action);
+        let url = if pairs.is_empty() {
+            base
+        } else if base.contains('?') {
+            alloc::format!("{}&{}", base, pairs.join("&"))
+        } else {
+            alloc::format!("{}?{}", base, pairs.join("&"))
+        };
+        println!("[browser] form submit -> {}", url);
+        if let Err(e) = self.navigate(&url) {
+            println!("[browser] form navigation failed: {:?}", e);
+        }
+    }
+    pub fn reset_form(&mut self, form: &str) {
+        let r = self.dispatch_rich(Target::Element(String::from(form)), "reset", Vec::new(), true);
+        if r.default_prevented {
+            return;
+        }
+        for p in self.all_paths() {
+            if !p.starts_with(&alloc::format!("{}/", form)) {
+                continue;
+            }
+            if matches!(self.tag_of(&p).as_deref(), Some("input") | Some("textarea") | Some("select")) {
+                if let js::Value::String(initial) = self.wrapper_prop(&p, "__lena_initial_value") {
+                    self.set_value(&p, &initial);
+                }
+                let checked = self.has_attr(&p, "checked");
+                self.set_checked(&p, checked);
+            }
+        }
+        let _ = self.layout();
+        let _ = self.render();
+    }
+
+    /// Wheel at viewport coords: dispatch `wheel`, then scroll
+    /// unless prevented. delta_y positive = scroll down (px).
+    pub fn wheel_at(&mut self, x: f32, y: f32, delta_x: f32, delta_y: f32, mods: u8) -> EventResult {
+        let hit = self.hit_test(x, y).unwrap_or_default();
+        let mut props = self.pointer_props(x, y, -1, self.mouse_buttons, 0, mods, None);
+        props.push(("deltaX", js::Value::Number(delta_x as f64)));
+        props.push(("deltaY", js::Value::Number(delta_y as f64)));
+        props.push(("deltaZ", js::Value::Number(0.0)));
+        props.push(("deltaMode", js::Value::Number(0.0)));
+        let r = self.dispatch_rich(Target::Element(hit), "wheel", props, true);
+        if !r.default_prevented && delta_y != 0.0 {
+            self.scroll_by(delta_y as i32, self.config.viewport_height);
+        }
+        r
+    }
+
+    // ---- fullscreen / viewport -------------------------------------------
+    pub fn set_fullscreen(&mut self, on: bool, path: Option<String>) {
+        if on == self.fullscreen {
+            return;
+        }
+        self.fullscreen = on;
+        self.fullscreen_path = if on { path.clone() } else { None };
+        let doc = self.document_value();
+        let el = match &self.fullscreen_path {
+            Some(p) => match self.js.as_mut() {
+                Some(ctx) => ctx.element_wrapper(p),
+                None => js::Value::Null,
+            },
+            None => js::Value::Null,
+        };
+        Self::set_obj_prop(&doc, "fullscreenElement", el);
+        println!("[browser] fullscreen {}", if on { "on" } else { "off" });
+        self.dispatch_rich(Target::Document, "fullscreenchange", Vec::new(), true);
+        self.page_dirty = true;
+    }
+    pub fn is_fullscreen(&self) -> bool {
+        self.fullscreen
+    }
+    /// Resize the page viewport (desktop content area). Reallocates
+    /// the framebuffer, re-layouts, fires window `resize`.
+    pub fn set_viewport(&mut self, w: u32, h: u32) {
+        let w = w.clamp(320, 1920);
+        let h = h.clamp(240, 1200);
+        if w == self.config.viewport_width && h == self.config.viewport_height {
+            return;
+        }
+        self.config.viewport_width = w;
+        self.config.viewport_height = h;
+        if let Some(ctx) = self.js.as_mut() {
+            ctx.viewport_width = w as f64;
+            ctx.viewport_height = h as f64;
+        }
+        self.render_context.framebuffer = None;
+        self.render_context.init_framebuffer(w, h);
+        self.sync_window_props();
+        if self.document.is_some() {
+            let _ = self.layout();
+            let _ = self.render();
+            self.dispatch_rich(Target::Window, "resize", Vec::new(), false);
+        }
+        println!("[browser] viewport {}x{}", w, h);
+    }
+    pub fn viewport(&self) -> (u32, u32) {
+        (self.config.viewport_width, self.config.viewport_height)
+    }
+    pub fn take_page_dirty(&mut self) -> bool {
+        let d = self.page_dirty;
+        self.page_dirty = false;
+        d
+    }
+}
+
+fn key_code_number(key: &str, text: Option<char>) -> u32 {
+    match key {
+        "Backspace" => 8,
+        "Tab" => 9,
+        "Enter" => 13,
+        "Shift" => 16,
+        "Control" => 17,
+        "Alt" => 18,
+        "Escape" => 27,
+        " " | "Spacebar" => 32,
+        "PageUp" => 33,
+        "PageDown" => 34,
+        "End" => 35,
+        "Home" => 36,
+        "ArrowLeft" => 37,
+        "ArrowUp" => 38,
+        "ArrowRight" => 39,
+        "ArrowDown" => 40,
+        "Insert" => 45,
+        "Delete" => 46,
+        "Meta" => 91,
+        _ => {
+            if let Some(rest) = key.strip_prefix('F') {
+                if let Ok(n) = rest.parse::<u32>() {
+                    if (1..=12).contains(&n) {
+                        return 111 + n;
+                    }
+                }
+            }
+            match text {
+                Some(c) if c.is_ascii_alphabetic() => c.to_ascii_uppercase() as u32,
+                Some(c) if c.is_ascii_digit() => c as u32,
+                Some(c) => c as u32,
+                None => 0,
+            }
+        }
+    }
+}
+
+impl Browser {
+    fn key_target(&self) -> Target {
+        if let Some(p) = &self.focus_path {
+            return Target::Element(p.clone());
+        }
+        match self.body_path() {
+            Some(p) => Target::Element(p),
+            None => Target::Document,
+        }
+    }
+    fn dispatch_key_type(
+        &mut self,
+        type_: &str,
+        key: &str,
+        code: &str,
+        text: Option<char>,
+        mods: u8,
+        repeat: bool,
+    ) -> EventResult {
+        let kc = key_code_number(key, text);
+        let props = vec![
+            ("key", js::Value::String(String::from(key))),
+            ("code", js::Value::String(String::from(code))),
+            ("keyCode", js::Value::Number(kc as f64)),
+            ("which", js::Value::Number(kc as f64)),
+            ("charCode", js::Value::Number(if type_ == "keypress" { text.map(|c| c as u32).unwrap_or(0) } else { 0 } as f64)),
+            ("repeat", js::Value::Boolean(repeat)),
+            ("shiftKey", js::Value::Boolean(mods & MOD_SHIFT != 0)),
+            ("ctrlKey", js::Value::Boolean(mods & MOD_CTRL != 0)),
+            ("altKey", js::Value::Boolean(mods & MOD_ALT != 0)),
+            ("metaKey", js::Value::Boolean(mods & MOD_META != 0)),
+            ("location", js::Value::Number(0.0)),
+            ("isComposing", js::Value::Boolean(false)),
+        ];
+        let target = self.key_target();
+        self.dispatch_rich(target, type_, props, true)
+    }
+
+    /// One physical key press/release. `key` is the DOM key name
+    /// ("a", "A", "Enter", "ArrowLeft", " ", ...), `code` the
+    /// physical code ("KeyA", "Digit1", "Space", ...), `text` the
+    /// printable character it produces, if any. Dispatches
+    /// keydown/keypress/keyup and runs the default action
+    /// (text editing, Tab traversal, activation, scrolling,
+    /// clipboard/undo shortcuts) unless prevented.
+    /// Returns true when the desktop should repaint.
+    pub fn dispatch_key_event(
+        &mut self,
+        key: &str,
+        code: &str,
+        text: Option<char>,
+        mods: u8,
+        down: bool,
+        repeat: bool,
+    ) -> bool {
+        self.sync_focus_from_js();
+        if !down {
+            let r = self.dispatch_key_type("keyup", key, code, text, mods, repeat);
+            // Space activates buttons/checkboxes on keyup.
+            let mut acted = false;
+            if key == " " && !r.default_prevented {
+                if let Some(p) = self.focus_path.clone() {
+                    let tag = self.tag_of(&p).unwrap_or_default();
+                    let ty = self.input_type(&p);
+                    if tag == "button"
+                        || (tag == "input" && matches!(ty.as_str(), "checkbox" | "radio" | "submit" | "button" | "reset"))
+                    {
+                        self.dispatch_click_path(&p, 0.0, 0.0, 1);
+                        acted = true;
+                    }
+                }
+            }
+            return r.handled || acted;
+        }
+        let r = self.dispatch_key_type("keydown", key, code, text, mods, repeat);
+        if r.default_prevented {
+            return true;
+        }
+        let ctrl = mods & (MOD_CTRL | MOD_META) != 0;
+        let shift = mods & MOD_SHIFT != 0;
+        if key == "F5" || (ctrl && text.map(|c| c.to_ascii_lowercase()) == Some('r')) {
+            if !self.current_url.is_empty() {
+                let url = self.current_url.clone();
+                let _ = self.navigate(&url);
+                return true;
+            }
+        }
+        let focus = self.focus_path.clone();
+        let editing = focus.as_ref().map(|p| self.text_edit_kind(p).is_some()).unwrap_or(false);
+
+        // Clipboard / undo / select-all shortcuts.
+        if ctrl {
+            if let Some(c) = text.map(|c| c.to_ascii_lowercase()) {
+                match c {
+                    'a' if editing => {
+                        if let Some(p) = &focus {
+                            self.sel_anchor = Some(0);
+                            self.caret = char_count(&self.value_of(p));
+                            self.sync_selection_props();
+                            let _ = self.render();
+                        }
+                        return true;
+                    }
+                    'c' => return self.copy_selection(false).is_some() || r.handled,
+                    'x' => return self.copy_selection(true).is_some() || r.handled,
+                    'v' => {
+                        let text = crate::platform::clipboard_get();
+                        if !text.is_empty() {
+                            return self.paste_text(&text) || r.handled;
+                        }
+                        return r.handled;
+                    }
+                    'z' => return self.undo(shift) || r.handled,
+                    'y' => return self.undo(true) || r.handled,
+                    _ => return r.handled,
+                }
+            }
+            return r.handled;
+        }
+
+        match key {
+            "Tab" => {
+                if self.focus_next(shift) {
+                    return true;
+                }
+                return r.handled;
+            }
+            "Escape" => {
+                if self.fullscreen {
+                    self.set_fullscreen(false, None);
+                    return true;
+                }
+                if editing {
+                    self.set_focus(None, false);
+                    return true;
+                }
+                return r.handled;
+            }
+            "Enter" => {
+                if let Some(p) = &focus {
+                    match self.text_edit_kind(p) {
+                        Some("textarea") | Some("contenteditable") => {
+                            return self.insert_text("\n", "insertLineBreak") || r.handled;
+                        }
+                        Some("input") => {
+                            if self.edit_dirty {
+                                self.dispatch_rich(Target::Element(p.clone()), "change", Vec::new(), true);
+                                self.edit_dirty = false;
+                            }
+                            if let Some(form) = self.form_of(p) {
+                                self.submit_form(&form);
+                                return true;
+                            }
+                            return true;
+                        }
+                        _ => {}
+                    }
+                    let tag = self.tag_of(p).unwrap_or_default();
+                    if matches!(tag.as_str(), "button" | "a" | "select")
+                        || (tag == "input" && matches!(self.input_type(p).as_str(), "checkbox" | "radio" | "submit" | "button"))
+                    {
+                        self.dispatch_click_path(p, 0.0, 0.0, 1);
+                        return true;
+                    }
+                }
+                // Screen-reader stop activation (Stage 76 behaviour).
+                if self.a11y_focus.is_some() && self.a11y_activate() {
+                    return true;
+                }
+                return r.handled;
+            }
+            "Backspace" if editing => {
+                let (a, b) = self.selection_range();
+                if a < b {
+                    return self.delete_range(a, b, "deleteContentBackward") || r.handled;
+                }
+                if self.caret > 0 {
+                    let start = if mods & MOD_ALT != 0 {
+                        self.word_boundary(-1)
+                    } else {
+                        self.caret - 1
+                    };
+                    return self.delete_range(start, self.caret, "deleteContentBackward") || r.handled;
+                }
+                return true;
+            }
+            "Delete" if editing => {
+                let (a, b) = self.selection_range();
+                if a < b {
+                    return self.delete_range(a, b, "deleteContentForward") || r.handled;
+                }
+                let len = focus.as_ref().map(|p| char_count(&self.value_of(p))).unwrap_or(0);
+                if self.caret < len {
+                    let end = if mods & MOD_ALT != 0 { self.word_boundary(1) } else { self.caret + 1 };
+                    return self.delete_range(self.caret, end, "deleteContentForward") || r.handled;
+                }
+                return true;
+            }
+            "ArrowLeft" | "ArrowRight" | "ArrowUp" | "ArrowDown"
+            | "Home" | "End" | "PageUp" | "PageDown" => {
+                return self.arrow_key(key, mods) || r.handled;
+            }
+            " " if !editing => {
+                // Space scrolls (shift: up), unless a button-like
+                // control is focused (activation on keyup).
+                if let Some(p) = &focus {
+                    let tag = self.tag_of(p).unwrap_or_default();
+                    if tag == "button"
+                        || (tag == "input" && matches!(self.input_type(p).as_str(), "checkbox" | "radio" | "submit" | "button" | "reset"))
+                    {
+                        return true;
+                    }
+                }
+                let dy = if shift {
+                    -(self.config.viewport_height as i32 - 60)
+                } else {
+                    self.config.viewport_height as i32 - 60
+                };
+                self.scroll_by(dy, self.config.viewport_height);
+                return true;
+            }
+            _ => {}
+        }
+
+        // Printable text.
+        if let Some(c) = text {
+            if c >= ' ' && c != '\u{7f}' && mods & MOD_ALT == 0 {
+                let kp = self.dispatch_key_type("keypress", key, code, text, mods, repeat);
+                if kp.default_prevented {
+                    return true;
+                }
+                if editing {
+                    let mut buf = [0u8; 4];
+                    let s = c.encode_utf8(&mut buf);
+                    // Number inputs accept only numeric characters.
+                    if let Some(p) = &focus {
+                        if self.tag_of(p).as_deref() == Some("input")
+                            && self.input_type(p) == "number"
+                            && !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e' | 'E'))
+                        {
+                            return true;
+                        }
+                    }
+                    return self.insert_text(s, "insertText") || r.handled;
+                }
+                // Type-ahead in a focused <select>.
+                if let Some(p) = &focus {
+                    if self.tag_of(p).as_deref() == Some("select") {
+                        return self.select_type_ahead(p, c) || r.handled;
+                    }
+                }
+                return r.handled || kp.handled;
+            }
+        }
+        r.handled
+    }
+    fn word_boundary(&self, dir: i32) -> usize {
+        let Some(p) = &self.focus_path else { return self.caret };
+        let value: Vec<char> = self.value_of(p).chars().collect();
+        let mut i = self.caret.min(value.len());
+        if dir < 0 {
+            while i > 0 && value[i - 1].is_whitespace() {
+                i -= 1;
+            }
+            while i > 0 && !value[i - 1].is_whitespace() {
+                i -= 1;
+            }
+        } else {
+            while i < value.len() && !value[i].is_whitespace() {
+                i += 1;
+            }
+            while i < value.len() && value[i].is_whitespace() {
+                i += 1;
+            }
+        }
+        i
+    }
+    fn arrow_key(&mut self, key: &str, mods: u8) -> bool {
+        let shift = mods & MOD_SHIFT != 0;
+        let focus = self.focus_path.clone();
+        // select / range / number adjustment.
+        if let Some(p) = &focus {
+            let tag = self.tag_of(p).unwrap_or_default();
+            if tag == "select" && matches!(key, "ArrowDown" | "ArrowUp" | "ArrowRight" | "ArrowLeft") {
+                let delta = if matches!(key, "ArrowDown" | "ArrowRight") { 1 } else { -1 };
+                return self.select_step(p, delta);
+            }
+            if tag == "input" && matches!(self.input_type(p).as_str(), "range" | "number")
+                && matches!(key, "ArrowDown" | "ArrowUp" | "ArrowRight" | "ArrowLeft")
+            {
+                let delta = if matches!(key, "ArrowUp" | "ArrowRight") { 1.0 } else { -1.0 };
+                return self.range_step(p, delta);
+            }
+        }
+        let editing = focus.as_ref().map(|p| self.text_edit_kind(p).is_some()).unwrap_or(false);
+        if editing {
+            let p = focus.unwrap();
+            let value = self.value_of(&p);
+            let len = char_count(&value);
+            if shift && self.sel_anchor.is_none() {
+                self.sel_anchor = Some(self.caret);
+            }
+            if !shift && matches!(key, "ArrowLeft" | "ArrowRight") {
+                let (a, b) = self.selection_range();
+                if a < b {
+                    self.caret = if key == "ArrowLeft" { a } else { b };
+                    self.sel_anchor = None;
+                    self.sync_selection_props();
+                    let _ = self.render();
+                    return true;
+                }
+            }
+            let line_start = |caret: usize| -> usize {
+                let upto = slice_chars(&value, 0, caret);
+                upto.rfind('\n').map(|i| char_count(&upto[..i]) + 1).unwrap_or(0)
+            };
+            let line_end = |caret: usize| -> usize {
+                let rest = slice_chars(&value, caret, len);
+                rest.find('\n').map(|i| caret + char_count(&rest[..i])).unwrap_or(len)
+            };
+            self.caret = match key {
+                "ArrowLeft" => {
+                    if mods & MOD_ALT != 0 { self.word_boundary(-1) } else { self.caret.saturating_sub(1) }
+                }
+                "ArrowRight" => {
+                    if mods & MOD_ALT != 0 { self.word_boundary(1) } else { (self.caret + 1).min(len) }
+                }
+                "ArrowUp" => {
+                    let ls = line_start(self.caret);
+                    if ls == 0 {
+                        0
+                    } else {
+                        let col = self.caret - ls;
+                        let prev_end = ls - 1;
+                        let prev_start = line_start(prev_end);
+                        (prev_start + col).min(prev_end)
+                    }
+                }
+                "ArrowDown" => {
+                    let le = line_end(self.caret);
+                    if le >= len {
+                        len
+                    } else {
+                        let col = self.caret - line_start(self.caret);
+                        let next_start = le + 1;
+                        (next_start + col).min(line_end(next_start))
+                    }
+                }
+                "Home" => line_start(self.caret),
+                "End" => line_end(self.caret),
+                "PageUp" => 0,
+                "PageDown" => len,
+                _ => self.caret,
+            };
+            if !shift {
+                self.sel_anchor = None;
+            }
+            self.sync_selection_props();
+            let _ = self.render();
+            return true;
+        }
+        // Not editing: scroll.
+        let vh = self.config.viewport_height;
+        let dy = match key {
+            "ArrowDown" => 60,
+            "ArrowUp" => -60,
+            "PageDown" => vh as i32 - 60,
+            "PageUp" => -(vh as i32 - 60),
+            "Home" => -(self.scroll_y as i32),
+            "End" => i32::MAX / 2,
+            _ => 0,
+        };
+        if dy != 0 {
+            self.scroll_by(dy, vh);
+            return true;
+        }
+        false
+    }
+    fn select_step(&mut self, path: &str, delta: i32) -> bool {
+        let options = self.select_options(path);
+        if options.is_empty() {
+            return false;
+        }
+        let cur = self.value_of(path);
+        let idx = options.iter().position(|(v, _)| *v == cur).unwrap_or(0) as i32;
+        let next = (idx + delta).clamp(0, options.len() as i32 - 1) as usize;
+        if next as i32 == idx {
+            return true;
+        }
+        self.set_value(path, &options[next].0.clone());
+        self.set_wrapper_prop(path, "selectedIndex", js::Value::Number(next as f64));
+        self.dispatch_rich(Target::Element(String::from(path)), "input", Vec::new(), true);
+        self.dispatch_rich(Target::Element(String::from(path)), "change", Vec::new(), true);
+        let _ = self.layout();
+        let _ = self.render();
+        true
+    }
+    fn select_type_ahead(&mut self, path: &str, c: char) -> bool {
+        let options = self.select_options(path);
+        let cur = self.value_of(path);
+        let start = options.iter().position(|(v, _)| *v == cur).map(|i| i + 1).unwrap_or(0);
+        for i in 0..options.len() {
+            let (v, text) = &options[(start + i) % options.len()];
+            if text.chars().next().map(|f| f.eq_ignore_ascii_case(&c)).unwrap_or(false) {
+                self.set_value(path, &v.clone());
+                self.dispatch_rich(Target::Element(String::from(path)), "input", Vec::new(), true);
+                self.dispatch_rich(Target::Element(String::from(path)), "change", Vec::new(), true);
+                let _ = self.layout();
+                let _ = self.render();
+                return true;
+            }
+        }
+        false
+    }
+    fn range_step(&mut self, path: &str, delta: f64) -> bool {
+        let cur: f64 = self.value_of(path).parse().unwrap_or(0.0);
+        let step: f64 = self.attr_of(path, "step").and_then(|s| s.parse().ok()).unwrap_or(1.0);
+        let min: f64 = self.attr_of(path, "min").and_then(|s| s.parse().ok()).unwrap_or(if self.input_type(path) == "range" { 0.0 } else { f64::MIN });
+        let max: f64 = self.attr_of(path, "max").and_then(|s| s.parse().ok()).unwrap_or(if self.input_type(path) == "range" { 100.0 } else { f64::MAX });
+        let next = (cur + delta * step).clamp(min, max);
+        self.set_value(path, &alloc::format!("{}", next));
+        self.dispatch_rich(Target::Element(String::from(path)), "input", Vec::new(), true);
+        self.dispatch_rich(Target::Element(String::from(path)), "change", Vec::new(), true);
+        let _ = self.layout();
+        let _ = self.render();
+        true
+    }
+
+    /// Type a string into the page (serial `browser type`):
+    /// keydown/keypress/input/keyup per character.
+    pub fn type_text(&mut self, text: &str) {
+        for c in text.chars() {
+            let (key, code) = key_name_for_char(c);
+            self.dispatch_key_event(&key, &code, Some(c), 0, true, false);
+            self.dispatch_key_event(&key, &code, Some(c), 0, false, false);
+        }
+    }
+    /// Press a named key (serial `browser key`): "Enter", "Tab",
+    /// "ArrowDown", "a", "ctrl+a", "shift+Tab", "F5", ...
+    pub fn press_key_name(&mut self, name: &str) -> bool {
+        let (key, code, text, mods) = parse_key_name(name);
+        let down = self.dispatch_key_event(&key, &code, text, mods, true, false);
+        let up = self.dispatch_key_event(&key, &code, text, mods, false, false);
+        down || up
+    }
+
+    /// Evaluate JS in the page context (serial `browser eval`).
+    /// A bare expression's value is returned as a string;
+    /// statements run for effect and return "undefined".
+    pub fn eval_js(&mut self, code: &str) -> String {
+        if self.js.is_none() {
+            return String::from("(no page)");
+        }
+        self.install_hooks();
+        let trimmed = code.trim();
+        let is_statement = trimmed.contains(';')
+            || ["var ", "let ", "const ", "function", "if", "for", "while", "return", "{", "class "]
+                .iter()
+                .any(|p| trimmed.starts_with(p));
+        let result = if is_statement {
+            match self.js.as_mut() {
+                Some(ctx) => match ctx.run(code.as_bytes()) {
+                    Ok(()) => String::from("undefined"),
+                    Err(e) => alloc::format!("error: {:?}", e),
+                },
+                None => String::from("(no page)"),
+            }
+        } else {
+            let src = alloc::format!("window.__lena_eval_result = ({});", trimmed);
+            let ran = match self.js.as_mut() {
+                Some(ctx) => ctx.run(src.as_bytes()),
+                None => return String::from("(no page)"),
+            };
+            match ran {
+                Ok(()) => self.global_value("__lena_eval_result").to_string(),
+                Err(e) => alloc::format!("error: {:?}", e),
+            }
+        };
+        self.process_js_requests();
+        self.install_hooks();
+        let _ = self.layout();
+        let _ = self.render();
+        result
+    }
+
+    /// Write the page framebuffer as a binary PPM to the boot
+    /// disk and print pixel stats (serial `browser shot`).
+    pub fn shot_ppm(&mut self, path: &str) -> bool {
+        let _ = self.render();
+        let (w, h, stats, ppm) = match &self.render_context.framebuffer {
+            Some(fb) => {
+                let mut nonwhite = 0usize;
+                let mut checksum: u64 = 0;
+                for (i, px) in fb.data.iter().enumerate() {
+                    if *px != 0xFFFFFFFF {
+                        nonwhite += 1;
+                    }
+                    checksum = checksum.wrapping_add((*px as u64).wrapping_mul(i as u64 + 1));
+                }
+                let mut ppm = alloc::format!("P6\n{} {}\n255\n", fb.width, fb.height).into_bytes();
+                ppm.reserve(fb.data.len() * 3);
+                for px in &fb.data {
+                    ppm.push((px >> 16) as u8);
+                    ppm.push((px >> 8) as u8);
+                    ppm.push(*px as u8);
+                }
+                (
+                    fb.width,
+                    fb.height,
+                    alloc::format!("nonwhite={} checksum={:016x}", nonwhite, checksum),
+                    ppm,
+                )
+            }
+            None => {
+                println!("[browser] shot: no framebuffer (no page rendered)");
+                return false;
+            }
+        };
+        let wrote = crate::fs::boot_disk::write_file(path, &ppm);
+        println!(
+            "[browser] shot {} {}x{} {} bytes={} wrote={} focus={:?} scroll={:.0} fullscreen={}",
+            path, w, h, stats, ppm.len(), wrote, self.focus_path, self.scroll_y, self.fullscreen
+        );
+        wrote
+    }
+    pub fn state_line(&self) -> String {
+        alloc::format!(
+            "url={} title={} viewport={}x{} scroll={:.0} focus={:?} fullscreen={} hover={:?}",
+            self.current_url,
+            self.title,
+            self.config.viewport_width,
+            self.config.viewport_height,
+            self.scroll_y,
+            self.focus_path,
+            self.fullscreen,
+            self.hover_path
+        )
+    }
+}
+
+/// DOM key/code names for a printable character.
+pub fn key_name_for_char(c: char) -> (String, String) {
+    let code = if c.is_ascii_alphabetic() {
+        alloc::format!("Key{}", c.to_ascii_uppercase())
+    } else if c.is_ascii_digit() {
+        alloc::format!("Digit{}", c)
+    } else {
+        match c {
+            ' ' => String::from("Space"),
+            '\n' | '\r' => String::from("Enter"),
+            '\t' => String::from("Tab"),
+            '-' | '_' => String::from("Minus"),
+            '=' | '+' => String::from("Equal"),
+            '[' | '{' => String::from("BracketLeft"),
+            ']' | '}' => String::from("BracketRight"),
+            ';' | ':' => String::from("Semicolon"),
+            '\'' | '"' => String::from("Quote"),
+            '`' | '~' => String::from("Backquote"),
+            '\\' | '|' => String::from("Backslash"),
+            ',' | '<' => String::from("Comma"),
+            '.' | '>' => String::from("Period"),
+            '/' | '?' => String::from("Slash"),
+            _ => String::from("Unidentified"),
+        }
+    };
+    let key = match c {
+        '\n' | '\r' => String::from("Enter"),
+        '\t' => String::from("Tab"),
+        _ => alloc::format!("{}", c),
+    };
+    (key, code)
+}
+
+/// Parse a serial key name: [ctrl+][alt+][shift+][meta+]Key.
+pub fn parse_key_name(name: &str) -> (String, String, Option<char>, u8) {
+    let mut mods = 0u8;
+    let mut rest = name.trim();
+    loop {
+        let lower = rest.to_ascii_lowercase();
+        if let Some(r) = lower.strip_prefix("ctrl+") {
+            mods |= MOD_CTRL;
+            rest = &rest[rest.len() - r.len()..];
+        } else if let Some(r) = lower.strip_prefix("alt+") {
+            mods |= MOD_ALT;
+            rest = &rest[rest.len() - r.len()..];
+        } else if let Some(r) = lower.strip_prefix("shift+") {
+            mods |= MOD_SHIFT;
+            rest = &rest[rest.len() - r.len()..];
+        } else if let Some(r) = lower.strip_prefix("meta+") {
+            mods |= MOD_META;
+            rest = &rest[rest.len() - r.len()..];
+        } else {
+            break;
+        }
+    }
+    let named: &[(&str, &str, Option<char>)] = &[
+        ("enter", "Enter", Some('\n')),
+        ("return", "Enter", Some('\n')),
+        ("tab", "Tab", Some('\t')),
+        ("backspace", "Backspace", None),
+        ("delete", "Delete", None),
+        ("del", "Delete", None),
+        ("escape", "Escape", None),
+        ("esc", "Escape", None),
+        ("space", " ", Some(' ')),
+        ("arrowleft", "ArrowLeft", None),
+        ("left", "ArrowLeft", None),
+        ("arrowright", "ArrowRight", None),
+        ("right", "ArrowRight", None),
+        ("arrowup", "ArrowUp", None),
+        ("up", "ArrowUp", None),
+        ("arrowdown", "ArrowDown", None),
+        ("down", "ArrowDown", None),
+        ("home", "Home", None),
+        ("end", "End", None),
+        ("pageup", "PageUp", None),
+        ("pagedown", "PageDown", None),
+        ("insert", "Insert", None),
+    ];
+    let lower = rest.to_ascii_lowercase();
+    for (n, key, text) in named {
+        if lower == *n {
+            let code = if *key == " " { "Space" } else { key };
+            return (String::from(*key), String::from(code), *text, mods);
+        }
+    }
+    if lower.starts_with('f') && lower.len() <= 3 {
+        if let Ok(n) = lower[1..].parse::<u32>() {
+            if (1..=12).contains(&n) {
+                let k = alloc::format!("F{}", n);
+                return (k.clone(), k, None, mods);
+            }
+        }
+    }
+    let mut chars = rest.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        let (key, code) = key_name_for_char(c);
+        if c.is_ascii_uppercase() {
+            mods |= MOD_SHIFT;
+        }
+        return (key, code, Some(c), mods);
+    }
+    (String::from(rest), String::from(rest), None, mods)
+}
+
+// ---- Slice C public API (desktop + serial) ------------------------------
+pub fn pointer_down(x: f32, y: f32, button: u8, mods: u8) -> EventResult {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.pointer_down(x, y, button, mods),
+        None => EventResult::default(),
+    }
+}
+pub fn pointer_move(x: f32, y: f32, buttons: u8, mods: u8) -> EventResult {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.pointer_move(x, y, buttons, mods),
+        None => EventResult::default(),
+    }
+}
+pub fn pointer_up(x: f32, y: f32, button: u8, mods: u8) -> EventResult {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.pointer_up(x, y, button, mods),
+        None => EventResult::default(),
+    }
+}
+pub fn wheel_at(x: f32, y: f32, delta_x: f32, delta_y: f32, mods: u8) -> EventResult {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.wheel_at(x, y, delta_x, delta_y, mods),
+        None => EventResult::default(),
+    }
+}
+pub fn dispatch_key_event(
+    key: &str,
+    code: &str,
+    text: Option<char>,
+    mods: u8,
+    down: bool,
+    repeat: bool,
+) -> bool {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.dispatch_key_event(key, code, text, mods, down, repeat),
+        None => false,
+    }
+}
+pub fn type_text(text: &str) {
+    if let Some(b) = &mut *BROWSER.lock() {
+        b.type_text(text);
+    }
+}
+pub fn press_key_name(name: &str) -> bool {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.press_key_name(name),
+        None => false,
+    }
+}
+pub fn eval_js(code: &str) -> String {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.eval_js(code),
+        None => String::from("(browser not initialized)"),
+    }
+}
+pub fn shot_ppm(path: &str) -> bool {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.shot_ppm(path),
+        None => false,
+    }
+}
+pub fn state_line() -> String {
+    match &*BROWSER.lock() {
+        Some(b) => b.state_line(),
+        None => String::from("(browser not initialized)"),
+    }
+}
+pub fn focused_path() -> Option<String> {
+    match &*BROWSER.lock() {
+        Some(b) => b.focused_path(),
+        None => None,
+    }
+}
+pub fn is_editing() -> bool {
+    match &*BROWSER.lock() {
+        Some(b) => b.is_editing(),
+        None => false,
+    }
+}
+pub fn focus_next(reverse: bool) -> bool {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.focus_next(reverse),
+        None => false,
+    }
+}
+pub fn blur() {
+    if let Some(b) = &mut *BROWSER.lock() {
+        b.set_focus(None, false);
+    }
+}
+pub fn paste_text(text: &str) -> bool {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.paste_text(text),
+        None => false,
+    }
+}
+pub fn copy_selection(cut: bool) -> Option<String> {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.copy_selection(cut),
+        None => None,
+    }
+}
+pub fn is_fullscreen() -> bool {
+    match &*BROWSER.lock() {
+        Some(b) => b.is_fullscreen(),
+        None => false,
+    }
+}
+pub fn set_fullscreen(on: bool) {
+    if let Some(b) = &mut *BROWSER.lock() {
+        let p = b.focused_path();
+        b.set_fullscreen(on, p);
+    }
+}
+pub fn set_viewport(w: u32, h: u32) {
+    if let Some(b) = &mut *BROWSER.lock() {
+        b.set_viewport(w, h);
+    }
+}
+pub fn viewport() -> (u32, u32) {
+    match &*BROWSER.lock() {
+        Some(b) => b.viewport(),
+        None => (1024, 768),
+    }
+}
+pub fn take_page_dirty() -> bool {
+    match &mut *BROWSER.lock() {
+        Some(b) => b.take_page_dirty(),
+        None => false,
+    }
 }

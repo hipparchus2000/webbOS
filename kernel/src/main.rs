@@ -696,7 +696,14 @@ fn desktop_event_loop() {
             }
 
             // Stage 61: fire due JS timers on the current page.
-            browser::poll_timers();
+            // Slice C: timer/animation mutations repaint the
+            // desktop (they used to update only the page
+            // framebuffer), and requestFullscreen from a timer
+            // maximises the window.
+            if browser::poll_timers() {
+                desktop::ui::redraw_if_browser_open();
+            }
+            desktop::ui::sync_browser_geometry();
 
             // Stage 75: pump xHCI events (HID reports inject into
             // the same keyboard queue / mouse atomics as PS/2).
@@ -729,7 +736,14 @@ fn desktop_event_loop() {
             // the next tick, it is never dropped (the IRQ queue itself
             // is unbounded).
             {
-                let mut keys = ['\0'; 1024];
+                // Slice C: rich key events (press AND release,
+                // modifiers, keycode) so the page sees keyup and
+                // Shift/Ctrl/Alt state. ESC still exits the
+                // desktop, except in browser fullscreen where it
+                // exits fullscreen first.
+                let mut keys = [desktop::ui::KeyEvent {
+                    ch: '\0', ascii: 0, keycode: 0, modifiers: 0, down: true,
+                }; 1024];
                 let mut nkeys = 0usize;
                 let mut nevents = 0u64;
                 while nkeys < keys.len() {
@@ -737,7 +751,7 @@ fn desktop_event_loop() {
                     #[cfg(target_arch = "aarch64")]
                     if let Some(ascii) = pi_poll_key() {
                         nevents += 1;
-                        if ascii == '\u{1b}' {
+                        if ascii == '\u{1b}' && !browser::is_fullscreen() {
                             println!("[desktop] ESC pressed (USB), exiting desktop mode");
                             let dropped = crate::console::flush_serial_input();
                             if dropped > 0 {
@@ -745,41 +759,45 @@ fn desktop_event_loop() {
                             }
                             return;
                         }
-                        keys[nkeys] = ascii;
+                        keys[nkeys] = desktop::ui::KeyEvent {
+                            ch: ascii,
+                            ascii: if (ascii as u32) < 0x80 { ascii as u8 } else { 0 },
+                            keycode: 0,
+                            modifiers: 0,
+                            down: true,
+                        };
                         nkeys += 1;
                         continue;
                     }
                     match drivers::input::poll_keyboard_from_timer() {
                         Some(event) => {
                             nevents += 1;
-                            if event.event_type == drivers::input::EventType::KeyPress {
-                                if event.ascii == 27 { // ESC
-                                    println!("[desktop] ESC pressed, exiting desktop mode");
-                                    // TK2-16: drop anything typed on the
-                                    // serial console while the desktop
-                                    // was up, so it never runs as shell
-                                    // commands on return to the prompt.
-                                    let dropped = crate::console::flush_serial_input();
-                                    if dropped > 0 {
-                                        println!("[desktop] Discarded {} serial byte(s) typed while the desktop was up", dropped);
-                                    }
-                                    return;
+                            let down = event.event_type == drivers::input::EventType::KeyPress;
+                            if down && event.ascii == 27 && !browser::is_fullscreen() {
+                                println!("[desktop] ESC pressed, exiting desktop mode");
+                                // TK2-16: drop anything typed on the
+                                // serial console while the desktop
+                                // was up, so it never runs as shell
+                                // commands on return to the prompt.
+                                let dropped = crate::console::flush_serial_input();
+                                if dropped > 0 {
+                                    println!("[desktop] Discarded {} serial byte(s) typed while the desktop was up", dropped);
                                 }
-                                // Anything else goes to the UI (e.g. typing in the
-                                // browser URL bar when it has focus).
-                                // Stage 77: unicode text (£ etc.)
-                                // travels as a char, not a byte.
-                                let ch = if event.unicode != 0 {
-                                    char::from_u32(event.unicode)
-                                        .unwrap_or('\0')
-                                } else {
-                                    event.ascii as char
-                                };
-                                if ch != '\0' {
-                                    keys[nkeys] = ch;
-                                    nkeys += 1;
-                                }
+                                return;
                             }
+                            let ch = if event.unicode != 0 {
+                                char::from_u32(event.unicode).unwrap_or('\0')
+                            } else {
+                                event.ascii as char
+                            };
+                            keys[nkeys] = desktop::ui::KeyEvent {
+                                ch,
+                                ascii: event.ascii,
+                                keycode: event.keycode,
+                                modifiers: event.modifiers,
+                                down,
+                            };
+                            nkeys += 1;
                         }
                         None => break,
                     }
@@ -788,7 +806,7 @@ fn desktop_event_loop() {
                     EVENT_COUNT.fetch_add(nevents, Ordering::Relaxed);
                 }
                 if nkeys > 0 {
-                    desktop::ui::handle_keys(&keys[..nkeys]);
+                    desktop::ui::handle_key_events(&keys[..nkeys]);
                 }
             }
 
@@ -842,6 +860,33 @@ fn desktop_event_loop() {
                 last_click_y = mouse_y;
             }
             
+            // Slice C: right/middle press and every release go
+            // to the page (mousedown/mouseup/contextmenu/auxclick;
+            // left release completes click/dblclick). PS/2 button
+            // bits: left=1, right=2, middle=4; DOM numbering:
+            // left=0, middle=1, right=2.
+            {
+                let (mx, my) = drivers::input::mouse_position();
+                for (bit, dom_button) in [(0x02u8, 2u8), (0x04, 1)] {
+                    if current_buttons & bit != 0 && last_button_state & bit == 0 {
+                        desktop::ui::handle_mouse_button_press(mx, my, dom_button);
+                    }
+                    if current_buttons & bit == 0 && last_button_state & bit != 0 {
+                        desktop::ui::handle_mouse_release(mx, my, dom_button);
+                    }
+                }
+                if current_buttons & 0x01 == 0 && last_button_state & 0x01 != 0 {
+                    desktop::ui::handle_mouse_release(mx, my, 0);
+                } else if current_buttons & 0x01 == 0 {
+                    // Press+release both inside one blocked redraw:
+                    // the TK-03 latch delivered the press above, so
+                    // complete the click now or page_pressed sticks.
+                    if let Some((cx, cy)) = click_pos {
+                        desktop::ui::handle_mouse_release(cx, cy, 0);
+                    }
+                }
+            }
+
             last_button_state = current_buttons;
 
             // TK-11: while the left button is held on a grabbed
@@ -884,7 +929,9 @@ fn kernel_main() -> ! {
     // without SETUP.TXT skip it and boot as before.
     ota::mark_boot_good();
     setup::maybe_run_first_boot();
-    let mut buffer = [0u8; 256];
+    // 1 KiB so `browser eval <js>` / `browser type <text>`
+    // test hooks are usable (was 256).
+    let mut buffer = [0u8; 1024];
     let mut pos = 0;
     // TK2-36: command history (last 32, consecutive duplicates
     // dropped) and escape-sequence state. Declared here, beside
@@ -1116,7 +1163,7 @@ fn split_shell_tokens(s: &str) -> alloc::vec::Vec<alloc::string::String> {
 /// `hist_pos` is None when not browsing history. Going newer past
 /// the newest entry clears the line.
 fn history_recall(
-    buffer: &mut [u8; 256],
+    buffer: &mut [u8],
     pos: &mut usize,
     history: &[alloc::string::String],
     hist_pos: &mut Option<usize>,
@@ -1715,6 +1762,130 @@ fn process_command(cmd: &[u8]) {
         return;
     }
     // Commands with arguments (the match below only handles exact strings).
+
+    // Slice C: browser input/event test hooks for automated
+    // QEMU testing. Coordinates are page-viewport px.
+    if cmd_str == "browser" || cmd_str.starts_with("browser ") {
+        let rest = cmd_str.strip_prefix("browser").unwrap_or("").trim();
+        let mut parts = rest.splitn(2, ' ');
+        let verb = parts.next().unwrap_or("");
+        let arg = parts.next().unwrap_or("").trim();
+        let xy = |a: &str| -> Option<(f32, f32)> {
+            let mut it = a.split_whitespace();
+            let x = it.next()?.parse::<f32>().ok()?;
+            let y = it.next()?.parse::<f32>().ok()?;
+            Some((x, y))
+        };
+        match verb {
+            "" | "stats" => browser::print_stats(),
+            "state" => println!("[browser] {}", browser::state_line()),
+            "click" => match xy(arg) {
+                Some((x, y)) => {
+                    let handled = browser::dispatch_click_at(x, y);
+                    println!("[browser] click {} {} handled={} focus={:?}", x, y, handled, browser::focused_path());
+                }
+                None => println!("Usage: browser click <x> <y>"),
+            },
+            "dblclick" => match xy(arg) {
+                Some((x, y)) => {
+                    browser::dispatch_click_at(x, y);
+                    let handled = browser::dispatch_click_at(x, y);
+                    println!("[browser] dblclick {} {} handled={}", x, y, handled);
+                }
+                None => println!("Usage: browser dblclick <x> <y>"),
+            },
+            "rightclick" => match xy(arg) {
+                Some((x, y)) => {
+                    browser::pointer_down(x, y, 2, 0);
+                    let r = browser::pointer_up(x, y, 2, 0);
+                    println!("[browser] rightclick {} {} handled={} prevented={}", x, y, r.handled, r.default_prevented);
+                }
+                None => println!("Usage: browser rightclick <x> <y>"),
+            },
+            "mousedown" | "mouseup" | "mousemove" => match xy(arg) {
+                Some((x, y)) => {
+                    let r = match verb {
+                        "mousedown" => browser::pointer_down(x, y, 0, 0),
+                        "mouseup" => browser::pointer_up(x, y, 0, 0),
+                        _ => browser::pointer_move(x, y, 0, 0),
+                    };
+                    println!("[browser] {} {} {} handled={} target={:?}", verb, x, y, r.handled, r.target);
+                }
+                None => println!("Usage: browser {} <x> <y>", verb),
+            },
+            "wheel" => {
+                let mut it = arg.split_whitespace();
+                let parsed = (|| {
+                    let x = it.next()?.parse::<f32>().ok()?;
+                    let y = it.next()?.parse::<f32>().ok()?;
+                    let dy = it.next()?.parse::<f32>().ok()?;
+                    Some((x, y, dy))
+                })();
+                match parsed {
+                    Some((x, y, dy)) => {
+                        let r = browser::wheel_at(x, y, 0.0, dy, 0);
+                        println!("[browser] wheel {} {} dy={} handled={} prevented={}", x, y, dy, r.handled, r.default_prevented);
+                    }
+                    None => println!("Usage: browser wheel <x> <y> <dy>"),
+                }
+            }
+            "key" => {
+                if arg.is_empty() {
+                    println!("Usage: browser key <key>  (Enter, Tab, ArrowDown, a, ctrl+a, shift+Tab, F5)");
+                } else {
+                    let consumed = browser::press_key_name(arg);
+                    println!("[browser] key {} consumed={} focus={:?}", arg, consumed, browser::focused_path());
+                }
+            }
+            "type" => {
+                browser::type_text(arg);
+                println!("[browser] type {:?} focus={:?}", arg, browser::focused_path());
+            }
+            "eval" => {
+                if arg.is_empty() {
+                    println!("Usage: browser eval <js>");
+                } else {
+                    println!("[browser] eval => {}", browser::eval_js(arg));
+                }
+            }
+            "shot" => {
+                let path = if arg.is_empty() { "/browser.ppm" } else { arg };
+                browser::shot_ppm(path);
+            }
+            "scroll" => match arg.parse::<i32>() {
+                Ok(dy) => {
+                    let (_, vh) = browser::viewport();
+                    let moved = browser::scroll_by(dy, vh);
+                    println!("[browser] scroll {} moved={} {}", dy, moved, browser::state_line());
+                }
+                Err(_) => println!("Usage: browser scroll <dy>"),
+            },
+            "focus" => {
+                if arg == "next" {
+                    println!("[browser] focus next={} focus={:?}", browser::focus_next(false), browser::focused_path());
+                } else if arg == "prev" {
+                    println!("[browser] focus prev={} focus={:?}", browser::focus_next(true), browser::focused_path());
+                } else if arg == "blur" {
+                    browser::blur();
+                    println!("[browser] focus blurred");
+                } else {
+                    println!("Usage: browser focus next|prev|blur");
+                }
+            }
+            "fullscreen" => {
+                browser::set_fullscreen(arg != "off");
+                println!("[browser] fullscreen={}", browser::is_fullscreen());
+            }
+            "paste" => {
+                let text = if arg.is_empty() { crate::platform::clipboard_get() } else { alloc::string::String::from(arg) };
+                println!("[browser] paste consumed={}", browser::paste_text(&text));
+            }
+            _ => {
+                println!("Usage: browser [state|click <x> <y>|dblclick <x> <y>|rightclick <x> <y>|mousedown|mouseup|mousemove <x> <y>|wheel <x> <y> <dy>|key <key>|type <text>|eval <js>|shot [path]|scroll <dy>|focus next|prev|blur|fullscreen [off]|paste [text]]");
+            }
+        }
+        return;
+    }
     if let Some(url) = cmd_str.strip_prefix("fetch ") {
         let url = url.trim();
         if url.is_empty() {
@@ -2328,7 +2499,7 @@ fn process_command(cmd: &[u8]) {
             println!("  login      - Login to desktop");
             println!("  desktop    - Show desktop info");
             println!("  launch     - Launch application (e.g., launch notepad)");
-            println!("  browser    - Show browser engine status");
+            println!("  browser    - Browser status + test hooks: browser state|click <x> <y>|dblclick|rightclick|mousedown|mouseup|mousemove <x> <y>|wheel <x> <y> <dy>|key <key>|type <text>|eval <js>|shot [path]|scroll <dy>|focus next|prev|blur|fullscreen [off]|paste [text]");
             println!("  navigate   - Navigate to URL (e.g., navigate file:///test.html)");
             println!("  ls         - List files on the boot disk (e.g., ls /)");
             println!("  gguf       - Inspect a GGUF model file (e.g., gguf /tiny.gguf)");

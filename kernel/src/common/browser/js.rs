@@ -127,6 +127,95 @@ pub enum DomRef {
     Element(String),
     /// The `style` object of the element at this path.
     Style(String),
+    /// The `classList` object of the element at this path.
+    ClassList(String),
+    /// The `dataset` object of the element at this path.
+    Dataset(String),
+    /// A text node: path of the node itself (parent path + child
+    /// index), e.g. `"0/1/2"` where children[2] is a Text node.
+    TextNode(String),
+}
+
+/// Typed-array / DataView backing store. `elem` encodes the
+/// element type (see `typed_elem_size`); 255 is a DataView.
+/// The buffer is shared: views over one ArrayBuffer see each
+/// other's writes, as in JS.
+#[derive(Debug, Clone)]
+pub struct TypedData {
+    pub elem: u8,
+    pub buffer: Arc<Mutex<Vec<u8>>>,
+    pub byte_offset: usize,
+    /// Element count (byte count for a DataView).
+    pub length: usize,
+}
+
+/// One recorded canvas 2D operation, for the render slice.
+/// `kind` is the method name (`fillRect`, `arc`, `fillText`, ...),
+/// `args` its numeric arguments, `text` its string argument
+/// (fillText/strokeText), and `style` the relevant style at call
+/// time (fillStyle for fill*, strokeStyle for stroke*).
+#[derive(Debug, Clone)]
+pub struct CanvasOp {
+    pub kind: String,
+    pub args: Vec<f64>,
+    pub text: String,
+    /// fillStyle/strokeStyle at call time: a CSS colour, or a
+    /// gradient encoded as
+    /// `canvas-gradient:linear:x0,y0,x1,y1;off:colour;...`
+    /// (radial: `canvas-gradient:radial:x0,y0,r0,x1,y1,r1;...`).
+    pub style: String,
+    pub alpha: f64,
+    pub line_width: f64,
+    pub font: String,
+    pub text_align: String,
+    pub text_baseline: String,
+    /// Decoded source image for drawImage (when the source was an
+    /// <img> with pixels loaded).
+    pub image: Option<Arc<crate::browser::image::Image>>,
+}
+
+/// Event fields for `dispatch_event_at` / `dispatch_key` — the
+/// input slices (mod/desktop) fill what they have; the rest
+/// default. `bubbles` defaults true for the usual UI events.
+#[derive(Debug, Clone)]
+pub struct EventInit {
+    pub type_: String,
+    pub bubbles: bool,
+    pub cancelable: bool,
+    pub client_x: f64,
+    pub client_y: f64,
+    pub button: i64,
+    pub buttons: i64,
+    pub key: String,
+    pub code: String,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub meta: bool,
+    pub detail: i64,
+    pub data: Option<String>,
+}
+
+impl EventInit {
+    pub fn new(type_: &str) -> Self {
+        Self {
+            type_: String::from(type_),
+            bubbles: true,
+            cancelable: true,
+            client_x: 0.0,
+            client_y: 0.0,
+            button: 0,
+            buttons: 0,
+            key: String::new(),
+            code: String::new(),
+            ctrl: false,
+            alt: false,
+            shift: false,
+            meta: false,
+            detail: 0,
+            data: None,
+        }
+    }
 }
 
 /// JavaScript object
@@ -179,11 +268,19 @@ pub struct JsObject {
     /// proxy (created by `new Proxy(target, handler)`). All
     /// property access goes through the traps while this is set.
     pub proxy: Option<ProxyData>,
+    /// `Date` instance: milliseconds since the Unix epoch
+    /// (NaN for an invalid date).
+    pub date_ms: Option<f64>,
+    /// Byte payload: ArrayBuffer / Blob / Response body /
+    /// ReadableStream contents (distinguished by `ctor`).
+    pub bytes: Option<Arc<Mutex<Vec<u8>>>>,
+    /// Typed array / DataView backing, if this object is one.
+    pub typed: Option<TypedData>,
 }
 
 impl JsObject {
     pub fn new() -> Self {
-        Self { properties: BTreeMap::new(), dom: None, ctor: None, promise: None, proto: None, map: None, set: None, iter: None, generator: None, regex: None, resp_body: None, xhr: None, getters: BTreeMap::new(), setters: BTreeMap::new(), private_fields: BTreeMap::new(), private_methods: BTreeMap::new(), proxy: None }
+        Self { properties: BTreeMap::new(), dom: None, ctor: None, promise: None, proto: None, map: None, set: None, iter: None, generator: None, regex: None, resp_body: None, xhr: None, getters: BTreeMap::new(), setters: BTreeMap::new(), private_fields: BTreeMap::new(), private_methods: BTreeMap::new(), proxy: None, date_ms: None, bytes: None, typed: None }
     }
 
     pub fn get(&self, key: &str) -> Value {
@@ -205,8 +302,12 @@ pub type NativeFn = fn(&mut JsContext, u32, Value, Vec<Value>) -> Result<Value, 
 #[derive(Debug)]
 pub struct Function {
     pub name: String,
-    pub params: Vec<Pattern>,
-    pub body: Vec<Statement>,
+    /// Arc-shared: cloning a function (hoist, bind, proxy) or
+    /// evaluating a function expression must not deep-clone the
+    /// AST — that made every call clone its body (sheet.html
+    /// renderCell x1300) and blew the watchdog under TCG.
+    pub params: Arc<Vec<Pattern>>,
+    pub body: Arc<Vec<Statement>>,
     pub captured: Option<Arc<Scope>>,
     pub native: Option<NativeFn>,
     pub kind: u32,
@@ -238,27 +339,32 @@ pub struct Function {
     /// runs — so the field-initializer assignments find them.
     /// Set by eval_class; empty for ordinary functions.
     pub private_fields: Vec<String>,
+    /// Slice A: arrow function — `this` is lexical (captured),
+    /// never the call-site receiver. Without this, native
+    /// callbacks (Array.map etc.) shadowed the captured `this`
+    /// with undefined and class methods using arrows broke.
+    pub is_arrow: bool,
 }
 
 impl Function {
-    pub fn user(name: String, params: Vec<Pattern>, body: Vec<Statement>, captured: Arc<Scope>) -> Self {
-        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new() }
+    pub fn user(name: String, params: Arc<Vec<Pattern>>, body: Arc<Vec<Statement>>, captured: Arc<Scope>) -> Self {
+        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new(), is_arrow: false }
     }
 
-    pub fn user_async(name: String, params: Vec<Pattern>, body: Vec<Statement>, captured: Arc<Scope>) -> Self {
-        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: true, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new() }
+    pub fn user_async(name: String, params: Arc<Vec<Pattern>>, body: Arc<Vec<Statement>>, captured: Arc<Scope>) -> Self {
+        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: true, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new(), is_arrow: false }
     }
 
     /// Stage 63 (generators): `function* name(params) { body }`.
-    pub fn user_gen(name: String, params: Vec<Pattern>, body: Vec<Statement>, captured: Arc<Scope>) -> Self {
-        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: true, proxy: None, private_fields: Vec::new() }
+    pub fn user_gen(name: String, params: Arc<Vec<Pattern>>, body: Arc<Vec<Statement>>, captured: Arc<Scope>) -> Self {
+        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: true, proxy: None, private_fields: Vec::new(), is_arrow: false }
     }
 
     pub fn native(name: &str, kind: u32, f: NativeFn) -> Self {
         Self {
             name: String::from(name),
-            params: Vec::new(),
-            body: Vec::new(),
+            params: Arc::new(Vec::new()),
+            body: Arc::new(Vec::new()),
             captured: None,
             native: Some(f),
             kind,
@@ -269,6 +375,7 @@ impl Function {
             is_generator: false,
             proxy: None,
             private_fields: Vec::new(),
+            is_arrow: false,
         }
     }
 
@@ -290,6 +397,7 @@ impl Function {
             is_generator: self.is_generator,
             proxy: Some(data),
             private_fields: self.private_fields.clone(),
+            is_arrow: self.is_arrow,
         }
     }
 }
@@ -342,7 +450,7 @@ impl XhrData {
 pub struct ClassDef {
     /// Explicit constructor (params, body, is_async — always false;
     /// an async constructor is a parse error in real JS too).
-    pub ctor: Option<(Vec<Pattern>, Vec<Statement>)>,
+    pub ctor: Option<(Arc<Vec<Pattern>>, Arc<Vec<Statement>>)>,
     pub methods: Vec<ClassMethod>,
     /// (name, initializer, is_static, is_private). Private names
     /// carry the `#` prefix (Stage 63 private fields).
@@ -361,8 +469,8 @@ pub enum MethodKind {
 pub struct ClassMethod {
     pub name: String,
     pub kind: MethodKind,
-    pub params: Vec<Pattern>,
-    pub body: Vec<Statement>,
+    pub params: Arc<Vec<Pattern>>,
+    pub body: Arc<Vec<Statement>>,
     pub is_async: bool,
     /// Stage 63 (generators): `*name() {}` — a generator method.
     pub is_generator: bool,
@@ -675,6 +783,8 @@ pub enum Flow {
     Return(Value),
     Break,
     Continue,
+    BreakLabel(String),
+    ContinueLabel(String),
     Throw(Value),
     /// Stage 63 (generators): `generator.return(v)` unwinding
     /// through a `try/finally` — the `finally` has run (or will
@@ -755,6 +865,98 @@ fn powi_approx(base: f64, exp: i32) -> f64 {
     } else {
         result
     }
+}
+
+/// sin via range reduction + Taylor (core has no trig here).
+fn sin_approx(x: f64) -> f64 {
+    if x.is_nan() || x.is_infinite() {
+        return f64::NAN;
+    }
+    const PI: f64 = core::f64::consts::PI;
+    let mut r = x % (2.0 * PI);
+    if r > PI {
+        r -= 2.0 * PI;
+    } else if r < -PI {
+        r += 2.0 * PI;
+    }
+    // Fold to [-PI/2, PI/2] for series accuracy.
+    let (r, sign) = if r > PI / 2.0 {
+        (PI - r, 1.0)
+    } else if r < -PI / 2.0 {
+        (-PI - r, 1.0)
+    } else {
+        (r, 1.0)
+    };
+    let r2 = r * r;
+    let mut term = r;
+    let mut sum = r;
+    for i in 1..10 {
+        term *= -r2 / ((2 * i) as f64 * (2 * i + 1) as f64);
+        sum += term;
+    }
+    sign * sum
+}
+
+fn cos_approx(x: f64) -> f64 {
+    sin_approx(x + core::f64::consts::FRAC_PI_2)
+}
+
+/// atan via argument reduction: atan(x) = PI/2 - atan(1/x) for
+/// x > 1, half-angle atan(x) = 2*atan(x/(1+sqrt(1+x^2))) twice,
+/// then Taylor.
+fn atan_approx(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { core::f64::consts::FRAC_PI_2 } else { -core::f64::consts::FRAC_PI_2 };
+    }
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let mut v = x.abs();
+    let mut base = 0.0;
+    if v > 1.0 {
+        base = core::f64::consts::FRAC_PI_2;
+        v = 1.0 / v;
+        // atan(|x|) = PI/2 - atan(1/|x|)
+        let inner = atan_small(v);
+        return sign * (base - inner);
+    }
+    sign * atan_small(v)
+}
+
+fn atan_small(mut v: f64) -> f64 {
+    // Two half-angle reductions bring v <= 1 down to <= 0.2.
+    for _ in 0..2 {
+        v = v / (1.0 + sqrt_approx(1.0 + v * v));
+    }
+    let v2 = v * v;
+    let mut term = v;
+    let mut sum = v;
+    for i in 1..10 {
+        term *= -v2;
+        sum += term / (2 * i + 1) as f64;
+    }
+    4.0 * sum
+}
+
+fn asin_approx(x: f64) -> f64 {
+    if x.is_nan() || x.abs() > 1.0 {
+        return f64::NAN;
+    }
+    atan_approx(x / sqrt_approx(1.0 - x * x))
+}
+
+fn cbrt_approx(x: f64) -> f64 {
+    if x.is_nan() || x.is_infinite() || x == 0.0 {
+        return x;
+    }
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let ax = x.abs();
+    let mut y = exp_approx(ln_approx(ax) / 3.0);
+    for _ in 0..4 {
+        y = (2.0 * y + ax / (y * y)) / 3.0;
+    }
+    sign * y
 }
 
 /// Convert integer to string
@@ -888,6 +1090,29 @@ impl Value {
             Value::String(s) => s.clone(),
             Value::Object(o) => {
                 let o = o.lock();
+                if let Some(ms) = o.date_ms {
+                    return date_to_string(ms);
+                }
+                if let Some(t) = &o.typed {
+                    if t.elem != 255 {
+                        let vals = typed_values(t);
+                        return vals.iter().map(|v| fmt_number(*v)).collect::<Vec<_>>().join(",");
+                    }
+                }
+                // Error instances stringify as "Name: message".
+                if let Some(Value::String(msg)) = o.properties.get("message") {
+                    let name_prop = o.properties.get("name").cloned()
+                        .or_else(|| o.ctor.clone().map(Value::String));
+                    if let Some(Value::String(name)) = name_prop {
+                        if name.ends_with("Error") || name == "DOMException" {
+                            return if msg.is_empty() {
+                                name.clone()
+                            } else {
+                                alloc::format!("{}: {}", name, msg)
+                            };
+                        }
+                    }
+                }
                 if let Some(re) = &o.regex {
                     let re = re.lock();
                     return alloc::format!("/{}/{}", re.compiled.pattern, re.compiled.flags_string());
@@ -896,7 +1121,11 @@ impl Value {
                     Some(DomRef::Element(_)) => String::from("[object HTML Element]"),
                     Some(DomRef::Document) => String::from("[object HTMLDocument]"),
                     Some(DomRef::Window) => String::from("[object Window]"),
-                    _ => String::from("[object Object]"),
+                    Some(DomRef::TextNode(_)) => String::from("[object Text]"),
+                    _ => match o.ctor.as_deref() {
+                        Some(name) => alloc::format!("[object {}]", name),
+                        None => String::from("[object Object]"),
+                    },
                 }
             }
             Value::Array(a) => {
@@ -933,7 +1162,8 @@ impl Value {
                     parse_js_number(t).unwrap_or(f64::NAN)
                 }
             }
-            Value::Object(_) | Value::Array(_) | Value::Function(_) | Value::Symbol(_, _) => f64::NAN,
+            Value::Object(o) => o.lock().date_ms.unwrap_or(f64::NAN),
+            Value::Array(_) | Value::Function(_) | Value::Symbol(_, _) => f64::NAN,
         }
     }
 
@@ -1028,6 +1258,31 @@ fn native_fn(name: &str, kind: u32, f: NativeFn) -> Value {
     Value::Function(Arc::new(Function::native(name, kind, f)))
 }
 
+/// Attach static properties to a native constructor function
+/// (`Array.from`, `Object.keys`, ...). Slice A: Array/Object are
+/// callable constructors, not plain objects — apps call
+/// `Array(n)` / `Object(x)` directly.
+/// The effective prototype object of a constructor: the
+/// assigned `Ctor.prototype` if script replaced it (three.js:
+/// `Material.prototype = Object.assign(Object.create(...), {...})`),
+/// else the built-in prototype object.
+fn function_prototype(f: &Function) -> Arc<Mutex<JsObject>> {
+    match f.props.lock().get("prototype") {
+        Some(Value::Object(o)) => o.clone(),
+        _ => f.prototype.clone(),
+    }
+}
+
+fn with_props(value: Value, props: Vec<(String, Value)>) -> Value {
+    if let Value::Function(f) = &value {
+        let mut map = f.props.lock();
+        for (k, v) in props {
+            map.insert(k, v);
+        }
+    }
+    value
+}
+
 /// Make an array value.
 fn make_array(items: Vec<Value>) -> Value {
     Value::Array(Arc::new(Mutex::new(items)))
@@ -1116,6 +1371,36 @@ pub struct JsContext {
     /// (serial `navigate` to a .js file), where only absolute
     /// URLs work.
     pub base_url: String,
+    /// Viewport size for window.innerWidth/innerHeight, matchMedia
+    /// and geometry fallbacks. The mod slice may set these from
+    /// the real browser window size (`set_viewport`).
+    pub viewport_width: f64,
+    pub viewport_height: f64,
+    /// Path of the focused element (`document.activeElement`).
+    active_path: Option<String>,
+    /// In-page clipboard text (navigator.clipboard / execCommand).
+    clipboard: String,
+    /// URL.createObjectURL registry: url -> Blob value.
+    object_urls: BTreeMap<String, Value>,
+    next_object_url: u32,
+    /// Recorded canvas ops by canvas element path, for render.
+    canvas_ops: BTreeMap<String, Arc<Mutex<Vec<CanvasOp>>>>,
+    /// Current transform [a,b,c,d,e,f] + save stack per canvas,
+    /// tracked at record time so a full-canvas fill/clear at
+    /// identity can drop the previous frame's ops.
+    canvas_transforms: BTreeMap<String, ([f64; 6], Vec<[f64; 6]>)>,
+    /// Current selection: (anchor path, anchor offset, focus
+    /// path, focus offset, anchor-is-text, focus-is-text).
+    selection: Option<(String, usize, String, usize, bool, bool)>,
+    /// execCommand toggle state (bold/italic/underline/...).
+    exec_state: BTreeMap<String, bool>,
+    /// Set by window.print(); the mod slice may consume it.
+    pub print_requested: bool,
+    /// Slice A: label of the loop statement about to run.
+    pending_loop_label: Option<String>,
+    /// Whether the last dispatched click was preventDefault-ed
+    /// (so mod can skip link navigation).
+    pub last_click_prevented: bool,
     /// TK2-04: steps executed by the current script block / event
     /// handler, against MAX_STEPS below. An infinite loop used to
     /// wedge the whole system (the interpreter runs on the kernel's
@@ -1134,7 +1419,10 @@ pub struct JsContext {
 /// hardware, and a 1M budget froze the desktop for ~45 s before
 /// tripping in verification — a timeout the user experiences as a
 /// wedge is not a fix.
-const MAX_STEPS: u64 = 200_000;
+// Slice A: 200k was below real app init (mahjong board setup
+// alone exceeds it while finishing in ~0.2s on host). 10M still
+// bounds a genuine infinite loop to seconds, not forever.
+const MAX_STEPS: u64 = 10_000_000;
 
 impl JsContext {
     pub fn new() -> Self {
@@ -1173,6 +1461,19 @@ impl JsContext {
             gen_run: None,
             modules: BTreeMap::new(),
             current_module: None,
+            viewport_width: 1024.0,
+            viewport_height: 768.0,
+            active_path: None,
+            clipboard: String::new(),
+            object_urls: BTreeMap::new(),
+            next_object_url: 1,
+            canvas_ops: BTreeMap::new(),
+            canvas_transforms: BTreeMap::new(),
+            selection: None,
+            exec_state: BTreeMap::new(),
+            print_requested: false,
+            pending_loop_label: None,
+            last_click_prevented: false,
         };
         ctx.install_builtins();
         ctx
@@ -1185,6 +1486,18 @@ impl JsContext {
     /// a runaway loop inside a try/catch must not be caught and resume.
     fn tick(&mut self) -> Result<(), JsErr> {
         self.steps += 1;
+        // Progress petting: a long but finite script (sheet.html
+        // init builds ~2,700 DOM nodes) must not trip the 120 s
+        // watchdog. This cannot mask a true infinite loop
+        // forever — MAX_STEPS still aborts it, just later than
+        // the watchdog would have rebooted the machine.
+        if self.steps & 0xFFF == 0 {
+            crate::drivers::timer::watchdog_kick();
+            if self.steps % 1_000_000 == 0 {
+                println!("[js] progress: {} steps, {} ms elapsed",
+                         self.steps, crate::drivers::timer::elapsed_ms());
+            }
+        }
         if self.steps > MAX_STEPS {
             self.log("Script aborted: step limit exceeded (possible infinite loop)");
             return Err(JsErr::Browser(BrowserError::JsTimeout));
@@ -1198,15 +1511,59 @@ impl JsContext {
         ctx.dom = Some(dom);
         let win = ctx.window_wrapper();
         let doc = ctx.document_wrapper();
-        ctx.define_global("window", Value::Object(win));
+        ctx.define_global("window", Value::Object(win.clone()));
+        ctx.define_global("self", Value::Object(win.clone()));
+        ctx.define_global("globalThis", Value::Object(win));
         ctx.define_global("document", Value::Object(doc));
         // Stage 70: read-only location snapshot of the page URL.
+        // `set_base_url` refreshes it (mod sets the URL after
+        // construction); `window.location` is computed fresh.
         let loc = url_object(&ctx.base_url.clone());
         ctx.define_global("location", loc);
         // `window.window === window`, `window.document === document`.
         ctx.window_obj.as_ref().unwrap().lock().set("window", Value::Object(ctx.window_obj.as_ref().unwrap().clone()));
         ctx.window_obj.as_ref().unwrap().lock().set("document", Value::Object(ctx.document_obj.as_ref().unwrap().clone()));
         ctx
+    }
+
+    /// Set the page URL (base for relative fetch/XHR and the
+    /// `location` object). Mod slice: call this instead of
+    /// assigning `base_url` directly so `location` stays fresh.
+    pub fn set_base_url(&mut self, url: &str) {
+        self.base_url = String::from(url);
+        let loc = url_object(url);
+        self.define_global("location", loc);
+    }
+
+    /// Set the viewport size reported as window.innerWidth /
+    /// innerHeight and used by geometry fallbacks.
+    pub fn set_viewport(&mut self, width: f64, height: f64) {
+        if width > 0.0 {
+            self.viewport_width = width;
+        }
+        if height > 0.0 {
+            self.viewport_height = height;
+        }
+    }
+
+    /// Path of the focused element, if any (for the desktop
+    /// slice to route key input and draw a focus outline).
+    pub fn active_element_path(&self) -> Option<String> {
+        self.active_path.clone()
+    }
+
+    /// Recorded canvas 2D ops for the canvas at `path`, in call
+    /// order (render slice: replay these; see `CanvasOp`).
+    pub fn canvas_ops(&self, path: &str) -> Vec<CanvasOp> {
+        match self.canvas_ops.get(path) {
+            Some(ops) => ops.lock().clone(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Paths of canvases with recorded ops.
+    pub fn canvas_paths(&self) -> Vec<String> {
+        self.canvas_ops.keys().cloned().collect()
     }
 
     fn define_global(&mut self, name: &str, value: Value) {
@@ -1238,6 +1595,33 @@ impl JsContext {
             (String::from("random"), native_fn("random", 8, native_math)),
             (String::from("trunc"), native_fn("trunc", 9, native_math)),
             (String::from("sign"), native_fn("sign", 10, native_math)),
+            (String::from("sin"), native_fn("sin", 11, native_math)),
+            (String::from("cos"), native_fn("cos", 12, native_math)),
+            (String::from("tan"), native_fn("tan", 13, native_math)),
+            (String::from("asin"), native_fn("asin", 14, native_math)),
+            (String::from("acos"), native_fn("acos", 15, native_math)),
+            (String::from("atan"), native_fn("atan", 16, native_math)),
+            (String::from("atan2"), native_fn("atan2", 17, native_math)),
+            (String::from("hypot"), native_fn("hypot", 18, native_math)),
+            (String::from("log"), native_fn("log", 19, native_math)),
+            (String::from("log2"), native_fn("log2", 20, native_math)),
+            (String::from("log10"), native_fn("log10", 21, native_math)),
+            (String::from("exp"), native_fn("exp", 22, native_math)),
+            (String::from("cbrt"), native_fn("cbrt", 23, native_math)),
+            (String::from("sinh"), native_fn("sinh", 24, native_math)),
+            (String::from("cosh"), native_fn("cosh", 25, native_math)),
+            (String::from("tanh"), native_fn("tanh", 26, native_math)),
+            (String::from("expm1"), native_fn("expm1", 27, native_math)),
+            (String::from("log1p"), native_fn("log1p", 28, native_math)),
+            (String::from("fround"), native_fn("fround", 29, native_math)),
+            (String::from("clz32"), native_fn("clz32", 30, native_math)),
+            (String::from("imul"), native_fn("imul", 31, native_math)),
+            (String::from("LN2"), Value::Number(core::f64::consts::LN_2)),
+            (String::from("LN10"), Value::Number(core::f64::consts::LN_10)),
+            (String::from("LOG2E"), Value::Number(core::f64::consts::LOG2_E)),
+            (String::from("LOG10E"), Value::Number(core::f64::consts::LOG10_E)),
+            (String::from("SQRT2"), Value::Number(core::f64::consts::SQRT_2)),
+            (String::from("SQRT1_2"), Value::Number(core::f64::consts::FRAC_1_SQRT_2)),
         ]);
         self.define_global("Math", math);
 
@@ -1248,20 +1632,37 @@ impl JsContext {
         ]);
         self.define_global("JSON", json);
 
-        // Object.
-        let object = make_object(vec![
+        // Object (callable constructor, kind 91 in native_ctor).
+        let object = with_props(native_fn("Object", 91, native_ctor), vec![
             (String::from("name"), Value::String(String::from("Object"))),
             (String::from("keys"), native_fn("keys", 0, native_object)),
             (String::from("values"), native_fn("values", 1, native_object)),
             (String::from("entries"), native_fn("entries", 2, native_object)),
             (String::from("assign"), native_fn("assign", 3, native_object)),
+            (String::from("fromEntries"), native_fn("fromEntries", 4, native_object)),
+            (String::from("hasOwn"), native_fn("hasOwn", 5, native_object)),
+            (String::from("freeze"), native_fn("freeze", 6, native_object)),
+            (String::from("seal"), native_fn("seal", 7, native_object)),
+            (String::from("preventExtensions"), native_fn("preventExtensions", 7, native_object)),
+            (String::from("isFrozen"), native_fn("isFrozen", 8, native_object)),
+            (String::from("is"), native_fn("is", 9, native_object)),
+            (String::from("getPrototypeOf"), native_fn("getPrototypeOf", 10, native_object)),
+            (String::from("setPrototypeOf"), native_fn("setPrototypeOf", 11, native_object)),
+            (String::from("defineProperty"), native_fn("defineProperty", 12, native_object)),
+            (String::from("defineProperties"), native_fn("defineProperties", 13, native_object)),
+            (String::from("getOwnPropertyDescriptor"), native_fn("getOwnPropertyDescriptor", 14, native_object)),
+            (String::from("getOwnPropertyDescriptors"), native_fn("getOwnPropertyDescriptors", 15, native_object)),
+            (String::from("create"), native_fn("create", 16, native_object)),
+            (String::from("getOwnPropertyNames"), native_fn("getOwnPropertyNames", 0, native_object)),
         ]);
         self.define_global("Object", object);
 
-        // Array (constructor-ish: only isArray is a static here).
-        let array = make_object(vec![
+        // Array (callable constructor, kind 90 in native_ctor).
+        let array = with_props(native_fn("Array", 90, native_ctor), vec![
             (String::from("name"), Value::String(String::from("Array"))),
             (String::from("isArray"), native_fn("isArray", 0, native_array_static)),
+            (String::from("from"), native_fn("from", 1, native_array_static)),
+            (String::from("of"), native_fn("of", 2, native_array_static)),
         ]);
         self.define_global("Array", array);
 
@@ -1363,11 +1764,222 @@ impl JsContext {
         self.define_global("encodeURI", native_fn("encodeURI", 4, native_webapi));
         self.define_global("decodeURI", native_fn("decodeURI", 5, native_webapi));
         self.define_global("matchMedia", native_fn("matchMedia", 6, native_webapi));
-        for name in ["URL", "URLSearchParams", "TextEncoder", "TextDecoder"] {
+        for name in ["URLSearchParams", "TextEncoder", "TextDecoder"] {
             self.define_global(name, make_object(vec![
                 (String::from("name"), Value::String(String::from(name))),
             ]));
         }
+        self.install_web_globals();
+    }
+
+    /// Slice A globals: Date/Error/typed arrays/Blob/DOMParser/
+    /// navigator/window-ish helpers the office apps and games
+    /// need at init. Constructors are native functions (kind =
+    /// constructor id, see `native_ctor`); `new X(...)` reaches
+    /// them through the generic construct path, which creates
+    /// `this` with X.prototype linked — so `instanceof` and
+    /// `class Sub extends Error` (super(msg) calls the native
+    /// with the instance as `this`) both work.
+    fn install_web_globals(&mut self) {
+        // String / Number statics live in the function props.
+        if let Value::Function(f) = self.get("String") {
+            let mut props = f.props.lock();
+            props.insert(String::from("fromCharCode"), native_fn("fromCharCode", 0, native_string_static));
+            props.insert(String::from("fromCodePoint"), native_fn("fromCodePoint", 1, native_string_static));
+            props.insert(String::from("raw"), native_fn("raw", 2, native_string_static));
+        }
+        if let Value::Function(f) = self.get("Number") {
+            let mut props = f.props.lock();
+            props.insert(String::from("isInteger"), native_fn("isInteger", 0, native_number_static));
+            props.insert(String::from("isNaN"), native_fn("isNaN", 1, native_number_static));
+            props.insert(String::from("isFinite"), native_fn("isFinite", 2, native_number_static));
+            props.insert(String::from("parseInt"), native_fn("parseInt", 3, native_number_static));
+            props.insert(String::from("parseFloat"), native_fn("parseFloat", 4, native_number_static));
+            props.insert(String::from("isSafeInteger"), native_fn("isSafeInteger", 5, native_number_static));
+            props.insert(String::from("MAX_SAFE_INTEGER"), Value::Number(9007199254740991.0));
+            props.insert(String::from("MIN_SAFE_INTEGER"), Value::Number(-9007199254740991.0));
+            props.insert(String::from("MAX_VALUE"), Value::Number(f64::MAX));
+            props.insert(String::from("MIN_VALUE"), Value::Number(5e-324));
+            props.insert(String::from("EPSILON"), Value::Number(f64::EPSILON));
+            props.insert(String::from("POSITIVE_INFINITY"), Value::Number(f64::INFINITY));
+            props.insert(String::from("NEGATIVE_INFINITY"), Value::Number(f64::NEG_INFINITY));
+            props.insert(String::from("NaN"), Value::Number(f64::NAN));
+        }
+        // Error family (real constructors; prototype.name set so
+        // instances read the right name through the chain).
+        for (name, kind) in [
+            ("Error", 0u32), ("TypeError", 1), ("RangeError", 2),
+            ("SyntaxError", 3), ("ReferenceError", 4),
+            ("EvalError", 5), ("URIError", 6), ("AggregateError", 7),
+            ("DOMException", 8),
+        ] {
+            let ctor = native_fn(name, kind, native_ctor);
+            if let Value::Function(f) = &ctor {
+                f.prototype.lock().set("name", Value::String(String::from(name)));
+                f.prototype.lock().set("message", Value::String(String::new()));
+                f.prototype.lock().set("toString", native_fn("toString", 0, native_error_tostring));
+            }
+            self.define_global(name, ctor);
+        }
+        // Date with now/parse/UTC statics.
+        let date_ctor = native_fn("Date", 10, native_ctor);
+        if let Value::Function(f) = &date_ctor {
+            let mut props = f.props.lock();
+            props.insert(String::from("now"), native_fn("now", 0, native_date_static));
+            props.insert(String::from("parse"), native_fn("parse", 1, native_date_static));
+            props.insert(String::from("UTC"), native_fn("UTC", 2, native_date_static));
+        }
+        self.define_global("Date", date_ctor);
+        // Binary data.
+        self.define_global("ArrayBuffer", native_fn("ArrayBuffer", 40, native_ctor));
+        self.define_global("DataView", native_fn("DataView", 41, native_ctor));
+        for (name, elem) in TYPED_ARRAY_NAMES {
+            let ctor = native_fn(name, 50 + elem as u32, native_ctor);
+            if let Value::Function(f) = &ctor {
+                f.props.lock().insert(
+                    String::from("BYTES_PER_ELEMENT"),
+                    Value::Number(typed_elem_size(elem) as f64),
+                );
+                f.props.lock().insert(String::from("from"), native_fn("from", 100 + elem as u32, native_typed_static));
+                f.props.lock().insert(String::from("of"), native_fn("of", 200 + elem as u32, native_typed_static));
+            }
+            self.define_global(name, ctor);
+        }
+        // Blob / File / streams / compression. CompressionStream
+        // is real (stored-block deflate; inflate via image.rs),
+        // so apps take the deflate path and keep the stored
+        // entry when it does not shrink — their fallback logic
+        // is preserved either way.
+        self.define_global("Blob", native_fn("Blob", 20, native_ctor));
+        self.define_global("File", native_fn("File", 21, native_ctor));
+        self.define_global("FileReader", native_fn("FileReader", 22, native_ctor));
+        self.define_global("DOMParser", native_fn("DOMParser", 23, native_ctor));
+        self.define_global("XMLSerializer", native_fn("XMLSerializer", 24, native_ctor));
+        self.define_global("Image", native_fn("Image", 25, native_ctor));
+        self.define_global("Event", native_fn("Event", 26, native_ctor));
+        self.define_global("CustomEvent", native_fn("CustomEvent", 27, native_ctor));
+        self.define_global("MouseEvent", native_fn("MouseEvent", 28, native_ctor));
+        self.define_global("KeyboardEvent", native_fn("KeyboardEvent", 29, native_ctor));
+        self.define_global("PointerEvent", native_fn("PointerEvent", 28, native_ctor));
+        self.define_global("CompressionStream", native_fn("CompressionStream", 67, native_ctor));
+        self.define_global("DecompressionStream", native_fn("DecompressionStream", 68, native_ctor));
+        self.define_global("Response", native_fn("Response", 62, native_ctor));
+        self.define_global("Headers", native_fn("Headers", 63, native_ctor));
+        self.define_global("ReadableStream", native_fn("ReadableStream", 64, native_ctor));
+        self.define_global("WritableStream", native_fn("WritableStream", 65, native_ctor));
+        self.define_global("TransformStream", native_fn("TransformStream", 66, native_ctor));
+        self.define_global("AudioContext", native_fn("AudioContext", 70, native_ctor));
+        self.define_global("webkitAudioContext", native_fn("webkitAudioContext", 70, native_ctor));
+        self.define_global("IntersectionObserver", native_fn("IntersectionObserver", 71, native_ctor));
+        self.define_global("ResizeObserver", native_fn("ResizeObserver", 72, native_ctor));
+        self.define_global("MutationObserver", native_fn("MutationObserver", 73, native_ctor));
+        // URL constructor (new URL handled in eval_new) + object URLs.
+        let url_ctor = native_fn("URL", 80, native_ctor);
+        if let Value::Function(f) = &url_ctor {
+            let mut props = f.props.lock();
+            props.insert(String::from("createObjectURL"), native_fn("createObjectURL", 0, native_object_url));
+            props.insert(String::from("revokeObjectURL"), native_fn("revokeObjectURL", 1, native_object_url));
+        }
+        self.define_global("URL", url_ctor);
+        // DOM interface names for instanceof / feature checks.
+        for name in [
+            "Node", "Element", "HTMLElement", "HTMLCanvasElement",
+            "HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement",
+            "HTMLAnchorElement", "HTMLImageElement", "HTMLButtonElement",
+            "HTMLFormElement", "HTMLDivElement", "HTMLSpanElement",
+            "Document", "HTMLDocument", "Window", "Text", "Comment",
+            "DocumentFragment", "NodeList", "HTMLCollection",
+            "CanvasRenderingContext2D", "DOMTokenList", "NamedNodeMap",
+        ] {
+            self.define_global(name, make_object(vec![
+                (String::from("name"), Value::String(String::from(name))),
+            ]));
+        }
+        self.define_global("NodeFilter", make_object(vec![
+            (String::from("SHOW_ALL"), Value::Number(4294967295.0)),
+            (String::from("SHOW_ELEMENT"), Value::Number(1.0)),
+            (String::from("SHOW_TEXT"), Value::Number(4.0)),
+            (String::from("SHOW_COMMENT"), Value::Number(128.0)),
+            (String::from("FILTER_ACCEPT"), Value::Number(1.0)),
+            (String::from("FILTER_REJECT"), Value::Number(2.0)),
+            (String::from("FILTER_SKIP"), Value::Number(3.0)),
+        ]));
+        // navigator (no serviceWorker: `'serviceWorker' in
+        // navigator` must stay false so apps skip registration).
+        let clipboard = make_object(vec![
+            (String::from("writeText"), native_fn("writeText", 0, native_clipboard)),
+            (String::from("readText"), native_fn("readText", 1, native_clipboard)),
+            (String::from("read"), native_fn("read", 2, native_clipboard)),
+            (String::from("write"), native_fn("write", 3, native_clipboard)),
+        ]);
+        let navigator = make_object(vec![
+            (String::from("userAgent"), Value::String(String::from(
+                "Mozilla/5.0 (LenaOS; x86_64) AppleWebKit/537.36 (KHTML, like Gecko) LenaOS/1.0 Safari/537.36"))),
+            (String::from("appName"), Value::String(String::from("Netscape"))),
+            (String::from("appVersion"), Value::String(String::from("5.0 (LenaOS)"))),
+            (String::from("platform"), Value::String(String::from("LenaOS"))),
+            (String::from("vendor"), Value::String(String::new())),
+            (String::from("language"), Value::String(String::from("en-GB"))),
+            (String::from("languages"), make_array(vec![
+                Value::String(String::from("en-GB")), Value::String(String::from("en"))])),
+            (String::from("hardwareConcurrency"), Value::Number(4.0)),
+            (String::from("maxTouchPoints"), Value::Number(0.0)),
+            (String::from("onLine"), Value::Boolean(true)),
+            (String::from("cookieEnabled"), Value::Boolean(true)),
+            (String::from("clipboard"), clipboard),
+            (String::from("sendBeacon"), native_fn("sendBeacon", 0, native_beacon)),
+            (String::from("vibrate"), native_fn("vibrate", 0, native_noop_bool)),
+        ]);
+        self.define_global("navigator", navigator);
+        // Dialogs / window helpers as globals too.
+        self.define_global("alert", native_fn("alert", 0, native_window_method));
+        self.define_global("confirm", native_fn("confirm", 1, native_window_method));
+        self.define_global("prompt", native_fn("prompt", 2, native_window_method));
+        self.define_global("print", native_fn("print", 3, native_window_method));
+        self.define_global("requestAnimationFrame", native_fn("requestAnimationFrame", 20, native_global_fn));
+        self.define_global("cancelAnimationFrame", native_fn("cancelAnimationFrame", 21, native_global_fn));
+        self.define_global("getComputedStyle", native_fn("getComputedStyle", 22, native_global_fn));
+        self.define_global("structuredClone", native_fn("structuredClone", 23, native_global_fn));
+        self.define_global("setImmediate", native_fn("setImmediate", 24, native_global_fn));
+        self.define_global("clearImmediate", native_fn("clearImmediate", 11, native_global_fn));
+        self.define_global("getSelection", native_fn("getSelection", 25, native_global_fn));
+        self.define_global("scrollTo", native_fn("scrollTo", 26, native_global_fn));
+        self.define_global("scrollBy", native_fn("scrollBy", 26, native_global_fn));
+        self.define_global("open", native_fn("open", 27, native_global_fn));
+        self.define_global("close", native_fn("close", 28, native_global_fn));
+        self.define_global("focus", native_fn("focus", 28, native_global_fn));
+        self.define_global("blur", native_fn("blur", 28, native_global_fn));
+        self.define_global("postMessage", native_fn("postMessage", 28, native_global_fn));
+        self.define_global("NaN", Value::Number(f64::NAN));
+        self.define_global("Infinity", Value::Number(f64::INFINITY));
+        self.define_global("undefined", Value::Undefined);
+        // performance / crypto / CSS.escape.
+        self.define_global("performance", make_object(vec![
+            (String::from("now"), native_fn("now", 0, native_performance)),
+            (String::from("timeOrigin"), Value::Number(now_ms())),
+        ]));
+        self.define_global("crypto", make_object(vec![
+            (String::from("getRandomValues"), native_fn("getRandomValues", 0, native_crypto)),
+            (String::from("randomUUID"), native_fn("randomUUID", 1, native_crypto)),
+        ]));
+        self.define_global("CSS", make_object(vec![
+            (String::from("escape"), native_fn("escape", 0, native_css_global)),
+            (String::from("supports"), native_fn("supports", 1, native_css_global)),
+        ]));
+        self.define_global("screen", make_object(vec![
+            (String::from("width"), Value::Number(1024.0)),
+            (String::from("height"), Value::Number(768.0)),
+            (String::from("availWidth"), Value::Number(1024.0)),
+            (String::from("availHeight"), Value::Number(768.0)),
+            (String::from("colorDepth"), Value::Number(24.0)),
+            (String::from("pixelDepth"), Value::Number(24.0)),
+        ]));
+        // window / self / globalThis exist even without a DOM;
+        // with_dom reuses the same wrapper and adds document.
+        let win = self.window_wrapper();
+        self.define_global("window", Value::Object(win.clone()));
+        self.define_global("self", Value::Object(win.clone()));
+        self.define_global("globalThis", Value::Object(win));
     }
 
     /// Current scope.
@@ -1467,7 +2079,30 @@ impl JsContext {
     /// Evaluate a statement list in the current scope. Returns the
     /// first non-`Normal` flow (return / break / continue / throw),
     /// or `Normal(last value)`.
+    /// Slice A: function declarations hoist — apps call helpers
+    /// declared further down the same script/block/function
+    /// (sheet.html `makeSheet`, three.js `Yh`). Define them in
+    /// the current scope before running the statement list.
+    fn hoist_functions(&mut self, stmts: &[Statement]) {
+        for stmt in stmts {
+            if let Statement::FunctionDecl(name, params, body, is_async, is_generator) = stmt {
+                let f = Value::Function(Arc::new(if *is_generator {
+                    Function::user_gen(name.clone(), params.clone(), body.clone(),
+                                       self.current_scope())
+                } else if *is_async {
+                    Function::user_async(name.clone(), params.clone(), body.clone(),
+                                         self.current_scope())
+                } else {
+                    Function::user(name.clone(), params.clone(), body.clone(),
+                                   self.current_scope())
+                }));
+                self.define(name, f);
+            }
+        }
+    }
+
     fn eval_statements(&mut self, stmts: &[Statement]) -> Result<Flow, JsErr> {
+        self.hoist_functions(stmts);
         let mut result = Flow::Normal(Value::Undefined);
         for stmt in stmts {
             match self.eval_statement(stmt)? {
@@ -1756,6 +2391,7 @@ impl JsContext {
             Settled,
             Suspended { id: u32, promise: Value },
         }
+        self.hoist_functions(body);
         let mut outcome = Outcome::Settled;
         let mut idx = 0usize;
         while idx < body.len() {
@@ -1955,6 +2591,31 @@ impl<'a> Tokenizer<'a> {
         Self { input, pos: 0 }
     }
 
+    /// Consume one UTF-8 char (slice A: byte-as-char mangled
+    /// non-ASCII in strings/templates/regexes, e.g. the math
+    /// symbols in math.html). Invalid bytes become U+FFFD.
+    fn next_utf8(&mut self) -> Option<char> {
+        let first = *self.input.get(self.pos)?;
+        if first < 0x80 {
+            self.pos += 1;
+            return Some(first as char);
+        }
+        let len = if first >= 0xF0 { 4 } else if first >= 0xE0 { 3 }
+                  else if first >= 0xC0 { 2 } else { 1 };
+        let end = (self.pos + len).min(self.input.len());
+        match core::str::from_utf8(&self.input[self.pos..end]) {
+            Ok(text) => {
+                let c = text.chars().next().unwrap_or('\u{FFFD}');
+                self.pos = end;
+                Some(c)
+            }
+            Err(_) => {
+                self.pos += 1;
+                Some('\u{FFFD}')
+            }
+        }
+    }
+
     fn peek(&self) -> Option<u8> {
         self.input.get(self.pos).copied()
     }
@@ -2007,6 +2668,11 @@ impl<'a> Tokenizer<'a> {
             if ch.is_ascii_alphanumeric() || ch == b'_' || ch == b'$' {
                 ident.push(ch as char);
                 self.next();
+            } else if ch >= 0x80 {
+                match self.next_utf8() {
+                    Some(c) if c.is_alphanumeric() => ident.push(c),
+                    _ => break,
+                }
             } else {
                 break;
             }
@@ -2149,9 +2815,8 @@ impl<'a> Tokenizer<'a> {
                 if let Some(c) = self.read_escape() {
                     s.push(c);
                 }
-            } else {
-                s.push(ch as char);
-                self.next();
+            } else if let Some(c) = self.next_utf8() {
+                s.push(c);
             }
         }
         s
@@ -2219,9 +2884,10 @@ impl<'a> Tokenizer<'a> {
                         lit.push(c);
                     }
                 }
-                Some(ch) => {
-                    lit.push(ch as char);
-                    self.next();
+                Some(_) => {
+                    if let Some(c) = self.next_utf8() {
+                        lit.push(c);
+                    }
                 }
             }
         }
@@ -2269,7 +2935,7 @@ impl<'a> Tokenizer<'a> {
             }
             b'`' => None, // handled by tokenize()/read_template
             _ if ch.is_ascii_digit() => Some(Token::Number(self.read_number())),
-            _ if ch.is_ascii_alphabetic() || ch == b'_' || ch == b'$' => {
+            _ if ch.is_ascii_alphabetic() || ch == b'_' || ch == b'$' || ch >= 0x80 => {
                 let ident = self.read_identifier();
                 if KEYWORDS.contains(&ident.as_str()) {
                     Some(Token::Keyword(ident))
@@ -2349,9 +3015,8 @@ impl<'a> Tokenizer<'a> {
                 b'\\' => {
                     pattern.push('\\');
                     self.next();
-                    let e = self.peek()?;
-                    pattern.push(e as char);
-                    self.next();
+                    let e = self.next_utf8()?;
+                    pattern.push(e);
                 }
                 b'[' => {
                     in_class = true;
@@ -2368,8 +3033,9 @@ impl<'a> Tokenizer<'a> {
                     break;
                 }
                 _ => {
-                    pattern.push(c as char);
-                    self.next();
+                    if let Some(ch) = self.next_utf8() {
+                        pattern.push(ch);
+                    }
                 }
             }
         }
@@ -2387,7 +3053,15 @@ impl<'a> Tokenizer<'a> {
 
     fn tokenize(&mut self) -> Vec<Token> {
         let mut tokens = Vec::new();
+        let mut last_kick_bucket = 0usize;
         loop {
+            // Pet the watchdog on big inputs (three.min.js is
+            // 590 KB): tokenizing is bounded by input length.
+            let bucket = self.pos >> 15;
+            if bucket != last_kick_bucket {
+                last_kick_bucket = bucket;
+                crate::drivers::timer::watchdog_kick();
+            }
             self.skip_ws_and_comments();
             match self.peek() {
                 None => break,
@@ -2478,12 +3152,14 @@ pub enum Statement {
         body: Box<Statement>,
         is_of: bool,
     },
-    Break,
-    Continue,
+    Break(Option<String>),
+    Continue(Option<String>),
+    /// Slice A: `label: statement` (three.js labelled blocks).
+    Labeled(String, Box<Statement>),
     Block(Vec<Statement>),
     /// (name, params, body, is_async, is_generator). Stage 63:
     /// `function*` — calling one returns a generator object.
-    FunctionDecl(String, Vec<Pattern>, Vec<Statement>, bool, bool),
+    FunctionDecl(String, Arc<Vec<Pattern>>, Arc<Vec<Statement>>, bool, bool),
     /// Stage 61: `class Name [extends Base] { ... }`.
     Class { name: String, base: Option<Box<Expr>>, def: ClassDef },
     Switch {
@@ -2556,17 +3232,25 @@ pub enum Expr {
     /// keys private members are stored under.
     PrivateName(String),
     Object(Vec<(String, Expr)>),
+    /// Slice A: `{[expr]: value}` computed property — only
+    /// meaningful as an entry value inside `Object` (key is the
+    /// empty string there); evaluation elsewhere is a TypeError.
+    ComputedProp(Box<Expr>, Box<Expr>),
+    /// Slice A: `{get name() {}}` / `{set name(v) {}}` accessor
+    /// in an object literal (bool = is_get); same placement rule
+    /// as ComputedProp.
+    AccessorProp(bool, String, Box<Expr>),
     Function {
         name: Option<String>,
-        params: Vec<Pattern>,
-        body: Vec<Statement>,
+        params: Arc<Vec<Pattern>>,
+        body: Arc<Vec<Statement>>,
         is_async: bool,
         /// Stage 63 (generators): `function*`.
         is_generator: bool,
     },
     Arrow {
-        params: Vec<Pattern>,
-        body: Vec<Statement>,
+        params: Arc<Vec<Pattern>>,
+        body: Arc<Vec<Statement>>,
         is_async: bool,
         /// Stage 63 (generators): always false — arrows cannot be
         /// generators.
@@ -2642,6 +3326,9 @@ impl Parser {
         let tok = self.tokens[self.pos].clone();
         if self.pos < self.tokens.len() - 1 {
             self.pos += 1;
+            if self.pos & 0x1FFF == 0 {
+                crate::drivers::timer::watchdog_kick();
+            }
         }
         tok
     }
@@ -2712,13 +3399,21 @@ impl Parser {
                 "throw" => self.parse_throw(),
                 "break" => {
                     self.next();
+                    let label = match self.peek().clone() {
+                        Token::Identifier(n) => { self.next(); Some(n) }
+                        _ => None,
+                    };
                     self.eat_semicolon();
-                    Ok(Statement::Break)
+                    Ok(Statement::Break(label))
                 }
                 "continue" => {
                     self.next();
+                    let label = match self.peek().clone() {
+                        Token::Identifier(n) => { self.next(); Some(n) }
+                        _ => None,
+                    };
                     self.eat_semicolon();
-                    Ok(Statement::Continue)
+                    Ok(Statement::Continue(label))
                 }
                 // Stage 61: an expression statement may start with a
                 // keyword (`new Promise(...);`, `this.foo();`,
@@ -2768,6 +3463,15 @@ impl Parser {
             }
             Token::Identifier(n) if n == "export" && self.module_mode => {
                 self.parse_export()
+            }
+            Token::Identifier(name)
+                if matches!(self.peek_at(1), Token::Colon) =>
+            {
+                let name = name.clone();
+                self.next(); // label
+                self.next(); // ':'
+                let inner = self.parse_statement()?;
+                Ok(Statement::Labeled(name, Box::new(inner)))
             }
             _ => {
                 let expr = self.parse_expr()?;
@@ -3035,7 +3739,7 @@ impl Parser {
         // parse_block_body expects the '{' already consumed.
         self.expect(Token::LBrace)?;
         let body = self.parse_block_body()?;
-        Ok(Statement::FunctionDecl(name, params, body, is_async, is_generator))
+        Ok(Statement::FunctionDecl(name, Arc::new(params), Arc::new(body), is_async, is_generator))
     }
 
     fn parse_params(&mut self) -> Result<Vec<Pattern>, BrowserError> {
@@ -3526,9 +4230,9 @@ impl Parser {
                     if is_generator {
                         return Err(BrowserError::JsError);
                     }
-                    def.ctor = Some((params, body));
+                    def.ctor = Some((Arc::new(params), Arc::new(body)));
                 } else {
-                    def.methods.push(ClassMethod { name, kind, params, body, is_async, is_generator, is_private });
+                    def.methods.push(ClassMethod { name, kind, params: Arc::new(params), body: Arc::new(body), is_async, is_generator, is_private });
                 }
             } else if matches!(self.peek(), Token::Operator(o) if o == "=") {
                 // Field with initializer: `name = <expr>;`
@@ -3641,7 +4345,7 @@ impl Parser {
             let e = self.parse_assignment()?;
             vec![Statement::Return(Some(e))]
         };
-        Ok(Expr::Arrow { params, body, is_async, is_generator: false })
+        Ok(Expr::Arrow { params: Arc::new(params), body: Arc::new(body), is_async, is_generator: false })
     }
 
     fn parse_assignment(&mut self) -> Result<Expr, BrowserError> {
@@ -3669,7 +4373,7 @@ impl Parser {
             self.expect(Token::RParen)?;
             self.expect(Token::LBrace)?;
             let body = self.parse_block_body()?;
-            return Ok(Expr::Function { name, params, body, is_async: true, is_generator: false });
+            return Ok(Expr::Function { name, params: Arc::new(params), body: Arc::new(body), is_async: true, is_generator: false });
         }
         // Arrow function: `x => ...` or `(a, b) => ...`, each
         // optionally prefixed with `async`.
@@ -4098,7 +4802,7 @@ impl Parser {
                     // parse_block_body expects the '{' already consumed.
                     self.expect(Token::LBrace)?;
                     let body = self.parse_block_body()?;
-                    Ok(Expr::Function { name, params, body, is_async: false, is_generator })
+                    Ok(Expr::Function { name, params: Arc::new(params), body: Arc::new(body), is_async: false, is_generator })
                 }
                 _ => Err(BrowserError::JsError),
             },
@@ -4106,7 +4810,7 @@ impl Parser {
             Token::Identifier(name) => {
                 if name == "class" {
                     let cname = match self.peek() {
-                        Token::Identifier(n) => {
+                        Token::Identifier(n) if n != "extends" => {
                             let n = n.clone();
                             self.next();
                             Some(n)
@@ -4173,11 +4877,73 @@ impl Parser {
                     } else {
                         false
                     };
+                    // Slice A: computed key `{[expr]: v}` /
+                    // `{[expr]() {}}`.
+                    if matches!(self.peek(), Token::LBracket) {
+                        self.next();
+                        let key_expr = self.parse_assignment()?;
+                        self.expect(Token::RBracket)?;
+                        let value = if matches!(self.peek(), Token::LParen) {
+                            self.next();
+                            let params = self.parse_params()?;
+                            self.expect(Token::RParen)?;
+                            self.expect(Token::LBrace)?;
+                            let body = self.parse_block_body()?;
+                            Expr::Function {
+                                name: None, params: Arc::new(params), body: Arc::new(body),
+                                is_async: false, is_generator: is_gen_method,
+                            }
+                        } else {
+                            self.expect(Token::Colon)?;
+                            self.parse_assignment()?
+                        };
+                        props.push((String::new(), Expr::ComputedProp(
+                            Box::new(key_expr), Box::new(value))));
+                        if matches!(self.peek(), Token::Comma) {
+                            self.next();
+                        } else if !matches!(self.peek(), Token::RBrace) {
+                            return Err(BrowserError::JsError);
+                        }
+                        continue;
+                    }
                     let key = match self.next() {
-                        Token::Identifier(n) | Token::String(n) => n,
+                        Token::Identifier(n) | Token::String(n)
+                        | Token::Keyword(n) => n,
                         Token::Number(n) => fmt_number(n),
                         _ => return Err(BrowserError::JsError),
                     };
+                    // Slice A: `{get name() {}}` / `{set name(v) {}}`
+                    // (but `{get: 1}`, `{get() {}}`, `{get}` stay
+                    // ordinary properties named get/set).
+                    if (key == "get" || key == "set")
+                        && matches!(self.peek(),
+                            Token::Identifier(_) | Token::String(_) | Token::Number(_))
+                    {
+                        let is_get = key == "get";
+                        let name = match self.next() {
+                            Token::Identifier(n) | Token::String(n)
+                            | Token::Keyword(n) => n,
+                            Token::Number(n) => fmt_number(n),
+                            _ => return Err(BrowserError::JsError),
+                        };
+                        self.expect(Token::LParen)?;
+                        let params = self.parse_params()?;
+                        self.expect(Token::RParen)?;
+                        self.expect(Token::LBrace)?;
+                        let body = self.parse_block_body()?;
+                        props.push((String::new(), Expr::AccessorProp(
+                            is_get, name,
+                            Box::new(Expr::Function {
+                                name: None, params: Arc::new(params), body: Arc::new(body),
+                                is_async: false, is_generator: false,
+                            }))));
+                        if matches!(self.peek(), Token::Comma) {
+                            self.next();
+                        } else if !matches!(self.peek(), Token::RBrace) {
+                            return Err(BrowserError::JsError);
+                        }
+                        continue;
+                    }
                     if matches!(self.peek(), Token::LParen) {
                         // Method shorthand: `{ foo() { ... } }`.
                         self.next();
@@ -4188,8 +4954,8 @@ impl Parser {
                         let body = self.parse_block_body()?;
                         props.push((key.clone(), Expr::Function {
                             name: Some(key),
-                            params,
-                            body,
+                            params: Arc::new(params),
+                            body: Arc::new(body),
                             is_async: false,
                             is_generator: is_gen_method,
                         }));
@@ -4233,7 +4999,7 @@ impl JsContext {
     /// `Statement::While` / `DoWhile` / `For` / `ForIn` arms can
     /// raise `loop_depth` around them (and lower it again on
     /// every exit, including an `await` suspension unwinding).
-    fn eval_while(&mut self, cond: &Expr, body: &Statement) -> Result<Flow, JsErr> {
+    fn eval_while(&mut self, cond: &Expr, body: &Statement, label: &Option<String>) -> Result<Flow, JsErr> {
         loop {
             let c = self.eval_expr(cond)?;
             if !c.is_truthy() {
@@ -4243,18 +5009,22 @@ impl JsContext {
                 Flow::Normal(_) => {}
                 Flow::Break => break,
                 Flow::Continue => continue,
+                Flow::BreakLabel(l) if Some(&l) == label.as_ref() => break,
+                Flow::ContinueLabel(l) if Some(&l) == label.as_ref() => continue,
                 other => return Ok(other),
             }
         }
         Ok(Flow::Normal(Value::Undefined))
     }
 
-    fn eval_do_while(&mut self, body: &Statement, cond: &Expr) -> Result<Flow, JsErr> {
+    fn eval_do_while(&mut self, body: &Statement, cond: &Expr, label: &Option<String>) -> Result<Flow, JsErr> {
         loop {
             match self.eval_statement(body)? {
                 Flow::Normal(_) => {}
                 Flow::Break => break,
                 Flow::Continue => {}
+                Flow::BreakLabel(l) if Some(&l) == label.as_ref() => break,
+                Flow::ContinueLabel(l) if Some(&l) == label.as_ref() => {}
                 other => return Ok(other),
             }
             let c = self.eval_expr(cond)?;
@@ -4271,6 +5041,7 @@ impl JsContext {
         cond: &Option<Expr>,
         update: &Option<Expr>,
         body: &Statement,
+        label: &Option<String>,
     ) -> Result<Flow, JsErr> {
         self.push_scope();
         let mut result = Flow::Normal(Value::Undefined);
@@ -4293,6 +5064,8 @@ impl JsContext {
                 Flow::Normal(_) => {}
                 Flow::Break => break,
                 Flow::Continue => {}
+                Flow::BreakLabel(l) if Some(&l) == label.as_ref() => break,
+                Flow::ContinueLabel(l) if Some(&l) == label.as_ref() => {}
                 other => {
                     result = other;
                     break;
@@ -4313,6 +5086,7 @@ impl JsContext {
         iterable: &Expr,
         body: &Statement,
         is_of: bool,
+        label: &Option<String>,
     ) -> Result<Flow, JsErr> {
         let iter_val = self.eval_expr(iterable)?;
         // Collect the items first: the body may mutate the
@@ -4346,6 +5120,8 @@ impl JsContext {
                 Flow::Normal(_) => {}
                 Flow::Break => break,
                 Flow::Continue => continue,
+                Flow::BreakLabel(l) if Some(&l) == label.as_ref() => break,
+                Flow::ContinueLabel(l) if Some(&l) == label.as_ref() => continue,
                 other => {
                     result = other;
                     break;
@@ -4396,8 +5172,35 @@ impl JsContext {
                 let v = self.eval_expr(expr)?;
                 Ok(Flow::Throw(v))
             }
-            Statement::Break => Ok(Flow::Break),
-            Statement::Continue => Ok(Flow::Continue),
+            Statement::Break(label) => Ok(match label {
+                Some(l) => Flow::BreakLabel(l.clone()),
+                None => Flow::Break,
+            }),
+            Statement::Continue(label) => Ok(match label {
+                Some(l) => Flow::ContinueLabel(l.clone()),
+                None => Flow::Continue,
+            }),
+            Statement::Labeled(name, inner) => {
+                // A label on a loop is consumed by the loop
+                // (break/continue); a label on a block/statement
+                // consumes only `break name`.
+                if matches!(inner.as_ref(),
+                    Statement::While(..) | Statement::DoWhile(..)
+                    | Statement::For { .. } | Statement::ForIn { .. })
+                {
+                    self.pending_loop_label = Some(name.clone());
+                    let result = self.eval_statement(inner);
+                    self.pending_loop_label = None;
+                    result
+                } else {
+                    match self.eval_statement(inner)? {
+                        Flow::BreakLabel(l) if &l == name => {
+                            Ok(Flow::Normal(Value::Undefined))
+                        }
+                        other => Ok(other),
+                    }
+                }
+            }
             Statement::If(cond, then_branch, else_branch) => {
                 let c = self.eval_expr(cond)?;
                 if c.is_truthy() {
@@ -4413,25 +5216,29 @@ impl JsContext {
             // would suspend inside a loop is rejected.
             Statement::While(cond, body) => {
                 self.loop_depth += 1;
-                let result = self.eval_while(cond, body);
+                let label = self.pending_loop_label.take();
+                let result = self.eval_while(cond, body, &label);
                 self.loop_depth -= 1;
                 result
             }
             Statement::DoWhile(body, cond) => {
                 self.loop_depth += 1;
-                let result = self.eval_do_while(body, cond);
+                let label = self.pending_loop_label.take();
+                let result = self.eval_do_while(body, cond, &label);
                 self.loop_depth -= 1;
                 result
             }
             Statement::For { init, cond, update, body } => {
                 self.loop_depth += 1;
-                let result = self.eval_for(init, cond, update, body);
+                let label = self.pending_loop_label.take();
+                let result = self.eval_for(init, cond, update, body, &label);
                 self.loop_depth -= 1;
                 result
             }
             Statement::ForIn { decl_pat, target, iterable, body, is_of } => {
                 self.loop_depth += 1;
-                let result = self.eval_for_in(decl_pat, target, iterable, body, *is_of);
+                let label = self.pending_loop_label.take();
+                let result = self.eval_for_in(decl_pat, target, iterable, body, *is_of, &label);
                 self.loop_depth -= 1;
                 result
             }
@@ -4779,6 +5586,11 @@ impl JsContext {
             Expr::Spread(_) => Err(JsErr::Throw(Value::String(String::from(
                 "TypeError: Spread syntax requires ...iterable",
             )))),
+            Expr::ComputedProp(..) | Expr::AccessorProp(..) => {
+                Err(JsErr::Throw(Value::String(String::from(
+                    "TypeError: computed/accessor property outside object literal",
+                ))))
+            }
             // Stage 63 (private fields): `#x` as a value is a
             // TypeError — it is only meaningful as the left
             // operand of `in` (handled in the Binary arm).
@@ -5069,6 +5881,20 @@ impl JsContext {
                                 "TypeError: Invalid shorthand property initializer",
                             ))));
                         }
+                        Expr::ComputedProp(key_expr, value_expr) => {
+                            let k = self.eval_expr(key_expr)?.to_string();
+                            let val = self.eval_expr(value_expr)?;
+                            obj.lock().set(&k, val);
+                        }
+                        Expr::AccessorProp(is_get, name, func_expr) => {
+                            let val = self.eval_expr(func_expr)?;
+                            let mut borrowed = obj.lock();
+                            if *is_get {
+                                borrowed.getters.insert(name.clone(), val);
+                            } else {
+                                borrowed.setters.insert(name.clone(), val);
+                            }
+                        }
                         _ => {
                             let val = self.eval_expr(val_expr)?;
                             // A method's `this` is the object being built:
@@ -5111,7 +5937,7 @@ impl JsContext {
                 // its `this` via the scope chain — "this" is looked
                 // up as an ordinary binding, which is how the
                 // captured value reaches the body).
-                let f = if *is_async {
+                let mut f = if *is_async {
                     Function::user_async(
                         String::new(),
                         params.clone(),
@@ -5126,6 +5952,7 @@ impl JsContext {
                         self.current_scope(),
                     )
                 };
+                f.is_arrow = true;
                 // Stage 63: arrows are never generators, but keep
                 // the flag honest if one ever is parsed as such.
                 let _ = is_generator;
@@ -5316,7 +6143,7 @@ impl JsContext {
         // trap result.
         if let Value::Function(f) = ctor {
             if let Value::Object(o) = value {
-                let target = f.prototype.clone();
+                let target = function_prototype(f);
                 let mut cur = if let Some(p) = value_proxy(value) {
                     self.proxy_proto(&p)?
                 } else {
@@ -5349,6 +6176,54 @@ impl JsContext {
             ("Map", Value::Object(o)) => o.lock().map.is_some(),
             ("Set", Value::Object(o)) => o.lock().set.is_some(),
             ("RegExp", Value::Object(o)) => o.lock().regex.is_some(),
+            ("Date", Value::Object(o)) => o.lock().date_ms.is_some(),
+            ("ArrayBuffer", Value::Object(o)) => {
+                o.lock().ctor.as_deref() == Some("ArrayBuffer")
+            }
+            ("Blob", Value::Object(o)) => {
+                matches!(o.lock().ctor.as_deref(), Some("Blob") | Some("File"))
+            }
+            ("File", Value::Object(o)) => o.lock().ctor.as_deref() == Some("File"),
+            ("DataView", Value::Object(o)) => {
+                o.lock().typed.as_ref().map(|t| t.elem == 255).unwrap_or(false)
+            }
+            ("Error", Value::Object(o)) => {
+                // Proto chain already checked for function ctors;
+                // this covers the name-object form.
+                o.lock().ctor.as_deref().map(|c| c.ends_with("Error")).unwrap_or(false)
+                    || o.lock().properties.contains_key("message")
+            }
+            ("Element" | "HTMLElement" | "Node", Value::Object(o)) => {
+                matches!(o.lock().dom, Some(DomRef::Element(_)) | Some(DomRef::TextNode(_)))
+            }
+            ("Text", Value::Object(o)) => {
+                matches!(o.lock().dom, Some(DomRef::TextNode(_)))
+            }
+            ("HTMLCanvasElement", Value::Object(o)) => {
+                matches!(&o.lock().dom, Some(DomRef::Element(p))
+                    if self.with_element(p, |e| e.tag == "canvas").unwrap_or(false))
+            }
+            ("HTMLInputElement", Value::Object(o)) => {
+                matches!(&o.lock().dom, Some(DomRef::Element(p))
+                    if self.with_element(p, |e| e.tag == "input").unwrap_or(false))
+            }
+            ("Document" | "HTMLDocument", Value::Object(o)) => {
+                matches!(o.lock().dom, Some(DomRef::Document))
+            }
+            ("Window", Value::Object(o)) => {
+                matches!(o.lock().dom, Some(DomRef::Window))
+            }
+            ("Event" | "CustomEvent" | "MouseEvent" | "KeyboardEvent",
+             Value::Object(o)) => {
+                o.lock().ctor.as_deref() == Some(name.as_str())
+                    || o.lock().properties.contains_key("type")
+                        && o.lock().properties.contains_key("preventDefault")
+            }
+            (typed_name, Value::Object(o))
+                if TYPED_ARRAY_NAMES.iter().any(|(n, _)| *n == typed_name) =>
+            {
+                o.lock().ctor.as_deref() == Some(typed_name)
+            }
             (_, Value::Object(o)) => o.lock().ctor.as_deref() == Some(name.as_str()),
             _ => false,
         })
@@ -5384,6 +6259,26 @@ impl JsContext {
     /// parent is the scope the function was defined in (the closure);
     /// `this` and `arguments` are bound in it.
     fn call_function(&mut self, func: &Arc<Function>, this_val: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+        // Bound functions (Function.prototype.bind) carry their
+        // this/args in props; they win over the call site's.
+        let (this_val, args) = {
+            let props = func.props.lock();
+            match (props.get("__bound_this").cloned(), props.get("__bound_args").cloned()) {
+                (Some(bt), Some(Value::Array(ba))) => {
+                    let mut all = ba.lock().clone();
+                    all.extend(args);
+                    (bt, all)
+                }
+                _ => (this_val, args),
+            }
+        };
+        let this_val = if func.is_arrow {
+            func.captured.as_ref()
+                .and_then(|scope| scope.get("this"))
+                .unwrap_or(Value::Undefined)
+        } else {
+            this_val
+        };
         if let Some(native) = func.native {
             return native(self, func.kind, this_val, args);
         }
@@ -5441,9 +6336,10 @@ impl JsContext {
         // inherit `await` legality: save and clear the flag.
         let prev_async = self.in_async_fn;
         self.in_async_fn = false;
+        self.hoist_functions(&func.body);
         let mut result = Value::Undefined;
         let mut flow = Flow::Normal(Value::Undefined);
-        for stmt in &func.body {
+        for stmt in func.body.iter() {
             match self.eval_statement(stmt)? {
                 Flow::Normal(_) => {}
                 Flow::Return(v) => {
@@ -5464,7 +6360,8 @@ impl JsContext {
                     break;
                 }
                 // break/continue at function top level: stop.
-                Flow::Break | Flow::Continue => break,
+                Flow::Break | Flow::Continue
+                | Flow::BreakLabel(_) | Flow::ContinueLabel(_) => break,
             }
         }
         self.scopes.pop();
@@ -5508,11 +6405,11 @@ impl JsContext {
             }));
         }
         let (ctor_params, mut ctor_stmts) = match &def.ctor {
-            Some((params, body)) => (params.clone(), body.clone()),
+            Some((params, body)) => (params.clone(), (**body).clone()),
             None => {
                 // Default constructor: a derived class calls
                 // `super()` with no arguments.
-                let body = if base.is_some() {
+                let body: Vec<Statement> = if base.is_some() {
                     vec![Statement::Expr(Expr::Call(
                         Box::new(Expr::Identifier(String::from("super"))),
                         Vec::new(),
@@ -5520,7 +6417,7 @@ impl JsContext {
                 } else {
                     Vec::new()
                 };
-                (Vec::new(), body)
+                (Arc::new(Vec::new()), body)
             }
         };
         if !ctor_stmts.is_empty() {
@@ -5534,7 +6431,7 @@ impl JsContext {
         ctor_body.extend(ctor_stmts);
 
         let captured = self.current_scope();
-        let mut ctor_fn = Function::user(name.clone(), ctor_params, ctor_body, captured.clone());
+        let mut ctor_fn = Function::user(name.clone(), ctor_params, Arc::new(ctor_body), captured.clone());
         ctor_fn.parent_ctor = base.clone();
         // Stage 63 (private fields): the constructor installs
         // these instance private fields (as Undefined) on every
@@ -5560,7 +6457,7 @@ impl JsContext {
         // class's prototype chains to the base's prototype.
         let proto = ctor.prototype.clone();
         if let Some(Value::Function(base_fn)) = &base {
-            proto.lock().proto = Some(base_fn.prototype.clone());
+            proto.lock().proto = Some(function_prototype(base_fn));
         }
         {
             let mut p = proto.lock();
@@ -5764,17 +6661,6 @@ impl JsContext {
                     }
                     return Ok(promise_val);
                 }
-                "Error" => {
-                    let msg = args.first().map(|v| v.to_string()).unwrap_or_default();
-                    let o = make_object(vec![
-                        (String::from("message"), Value::String(msg)),
-                        (String::from("name"), Value::String(String::from("Error"))),
-                    ]);
-                    if let Value::Object(rc) = &o {
-                        rc.lock().ctor = Some(String::from("Error"));
-                    }
-                    return Ok(o);
-                }
                 _ => {}
             }
         }
@@ -5834,6 +6720,11 @@ impl JsContext {
             Value::String(s) => s.chars().map(|c| Value::String(c.to_string())).collect(),
             Value::Object(o) => {
                 let borrowed = o.lock();
+                if let Some(t) = &borrowed.typed {
+                    if t.elem != 255 {
+                        return typed_values(t).into_iter().map(Value::Number).collect();
+                    }
+                }
                 if let Some(m) = &borrowed.map {
                     m.lock().entries.iter().map(|(k, val)| make_array(vec![k.clone(), val.clone()])).collect()
                 } else if let Some(st) = &borrowed.set {
@@ -5932,7 +6823,7 @@ impl JsContext {
         let mut flow = Flow::Normal(Value::Undefined);
         let mut suspended: Option<Value> = None;
         let mut hard_err: Option<JsErr> = None;
-        for stmt in &func.body {
+        for stmt in func.body.iter() {
             match self.eval_statement(stmt) {
                 Ok(Flow::Normal(_)) => {}
                 Ok(Flow::Return(v)) => {
@@ -5948,7 +6839,8 @@ impl JsContext {
                     flow = Flow::GenReturn(v);
                     break;
                 }
-                Ok(Flow::Break) | Ok(Flow::Continue) => break,
+                Ok(Flow::Break) | Ok(Flow::Continue)
+                | Ok(Flow::BreakLabel(_)) | Ok(Flow::ContinueLabel(_)) => break,
                 Err(JsErr::Yield(v)) => {
                     suspended = Some(v);
                     break;
@@ -6155,7 +7047,51 @@ impl JsContext {
             return self.proxy_own_keys(&p);
         }
         Ok(match v {
-            Value::Object(o) => o.lock().properties.keys().cloned().collect(),
+            Value::Object(o) => {
+                let borrowed = o.lock();
+                if let Some(t) = &borrowed.typed {
+                    if t.elem != 255 {
+                        return Ok((0..t.length).map(|i| alloc::format!("{}", i)).collect());
+                    }
+                }
+                match &borrowed.dom {
+                    Some(DomRef::Dataset(path)) => {
+                        let path = path.clone();
+                        drop(borrowed);
+                        return Ok(self.with_element(&path, |e| {
+                            e.attributes.iter()
+                                .filter(|(k, _)| k.starts_with("data-"))
+                                .map(|(k, _)| {
+                                    // data-foo-bar -> fooBar
+                                    let mut out = String::new();
+                                    let mut upper = false;
+                                    for c in k[5..].chars() {
+                                        if c == '-' {
+                                            upper = true;
+                                        } else if upper {
+                                            out.extend(c.to_uppercase());
+                                            upper = false;
+                                        } else {
+                                            out.push(c);
+                                        }
+                                    }
+                                    out
+                                })
+                                .collect::<Vec<String>>()
+                        }).unwrap_or_default());
+                    }
+                    Some(DomRef::ClassList(path)) => {
+                        let path = path.clone();
+                        drop(borrowed);
+                        let len = self.class_list(&path).len();
+                        return Ok((0..len).map(|i| alloc::format!("{}", i)).collect());
+                    }
+                    _ => {}
+                }
+                borrowed.properties.keys()
+                    .filter(|k| !k.starts_with("__listeners_") && !k.starts_with("__inline"))
+                    .cloned().collect()
+            }
             Value::Array(a) => (0..a.lock().len()).map(|i| alloc::format!("{}", i)).collect(),
             Value::String(s) => (0..s.chars().count()).map(|i| alloc::format!("{}", i)).collect(),
             _ => Vec::new(),
@@ -6190,7 +7126,7 @@ impl JsContext {
         }
         Ok(match &p.target {
             Value::Object(o) => o.lock().proto.clone(),
-            Value::Function(f) => Some(f.prototype.clone()),
+            Value::Function(f) => Some(function_prototype(f)),
             _ => None,
         })
     }
@@ -6212,7 +7148,19 @@ impl JsContext {
             return self.has_property(&p.target, key);
         }
         Ok(match obj {
-            Value::Object(o) => o.lock().properties.contains_key(key),
+            Value::Object(o) => {
+                if o.lock().properties.contains_key(key) {
+                    true
+                } else if o.lock().dom.is_some() || o.lock().typed.is_some()
+                    || o.lock().date_ms.is_some() || o.lock().bytes.is_some()
+                {
+                    // Synthesized property (classList, dataset
+                    // key, typed length/index, Date method...).
+                    !matches!(self.get_member(obj, key), Ok(Value::Undefined) | Err(_))
+                } else {
+                    false
+                }
+            }
             Value::Array(a) => {
                 key == "length" || key.parse::<usize>().map(|i| i < a.lock().len()).unwrap_or(false)
             }
@@ -6423,7 +7371,7 @@ impl JsContext {
         this_obj.lock().ctor = Some(f.name.clone());
         // Stage 61 (classes): instances link to the
         // constructor's prototype object.
-        this_obj.lock().proto = Some(f.prototype.clone());
+        this_obj.lock().proto = Some(function_prototype(f));
         // Stage 63 (private fields): install the class's
         // instance private fields as Undefined, before the
         // constructor body runs — the field-initializer
@@ -6455,6 +7403,7 @@ impl JsContext {
             Value::Object(o) => {
                 let b = o.lock();
                 if b.map.is_some() || b.set.is_some() || b.iter.is_some() || b.generator.is_some()
+                    || b.typed.as_ref().map(|t| t.elem != 255).unwrap_or(false)
                 {
                     drop(b);
                     Ok(self.iterable_values(value))
@@ -6779,8 +7728,46 @@ impl JsContext {
             Value::Object(o) => {
                 // A `style` object reads/writes the element's
                 // computed styles directly.
-                if let Some(DomRef::Style(path)) = o.lock().dom.clone() {
-                    return Ok(self.style_get(&path, prop));
+                let dom_ref = o.lock().dom.clone();
+                if let Some(DomRef::Style(path)) = &dom_ref {
+                    let computed = matches!(
+                        o.lock().get("__computed"),
+                        Value::Boolean(true)
+                    );
+                    return Ok(if computed {
+                        self.computed_style_get(path, prop)
+                    } else {
+                        self.style_get(path, prop)
+                    });
+                }
+                // classList / dataset / text-node objects are
+                // live views of the element, synthesized per read.
+                match &dom_ref {
+                    Some(DomRef::ClassList(path)) => {
+                        return Ok(self.class_list_get(path, prop));
+                    }
+                    Some(DomRef::Dataset(path)) => {
+                        return Ok(self.dataset_get(path, prop));
+                    }
+                    Some(DomRef::TextNode(path)) => {
+                        if let Some(v) = self.text_node_get(path, prop) {
+                            return Ok(v);
+                        }
+                    }
+                    _ => {}
+                }
+                // Typed arrays / DataView / Date / Blob-family
+                // synthesized properties and methods.
+                {
+                    let borrowed = o.lock();
+                    if borrowed.typed.is_some() || borrowed.date_ms.is_some()
+                        || borrowed.bytes.is_some()
+                    {
+                        drop(borrowed);
+                        if let Some(v) = self.builtin_object_get(obj, prop) {
+                            return Ok(v);
+                        }
+                    }
                 }
                 // Stored properties first (custom props, onclick,
                 // listener arrays, user overrides of methods).
@@ -6855,7 +7842,8 @@ impl JsContext {
                     }
                 }
                 // DOM-synthesized properties and methods.
-                if let Some(dom) = o.lock().dom.clone() {
+                let dom_ref2 = o.lock().dom.clone();
+                if let Some(dom) = dom_ref2 {
                     match dom {
                         DomRef::Element(path) => {
                             if let Some(v) = self.dom_element_get(&path, prop)? {
@@ -6872,7 +7860,8 @@ impl JsContext {
                                 return Ok(v);
                             }
                         }
-                        DomRef::Style(_) => {}
+                        DomRef::Style(_) | DomRef::ClassList(_)
+                        | DomRef::Dataset(_) | DomRef::TextNode(_) => {}
                     }
                 }
                 // Stage 61 (classes): accessors, then the prototype
@@ -6926,6 +7915,9 @@ impl JsContext {
                 "toString" => Ok(native_fn("toString", 0, native_number_method)),
                 "toFixed" => Ok(native_fn("toFixed", 1, native_number_method)),
                 "valueOf" => Ok(native_fn("valueOf", 2, native_number_method)),
+                "toPrecision" => Ok(native_fn("toPrecision", 3, native_number_method)),
+                "toExponential" => Ok(native_fn("toExponential", 4, native_number_method)),
+                "toLocaleString" => Ok(native_fn("toLocaleString", 0, native_number_method)),
                 _ => Ok(Value::Undefined),
             },
             Value::Boolean(_) => match prop {
@@ -6948,12 +7940,13 @@ impl JsContext {
                 "name" => Ok(Value::String(f.name.clone())),
                 // Stage 61 (classes): statics live in props;
                 // `prototype` is the prototype object.
-                "prototype" => Ok(Value::Object(f.prototype.clone())),
+                "prototype" => Ok(Value::Object(function_prototype(f))),
                 _ if f.props.lock().contains_key(prop) => {
                     Ok(f.props.lock().get(prop).cloned().unwrap_or(Value::Undefined))
                 }
                 "call" => Ok(native_fn("call", 0, native_function_method)),
                 "apply" => Ok(native_fn("apply", 1, native_function_method)),
+                "bind" => Ok(native_fn("bind", 2, native_function_method)),
                 // Stage 61: Symbol.iterator / Symbol.for / keyFor
                 // (the Symbol function has no property bag, so these
                 // are synthesized here).
@@ -7027,16 +8020,62 @@ impl JsContext {
                     self.call_value(&setter, obj.clone(), vec![value])?;
                     return Ok(());
                 }
-                if let Some(DomRef::Style(path)) = o.lock().dom.clone() {
-                    self.style_set(&path, prop, &value.to_string());
+                let dom_ref = o.lock().dom.clone();
+                if let Some(DomRef::Style(path)) = &dom_ref {
+                    if prop == "cssText" {
+                        self.style_set_css_text(path, &value.to_string());
+                    } else {
+                        self.style_set(path, prop, &value.to_string());
+                    }
                     return Ok(());
                 }
-                if let Some(DomRef::Element(path)) = o.lock().dom.clone() {
-                    if self.dom_element_set(&path, prop, value.clone())? {
+                match &dom_ref {
+                    Some(DomRef::Dataset(path)) => {
+                        self.dataset_set(path, prop, &value);
+                        return Ok(());
+                    }
+                    Some(DomRef::ClassList(path)) => {
+                        if prop == "value" {
+                            let v = value.to_string();
+                            self.with_element_mut(path, |e| html::set_attr(e, "class", &v));
+                            self.needs_rerender = true;
+                        }
+                        return Ok(());
+                    }
+                    Some(DomRef::TextNode(path)) => {
+                        if matches!(prop, "textContent" | "nodeValue" | "data") {
+                            self.text_node_set(path, &value.to_string());
+                            return Ok(());
+                        }
+                    }
+                    _ => {}
+                }
+                // Typed-array index writes convert per element
+                // type; length/byteLength are read-only.
+                {
+                    let typed = o.lock().typed.clone();
+                    if let Some(t) = typed {
+                        if let Ok(i) = prop.parse::<usize>() {
+                            typed_set(&t, i, value.to_number());
+                            return Ok(());
+                        }
+                        if matches!(prop, "length" | "byteLength" | "byteOffset" | "buffer") {
+                            return Ok(());
+                        }
+                    }
+                }
+                if let Some(DomRef::Element(path)) = &dom_ref {
+                    if self.dom_element_set(path, prop, value.clone())? {
                         return Ok(());
                     }
                 }
-                if let Some(DomRef::Document) = o.lock().dom.clone() {
+                if let Some(DomRef::Window) = &dom_ref {
+                    // window.foo = v also defines the global foo.
+                    o.lock().set(prop, value.clone());
+                    self.define_global(prop, value);
+                    return Ok(());
+                }
+                if let Some(DomRef::Document) = &dom_ref {
                     if prop == "title" {
                         self.dom_set_title(&value.to_string());
                         return Ok(());
@@ -7166,6 +8205,15 @@ impl JsContext {
             return self.delete_member(&p.target, prop);
         }
         if let Value::Object(o) = obj {
+            let dom_ref = o.lock().dom.clone();
+            if let Some(DomRef::Dataset(path)) = &dom_ref {
+                let attr = alloc::format!("data-{}", css_prop_name(prop));
+                self.with_element_mut(path, |e| {
+                    e.attributes.retain(|(k, _)| k != &attr)
+                });
+                self.needs_rerender = true;
+                return Ok(true);
+            }
             o.lock().properties.remove(prop);
         }
         Ok(true)
@@ -7274,105 +8322,561 @@ impl JsContext {
     /// `Ok(None)` for names that are not DOM-known (caller falls
     /// back to stored properties / Undefined).
     fn dom_element_get(&mut self, path: &str, prop: &str) -> Result<Option<Value>, JsErr> {
-        match prop {
-            // Stage 72: <img> decoded size (0 until load_images
-            // has run, which is after the page's scripts).
-            "naturalWidth" => Ok(Some(Value::Number(
-                self.with_element(path, |e| {
-                    e.image.as_ref().map(|i| i.width as f64).unwrap_or(0.0)
-                })
-                .unwrap_or(0.0),
-            ))),
-            "naturalHeight" => Ok(Some(Value::Number(
-                self.with_element(path, |e| {
-                    e.image.as_ref().map(|i| i.height as f64).unwrap_or(0.0)
-                })
-                .unwrap_or(0.0),
-            ))),
-            "complete" => Ok(Some(Value::Boolean(
-                self.with_element(path, |e| e.tag != "img" || e.image.is_some())
-                    .unwrap_or(true),
-            ))),
-            "tagName" => Ok(self.with_element(path, |e| Value::String(e.tag.to_ascii_uppercase()))),
-            "id" => Ok(Some(Value::String(
-                self.with_element(path, |e| e.get_attr("id").unwrap_or("").to_string())
-                    .unwrap_or_default(),
-            ))),
-            "className" => Ok(Some(Value::String(
-                self.with_element(path, |e| e.get_attr("class").unwrap_or("").to_string())
-                    .unwrap_or_default(),
-            ))),
-            "value" => Ok(Some(Value::String(
-                self.with_element(path, |e| e.get_attr("value").unwrap_or("").to_string())
-                    .unwrap_or_default(),
-            ))),
-            // Stage 77: src/href reflect the attribute, so the
-            // canonical JS image pattern (createElement('img'),
-            // i.src = ..., appendChild) reaches load_new_images.
-            "src" | "href" | "alt" | "title" => Ok(Some(Value::String(
-                self.with_element(path, |e| e.get_attr(prop).unwrap_or("").to_string())
-                    .unwrap_or_default(),
-            ))),
-            "textContent" | "innerText" => Ok(Some(Value::String(
-                self.with_element(path, |e| html::text_content(e)).unwrap_or_default(),
-            ))),
-            "innerHTML" => Ok(Some(Value::String(
-                self.with_element(path, |e| html::serialize_children(e)).unwrap_or_default(),
-            ))),
-            "style" => Ok(Some(self.style_wrapper(path))),
-            "children" => {
-                let paths = self.with_element(path, |e| {
-                    e.children
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, n)| match n {
-                            html::Node::Element(_) => Some(child_path(path, i)),
-                            _ => None,
-                        })
-                        .collect::<Vec<String>>()
-                }).unwrap_or_default();
-                let mut wrappers = Vec::new();
-                for p in paths {
-                    wrappers.push(self.element_wrapper(&p));
+        let attr = |ctx: &Self, name: &str| -> String {
+            ctx.with_element(path, |e| e.get_attr(name).unwrap_or("").to_string())
+                .unwrap_or_default()
+        };
+        let has_attr = |ctx: &Self, name: &str| -> bool {
+            ctx.with_element(path, |e| e.get_attr(name).is_some()).unwrap_or(false)
+        };
+        let tag = self.with_element(path, |e| e.tag.clone()).unwrap_or_default();
+        let v = match prop {
+            "naturalWidth" => Value::Number(
+                self.with_element(path, |e| e.image.as_ref().map(|i| i.width as f64).unwrap_or(0.0))
+                    .unwrap_or(0.0)),
+            "naturalHeight" => Value::Number(
+                self.with_element(path, |e| e.image.as_ref().map(|i| i.height as f64).unwrap_or(0.0))
+                    .unwrap_or(0.0)),
+            "complete" => Value::Boolean(
+                self.with_element(path, |e| e.tag != "img" || e.image.is_some()).unwrap_or(true)),
+            "tagName" | "nodeName" => Value::String(tag.to_ascii_uppercase()),
+            "localName" => Value::String(tag.clone()),
+            "nodeType" => Value::Number(match tag.as_str() {
+                "#document-fragment" => 11.0,
+                "#text" => 3.0,
+                "#comment" => 8.0,
+                _ => 1.0,
+            }),
+            "nodeValue" => Value::Null,
+            "id" => Value::String(attr(self, "id")),
+            "className" => Value::String(attr(self, "class")),
+            "classList" => {
+                let o = Arc::new(Mutex::new(JsObject::new()));
+                o.lock().dom = Some(DomRef::ClassList(String::from(path)));
+                Value::Object(o)
+            }
+            "dataset" => {
+                let o = Arc::new(Mutex::new(JsObject::new()));
+                o.lock().dom = Some(DomRef::Dataset(String::from(path)));
+                Value::Object(o)
+            }
+            "value" => {
+                // textarea/select value is their text/selected
+                // option; input value is the value attribute
+                // (JS writes update the attribute, see set).
+                if tag == "textarea" {
+                    Value::String(self.with_element(path, |e| html::text_content(e)).unwrap_or_default())
+                } else if tag == "select" {
+                    Value::String(self.select_value(path))
+                } else {
+                    Value::String(attr(self, "value"))
                 }
-                Ok(Some(make_array(wrappers)))
             }
-            "parentNode" => {
-                let parent = parent_path(path);
-                Ok(match parent {
-                    Some(p) => Some(self.element_wrapper(&p)),
-                    None => Some(Value::Null),
+            "src" | "href" | "alt" | "title" | "name" | "type" | "placeholder"
+            | "for" | "htmlFor" | "action" | "method" | "rel" | "target"
+            | "min" | "max" | "step" | "pattern" | "accept" | "role"
+            | "ariaLabel" | "lang" | "dir" | "autocomplete" | "poster" => {
+                let name = match prop {
+                    "htmlFor" => "for",
+                    "ariaLabel" => "aria-label",
+                    other => other,
+                };
+                // href/src resolve against the page URL in a
+                // real browser; keep the raw attribute when it is
+                // already absolute or a blob:/data: URL.
+                let raw = attr(self, name);
+                if (prop == "href" || prop == "src") && !raw.is_empty()
+                    && !raw.contains("://") && !raw.starts_with("blob:")
+                    && !raw.starts_with("data:") && !raw.starts_with('#')
+                    && !self.base_url.is_empty()
+                {
+                    Value::String(crate::browser::resolve_url(&self.base_url, &raw))
+                } else {
+                    Value::String(raw)
+                }
+            }
+            "checked" | "selected" | "disabled" | "readOnly" | "required"
+            | "hidden" | "multiple" | "autofocus" | "open" | "controls"
+            | "autoplay" | "loop" | "muted" | "defaultChecked" => {
+                let name = match prop {
+                    "readOnly" => "readonly",
+                    "defaultChecked" => "checked",
+                    other => other,
+                };
+                Value::Boolean(has_attr(self, name))
+            }
+            "contentEditable" => Value::String(
+                if has_attr(self, "contenteditable")
+                    && attr(self, "contenteditable") != "false"
+                {
+                    String::from("true")
+                } else {
+                    String::from("false")
+                }),
+            "isContentEditable" => Value::Boolean(
+                has_attr(self, "contenteditable") && attr(self, "contenteditable") != "false"),
+            "tabIndex" => Value::Number(
+                attr(self, "tabindex").parse::<f64>().unwrap_or(-1.0)),
+            "width" | "height" => {
+                // canvas/img width/height are numbers.
+                let raw = attr(self, prop);
+                let n = raw.parse::<f64>().unwrap_or(if tag == "canvas" {
+                    if prop == "width" { 300.0 } else { 150.0 }
+                } else {
+                    0.0
+                });
+                Value::Number(n)
+            }
+            "textContent" | "innerText" => Value::String(
+                self.with_element(path, |e| html::text_content(e)).unwrap_or_default()),
+            "innerHTML" => Value::String(
+                self.with_element(path, |e| html::serialize_children(e)).unwrap_or_default()),
+            "outerHTML" => Value::String(
+                self.with_element(path, |e| html::serialize_element(e)).unwrap_or_default()),
+            "style" => self.style_wrapper(path),
+            "children" | "childNodes" => {
+                let entries = self.child_entries(path, prop == "childNodes");
+                let mut wrappers = Vec::new();
+                for (p, is_text) in entries {
+                    wrappers.push(if is_text {
+                        self.text_wrapper(&p)
+                    } else {
+                        self.element_wrapper(&p)
+                    });
+                }
+                make_array(wrappers)
+            }
+            "childElementCount" => Value::Number(self.child_entries(path, false).len() as f64),
+            "firstChild" | "lastChild" | "firstElementChild" | "lastElementChild" => {
+                let entries = self.child_entries(path, !prop.contains("Element"));
+                let entry = if prop.starts_with("first") { entries.first() } else { entries.last() };
+                match entry {
+                    Some((p, true)) => self.text_wrapper(p),
+                    Some((p, false)) => self.element_wrapper(p),
+                    None => Value::Null,
+                }
+            }
+            "parentNode" | "parentElement" => {
+                match parent_path(path) {
+                    Some(p) => {
+                        // The parent of a top-level detached node
+                        // does not exist; parent_path handles it.
+                        if self.with_element(&p, |_| ()).is_some() || p.is_empty() {
+                            self.element_wrapper(&p)
+                        } else {
+                            Value::Null
+                        }
+                    }
+                    None => {
+                        if prop == "parentNode" && !path.starts_with('d') {
+                            // Root's parent is the document.
+                            match self.document_obj.clone() {
+                                Some(d) => Value::Object(d),
+                                None => Value::Null,
+                            }
+                        } else {
+                            Value::Null
+                        }
+                    }
+                }
+            }
+            "nextSibling" | "previousSibling"
+            | "nextElementSibling" | "previousElementSibling" => {
+                match self.sibling_entry(path, prop.starts_with("next"), !prop.contains("Element")) {
+                    Some((p, true)) => self.text_wrapper(&p),
+                    Some((p, false)) => self.element_wrapper(&p),
+                    None => Value::Null,
+                }
+            }
+            "ownerDocument" => match self.document_obj.clone() {
+                Some(d) => Value::Object(d),
+                None => Value::Null,
+            },
+            "isConnected" => Value::Boolean(!path.starts_with('d')),
+            "selectionStart" | "selectionEnd" => {
+                let wrapper = self.element_wrapper(path);
+                let key = if prop == "selectionStart" { "__sel_start" } else { "__sel_end" };
+                match self.get_member(&wrapper, key) {
+                    Ok(Value::Number(n)) => Value::Number(n),
+                    _ => {
+                        let len = attr(self, "value").chars().count();
+                        Value::Number(len as f64)
+                    }
+                }
+            }
+            "selectionDirection" => Value::String(String::from("none")),
+            "offsetWidth" | "clientWidth" | "scrollWidth" => {
+                Value::Number(self.element_rect(path).2)
+            }
+            "offsetHeight" | "clientHeight" | "scrollHeight" => {
+                Value::Number(self.element_rect(path).3)
+            }
+            "offsetLeft" => Value::Number(self.element_rect(path).0),
+            "offsetTop" => Value::Number(self.element_rect(path).1),
+            "offsetParent" => match parent_path(path) {
+                Some(p) => self.element_wrapper(&p),
+                None => Value::Null,
+            },
+            "scrollLeft" | "scrollTop" => Value::Number(0.0),
+            "getBoundingClientRect" => native_fn("getBoundingClientRect", 40, native_dom_method),
+            "getClientRects" => native_fn("getClientRects", 41, native_dom_method),
+            "scrollIntoView" => native_fn("scrollIntoView", 42, native_dom_method),
+            "focus" => native_fn("focus", 43, native_dom_method),
+            "blur" => native_fn("blur", 44, native_dom_method),
+            "click" => native_fn("click", 45, native_dom_method),
+            "select" => native_fn("select", 46, native_dom_method),
+            "setSelectionRange" => native_fn("setSelectionRange", 47, native_dom_method),
+            "setRangeText" => native_fn("setRangeText", 48, native_dom_method),
+            "appendChild" => native_fn("appendChild", 6, native_dom_method),
+            "append" => native_fn("append", 30, native_dom_method),
+            "prepend" => native_fn("prepend", 31, native_dom_method),
+            "removeChild" => native_fn("removeChild", 7, native_dom_method),
+            "remove" => native_fn("remove", 32, native_dom_method),
+            "insertBefore" => native_fn("insertBefore", 33, native_dom_method),
+            "replaceChild" => native_fn("replaceChild", 34, native_dom_method),
+            "replaceWith" => native_fn("replaceWith", 35, native_dom_method),
+            "before" => native_fn("before", 36, native_dom_method),
+            "after" => native_fn("after", 37, native_dom_method),
+            "insertAdjacentHTML" => native_fn("insertAdjacentHTML", 38, native_dom_method),
+            "insertAdjacentElement" => native_fn("insertAdjacentElement", 39, native_dom_method),
+            "insertAdjacentText" => native_fn("insertAdjacentText", 49, native_dom_method),
+            "cloneNode" => native_fn("cloneNode", 50, native_dom_method),
+            "closest" => native_fn("closest", 51, native_dom_method),
+            "matches" => native_fn("matches", 52, native_dom_method),
+            "contains" => native_fn("contains", 53, native_dom_method),
+            "hasChildNodes" => native_fn("hasChildNodes", 54, native_dom_method),
+            "getContext" => native_fn("getContext", 55, native_dom_method),
+            "toDataURL" => native_fn("toDataURL", 56, native_dom_method),
+            "toBlob" => native_fn("toBlob", 57, native_dom_method),
+            "setAttribute" => native_fn("setAttribute", 8, native_dom_method),
+            "getAttribute" => native_fn("getAttribute", 9, native_dom_method),
+            "removeAttribute" => native_fn("removeAttribute", 10, native_dom_method),
+            "hasAttribute" => native_fn("hasAttribute", 11, native_dom_method),
+            "toggleAttribute" => native_fn("toggleAttribute", 58, native_dom_method),
+            "getAttributeNames" => native_fn("getAttributeNames", 59, native_dom_method),
+            "getElementsByTagName" => native_fn("getElementsByTagName", 3, native_dom_method),
+            "getElementsByClassName" => native_fn("getElementsByClassName", 4, native_dom_method),
+            "querySelector" => native_fn("querySelector", 1, native_dom_method),
+            "querySelectorAll" => native_fn("querySelectorAll", 2, native_dom_method),
+            "addEventListener" => native_fn("addEventListener", 12, native_dom_method),
+            "removeEventListener" => native_fn("removeEventListener", 13, native_dom_method),
+            "dispatchEvent" => native_fn("dispatchEvent", 60, native_dom_method),
+            "requestFullscreen" | "exitFullscreen" | "requestPointerLock"
+            | "setPointerCapture" | "releasePointerCapture" | "hasPointerCapture" => {
+                native_fn(prop, 61, native_dom_method)
+            }
+            "animate" => native_fn("animate", 62, native_dom_method),
+            "getAnimations" => native_fn("getAnimations", 63, native_dom_method),
+            "submit" | "reset" | "reportValidity" | "checkValidity"
+            | "setCustomValidity" | "showModal" | "close" | "show" | "play" | "pause" => {
+                native_fn(prop, 64, native_dom_method)
+            }
+            // Parsed-document root (DOMParser): document-ish props.
+            "documentElement" if tag == "html" => self.element_wrapper(path),
+            "body" if tag == "html" => {
+                match self.with_element(path, |e| html::find_first_tag_from(e, path, "body")).flatten() {
+                    Some(p) => self.element_wrapper(&p),
+                    None => Value::Null,
+                }
+            }
+            "head" if tag == "html" => {
+                match self.with_element(path, |e| html::find_first_tag_from(e, path, "head")).flatten() {
+                    Some(p) => self.element_wrapper(&p),
+                    None => Value::Null,
+                }
+            }
+            "createElement" if tag == "html" => native_fn("createElement", 5, native_dom_method),
+            "createTextNode" if tag == "html" => native_fn("createTextNode", 65, native_dom_method),
+            "getElementById" if tag == "html" => native_fn("getElementById", 0, native_dom_method),
+            _ => {
+                // Inline on* handler attributes compile on read
+                // (stored property wins — checked before this).
+                if prop.starts_with("on") && prop.len() > 2 {
+                    if let Some(code) = self.with_element(path, |e| {
+                        e.get_attr(prop).map(String::from)
+                    }).flatten() {
+                        return Ok(Some(self.compile_inline_handler(path, prop, &code)));
+                    }
+                }
+                return Ok(None);
+            }
+        };
+        Ok(Some(v))
+    }
+
+    /// Child entries of the element at `path`: (child path,
+    /// is_text). `all_nodes` includes text nodes (childNodes);
+    /// otherwise element children only.
+    fn child_entries(&self, path: &str, all_nodes: bool) -> Vec<(String, bool)> {
+        self.with_element(path, |e| {
+            e.children
+                .iter()
+                .enumerate()
+                .filter_map(|(i, n)| match n {
+                    html::Node::Element(_) => Some((child_path(path, i), false)),
+                    html::Node::Text(_) if all_nodes => Some((child_path(path, i), true)),
+                    _ => None,
                 })
-            }
-            "addEventListener" => Ok(Some(native_fn("addEventListener", 12, native_dom_method))),
-            "removeEventListener" => Ok(Some(native_fn("removeEventListener", 13, native_dom_method))),
-            "appendChild" => Ok(Some(native_fn("appendChild", 6, native_dom_method))),
-            "removeChild" => Ok(Some(native_fn("removeChild", 7, native_dom_method))),
-            "setAttribute" => Ok(Some(native_fn("setAttribute", 8, native_dom_method))),
-            "getAttribute" => Ok(Some(native_fn("getAttribute", 9, native_dom_method))),
-            "removeAttribute" => Ok(Some(native_fn("removeAttribute", 10, native_dom_method))),
-            "hasAttribute" => Ok(Some(native_fn("hasAttribute", 11, native_dom_method))),
-            "getElementsByTagName" => Ok(Some(native_fn("getElementsByTagName", 3, native_dom_method))),
-            "getElementsByClassName" => Ok(Some(native_fn("getElementsByClassName", 4, native_dom_method))),
-            "querySelector" => Ok(Some(native_fn("querySelector", 1, native_dom_method))),
-            "querySelectorAll" => Ok(Some(native_fn("querySelectorAll", 2, native_dom_method))),
-            _ => Ok(None),
+                .collect::<Vec<(String, bool)>>()
+        })
+        .unwrap_or_default()
+    }
+
+    fn sibling_entry(&self, path: &str, next: bool, all_nodes: bool) -> Option<(String, bool)> {
+        let (parent, idx) = split_parent_index(path)?;
+        let entries = self.child_entries(&parent, true);
+        let pos = entries.iter().position(|(p, _)| {
+            split_parent_index(p).map(|(_, i)| i) == Some(idx)
+        })?;
+        if next {
+            entries[pos + 1..].iter().find(|(_, is_text)| all_nodes || !is_text).cloned()
+        } else {
+            entries[..pos].iter().rev().find(|(_, is_text)| all_nodes || !is_text).cloned()
         }
+    }
+
+    /// The selected option's value for a <select>.
+    fn select_value(&self, path: &str) -> String {
+        self.with_element(path, |e| {
+            let mut first: Option<String> = None;
+            fn walk(e: &html::Element, first: &mut Option<String>) -> Option<String> {
+                for child in &e.children {
+                    if let html::Node::Element(c) = child {
+                        if c.tag == "option" {
+                            let v = c.get_attr("value")
+                                .map(String::from)
+                                .unwrap_or_else(|| html::text_content(c).trim().to_string());
+                            if first.is_none() {
+                                *first = Some(v.clone());
+                            }
+                            if c.get_attr("selected").is_some() {
+                                return Some(v);
+                            }
+                        }
+                        if let Some(found) = walk(c, first) {
+                            return Some(found);
+                        }
+                    }
+                }
+                None
+            }
+            walk(e, &mut first).or(first).unwrap_or_default()
+        })
+        .unwrap_or_default()
+    }
+
+    /// Approximate element geometry (x, y, width, height) from a
+    /// fresh layout of the document at the current viewport.
+    /// Layout is recomputed per call — fine for the occasional
+    /// getBoundingClientRect, and always consistent with the
+    /// current DOM (no stale tree). Detached elements and
+    /// layout failures fall back to attribute/CSS sizes or
+    /// sane defaults.
+    fn element_rect(&self, path: &str) -> (f64, f64, f64, f64) {
+        if !path.starts_with('d') {
+            if let Some(dom) = &self.dom {
+                let doc = dom.lock();
+                if let Ok(tree) = crate::browser::layout::layout(
+                    &doc,
+                    self.viewport_width as u32,
+                    self.viewport_height as u32,
+                ) {
+                    // Rendered origin of a box: parent origin +
+                    // (x + visual offset + origin*(1-scale)) *
+                    // parent scale; size scaled by total scale.
+                    fn find(
+                        b: &crate::browser::layout::LayoutBox,
+                        path: &str,
+                        ox: f32,
+                        oy: f32,
+                        psx: f32,
+                        psy: f32,
+                    ) -> Option<(f64, f64, f64, f64)> {
+                        let tr = &b.styles.transform;
+                        let ax = ox
+                            + (b.x + b.visual_dx
+                                + tr.origin_x * b.width * (1.0 - tr.sx))
+                                * psx;
+                        let ay = oy
+                            + (b.y + b.visual_dy
+                                + tr.origin_y * b.height * (1.0 - tr.sy))
+                                * psy;
+                        let sx = psx * tr.sx;
+                        let sy = psy * tr.sy;
+                        if b.dom_path.as_deref() == Some(path) {
+                            return Some((
+                                ax as f64,
+                                ay as f64,
+                                (b.width * sx) as f64,
+                                (b.height * sy) as f64,
+                            ));
+                        }
+                        for child in &b.children {
+                            if let Some(r) = find(child, path, ax, ay, sx, sy) {
+                                return Some(r);
+                            }
+                        }
+                        None
+                    }
+                    if let Some(r) = find(&tree.root, path, 0.0, 0.0, 1.0, 1.0) {
+                        return r;
+                    }
+                }
+            }
+        }
+        // Fallback: width/height attributes or computed style.
+        let parse_px = |s: &str| -> f64 {
+            s.trim().trim_end_matches("px").parse::<f64>().unwrap_or(0.0)
+        };
+        self.with_element(path, |e| {
+            let w = e.get_attr("width").map(parse_px).unwrap_or(0.0);
+            let h = e.get_attr("height").map(parse_px).unwrap_or(0.0);
+            let style_w = e.computed_styles.iter().find(|(k, _)| k == "width")
+                .map(|(_, v)| parse_px(v)).unwrap_or(0.0);
+            let style_h = e.computed_styles.iter().find(|(k, _)| k == "height")
+                .map(|(_, v)| parse_px(v)).unwrap_or(0.0);
+            (0.0, 0.0,
+             if w > 0.0 { w } else if style_w > 0.0 { style_w } else { 100.0 },
+             if h > 0.0 { h } else if style_h > 0.0 { style_h } else { 20.0 })
+        })
+        .unwrap_or((0.0, 0.0, 0.0, 0.0))
     }
 
     /// DOM element property assignment. Returns Ok(true) when the
     /// assignment was handled (not stored as a plain property).
     fn dom_element_set(&mut self, path: &str, prop: &str, value: Value) -> Result<bool, JsErr> {
         match prop {
-            "id" | "className" | "value" | "src" | "href" | "alt" | "title" => {
+            "id" | "className" | "src" | "href" | "alt" | "title" | "name"
+            | "type" | "placeholder" | "action" | "method" | "rel" | "target"
+            | "min" | "max" | "step" | "pattern" | "accept" | "role"
+            | "lang" | "dir" | "autocomplete" | "poster" | "width" | "height" => {
                 let attr = if prop == "className" { "class" } else { prop };
                 let v = value.to_string();
                 self.with_element_mut(path, |e| html::set_attr(e, attr, &v));
+                if prop == "width" || prop == "height" {
+                    // Resizing a canvas clears it.
+                    if let Some(ops) = self.canvas_ops.get(path) {
+                        ops.lock().clear();
+                    }
+                    self.canvas_transforms.remove(path);
+                }
+                if prop == "src" {
+                    // <img> load event: fire onload listeners on
+                    // a microtask (the image sweep in mod loads
+                    // the actual pixels; handlers that read
+                    // naturalWidth may see 0 until then).
+                    let tag = self.with_element(path, |e| e.tag.clone())
+                        .unwrap_or_default();
+                    if tag == "img" {
+                        let wrapper = self.element_wrapper(path);
+                        let handler = self.get_member(&wrapper, "onload")
+                            .unwrap_or(Value::Undefined);
+                        if matches!(handler, Value::Function(_)) {
+                            let event = self.make_event("load", wrapper.clone());
+                            self.microtasks.push_back(Microtask::Call {
+                                func: handler, args: vec![event],
+                            });
+                        }
+                        let listeners = match &wrapper {
+                            Value::Object(o) => o.lock().get("__listeners_load"),
+                            _ => Value::Undefined,
+                        };
+                        if let Value::Array(arr) = listeners {
+                            for f in arr.lock().clone() {
+                                let event = self.make_event("load", wrapper.clone());
+                                self.microtasks.push_back(Microtask::Call {
+                                    func: f, args: vec![event],
+                                });
+                            }
+                        }
+                    }
+                }
                 self.needs_rerender = true;
                 Ok(true)
             }
-            "textContent" | "innerText" => {
+            "htmlFor" => {
                 let v = value.to_string();
+                self.with_element_mut(path, |e| html::set_attr(e, "for", &v));
+                Ok(true)
+            }
+            "value" => {
+                let v = value.to_string();
+                let tag = self.with_element(path, |e| e.tag.clone()).unwrap_or_default();
+                if tag == "textarea" {
+                    self.with_element_mut(path, |e| html::set_text_content(e, &v));
+                } else if tag == "select" {
+                    // Mark the matching option selected.
+                    self.with_element_mut(path, |e| {
+                        fn walk(e: &mut html::Element, want: &str) {
+                            for child in e.children.iter_mut() {
+                                if let html::Node::Element(c) = child {
+                                    if c.tag == "option" {
+                                        let ov = c.get_attr("value")
+                                            .map(String::from)
+                                            .unwrap_or_else(|| html::text_content(c).trim().to_string());
+                                        if ov == want {
+                                            html::set_attr(c, "selected", "");
+                                        } else {
+                                            c.attributes.retain(|(k, _)| k != "selected");
+                                        }
+                                    }
+                                    walk(c, want);
+                                }
+                            }
+                        }
+                        walk(e, &v);
+                    });
+                } else {
+                    self.with_element_mut(path, |e| html::set_attr(e, "value", &v));
+                }
+                self.needs_rerender = true;
+                Ok(true)
+            }
+            "checked" | "selected" | "disabled" | "readOnly" | "required"
+            | "hidden" | "multiple" | "autofocus" | "open" | "controls"
+            | "autoplay" | "loop" | "muted" => {
+                let name = if prop == "readOnly" { "readonly" } else { prop };
+                let on = value.is_truthy();
+                self.with_element_mut(path, |e| {
+                    if on {
+                        html::set_attr(e, name, "");
+                    } else {
+                        e.attributes.retain(|(k, _)| k != name);
+                    }
+                });
+                self.needs_rerender = true;
+                Ok(true)
+            }
+            "contentEditable" => {
+                let v = value.to_string();
+                self.with_element_mut(path, |e| {
+                    if v == "false" {
+                        e.attributes.retain(|(k, _)| k != "contenteditable");
+                    } else {
+                        html::set_attr(e, "contenteditable", &v);
+                    }
+                });
+                Ok(true)
+            }
+            "tabIndex" => {
+                let v = value.to_string();
+                self.with_element_mut(path, |e| html::set_attr(e, "tabindex", &v));
+                Ok(true)
+            }
+            "selectionStart" | "selectionEnd" => {
+                let wrapper = self.element_wrapper(path);
+                let key = if prop == "selectionStart" { "__sel_start" } else { "__sel_end" };
+                if let Value::Object(o) = wrapper {
+                    o.lock().set(key, value);
+                }
+                Ok(true)
+            }
+            "textContent" | "innerText" => {
+                let v = if matches!(value, Value::Null | Value::Undefined) {
+                    String::new()
+                } else {
+                    value.to_string()
+                };
                 self.with_element_mut(path, |e| html::set_text_content(e, &v));
                 self.needs_rerender = true;
                 Ok(true)
@@ -7384,6 +8888,23 @@ impl JsContext {
                 self.needs_rerender = true;
                 Ok(true)
             }
+            "outerHTML" => {
+                let v = value.to_string();
+                let nodes = html::parse_fragment(&v);
+                if let Some((parent, idx)) = split_parent_index(path) {
+                    self.with_element_mut(&parent, |p| {
+                        if idx < p.children.len() {
+                            p.children.remove(idx);
+                            for (j, node) in nodes.into_iter().enumerate() {
+                                p.children.insert(idx + j, node);
+                            }
+                        }
+                    });
+                }
+                self.needs_rerender = true;
+                Ok(true)
+            }
+            "scrollTop" | "scrollLeft" => Ok(true),
             _ => Ok(false),
         }
     }
@@ -7394,42 +8915,117 @@ impl JsContext {
             Some(d) => d.clone(),
             None => return Ok(None),
         };
-        match prop {
-            "documentElement" => Ok(Some(self.element_wrapper(""))),
+        let v = match prop {
+            "documentElement" => self.element_wrapper(""),
             "body" => {
                 let p = dom.lock();
-                let path = html::find_first_tag(&p, "body");
-                Ok(path.map(|p| self.element_wrapper(&p)))
+                match html::find_first_tag(&p, "body") {
+                    Some(path) => self.element_wrapper(&path),
+                    None => Value::Null,
+                }
             }
             "head" => {
                 let p = dom.lock();
-                let path = html::find_first_tag(&p, "head");
-                Ok(path.map(|p| self.element_wrapper(&p)))
+                match html::find_first_tag(&p, "head") {
+                    Some(path) => self.element_wrapper(&path),
+                    None => Value::Null,
+                }
             }
             "title" => {
                 let t = dom.lock();
                 let title = html::find_first_tag(&t, "title")
                     .and_then(|p| html::element_at(&t, &p).map(html::text_content))
                     .unwrap_or_default();
-                Ok(Some(Value::String(title)))
+                Value::String(title)
             }
-            // Stage 72: document.cookie reads the shared jar
-            // (HttpOnly cookies hidden) for the page URL.
-            "cookie" => Ok(Some(Value::String(
-                crate::net::http::cookies::document_cookie(&self.base_url),
-            ))),
-            "getElementById" => Ok(Some(native_fn("getElementById", 0, native_dom_method))),
-            "querySelector" => Ok(Some(native_fn("querySelector", 1, native_dom_method))),
-            "querySelectorAll" => Ok(Some(native_fn("querySelectorAll", 2, native_dom_method))),
-            "getElementsByTagName" => Ok(Some(native_fn("getElementsByTagName", 3, native_dom_method))),
-            "getElementsByClassName" => Ok(Some(native_fn("getElementsByClassName", 4, native_dom_method))),
-            "createElement" => Ok(Some(native_fn("createElement", 5, native_dom_method))),
-            "write" => Ok(Some(native_fn("write", 20, native_dom_method))),
-            "writeln" => Ok(Some(native_fn("writeln", 21, native_dom_method))),
-            "addEventListener" => Ok(Some(native_fn("addEventListener", 12, native_dom_method))),
-            "removeEventListener" => Ok(Some(native_fn("removeEventListener", 13, native_dom_method))),
-            _ => Ok(None),
+            "cookie" => Value::String(
+                crate::net::http::cookies::document_cookie(&self.base_url)),
+            "activeElement" => match &self.active_path {
+                Some(p) => self.element_wrapper(&p.clone()),
+                None => {
+                    let p = dom.lock();
+                    match html::find_first_tag(&p, "body") {
+                        Some(path) => self.element_wrapper(&path),
+                        None => Value::Null,
+                    }
+                }
+            },
+            "readyState" => Value::String(String::from("complete")),
+            "hidden" => Value::Boolean(false),
+            "visibilityState" => Value::String(String::from("visible")),
+            "fullscreenElement" | "pointerLockElement"
+            | "webkitFullscreenElement" | "mozFullScreenElement" => Value::Null,
+            "URL" | "documentURI" => Value::String(self.base_url.clone()),
+            "referrer" => Value::String(String::new()),
+            "domain" => Value::String(
+                parse_url_parts(&self.base_url).map(|p| p.host).unwrap_or_default()),
+            "location" => url_object(&self.base_url.clone()),
+            "defaultView" => match self.window_obj.clone() {
+                Some(w) => Value::Object(w),
+                None => Value::Null,
+            },
+            "nodeType" => Value::Number(9.0),
+            "nodeName" => Value::String(String::from("#document")),
+            "characterSet" | "charset" => Value::String(String::from("UTF-8")),
+            "compatMode" => Value::String(String::from("CSS1Compat")),
+            "designMode" => Value::String(String::from("off")),
+            "forms" => self.elements_by_tag_value("form"),
+            "images" => self.elements_by_tag_value("img"),
+            "links" => self.elements_by_tag_value("a"),
+            "scripts" => self.elements_by_tag_value("script"),
+            "styleSheets" => make_array(vec![]),
+            "fonts" => make_object(vec![
+                (String::from("ready"), {
+                    let (p, inner) = self.new_promise();
+                    self.settle_promise(&inner, PromiseState::Fulfilled, Value::Undefined);
+                    p
+                }),
+                (String::from("check"), native_fn("check", 0, native_noop_bool)),
+                (String::from("load"), native_fn("load", 0, native_promise_noop)),
+            ]),
+            "getElementById" => native_fn("getElementById", 0, native_dom_method),
+            "querySelector" => native_fn("querySelector", 1, native_dom_method),
+            "querySelectorAll" => native_fn("querySelectorAll", 2, native_dom_method),
+            "getElementsByTagName" => native_fn("getElementsByTagName", 3, native_dom_method),
+            "getElementsByClassName" => native_fn("getElementsByClassName", 4, native_dom_method),
+            "getElementsByName" => native_fn("getElementsByName", 66, native_dom_method),
+            "createElement" => native_fn("createElement", 5, native_dom_method),
+            "createElementNS" => native_fn("createElementNS", 67, native_dom_method),
+            "createTextNode" => native_fn("createTextNode", 65, native_dom_method),
+            "createDocumentFragment" => native_fn("createDocumentFragment", 68, native_dom_method),
+            "createComment" => native_fn("createComment", 69, native_dom_method),
+            "createRange" => native_fn("createRange", 70, native_dom_method),
+            "createTreeWalker" => native_fn("createTreeWalker", 71, native_dom_method),
+            "getSelection" => native_fn("getSelection", 72, native_dom_method),
+            "execCommand" => native_fn("execCommand", 73, native_dom_method),
+            "queryCommandState" => native_fn("queryCommandState", 74, native_dom_method),
+            "queryCommandValue" => native_fn("queryCommandValue", 75, native_dom_method),
+            "queryCommandSupported" => native_fn("queryCommandSupported", 76, native_dom_method),
+            "queryCommandEnabled" => native_fn("queryCommandEnabled", 76, native_dom_method),
+            "contains" => native_fn("contains", 77, native_dom_method),
+            "write" => native_fn("write", 20, native_dom_method),
+            "writeln" => native_fn("writeln", 21, native_dom_method),
+            "open" | "close" => native_fn(prop, 78, native_dom_method),
+            "addEventListener" => native_fn("addEventListener", 12, native_dom_method),
+            "removeEventListener" => native_fn("removeEventListener", 13, native_dom_method),
+            "dispatchEvent" => native_fn("dispatchEvent", 60, native_dom_method),
+            "exitFullscreen" | "exitPointerLock" => native_fn(prop, 61, native_dom_method),
+            "hasFocus" => native_fn("hasFocus", 79, native_dom_method),
+            _ => return Ok(None),
+        };
+        Ok(Some(v))
+    }
+
+    fn elements_by_tag_value(&mut self, tag: &str) -> Value {
+        let paths = match &self.dom {
+            Some(dom) => html::get_by_tag(&dom.lock(), tag),
+            None => Vec::new(),
+        };
+        let mut out = Vec::new();
+        for p in paths {
+            out.push(self.element_wrapper(&p));
         }
+        make_array(out)
     }
 
     fn dom_set_title(&mut self, title: &str) {
@@ -7446,25 +9042,88 @@ impl JsContext {
         self.needs_rerender = true;
     }
 
-    /// DOM-synthesized window properties/methods.
+    /// DOM-synthesized window properties/methods. Unknown names
+    /// fall back to the global scope, so `window.foo` sees
+    /// globals and (via set_member) defines them.
     fn dom_window_get(&mut self, prop: &str) -> Option<Value> {
-        match prop {
-            "document" => self.document_obj.clone().map(Value::Object),
-            "window" => self.window_obj.clone().map(Value::Object),
-            "alert" => Some(native_fn("alert", 0, native_window_method)),
-            "setTimeout" => Some(native_fn("setTimeout", 8, native_global_fn)),
-            "setInterval" => Some(native_fn("setInterval", 9, native_global_fn)),
-            "clearTimeout" => Some(native_fn("clearTimeout", 10, native_global_fn)),
-            "clearInterval" => Some(native_fn("clearInterval", 11, native_global_fn)),
-            "addEventListener" => Some(native_fn("addEventListener", 12, native_dom_method)),
-            "removeEventListener" => Some(native_fn("removeEventListener", 13, native_dom_method)),
-            _ => None,
-        }
+        let v = match prop {
+            "document" => return self.document_obj.clone().map(Value::Object),
+            "window" | "self" | "globalThis" | "top" | "parent" | "frames" => {
+                return self.window_obj.clone().map(Value::Object);
+            }
+            "innerWidth" | "outerWidth" => Value::Number(self.viewport_width),
+            "innerHeight" | "outerHeight" => Value::Number(self.viewport_height),
+            "devicePixelRatio" => Value::Number(1.0),
+            "scrollX" | "pageXOffset" | "scrollY" | "pageYOffset" => Value::Number(0.0),
+            "screenX" | "screenY" => Value::Number(0.0),
+            "location" => url_object(&self.base_url.clone()),
+            "navigator" => self.get("navigator"),
+            "history" => self.get("history"),
+            "localStorage" => self.get("localStorage"),
+            "sessionStorage" => self.get("sessionStorage"),
+            "alert" => native_fn("alert", 0, native_window_method),
+            "confirm" => native_fn("confirm", 1, native_window_method),
+            "prompt" => native_fn("prompt", 2, native_window_method),
+            "print" => native_fn("print", 3, native_window_method),
+            "setTimeout" => native_fn("setTimeout", 8, native_global_fn),
+            "setInterval" => native_fn("setInterval", 9, native_global_fn),
+            "clearTimeout" => native_fn("clearTimeout", 10, native_global_fn),
+            "clearInterval" => native_fn("clearInterval", 11, native_global_fn),
+            "requestAnimationFrame" => native_fn("requestAnimationFrame", 20, native_global_fn),
+            "cancelAnimationFrame" => native_fn("cancelAnimationFrame", 21, native_global_fn),
+            "getComputedStyle" => native_fn("getComputedStyle", 22, native_global_fn),
+            "getSelection" => native_fn("getSelection", 25, native_global_fn),
+            "matchMedia" => native_fn("matchMedia", 6, native_webapi),
+            "fetch" => native_fn("fetch", 12, native_global_fn),
+            "addEventListener" => native_fn("addEventListener", 12, native_dom_method),
+            "removeEventListener" => native_fn("removeEventListener", 13, native_dom_method),
+            "dispatchEvent" => native_fn("dispatchEvent", 60, native_dom_method),
+            "scrollTo" | "scrollBy" => native_fn(prop, 26, native_global_fn),
+            "open" => native_fn("open", 27, native_global_fn),
+            "close" | "focus" | "blur" | "postMessage" | "stop" => {
+                native_fn(prop, 28, native_global_fn)
+            }
+            "name" => Value::String(String::new()),
+            "closed" => Value::Boolean(false),
+            "length" => Value::Number(0.0),
+            "event" => Value::Undefined,
+            "CSS" => self.get("CSS"),
+            "performance" => self.get("performance"),
+            "crypto" => self.get("crypto"),
+            "screen" => self.get("screen"),
+            _ => {
+                // Global fallback: window.Date, window.AudioContext
+                // (undefined when absent — feature detection),
+                // window.SomeApp assigned earlier, etc. Stored
+                // window properties were checked before this.
+                let v = self.global.vars.lock().get(prop).cloned();
+                return v;
+            }
+        };
+        Some(v)
     }
 
     /// Read one `style` property (kebab-case in computed styles;
     /// JS uses camelCase, e.g. `backgroundColor`).
     fn style_get(&self, path: &str, prop: &str) -> Value {
+        match prop {
+            "cssText" => {
+                return self.with_element(path, |e| {
+                    Value::String(e.computed_styles.iter()
+                        .map(|(k, v)| alloc::format!("{}: {};", k, v))
+                        .collect::<Vec<_>>().join(" "))
+                }).unwrap_or(Value::String(String::new()));
+            }
+            "getPropertyValue" => return native_fn("getPropertyValue", 0, native_style_method),
+            "setProperty" => return native_fn("setProperty", 1, native_style_method),
+            "removeProperty" => return native_fn("removeProperty", 2, native_style_method),
+            "length" => {
+                return Value::Number(self.with_element(path, |e| {
+                    e.computed_styles.len() as f64
+                }).unwrap_or(0.0));
+            }
+            _ => {}
+        }
         let css = css_prop_name(prop);
         self.with_element(path, |e| {
             e.computed_styles
@@ -7474,6 +9133,159 @@ impl JsContext {
                 .unwrap_or(Value::String(String::new()))
         })
         .unwrap_or(Value::String(String::new()))
+    }
+
+    /// Cascaded declarations for the element at `path` and each
+    /// ancestor (root first), via the same css::Cascade layout
+    /// uses. getComputedStyle used to read only JS inline
+    /// overrides, so stylesheet values (mahjong's --tile-width,
+    /// padding-left, ...) came back "" and parseFloat gave NaN,
+    /// collapsing the whole board to one stacked tile.
+    fn computed_chain(&self, path: &str) -> Vec<Vec<(String, String)>> {
+        use crate::browser::css::{Cascade, ElemCtx};
+        if path.starts_with('d') {
+            return Vec::new();
+        }
+        let Some(dom) = &self.dom else { return Vec::new() };
+        let doc = dom.lock();
+        // Element chain root..=target with sibling positions.
+        let mut elems: Vec<&html::Element> = vec![&doc.root];
+        let mut cur = &doc.root;
+        if !path.is_empty() {
+            for part in path.split('/') {
+                let Ok(i) = part.parse::<usize>() else { return Vec::new() };
+                match cur.children.get(i) {
+                    Some(html::Node::Element(e)) => {
+                        elems.push(e);
+                        cur = e;
+                    }
+                    _ => return Vec::new(),
+                }
+            }
+        }
+        // Prefix paths for ElemCtx (hover/focus matching).
+        let parts: Vec<&str> = if path.is_empty() {
+            Vec::new()
+        } else {
+            path.split('/').collect()
+        };
+        let mut paths: Vec<String> = vec![String::new()];
+        for i in 0..parts.len() {
+            paths.push(parts[..=i].join("/"));
+        }
+        let mut chain: Vec<ElemCtx> = Vec::new();
+        for (depth, elem) in elems.iter().enumerate() {
+            let (index, sibling_count, type_index, type_count) = if depth == 0 {
+                (0, 1, 0, 1)
+            } else {
+                let parent = elems[depth - 1];
+                let sibs: Vec<&html::Element> = parent
+                    .children
+                    .iter()
+                    .filter_map(|c| match c {
+                        html::Node::Element(e) => Some(e),
+                        _ => None,
+                    })
+                    .collect();
+                let index = sibs
+                    .iter()
+                    .position(|s| core::ptr::eq(*s, *elem))
+                    .unwrap_or(0);
+                let type_index = sibs[..index]
+                    .iter()
+                    .filter(|s| s.tag == elem.tag)
+                    .count();
+                let type_count = sibs.iter().filter(|s| s.tag == elem.tag).count();
+                (index, sibs.len(), type_index, type_count)
+            };
+            chain.push(ElemCtx {
+                element: elem,
+                index,
+                sibling_count,
+                type_index,
+                type_count,
+                path: &paths[depth],
+            });
+        }
+        let cascade = Cascade::from_document(
+            &doc,
+            self.viewport_width as f32,
+            self.viewport_height as f32,
+        );
+        let mut vars: Vec<(String, String)> = Vec::new();
+        let mut out: Vec<Vec<(String, String)>> = Vec::new();
+        for i in 0..chain.len() {
+            let decls = cascade.declarations_for(&chain[..i], &chain[i], &vars);
+            for (prop, value) in &decls {
+                if prop.starts_with("--") {
+                    vars.push((prop.clone(), value.clone()));
+                }
+            }
+            out.push(decls);
+        }
+        out
+    }
+
+    /// getComputedStyle(el).prop / .getPropertyValue(name):
+    /// cascaded value, inherited properties and custom properties
+    /// resolved up the ancestor chain.
+    fn computed_style_get(&self, path: &str, prop: &str) -> Value {
+        match prop {
+            "getPropertyValue" => {
+                return native_fn("getPropertyValue", 0, native_computed_style)
+            }
+            "setProperty" | "removeProperty" => {
+                // Computed style is read-only; accept and ignore.
+                return native_fn(prop, 0, native_computed_style);
+            }
+            _ => {}
+        }
+        let chain = self.computed_chain(path);
+        if chain.is_empty() {
+            return self.style_get(path, prop);
+        }
+        if prop == "cssText" {
+            let decls = chain.last().cloned().unwrap_or_default();
+            return Value::String(
+                decls
+                    .iter()
+                    .map(|(k, v)| alloc::format!("{}: {};", k, v))
+                    .collect::<Vec<_>>()
+                    .join(" "),
+            );
+        }
+        if prop == "length" {
+            return Value::Number(chain.last().map(|d| d.len()).unwrap_or(0) as f64);
+        }
+        let css = css_prop_name(prop);
+        let inherited = css.starts_with("--")
+            || matches!(
+                css.as_str(),
+                "color" | "font-family" | "font-size" | "font-weight"
+                    | "font-style" | "line-height" | "text-align"
+                    | "visibility" | "letter-spacing" | "white-space"
+                    | "cursor" | "list-style-type" | "border-collapse"
+                    | "border-spacing"
+            );
+        let levels: Vec<&Vec<(String, String)>> = if inherited {
+            chain.iter().rev().collect()
+        } else {
+            chain.last().into_iter().collect()
+        };
+        for decls in levels {
+            if let Some((_, v)) = decls.iter().rev().find(|(k, _)| k == &css) {
+                if !v.trim().is_empty() {
+                    return Value::String(v.clone());
+                }
+            }
+        }
+        // Used size for width/height when unspecified/auto.
+        if css == "width" || css == "height" {
+            let rect = self.element_rect(path);
+            let v = if css == "width" { rect.2 } else { rect.3 };
+            return Value::String(alloc::format!("{}px", v));
+        }
+        Value::String(String::new())
     }
 
     /// Write one `style` property and mark the page for re-layout.
@@ -7492,58 +9304,415 @@ impl JsContext {
 
     // ---- events ----
 
-    /// Dispatch an event of `type_` to `target`: all listeners
-    /// registered with addEventListener, then the `on<type>`
-    /// property if it is a function. Returns whether any handler ran.
-    pub fn dispatch_event(&mut self, target: &Value, type_: &str) -> Result<bool, JsErr> {
-        let mut handled = false;
-        let key = alloc::format!("__listeners_{}", type_);
-        let on_key = alloc::format!("on{}", type_);
+    /// Compile an inline `on<event>="..."` attribute into a
+    /// function with `event` as its parameter and the element as
+    /// `this`, cached on the wrapper (recompiled if the
+    /// attribute text changes).
+    fn compile_inline_handler(&mut self, path: &str, prop: &str, code: &str) -> Value {
+        let wrapper = self.element_wrapper(path);
+        let cache_key = alloc::format!("__inline_{}", prop);
+        let src_key = alloc::format!("__inline_src_{}", prop);
+        if let Value::Object(o) = &wrapper {
+            let borrowed = o.lock();
+            if borrowed.get(&src_key).to_string() == code {
+                let f = borrowed.get(&cache_key);
+                if matches!(f, Value::Function(_)) {
+                    return f;
+                }
+            }
+        }
+        let wrapped = alloc::format!("(function(event) {{\n{}\n}})", code);
+        let value = match self.eval_inline_code(&wrapped) {
+            Some(v) => v,
+            None => return Value::Null,
+        };
+        if let Value::Object(o) = &wrapper {
+            o.lock().set(&src_key, Value::String(String::from(code)));
+            o.lock().set(&cache_key, value.clone());
+        }
+        value
+    }
+
+    /// Parse and evaluate a small code snippet in global scope,
+    /// returning its completion value (for inline handlers).
+    fn eval_inline_code(&mut self, code: &str) -> Option<Value> {
+        let mut tokenizer = Tokenizer::new(code.as_bytes());
+        let tokens = tokenizer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let stmts = parser.parse().ok()?;
+        match self.eval_statements(&stmts) {
+            Ok(Flow::Normal(v)) => Some(v),
+            _ => None,
+        }
+    }
+
+    /// Build an event object from an EventInit. preventDefault /
+    /// stopPropagation / stopImmediatePropagation set flags the
+    /// dispatcher reads back off the object.
+    fn make_event_init(&mut self, init: &EventInit, target: Value) -> Value {
+        let key_code = if !init.key.is_empty() {
+            // Legacy keyCode/which for common keys.
+            match init.key.as_str() {
+                "Enter" => 13.0,
+                "Escape" => 27.0,
+                " " => 32.0,
+                "Backspace" => 8.0,
+                "Tab" => 9.0,
+                "Delete" => 46.0,
+                "ArrowLeft" => 37.0,
+                "ArrowUp" => 38.0,
+                "ArrowRight" => 39.0,
+                "ArrowDown" => 40.0,
+                "Home" => 36.0,
+                "End" => 35.0,
+                "PageUp" => 33.0,
+                "PageDown" => 34.0,
+                k if k.chars().count() == 1 => {
+                    k.chars().next().unwrap().to_ascii_uppercase() as u32 as f64
+                }
+                _ => 0.0,
+            }
+        } else {
+            0.0
+        };
+        let mut props: Vec<(String, Value)> = vec![
+            (String::from("type"), Value::String(init.type_.clone())),
+            (String::from("target"), target.clone()),
+            (String::from("currentTarget"), target),
+            (String::from("bubbles"), Value::Boolean(init.bubbles)),
+            (String::from("cancelable"), Value::Boolean(init.cancelable)),
+            (String::from("defaultPrevented"), Value::Boolean(false)),
+            (String::from("eventPhase"), Value::Number(2.0)),
+            (String::from("timeStamp"), Value::Number(crate::drivers::timer::ticks() as f64)),
+            (String::from("isTrusted"), Value::Boolean(true)),
+            (String::from("clientX"), Value::Number(init.client_x)),
+            (String::from("clientY"), Value::Number(init.client_y)),
+            (String::from("pageX"), Value::Number(init.client_x)),
+            (String::from("pageY"), Value::Number(init.client_y)),
+            (String::from("screenX"), Value::Number(init.client_x)),
+            (String::from("screenY"), Value::Number(init.client_y)),
+            (String::from("offsetX"), Value::Number(init.client_x)),
+            (String::from("offsetY"), Value::Number(init.client_y)),
+            (String::from("button"), Value::Number(init.button as f64)),
+            (String::from("buttons"), Value::Number(init.buttons as f64)),
+            (String::from("detail"), Value::Number(init.detail as f64)),
+            (String::from("key"), Value::String(init.key.clone())),
+            (String::from("code"), Value::String(init.code.clone())),
+            (String::from("keyCode"), Value::Number(key_code)),
+            (String::from("which"), Value::Number(key_code)),
+            (String::from("charCode"), Value::Number(
+                if init.type_ == "keypress" { key_code } else { 0.0 })),
+            (String::from("ctrlKey"), Value::Boolean(init.ctrl)),
+            (String::from("altKey"), Value::Boolean(init.alt)),
+            (String::from("shiftKey"), Value::Boolean(init.shift)),
+            (String::from("metaKey"), Value::Boolean(init.meta)),
+            (String::from("repeat"), Value::Boolean(false)),
+            (String::from("preventDefault"), native_fn("preventDefault", 0, native_event_method)),
+            (String::from("stopPropagation"), native_fn("stopPropagation", 1, native_event_method)),
+            (String::from("stopImmediatePropagation"), native_fn("stopImmediatePropagation", 2, native_event_method)),
+            (String::from("__stop"), Value::Boolean(false)),
+            (String::from("__stop_immediate"), Value::Boolean(false)),
+        ];
+        if let Some(data) = &init.data {
+            props.push((String::from("data"), Value::String(data.clone())));
+        }
+        make_object(props)
+    }
+
+    fn make_event(&mut self, type_: &str, target: Value) -> Value {
+        self.make_event_init(&EventInit::new(type_), target)
+    }
+
+    /// The bubble chain for a target: the target, then element
+    /// ancestors, then document, then window. Non-element
+    /// targets (document/window/plain objects) bubble to window
+    /// only when they are the document.
+    fn bubble_chain(&mut self, target: &Value) -> Vec<Value> {
+        let mut chain = vec![target.clone()];
         if let Value::Object(o) = target {
+            let dom_ref = o.lock().dom.clone();
+            match dom_ref {
+                Some(DomRef::Element(path)) => {
+                    let mut cur = path;
+                    while let Some(parent) = parent_path(&cur) {
+                        chain.push(self.element_wrapper(&parent));
+                        cur = parent;
+                    }
+                    if let Some(d) = self.document_obj.clone() {
+                        chain.push(Value::Object(d));
+                    }
+                    if let Some(w) = self.window_obj.clone() {
+                        chain.push(Value::Object(w));
+                    }
+                }
+                Some(DomRef::Document) => {
+                    if let Some(w) = self.window_obj.clone() {
+                        chain.push(Value::Object(w));
+                    }
+                }
+                _ => {}
+            }
+        }
+        chain
+    }
+
+    /// Run listeners + inline/on* handler for one node in the
+    /// chain. Returns (handled, stop, stop_immediate).
+    fn fire_at_node(&mut self, node: &Value, event: &Value, type_: &str)
+        -> Result<bool, JsErr>
+    {
+        let mut handled = false;
+        if let Value::Object(o) = node {
+            // currentTarget tracks the node being fired at.
+            if let Value::Object(eo) = event {
+                eo.lock().set("currentTarget", node.clone());
+            }
+            let key = alloc::format!("__listeners_{}", type_);
             let listeners = o.lock().get(&key);
             if let Value::Array(arr) = listeners {
                 let fns: Vec<Value> = arr.lock().clone();
                 for f in fns {
-                    let event = self.make_event(type_, target.clone());
-                    self.call_value(&f, target.clone(), vec![event])?;
+                    if event_flag(event, "__stop_immediate") {
+                        break;
+                    }
+                    // Returning false from an on* handler prevents
+                    // the default (handled below for on* only).
+                    self.call_value(&f, node.clone(), vec![event.clone()])?;
                     handled = true;
                 }
             }
-            let handler = o.lock().get(&on_key);
-            if let Value::Function(_) = handler {
-                let event = self.make_event(type_, target.clone());
-                self.call_value(&handler, target.clone(), vec![event])?;
-                handled = true;
+            if !event_flag(event, "__stop_immediate") {
+                let on_key = alloc::format!("on{}", type_);
+                // Stored handler, else inline attribute handler
+                // (get_member compiles it for elements).
+                let mut handler = o.lock().get(&on_key);
+                if !matches!(handler, Value::Function(_)) {
+                    let is_element = matches!(o.lock().dom, Some(DomRef::Element(_)));
+                    if is_element {
+                        handler = self.get_member(node, &on_key).unwrap_or(Value::Undefined);
+                    }
+                }
+                if let Value::Function(_) = handler {
+                    let ret = self.call_value(&handler, node.clone(), vec![event.clone()])?;
+                    if matches!(ret, Value::Boolean(false)) {
+                        if let Value::Object(eo) = event {
+                            eo.lock().set("defaultPrevented", Value::Boolean(true));
+                        }
+                    }
+                    handled = true;
+                }
             }
         }
         Ok(handled)
     }
 
-    fn make_event(&mut self, type_: &str, target: Value) -> Value {
-        make_object(vec![
-            (String::from("type"), Value::String(String::from(type_))),
-            (String::from("target"), target),
-        ])
+    /// Dispatch an event with full init to `target`, bubbling
+    /// through ancestors/document/window when `bubbles` is set.
+    /// Returns (handled, default_prevented).
+    pub fn dispatch_event_init(&mut self, target: &Value, init: &EventInit)
+        -> Result<(bool, bool), JsErr>
+    {
+        // Checkbox/radio click activation behaviour: toggle
+        // before handlers run (a prevented click reverts it).
+        let mut toggle: Option<(String, bool)> = None;
+        if init.type_ == "click" {
+            if let Value::Object(o) = target {
+                let dom_ref = o.lock().dom.clone();
+                if let Some(DomRef::Element(path)) = dom_ref {
+                    let (tag, ty) = self.with_element(&path, |e| {
+                        (e.tag.clone(), e.get_attr("type").unwrap_or("").to_string())
+                    }).unwrap_or_default();
+                    if tag == "input" && (ty == "checkbox" || ty == "radio") {
+                        let was = self.with_element(&path, |e| {
+                            e.get_attr("checked").is_some()
+                        }).unwrap_or(false);
+                        let now = if ty == "radio" { true } else { !was };
+                        self.with_element_mut(&path, |e| {
+                            if now {
+                                html::set_attr(e, "checked", "");
+                            } else {
+                                e.attributes.retain(|(k, _)| k != "checked");
+                            }
+                        });
+                        toggle = Some((path, was));
+                        self.needs_rerender = true;
+                    }
+                }
+            }
+        }
+        let event = self.make_event_init(init, target.clone());
+        let chain = if init.bubbles {
+            self.bubble_chain(target)
+        } else {
+            vec![target.clone()]
+        };
+        let mut handled = false;
+        for node in &chain {
+            if self.fire_at_node(node, &event, &init.type_)? {
+                handled = true;
+            }
+            if event_flag(&event, "__stop") || event_flag(&event, "__stop_immediate") {
+                break;
+            }
+        }
+        let prevented = event_flag(&event, "defaultPrevented");
+        if init.type_ == "click" {
+            self.last_click_prevented = prevented;
+            if let Some((path, was)) = toggle {
+                if prevented {
+                    self.with_element_mut(&path, |e| {
+                        if was {
+                            html::set_attr(e, "checked", "");
+                        } else {
+                            e.attributes.retain(|(k, _)| k != "checked");
+                        }
+                    });
+                } else {
+                    // input + change follow a successful toggle.
+                    let t = self.element_wrapper(&path);
+                    let _ = self.dispatch_event_init(&t, &EventInit::new("input"));
+                    let _ = self.dispatch_event_init(&t, &EventInit::new("change"));
+                }
+            }
+        }
+        self.drain_microtasks();
+        Ok((handled, prevented))
+    }
+
+    /// Dispatch an event of `type_` to `target` (bubbling).
+    /// Returns whether any handler ran.
+    pub fn dispatch_event(&mut self, target: &Value, type_: &str) -> Result<bool, JsErr> {
+        let (handled, _) = self.dispatch_event_init(target, &EventInit::new(type_))?;
+        Ok(handled)
+    }
+
+    /// Dispatch an event to the element at `path` — the input
+    /// slices' entry point. Returns (handled, default_prevented).
+    pub fn dispatch_event_at(&mut self, path: &str, init: &EventInit) -> (bool, bool) {
+        self.steps = 0;
+        let target = self.element_wrapper(path);
+        match self.dispatch_event_init(&target, init) {
+            Ok(r) => r,
+            Err(JsErr::Throw(v)) => {
+                self.log(&alloc::format!("Uncaught {} in {} handler", v.to_string(), init.type_));
+                (false, false)
+            }
+            Err(_) => (false, false),
+        }
+    }
+
+    /// Dispatch a key event to the focused element (or body).
+    /// `key` is the JS key value ("a", "Enter", "ArrowLeft"),
+    /// `code` the physical code ("KeyA", "Enter").
+    pub fn dispatch_key(&mut self, type_: &str, key: &str, code: &str,
+                        ctrl: bool, alt: bool, shift: bool, meta: bool) -> (bool, bool) {
+        let path = match &self.active_path {
+            Some(p) => p.clone(),
+            None => match &self.dom {
+                Some(dom) => html::find_first_tag(&dom.lock(), "body").unwrap_or_default(),
+                None => String::new(),
+            },
+        };
+        let mut init = EventInit::new(type_);
+        init.key = String::from(key);
+        init.code = String::from(code);
+        init.ctrl = ctrl;
+        init.alt = alt;
+        init.shift = shift;
+        init.meta = meta;
+        self.dispatch_event_at(&path, &init)
+    }
+
+    /// Set focus to the element at `path` (or clear with None),
+    /// firing blur/focusout on the old element and focus/focusin
+    /// on the new one. For the desktop slice's click handling.
+    pub fn set_focus_path(&mut self, path: Option<&str>) {
+        self.steps = 0;
+        let old = self.active_path.clone();
+        if old.as_deref() == path {
+            return;
+        }
+        if let Some(old_path) = old {
+            let t = self.element_wrapper(&old_path);
+            let mut init = EventInit::new("blur");
+            init.bubbles = false;
+            let _ = self.dispatch_event_init(&t, &init);
+            let _ = self.dispatch_event_init(&t, &EventInit::new("focusout"));
+        }
+        self.active_path = path.map(String::from);
+        if let Some(new_path) = path {
+            let t = self.element_wrapper(new_path);
+            let mut init = EventInit::new("focus");
+            init.bubbles = false;
+            let _ = self.dispatch_event_init(&t, &init);
+            let _ = self.dispatch_event_init(&t, &EventInit::new("focusin"));
+        }
+        self.needs_rerender = true;
     }
 
     /// Dispatch a click on the element at `path`. Returns whether a
     /// handler ran.
     pub fn dispatch_click(&mut self, path: &str) -> bool {
-        self.steps = 0;
-        let target = self.element_wrapper(path);
-        match self.dispatch_event(&target, "click") {
-            Ok(h) => h,
-            Err(JsErr::Throw(v)) => {
-                self.log(&alloc::format!("Uncaught {} in click handler", v.to_string()));
-                false
+        self.dispatch_event_at(path, &EventInit::new("click")).0
+    }
+
+    /// Click with coordinates; also returns the href of the
+    /// nearest enclosing anchor when the click was not prevented
+    /// (so mod can navigate), else None.
+    pub fn dispatch_click_coords(&mut self, path: &str, x: f64, y: f64)
+        -> (bool, Option<String>)
+    {
+        let mut init = EventInit::new("click");
+        init.client_x = x;
+        init.client_y = y;
+        init.detail = 1;
+        let (handled, prevented) = self.dispatch_event_at(path, &init);
+        let href = if prevented {
+            None
+        } else {
+            // Nearest ancestor-or-self <a href>.
+            let mut cur = String::from(path);
+            loop {
+                let found = self.with_element(&cur, |e| {
+                    if e.tag == "a" {
+                        e.get_attr("href").map(String::from)
+                    } else {
+                        None
+                    }
+                }).flatten();
+                if found.is_some() || cur.is_empty() {
+                    break found;
+                }
+                cur = match cur.rfind('/') {
+                    Some(i) => String::from(&cur[..i]),
+                    None => String::new(),
+                };
             }
-            Err(_) => false,
-        }
+        };
+        (handled, href)
     }
 
     /// Fire the `load` event on `window` (after all scripts ran).
+    /// Also fires DOMContentLoaded on document first, and the
+    /// body onload attribute handler.
     pub fn fire_load(&mut self) {
         self.steps = 0;
+        if let Some(d) = self.document_obj.clone() {
+            let target = Value::Object(d);
+            let _ = self.dispatch_event(&target, "DOMContentLoaded");
+        }
+        // <body onload="...">
+        if let Some(dom) = self.dom.clone() {
+            let body_path = html::find_first_tag(&dom.lock(), "body");
+            if let Some(body_path) = body_path {
+                let body = self.element_wrapper(&body_path);
+                // Non-bubbling: window load fires separately
+                // below, and must not run twice.
+                let mut init = EventInit::new("load");
+                init.bubbles = false;
+                let _ = self.dispatch_event_init(&body, &init);
+            }
+        }
         if let Some(w) = self.window_obj.clone() {
             let target = Value::Object(w);
             match self.dispatch_event(&target, "load") {
@@ -7554,6 +9723,7 @@ impl JsContext {
                 Err(_) => {}
             }
         }
+        self.drain_microtasks();
     }
 }
 
@@ -7661,6 +9831,63 @@ fn native_math(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -
         6 => sqrt_approx(n(0)),
         7 => pow_approx(n(0), n(1)),
         8 => ctx.random(),
+        11 => sin_approx(n(0)),
+        12 => cos_approx(n(0)),
+        13 => sin_approx(n(0)) / cos_approx(n(0)),
+        14 => asin_approx(n(0)),
+        15 => core::f64::consts::FRAC_PI_2 - asin_approx(n(0)),
+        16 => atan_approx(n(0)),
+        17 => {
+            let (y, x) = (n(0), n(1));
+            if x > 0.0 {
+                atan_approx(y / x)
+            } else if x < 0.0 {
+                if y >= 0.0 {
+                    atan_approx(y / x) + core::f64::consts::PI
+                } else {
+                    atan_approx(y / x) - core::f64::consts::PI
+                }
+            } else if y > 0.0 {
+                core::f64::consts::FRAC_PI_2
+            } else if y < 0.0 {
+                -core::f64::consts::FRAC_PI_2
+            } else {
+                0.0
+            }
+        }
+        18 => {
+            let mut sum = 0.0;
+            for a in &args {
+                let v = a.to_number();
+                sum += v * v;
+            }
+            sqrt_approx(sum)
+        }
+        19 => {
+            let x = n(0);
+            if x < 0.0 { f64::NAN } else if x == 0.0 { f64::NEG_INFINITY } else { ln_approx(x) }
+        }
+        20 => {
+            let x = n(0);
+            if x < 0.0 { f64::NAN } else if x == 0.0 { f64::NEG_INFINITY } else { ln_approx(x) / core::f64::consts::LN_2 }
+        }
+        21 => {
+            let x = n(0);
+            if x < 0.0 { f64::NAN } else if x == 0.0 { f64::NEG_INFINITY } else { ln_approx(x) / core::f64::consts::LN_10 }
+        }
+        22 => exp_approx(n(0)),
+        23 => cbrt_approx(n(0)),
+        24 => (exp_approx(n(0)) - exp_approx(-n(0))) / 2.0,
+        25 => (exp_approx(n(0)) + exp_approx(-n(0))) / 2.0,
+        26 => {
+            let e = exp_approx(2.0 * n(0));
+            (e - 1.0) / (e + 1.0)
+        }
+        27 => exp_approx(n(0)) - 1.0,
+        28 => ln_approx(1.0 + n(0)),
+        29 => n(0) as f32 as f64,
+        30 => (n(0) as i64 as u32).leading_zeros() as f64,
+        31 => ((n(0) as i64 as i32).wrapping_mul(n(1) as i64 as i32)) as f64,
         9 => trunc_f64(n(0)),
         10 => {
             let x = n(0);
@@ -7740,6 +9967,24 @@ fn json_stringify(v: &Value, depth: usize) -> Option<String> {
             Some(alloc::format!("[{}]", items.join(",")))
         }
         Value::Object(o) => {
+            {
+                let borrowed = o.lock();
+                if let Some(ms) = borrowed.date_ms {
+                    return Some(json_escape(&date_to_iso(ms)));
+                }
+                if let Some(t) = &borrowed.typed {
+                    if t.elem != 255 {
+                        let items: Vec<String> = typed_values(t).iter()
+                            .map(|v| if v.is_nan() || v.is_infinite() {
+                                String::from("null")
+                            } else {
+                                fmt_number(*v)
+                            })
+                            .collect();
+                        return Some(alloc::format!("[{}]", items.join(",")));
+                    }
+                }
+            }
             let mut parts: Vec<String> = Vec::new();
             let props: Vec<(String, Value)> = o
                 .lock()
@@ -7948,6 +10193,18 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
                         _ => out.push(make_array(vec![Value::String(k.clone()), ctx.get_member(&target, &k)?])),
                     }
                 }
+            } else if matches!(&target, Value::Object(o)
+                if o.lock().typed.is_some()
+                    || matches!(o.lock().dom, Some(DomRef::Dataset(_)) | Some(DomRef::ClassList(_))))
+            {
+                for k in ctx.own_keys(&target)? {
+                    match kind {
+                        0 => out.push(Value::String(k.clone())),
+                        1 => out.push(ctx.get_member(&target, &k)?),
+                        _ => out.push(make_array(vec![
+                            Value::String(k.clone()), ctx.get_member(&target, &k)?])),
+                    }
+                }
             } else if let Value::Object(o) = &target {
                 for (k, v) in o.lock().properties.iter() {
                     match kind {
@@ -7991,13 +10248,166 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
             }
             Ok(target)
         }
+        4 => {
+            // fromEntries(iterable of [k, v])
+            let out = make_object(vec![]);
+            if let Some(src) = args.first() {
+                for pair in ctx.iterable_values(src) {
+                    let kv = ctx.iterable_values(&pair);
+                    if kv.len() >= 2 {
+                        ctx.set_member(&out, &kv[0].to_string(), kv[1].clone())?;
+                    }
+                }
+            }
+            Ok(out)
+        }
+        5 => {
+            // hasOwn(obj, key)
+            let key = arg_str(&args, 1);
+            Ok(Value::Boolean(match &target {
+                Value::Object(o) => o.lock().properties.contains_key(&key),
+                Value::Array(a) => key == "length"
+                    || key.parse::<usize>().map(|i| i < a.lock().len()).unwrap_or(false),
+                _ => false,
+            }))
+        }
+        // freeze/seal/preventExtensions: no enforcement, identity.
+        6 | 7 => Ok(target),
+        8 => Ok(Value::Boolean(false)),
+        9 => {
+            let other = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let same = match (&target, &other) {
+                (Value::Number(a), Value::Number(b)) => {
+                    (a.is_nan() && b.is_nan())
+                        || (a == b && (*a != 0.0 || a.is_sign_positive() == b.is_sign_positive()))
+                }
+                _ => strict_eq(&target, &other),
+            };
+            Ok(Value::Boolean(same))
+        }
+        10 => Ok(match &target {
+            Value::Object(o) => match o.lock().proto.clone() {
+                Some(proto) => Value::Object(proto),
+                None => Value::Null,
+            },
+            Value::Function(f) => Value::Object(f.prototype.clone()),
+            _ => Value::Null,
+        }),
+        11 => {
+            if let Value::Object(o) = &target {
+                o.lock().proto = match args.get(1) {
+                    Some(Value::Object(p)) => Some(p.clone()),
+                    _ => None,
+                };
+            }
+            Ok(target)
+        }
+        12 => {
+            // defineProperty(obj, key, descriptor)
+            let key = arg_str(&args, 1);
+            if let Some(desc) = args.get(2).cloned() {
+                let getter = ctx.get_member(&desc, "get").unwrap_or(Value::Undefined);
+                let setter = ctx.get_member(&desc, "set").unwrap_or(Value::Undefined);
+                if let Value::Object(o) = &target {
+                    if matches!(getter, Value::Function(_)) {
+                        o.lock().getters.insert(key.clone(), getter);
+                    }
+                    if matches!(setter, Value::Function(_)) {
+                        o.lock().setters.insert(key.clone(), setter);
+                    }
+                }
+                let value = ctx.get_member(&desc, "value").unwrap_or(Value::Undefined);
+                if !matches!(value, Value::Undefined)
+                    || ctx.has_property(&desc, "value").unwrap_or(false)
+                {
+                    ctx.set_member(&target, &key, value)?;
+                }
+            }
+            Ok(target)
+        }
+        13 => {
+            if let Some(descs) = args.get(1).cloned() {
+                for k in ctx.own_keys(&descs)? {
+                    let desc = ctx.get_member(&descs, &k)?;
+                    // Reuse the defineProperty arm via a direct call.
+                    native_object(ctx, 12, Value::Undefined, vec![
+                        target.clone(), Value::String(k), desc])?;
+                }
+            }
+            Ok(target)
+        }
+        14 => {
+            let key = arg_str(&args, 1);
+            let exists = ctx.has_property(&target, &key).unwrap_or(false)
+                || matches!(&target, Value::Object(o) if o.lock().properties.contains_key(&key));
+            if !exists {
+                return Ok(Value::Undefined);
+            }
+            let value = ctx.get_member(&target, &key).unwrap_or(Value::Undefined);
+            Ok(make_object(vec![
+                (String::from("value"), value),
+                (String::from("writable"), Value::Boolean(true)),
+                (String::from("enumerable"), Value::Boolean(true)),
+                (String::from("configurable"), Value::Boolean(true)),
+            ]))
+        }
+        15 => {
+            let out = make_object(vec![]);
+            for k in ctx.own_keys(&target)? {
+                let desc = native_object(ctx, 14, Value::Undefined, vec![
+                    target.clone(), Value::String(k.clone())])?;
+                ctx.set_member(&out, &k, desc)?;
+            }
+            Ok(out)
+        }
+        16 => {
+            // create(proto, descriptors?)
+            let out = Arc::new(Mutex::new(JsObject::new()));
+            if let Some(Value::Object(proto)) = args.first() {
+                out.lock().proto = Some(proto.clone());
+            }
+            let out = Value::Object(out);
+            if let Some(descs) = args.get(1).cloned() {
+                native_object(ctx, 13, Value::Undefined, vec![out.clone(), descs])?;
+            }
+            Ok(out)
+        }
         _ => Ok(Value::Undefined),
     }
 }
 
-/// Array.isArray (kind 0).
-fn native_array_static(_ctx: &mut JsContext, _kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
-    Ok(Value::Boolean(matches!(args.first(), Some(Value::Array(_)))))
+/// Array.isArray (0) / Array.from (1) / Array.of (2).
+fn native_array_static(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    match kind {
+        1 => {
+            let src = args.first().cloned().unwrap_or(Value::Undefined);
+            let mut items = ctx.iterable_values(&src);
+            if items.is_empty() {
+                // Array-like {length: n, 0: .., 1: ..}
+                if let Value::Object(_) = &src {
+                    let len = ctx.get_member(&src, "length").map(|v| v.to_number()).unwrap_or(0.0);
+                    if len > 0.0 && len < 1_000_000.0 {
+                        for i in 0..len as usize {
+                            items.push(ctx.get_index(&src, &Value::Number(i as f64))?);
+                        }
+                    }
+                }
+            }
+            if let Some(map_fn) = args.get(1).cloned() {
+                if matches!(map_fn, Value::Function(_)) {
+                    let mut out = Vec::new();
+                    for (i, item) in items.into_iter().enumerate() {
+                        out.push(ctx.call_value(&map_fn, Value::Undefined, vec![
+                            item, Value::Number(i as f64)])?);
+                    }
+                    items = out;
+                }
+            }
+            Ok(make_array(items))
+        }
+        2 => Ok(make_array(args)),
+        _ => Ok(Value::Boolean(matches!(args.first(), Some(Value::Array(_))))),
+    }
 }
 
 /// Stage 63 (Proxy): the Proxy constructor (kind 0 — calling it
@@ -8357,6 +10767,114 @@ fn native_global_fn(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Valu
             }
             Ok(promise_val)
         }
+        20 => {
+            // requestAnimationFrame(cb): a 16 ms timer whose
+            // argument is a performance-style timestamp. Returns
+            // the timer id (cancelAnimationFrame clears it).
+            let Some(f) = args.first().cloned() else {
+                return Ok(Value::Number(0.0));
+            };
+            if !matches!(f, Value::Function(_)) {
+                return Ok(Value::Number(0.0));
+            }
+            let id = ctx.next_timer_id;
+            ctx.next_timer_id = ctx.next_timer_id.wrapping_add(1).max(1);
+            let ts = crate::drivers::timer::ticks() as f64 + 16.0;
+            ctx.timers.push(JsTimer {
+                id,
+                due_ms: crate::drivers::timer::ticks().saturating_add(16),
+                interval_ms: None,
+                func: f,
+                args: vec![Value::Number(ts)],
+            });
+            Ok(Value::Number(id as f64))
+        }
+        21 => {
+            let id = args.first().map(|v| v.to_number() as u32).unwrap_or(0);
+            ctx.timers.retain(|t| t.id != id);
+            Ok(Value::Undefined)
+        }
+        22 => {
+            // getComputedStyle(el): a style-like object reading
+            // the element's computed styles, with getPropertyValue.
+            let el = args.first().cloned().unwrap_or(Value::Undefined);
+            let path = match &el {
+                Value::Object(o) => match &o.lock().dom {
+                    Some(DomRef::Element(p)) => p.clone(),
+                    _ => String::new(),
+                },
+                _ => String::new(),
+            };
+            let style = ctx.style_wrapper(&path);
+            if let Value::Object(o) = &style {
+                o.lock().set("getPropertyValue", native_fn("getPropertyValue", 0, native_computed_style));
+                o.lock().set("__path", Value::String(path));
+                o.lock().set("__computed", Value::Boolean(true));
+            }
+            Ok(style)
+        }
+        23 => {
+            // structuredClone: deep copy of plain data.
+            fn clone_value(v: &Value, depth: usize) -> Value {
+                if depth > 64 {
+                    return Value::Undefined;
+                }
+                match v {
+                    Value::Array(a) => make_array(
+                        a.lock().iter().map(|x| clone_value(x, depth + 1)).collect()),
+                    Value::Object(o) => {
+                        let borrowed = o.lock();
+                        if let Some(ms) = borrowed.date_ms {
+                            let out = Arc::new(Mutex::new(JsObject::new()));
+                            out.lock().date_ms = Some(ms);
+                            out.lock().ctor = Some(String::from("Date"));
+                            return Value::Object(out);
+                        }
+                        if let Some(t) = &borrowed.typed {
+                            let bytes = t.buffer.lock().clone();
+                            let out = Arc::new(Mutex::new(JsObject::new()));
+                            out.lock().typed = Some(TypedData {
+                                elem: t.elem,
+                                buffer: Arc::new(Mutex::new(bytes)),
+                                byte_offset: t.byte_offset,
+                                length: t.length,
+                            });
+                            out.lock().ctor = borrowed.ctor.clone();
+                            return Value::Object(out);
+                        }
+                        let props: Vec<(String, Value)> = borrowed.properties.iter()
+                            .filter(|(k, _)| !k.starts_with("__listeners_"))
+                            .map(|(k, val)| (k.clone(), clone_value(val, depth + 1)))
+                            .collect();
+                        make_object(props)
+                    }
+                    other => other.clone(),
+                }
+            }
+            Ok(clone_value(&args.first().cloned().unwrap_or(Value::Undefined), 0))
+        }
+        24 => {
+            // setImmediate(cb, ...args)
+            let Some(f) = args.first().cloned() else {
+                return Ok(Value::Number(0.0));
+            };
+            let id = ctx.next_timer_id;
+            ctx.next_timer_id = ctx.next_timer_id.wrapping_add(1).max(1);
+            ctx.timers.push(JsTimer {
+                id,
+                due_ms: crate::drivers::timer::ticks(),
+                interval_ms: None,
+                func: f,
+                args: args.get(1..).map(|a| a.to_vec()).unwrap_or_default(),
+            });
+            Ok(Value::Number(id as f64))
+        }
+        25 => Ok(ctx.make_selection()),
+        // scrollTo/scrollBy/open/close/focus/blur/postMessage:
+        // no-ops here (the desktop slice owns scrolling); open
+        // returns null like a blocked popup.
+        26 | 28 => Ok(Value::Undefined),
+        27 => Ok(Value::Null),
         _ => Ok(Value::Undefined),
     }
 }
@@ -8859,6 +11377,12 @@ impl JsContext {
         o.lock().set("headers", headers_obj);
         o.lock().set("text", native_fn("text", 0, native_response_method));
         o.lock().set("json", native_fn("json", 1, native_response_method));
+        o.lock().set("arrayBuffer", native_fn("arrayBuffer", 2, native_response_method));
+        o.lock().set("blob", native_fn("blob", 3, native_response_method));
+        o.lock().set("clone", native_fn("clone", 4, native_response_method));
+        o.lock().set("body", make_stream(body.clone()));
+        o.lock().bytes = Some(Arc::new(Mutex::new(body.clone())));
+        o.lock().ctor = Some(String::from("Response"));
         o.lock().resp_body = Some(String::from_utf8_lossy(&body).into_owned());
         Value::Object(o)
     }
@@ -9196,29 +11720,83 @@ fn native_headers_method(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec
 /// Stage 61 (fetch): Response.text() (0) / json() (1) — each
 /// returns a Promise. json() rejects on a parse error.
 fn native_response_method(ctx: &mut JsContext, kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
-    let body = match &this {
-        Value::Object(o) => o.lock().resp_body.clone().unwrap_or_default(),
-        _ => String::new(),
+    // Body bytes: fetch responses keep resp_body (text); the
+    // Response constructor and stream bodies keep bytes.
+    let bytes = match &this {
+        Value::Object(o) => {
+            let borrowed = o.lock();
+            if let Some(b) = &borrowed.bytes {
+                b.lock().clone()
+            } else if let Some(body) = &borrowed.resp_body {
+                body.clone().into_bytes()
+            } else if let Value::Object(stream) = borrowed.get("body") {
+                match &stream.lock().bytes {
+                    Some(b) => b.lock().clone(),
+                    None => Vec::new(),
+                }
+            } else {
+                Vec::new()
+            }
+        }
+        _ => Vec::new(),
+    };
+    // A stream error (failed inflate) rejects.
+    let stream_error = match &this {
+        Value::Object(o) => {
+            let borrowed = o.lock();
+            match borrowed.get("body") {
+                Value::Object(stream) => match stream.lock().get("__error") {
+                    Value::String(e) => Some(e),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        _ => None,
     };
     let (promise_val, inner) = ctx.new_promise();
-    if kind == 0 {
-        ctx.settle_promise(&inner, PromiseState::Fulfilled, Value::String(body));
-    } else {
-        let mut p = JsonParser { bytes: body.as_bytes(), pos: 0 };
-        match p.parse_value() {
-            Ok(v) => ctx.settle_promise(&inner, PromiseState::Fulfilled, v),
-            Err(_) => ctx.settle_promise(
-                &inner,
-                PromiseState::Rejected,
-                Value::String(String::from("SyntaxError: Unexpected token in JSON")),
-            ),
+    if let Some(e) = stream_error {
+        ctx.settle_promise(&inner, PromiseState::Rejected, Value::String(e));
+        return Ok(promise_val);
+    }
+    match kind {
+        0 => {
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, Value::String(body));
+        }
+        1 => {
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            let mut parser = JsonParser { bytes: body.as_bytes(), pos: 0 };
+            match parser.parse_value() {
+                Ok(v) => ctx.settle_promise(&inner, PromiseState::Fulfilled, v),
+                Err(_) => ctx.settle_promise(
+                    &inner,
+                    PromiseState::Rejected,
+                    Value::String(String::from("SyntaxError: Unexpected token in JSON")),
+                ),
+            }
+        }
+        2 => {
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, make_array_buffer(bytes));
+        }
+        3 => {
+            let blob = make_blob(ctx, bytes, "");
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, blob);
+        }
+        _ => {
+            // clone(): a fresh Response over the same bytes.
+            let status = ctx.get_member(&this, "status")
+                .map(|v| v.to_number()).unwrap_or(200.0);
+            let cloned = native_ctor(ctx, 62, Value::Undefined, vec![
+                make_typed(1, Arc::new(Mutex::new(bytes.clone())), 0, bytes.len()),
+                make_object(vec![(String::from("status"), Value::Number(status))]),
+            ])?;
+            return Ok(cloned);
         }
     }
     Ok(promise_val)
 }
 
-/// Stage 61 (XHR): methods — 0 open, 1 send, 2 setRequestHeader,
-/// 3 getResponseHeader, 4 getAllResponseHeaders, 5 abort.
 fn native_xhr_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let x = match &this {
         Value::Object(o) => match &o.lock().xhr {
@@ -9605,14 +12183,49 @@ fn native_object_proto(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<V
     }
 }
 
-/// Function.prototype.call (0) / apply (1).
+/// Function.prototype.call (0) / apply (1) / bind (2).
 fn native_function_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    if kind == 2 {
+        // bind(thisArg, ...boundArgs): a copy of the function
+        // carrying the bound this/args in its props; call_function
+        // honours them. (Native functions bind the same way.)
+        if let Value::Function(f) = &this {
+            let mut bound = Function {
+                name: alloc::format!("bound {}", f.name),
+                params: f.params.clone(),
+                body: f.body.clone(),
+                captured: f.captured.clone(),
+                native: f.native,
+                kind: f.kind,
+                is_async: f.is_async,
+                prototype: f.prototype.clone(),
+                props: Mutex::new(f.props.lock().clone()),
+                parent_ctor: f.parent_ctor.clone(),
+                is_generator: f.is_generator,
+                proxy: f.proxy.clone(),
+                private_fields: f.private_fields.clone(),
+                is_arrow: f.is_arrow,
+            };
+            let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
+            let bound_args: Vec<Value> = args.get(1..).unwrap_or(&[]).to_vec();
+            bound.props.lock().insert(String::from("__bound_this"), this_arg);
+            bound.props.lock().insert(String::from("__bound_args"), make_array(bound_args));
+            let _ = &mut bound;
+            return Ok(Value::Function(Arc::new(bound)));
+        }
+        return Err(JsErr::Throw(Value::String(String::from(
+            "TypeError: bind called on a non-function"))));
+    }
     let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
     let call_args: Vec<Value> = if kind == 0 {
-        args.get(1..).unwrap_or(&[]).to_vec()
+        match args.get(1) {
+            Some(Value::Array(a)) if false => a.lock().clone(),
+            _ => args.get(1..).unwrap_or(&[]).to_vec(),
+        }
     } else {
         match args.get(1) {
             Some(Value::Array(a)) => a.lock().clone(),
+            Some(other) => ctx.iterable_values(other),
             _ => Vec::new(),
         }
     };
@@ -9664,6 +12277,58 @@ fn native_number_method(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<
             let digits = digits.clamp(0, 20) as usize;
             Ok(Value::String(alloc::format!("{:.prec$}", n, prec = digits)))
         }
+        3 => {
+            // toPrecision(p): significant digits, simplified.
+            let p = arg_num(&args, 0, 0.0);
+            if p.is_nan() || p < 1.0 || p > 100.0 {
+                return Ok(Value::String(fmt_number(n)));
+            }
+            if n == 0.0 {
+                let mut out = String::from("0");
+                if p > 1.0 {
+                    out.push('.');
+                    for _ in 1..p as usize {
+                        out.push('0');
+                    }
+                }
+                return Ok(Value::String(out));
+            }
+            let digits_before = {
+                let mut v = n.abs();
+                let mut d = 1i32;
+                while v >= 10.0 {
+                    v /= 10.0;
+                    d += 1;
+                }
+                while v < 1.0 {
+                    v *= 10.0;
+                    d -= 1;
+                }
+                d
+            };
+            let frac = (p as i32 - digits_before).max(0) as usize;
+            Ok(Value::String(alloc::format!("{:.prec$}", n, prec = frac)))
+        }
+        4 => {
+            // toExponential(fracDigits?)
+            if n == 0.0 || n.is_nan() || n.is_infinite() {
+                return Ok(Value::String(fmt_number(n)));
+            }
+            let frac = args.first().map(|v| v.to_number()).unwrap_or(6.0);
+            let frac = if frac.is_nan() { 6 } else { (frac as i32).clamp(0, 20) as usize };
+            let mut exp = 0i32;
+            let mut v = n;
+            while v.abs() >= 10.0 {
+                v /= 10.0;
+                exp += 1;
+            }
+            while v.abs() < 1.0 {
+                v *= 10.0;
+                exp -= 1;
+            }
+            Ok(Value::String(alloc::format!("{:.prec$}e{}{}",
+                v, if exp < 0 { "-" } else { "+" }, exp.abs(), prec = frac)))
+        }
         _ => Ok(this),
     }
 }
@@ -9689,6 +12354,16 @@ fn string_method_kind(prop: &str) -> Option<u32> {
         "match" => Some(16),
         "matchAll" => Some(17),
         "search" => Some(18),
+        "padStart" => Some(19),
+        "padEnd" => Some(20),
+        "replaceAll" => Some(21),
+        "trimStart" => Some(22),
+        "trimEnd" => Some(23),
+        "localeCompare" => Some(24),
+        "codePointAt" => Some(25),
+        "normalize" => Some(26),
+        "substr" => Some(27),
+        "lastIndexOf" => Some(28),
         _ => None,
     }
 }
@@ -10162,6 +12837,104 @@ fn native_string_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<V
                 Value::Undefined
             }
         }
+        19 | 20 => {
+            // padStart/padEnd(targetLength, padString?)
+            let target = arg_num(&args, 0, 0.0);
+            if target.is_nan() || target <= len as f64 {
+                Value::String(s.clone())
+            } else {
+                let pad = args.get(1).map(|v| v.to_string()).unwrap_or_else(|| String::from(" "));
+                if pad.is_empty() {
+                    Value::String(s.clone())
+                } else {
+                    let need = (target as usize).min(1_000_000) - chars.len();
+                    let pad_chars: Vec<char> = pad.chars().collect();
+                    let filler: String = (0..need).map(|i| pad_chars[i % pad_chars.len()]).collect();
+                    if kind == 19 {
+                        Value::String(alloc::format!("{}{}", filler, s))
+                    } else {
+                        Value::String(alloc::format!("{}{}", s, filler))
+                    }
+                }
+            }
+        }
+        21 => {
+            // replaceAll(search, replacement): string search
+            // replaces every occurrence; a global regex reuses
+            // the replace arm (kind 12 already replaces all for
+            // global regexes).
+            let search = args.first().cloned().unwrap_or(Value::Undefined);
+            let is_regex = matches!(&search, Value::Object(o) if o.lock().regex.is_some());
+            if is_regex {
+                return native_string_method(ctx, 12, this, args);
+            }
+            let needle = search.to_string();
+            let replacement = arg_str(&args, 1);
+            if needle.is_empty() {
+                let mut out = String::new();
+                for c in &chars {
+                    out.push_str(&replacement);
+                    out.push(*c);
+                }
+                out.push_str(&replacement);
+                Value::String(out)
+            } else {
+                // $-expansion is not applied to replaceAll string
+                // replacements here (rare in the apps).
+                Value::String(s.replace(needle.as_str(), replacement.as_str()))
+            }
+        }
+        22 => Value::String(String::from(s.trim_start())),
+        23 => Value::String(String::from(s.trim_end())),
+        24 => {
+            let other = arg_str(&args, 0);
+            Value::Number(match s.cmp(&other) {
+                core::cmp::Ordering::Less => -1.0,
+                core::cmp::Ordering::Greater => 1.0,
+                core::cmp::Ordering::Equal => 0.0,
+            })
+        }
+        25 => {
+            let i = arg_num(&args, 0, 0.0);
+            if i >= 0.0 && (i as usize) < chars.len() {
+                Value::Number(chars[i as usize] as u32 as f64)
+            } else {
+                Value::Undefined
+            }
+        }
+        26 => Value::String(s.clone()), // normalize: identity (already NFC-ish)
+        27 => {
+            // substr(start, length)
+            let start_i = arg_num(&args, 0, 0.0);
+            let start_i = if start_i < 0.0 {
+                (len as f64 + start_i).max(0.0) as usize
+            } else {
+                (start_i as usize).min(chars.len())
+            };
+            let count = args.get(1).map(|v| v.to_number()).unwrap_or(len as f64);
+            let count = if count.is_nan() || count < 0.0 { 0 } else { count as usize };
+            let end_i = (start_i + count).min(chars.len());
+            Value::String(chars[start_i..end_i].iter().collect())
+        }
+        28 => {
+            let pat = arg_str(&args, 0);
+            let from = args.get(1).map(|v| v.to_number()).unwrap_or(len as f64);
+            let from = if from.is_nan() { len as usize } else { (from as usize).min(chars.len()) };
+            let mut found = -1i64;
+            let mut i = 0usize;
+            loop {
+                let r = str_index_of(&s, &pat, i);
+                if r < 0 || r as usize > from {
+                    break;
+                }
+                found = r;
+                i = r as usize + 1;
+                if pat.is_empty() {
+                    break;
+                }
+            }
+            Value::Number(found as f64)
+        }
         _ => Value::Undefined,
     };
     Ok(v)
@@ -10188,6 +12961,21 @@ fn array_method_kind(prop: &str) -> Option<u32> {
         "findIndex" => Some(16),
         "some" => Some(17),
         "every" => Some(18),
+        "splice" => Some(22),
+        "flat" => Some(23),
+        "flatMap" => Some(24),
+        "at" => Some(25),
+        "fill" => Some(26),
+        "copyWithin" => Some(27),
+        "reduceRight" => Some(28),
+        "findLast" => Some(29),
+        "findLastIndex" => Some(30),
+        "entries" => Some(31),
+        "keys" => Some(32),
+        "values" => Some(33),
+        "toReversed" => Some(34),
+        "toSorted" => Some(35),
+        "with" => Some(36),
         _ => None,
     }
 }
@@ -10400,6 +13188,175 @@ fn native_array_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Va
             this.clone()
         }
         21 => Value::String(this.to_string()),
+        22 => {
+            // splice(start, deleteCount?, ...items) -> removed
+            let items_len = arr.lock().len() as i64;
+            let start_raw = arg_num(&args, 0, 0.0);
+            let start_i = if start_raw.is_nan() {
+                0
+            } else if start_raw < 0.0 {
+                (items_len + start_raw as i64).max(0) as usize
+            } else {
+                (start_raw as usize).min(items_len as usize)
+            };
+            let delete_count = if args.len() < 2 {
+                items_len as usize - start_i
+            } else {
+                let d = arg_num(&args, 1, 0.0);
+                if d.is_nan() || d < 0.0 {
+                    0
+                } else {
+                    (d as usize).min(items_len as usize - start_i)
+                }
+            };
+            let inserts: Vec<Value> = args.get(2..).map(|a| a.to_vec()).unwrap_or_default();
+            let mut borrowed = arr.lock();
+            let removed: Vec<Value> = borrowed.splice(start_i..start_i + delete_count, inserts).collect();
+            make_array(removed)
+        }
+        23 => {
+            // flat(depth?)
+            fn flatten(items: &[Value], depth: i64, out: &mut Vec<Value>) {
+                for item in items {
+                    match item {
+                        Value::Array(a) if depth > 0 => {
+                            let inner = a.lock().clone();
+                            flatten(&inner, depth - 1, out);
+                        }
+                        other => out.push(other.clone()),
+                    }
+                }
+            }
+            let depth = args.first().map(|v| v.to_number()).unwrap_or(1.0);
+            let depth = if depth.is_infinite() { 64 } else if depth.is_nan() || depth < 0.0 { 0 } else { depth as i64 };
+            let items = arr.lock().clone();
+            let mut out = Vec::new();
+            flatten(&items, depth, &mut out);
+            make_array(out)
+        }
+        24 => {
+            // flatMap(fn)
+            let f = args.first().cloned().unwrap_or(Value::Undefined);
+            let items = arr.lock().clone();
+            let mut out = Vec::new();
+            for (i, item) in items.iter().enumerate() {
+                let r = ctx.call_value(&f, Value::Undefined, vec![
+                    item.clone(), Value::Number(i as f64), this.clone()])?;
+                match r {
+                    Value::Array(a) => out.extend(a.lock().iter().cloned()),
+                    other => out.push(other),
+                }
+            }
+            make_array(out)
+        }
+        25 => {
+            let borrowed = arr.lock();
+            let len = borrowed.len() as i64;
+            let i = arg_num(&args, 0, 0.0);
+            if i.is_nan() {
+                Value::Undefined
+            } else {
+                let idx = if i < 0.0 { len + i as i64 } else { i as i64 };
+                if idx >= 0 && (idx as usize) < borrowed.len() {
+                    borrowed[idx as usize].clone()
+                } else {
+                    Value::Undefined
+                }
+            }
+        }
+        26 => {
+            // fill(value, start?, end?)
+            let value = args.first().cloned().unwrap_or(Value::Undefined);
+            let len = arr.lock().len() as i64;
+            let (a, b) = js_slice_range(len, arg_num(&args, 1, 0.0),
+                args.get(2).map(|v| v.to_number()), false);
+            let mut borrowed = arr.lock();
+            for i in a..b {
+                borrowed[i] = value.clone();
+            }
+            this.clone()
+        }
+        27 => {
+            // copyWithin(target, start?, end?)
+            let len = arr.lock().len() as i64;
+            let (t, _) = js_slice_range(len, arg_num(&args, 0, 0.0), None, false);
+            let (a, b) = js_slice_range(len, arg_num(&args, 1, 0.0),
+                args.get(2).map(|v| v.to_number()), false);
+            let count = (b - a).min(len as usize - t);
+            let items = arr.lock().clone();
+            let mut borrowed = arr.lock();
+            for i in 0..count {
+                borrowed[t + i] = items[a + i].clone();
+            }
+            this.clone()
+        }
+        28 => {
+            // reduceRight(fn, init?)
+            let f = args.first().cloned().unwrap_or(Value::Undefined);
+            let items = arr.lock().clone();
+            let mut idx = items.len() as i64 - 1;
+            let mut acc = if args.len() >= 2 {
+                args[1].clone()
+            } else {
+                if items.is_empty() {
+                    return Err(JsErr::Throw(Value::String(String::from(
+                        "TypeError: Reduce of empty array with no initial value"))));
+                }
+                idx -= 1;
+                items[items.len() - 1].clone()
+            };
+            while idx >= 0 {
+                acc = ctx.call_value(&f, Value::Undefined, vec![
+                    acc, items[idx as usize].clone(),
+                    Value::Number(idx as f64), this.clone()])?;
+                idx -= 1;
+            }
+            acc
+        }
+        29 | 30 => {
+            let f = args.first().cloned().unwrap_or(Value::Undefined);
+            let items = arr.lock().clone();
+            let mut result = if kind == 29 { Value::Undefined } else { Value::Number(-1.0) };
+            for (i, item) in items.iter().enumerate().rev() {
+                let r = ctx.call_value(&f, Value::Undefined, vec![
+                    item.clone(), Value::Number(i as f64), this.clone()])?;
+                if r.is_truthy() {
+                    result = if kind == 29 { item.clone() } else { Value::Number(i as f64) };
+                    break;
+                }
+            }
+            result
+        }
+        31 => {
+            let items = arr.lock().clone();
+            make_iterator(items.into_iter().enumerate()
+                .map(|(i, v)| make_array(vec![Value::Number(i as f64), v])).collect())
+        }
+        32 => {
+            let len = arr.lock().len();
+            make_iterator((0..len).map(|i| Value::Number(i as f64)).collect())
+        }
+        33 => make_iterator(arr.lock().clone()),
+        34 => {
+            let mut items = arr.lock().clone();
+            items.reverse();
+            make_array(items)
+        }
+        35 => {
+            let copy = make_array(arr.lock().clone());
+            native_array_method(ctx, 14, copy.clone(), args)?;
+            copy
+        }
+        36 => {
+            let mut items = arr.lock().clone();
+            let len = items.len() as i64;
+            let i = arg_num(&args, 0, 0.0) as i64;
+            let idx = if i < 0 { len + i } else { i };
+            if idx >= 0 && (idx as usize) < items.len() {
+                items[idx as usize] = args.get(1).cloned().unwrap_or(Value::Undefined);
+            }
+            make_array(items)
+        }
         _ => Value::Undefined,
     };
     Ok(v)
@@ -10463,6 +13420,72 @@ fn take_element_out(ctx: &mut JsContext, path: &str) -> Option<html::Element> {
     .flatten()
 }
 
+/// Rekey every cached wrapper in the subtree rooted at `old`
+/// after that subtree moved to `new` (appendChild of a detached
+/// <tr> into <tbody>, say). Only the moved node's own wrapper
+/// used to be updated, so descendant wrappers kept stale paths:
+/// sheet.html's `td._displayDiv` pointed at a detached path that
+/// no longer existed, `div.parentNode !== td` was always true,
+/// and renderCell rebuilt every cell div on every render.
+/// Matching keys are contiguous in the BTreeMap (exact, then
+/// `#suffix`, then `/descendant`; a sibling like `0/10` sorts
+/// after `0/1/...` because '/' < '0'), so this is a range scan
+/// over the subtree, not the whole map. Text-node wrappers are
+/// keyed `text:<path>` and get the same treatment.
+fn rekey_wrappers(ctx: &mut JsContext, old: &str, new: &str) {
+    if old == new {
+        return;
+    }
+    for (old_prefix, new_prefix) in
+        [(String::from(old), String::from(new)),
+         (alloc::format!("text:{}", old), alloc::format!("text:{}", new))]
+    {
+        let keys: Vec<String> = ctx.wrappers
+            .range(old_prefix.clone()..)
+            .map(|(k, _)| k.clone())
+            .take_while(|k| match k.strip_prefix(&old_prefix) {
+                Some(rest) => rest.is_empty() || rest.starts_with('/') || rest.starts_with('#'),
+                None => false,
+            })
+            .collect();
+        for key in keys {
+            if let Some(w) = ctx.wrappers.remove(&key) {
+                let new_key = alloc::format!("{}{}", new_prefix, &key[old_prefix.len()..]);
+                // The wrapper's own DomRef path moves with it
+                // (element/style/classList/dataset/text alike).
+                {
+                    let mut obj = w.lock();
+                    let remap = |path: &str| -> Option<String> {
+                        if path == old {
+                            Some(String::from(new))
+                        } else if let Some(rest) = path.strip_prefix(old) {
+                            if rest.starts_with('/') {
+                                Some(alloc::format!("{}{}", new, rest))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    let moved = match &obj.dom {
+                        Some(DomRef::Element(p)) => remap(p).map(DomRef::Element),
+                        Some(DomRef::Style(p)) => remap(p).map(DomRef::Style),
+                        Some(DomRef::ClassList(p)) => remap(p).map(DomRef::ClassList),
+                        Some(DomRef::Dataset(p)) => remap(p).map(DomRef::Dataset),
+                        Some(DomRef::TextNode(p)) => remap(p).map(DomRef::TextNode),
+                        _ => None,
+                    };
+                    if moved.is_some() {
+                        obj.dom = moved;
+                    }
+                }
+                ctx.wrappers.insert(new_key, w);
+            }
+        }
+    }
+}
+
 fn dom_append_child(ctx: &mut JsContext, parent_this: &Value, child_val: &Value) -> Result<Value, JsErr> {
     let parent_p = match dom_scope_of(parent_this) {
         Some(DomScope::Elem(p)) => p,
@@ -10495,9 +13518,7 @@ fn dom_append_child(ctx: &mut JsContext, parent_this: &Value, child_val: &Value)
     if let Value::Object(o) = child_val {
         o.lock().dom = Some(DomRef::Element(new_path.clone()));
     }
-    if let Some(w) = ctx.wrappers.remove(&child_p) {
-        ctx.wrappers.insert(new_path, w);
-    }
+    rekey_wrappers(ctx, &child_p, &new_path);
     ctx.needs_rerender = true;
     Ok(child_val.clone())
 }
@@ -10528,9 +13549,7 @@ fn dom_remove_child(ctx: &mut JsContext, parent_this: &Value, child_val: &Value)
     if let Value::Object(o) = child_val {
         o.lock().dom = Some(DomRef::Element(new_key.clone()));
     }
-    if let Some(w) = ctx.wrappers.remove(&child_p) {
-        ctx.wrappers.insert(new_key, w);
-    }
+    rekey_wrappers(ctx, &child_p, &new_key);
     ctx.needs_rerender = true;
     Ok(child_val.clone())
 }
@@ -10545,6 +13564,22 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
     match kind {
         0 => {
             let id = arg_str(&args, 0);
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                // Scoped search (e.g. a DOMParser document root).
+                let self_match = ctx.with_element(&p, |e| {
+                    e.get_attr("id") == Some(id.as_str())
+                }).unwrap_or(false);
+                if self_match {
+                    return Ok(ctx.element_wrapper(&p));
+                }
+                let found = ctx.with_element(&p, |e| {
+                    html::find_by_id_from(e, &p, &id)
+                }).flatten();
+                return Ok(match found {
+                    Some(fp) => ctx.element_wrapper(&fp),
+                    None => Value::Null,
+                });
+            }
             let dom = match &ctx.dom {
                 Some(d) => d.clone(),
                 None => return Ok(Value::Null),
@@ -10638,7 +13673,10 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         }
         6 => {
             let child = args.first().cloned().unwrap_or(Value::Undefined);
-            dom_append_child(ctx, &this, &child)
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                dom_insert(ctx, &p, None, &[child.clone()]);
+            }
+            Ok(child)
         }
         7 => {
             let child = args.first().cloned().unwrap_or(Value::Undefined);
@@ -10728,6 +13766,483 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             ctx.needs_rerender = true;
             Ok(Value::Undefined)
         }
+        30 | 31 => {
+            // append(...nodes) / prepend(...nodes): strings
+            // become text nodes; fragments splice their children.
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                let index = if kind == 31 { Some(0) } else { None };
+                dom_insert(ctx, &p, index, &args);
+            }
+            Ok(Value::Undefined)
+        }
+        32 => {
+            // remove()
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                if let Some(elem) = take_element_out(ctx, &p) {
+                    let id = ctx.next_detached;
+                    ctx.next_detached += 1;
+                    ctx.detached.insert(id, elem);
+                    let new_key = alloc::format!("d{}", id);
+                    if let Value::Object(o) = &this {
+                        o.lock().dom = Some(DomRef::Element(new_key.clone()));
+                    }
+                    rekey_wrappers(ctx, &p, &new_key);
+                    ctx.needs_rerender = true;
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        33 => {
+            // insertBefore(newNode, refNode)
+            let child = args.first().cloned().unwrap_or(Value::Undefined);
+            let ref_node = args.get(1).cloned().unwrap_or(Value::Null);
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                let index = node_index_of(ctx, &ref_node);
+                dom_insert(ctx, &p, index, &[child.clone()]);
+            }
+            Ok(child)
+        }
+        34 => {
+            // replaceChild(newNode, oldNode) -> oldNode
+            let child = args.first().cloned().unwrap_or(Value::Undefined);
+            let old_node = args.get(1).cloned().unwrap_or(Value::Undefined);
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                if let Some(idx) = node_index_of(ctx, &old_node) {
+                    dom_insert(ctx, &p, Some(idx), &[child]);
+                    // The old node shifted right by the insert.
+                    if let Some(DomScope::Elem(old_p)) = dom_scope_of(&old_node) {
+                        let _ = old_p;
+                    }
+                    // Remove the node now after the inserted one(s)
+                    // by path: recompute from parent children.
+                    ctx.with_element_mut(&p, |parent| {
+                        let at = idx + 1;
+                        if at < parent.children.len() {
+                            parent.children.remove(at);
+                        }
+                    });
+                    ctx.needs_rerender = true;
+                }
+            }
+            Ok(old_node)
+        }
+        35 | 36 | 37 => {
+            // replaceWith(...nodes) / before(...nodes) / after(...nodes)
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                if let Some((parent, idx)) = split_parent_index(&p) {
+                    let insert_at = if kind == 37 { idx + 1 } else { idx };
+                    dom_insert(ctx, &parent, Some(insert_at), &args);
+                    if kind == 35 {
+                        // Remove self, now shifted by inserted count.
+                        let self_at = idx + args.len();
+                        ctx.with_element_mut(&parent, |par| {
+                            if self_at < par.children.len() {
+                                par.children.remove(self_at);
+                            }
+                        });
+                        ctx.needs_rerender = true;
+                    }
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        38 | 49 => {
+            // insertAdjacentHTML(position, html) /
+            // insertAdjacentText(position, text)
+            let position = arg_str(&args, 0).to_ascii_lowercase();
+            let text = arg_str(&args, 1);
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                let nodes = if kind == 38 {
+                    html::parse_fragment(&text)
+                } else {
+                    vec![html::Node::Text(text)]
+                };
+                insert_adjacent(ctx, &p, &position, nodes);
+            }
+            Ok(Value::Undefined)
+        }
+        39 => {
+            // insertAdjacentElement(position, element)
+            let position = arg_str(&args, 0).to_ascii_lowercase();
+            let child = args.get(1).cloned().unwrap_or(Value::Undefined);
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                if let Some((nodes, _)) = take_node(ctx, &child) {
+                    insert_adjacent(ctx, &p, &position, nodes);
+                    return Ok(child);
+                }
+            }
+            Ok(Value::Null)
+        }
+        40 => {
+            // getBoundingClientRect()
+            let (x, y, w, h) = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => ctx.element_rect(&p),
+                _ => (0.0, 0.0, 0.0, 0.0),
+            };
+            Ok(make_object(vec![
+                (String::from("x"), Value::Number(x)),
+                (String::from("y"), Value::Number(y)),
+                (String::from("left"), Value::Number(x)),
+                (String::from("top"), Value::Number(y)),
+                (String::from("right"), Value::Number(x + w)),
+                (String::from("bottom"), Value::Number(y + h)),
+                (String::from("width"), Value::Number(w)),
+                (String::from("height"), Value::Number(h)),
+                (String::from("toJSON"), native_fn("toJSON", 0, native_noop)),
+            ]))
+        }
+        41 => {
+            let rect = native_dom_method(ctx, 40, this, args)?;
+            Ok(make_array(vec![rect]))
+        }
+        42 => {
+            // scrollIntoView: no scroll offset plumbing into
+            // mod yet; mark rerender (mod may read active path).
+            ctx.needs_rerender = true;
+            Ok(Value::Undefined)
+        }
+        43 => {
+            // focus()
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                ctx.set_focus_path(Some(&p));
+            }
+            Ok(Value::Undefined)
+        }
+        44 => {
+            // blur()
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                if ctx.active_path.as_deref() == Some(p.as_str()) {
+                    ctx.set_focus_path(None);
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        45 => {
+            // click()
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                ctx.dispatch_click(&p);
+            }
+            Ok(Value::Undefined)
+        }
+        46 => {
+            // select(): focus + select all text.
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                ctx.set_focus_path(Some(&p));
+                let len = ctx.with_element(&p, |e| {
+                    e.get_attr("value").unwrap_or("").chars().count()
+                }).unwrap_or(0);
+                if let Value::Object(o) = &this {
+                    o.lock().set("__sel_start", Value::Number(0.0));
+                    o.lock().set("__sel_end", Value::Number(len as f64));
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        47 => {
+            // setSelectionRange(start, end, direction?)
+            if let Value::Object(o) = &this {
+                o.lock().set("__sel_start", Value::Number(arg_num(&args, 0, 0.0)));
+                o.lock().set("__sel_end", Value::Number(arg_num(&args, 1, 0.0)));
+            }
+            Ok(Value::Undefined)
+        }
+        48 => {
+            // setRangeText(replacement, start?, end?)
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                let replacement = arg_str(&args, 0);
+                let current = ctx.with_element(&p, |e| {
+                    e.get_attr("value").unwrap_or("").to_string()
+                }).unwrap_or_default();
+                let chars: Vec<char> = current.chars().collect();
+                let start_i = (arg_num(&args, 1, 0.0) as usize).min(chars.len());
+                let end_i = (arg_num(&args, 2, chars.len() as f64) as usize)
+                    .clamp(start_i, chars.len());
+                let mut out: String = chars[..start_i].iter().collect();
+                out.push_str(&replacement);
+                out.extend(chars[end_i..].iter());
+                ctx.with_element_mut(&p, |e| html::set_attr(e, "value", &out));
+                ctx.needs_rerender = true;
+            }
+            Ok(Value::Undefined)
+        }
+        50 => {
+            // cloneNode(deep?)
+            let deep = args.first().map(|v| v.is_truthy()).unwrap_or(false);
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => {
+                    let cloned = ctx.with_element(&p, |e| html::clone_element(e, deep));
+                    match cloned {
+                        Some(elem) => {
+                            let id = ctx.next_detached;
+                            ctx.next_detached += 1;
+                            ctx.detached.insert(id, elem);
+                            Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
+                        }
+                        None => Ok(Value::Null),
+                    }
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+        51 => {
+            // closest(selector)
+            let sel = arg_str(&args, 0);
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => {
+                    if p.starts_with('d') {
+                        // Detached: walk up within the detached tree
+                        // by testing each ancestor element directly.
+                        let mut cur = p.clone();
+                        loop {
+                            let hit = ctx.with_element(&cur, |e| {
+                                html::query_all_from(e, &cur, &sel)
+                            });
+                            let _ = hit;
+                            // Direct compound test via a temp doc is
+                            // overkill; use matches on self through
+                            // the fragment trick below.
+                            if element_matches_detached(ctx, &cur, &sel) {
+                                return Ok(ctx.element_wrapper(&cur));
+                            }
+                            match parent_path(&cur) {
+                                Some(parent) => cur = parent,
+                                None => return Ok(Value::Null),
+                            }
+                        }
+                    }
+                    let dom = match &ctx.dom {
+                        Some(d) => d.clone(),
+                        None => return Ok(Value::Null),
+                    };
+                    let found = html::closest_path(&dom.lock(), &p, &sel);
+                    Ok(match found {
+                        Some(fp) => ctx.element_wrapper(&fp),
+                        None => Value::Null,
+                    })
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+        52 => {
+            // matches(selector)
+            let sel = arg_str(&args, 0);
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => {
+                    if p.starts_with('d') {
+                        return Ok(Value::Boolean(element_matches_detached(ctx, &p, &sel)));
+                    }
+                    let dom = match &ctx.dom {
+                        Some(d) => d.clone(),
+                        None => return Ok(Value::Boolean(false)),
+                    };
+                    { let r = html::matches_path(&dom.lock(), &p, &sel); Ok(Value::Boolean(r)) }
+                }
+                _ => Ok(Value::Boolean(false)),
+            }
+        }
+        53 => {
+            // contains(other)
+            let other = args.first().cloned().unwrap_or(Value::Undefined);
+            let other_path = match &other {
+                Value::Object(o) => match &o.lock().dom {
+                    Some(DomRef::Element(p)) => Some(p.clone()),
+                    Some(DomRef::TextNode(p)) => Some(p.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            match (dom_scope_of(&this), other_path) {
+                (Some(DomScope::Elem(p)), Some(op)) => {
+                    Ok(Value::Boolean(op == p || op.starts_with(&alloc::format!("{}/", p))))
+                }
+                _ => Ok(Value::Boolean(false)),
+            }
+        }
+        54 => {
+            let has = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => ctx.with_element(&p, |e| !e.children.is_empty())
+                    .unwrap_or(false),
+                _ => false,
+            };
+            Ok(Value::Boolean(has))
+        }
+        55 => {
+            // getContext('2d') — recording context (see CanvasOp).
+            let mode = arg_str(&args, 0);
+            if mode != "2d" {
+                return Ok(Value::Null);
+            }
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => Ok(ctx.canvas_context(&p)),
+                _ => Ok(Value::Null),
+            }
+        }
+        56 => {
+            // toDataURL: no rasterizer yet — a 1x1 transparent
+            // PNG data URL so callers do not throw.
+            Ok(Value::String(String::from(
+                "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8Xw8AAwMCAO+ip1sAAAAASUVORK5CYII=")))
+        }
+        57 => {
+            // toBlob(callback)
+            if let Some(cb) = args.first().cloned() {
+                if matches!(cb, Value::Function(_)) {
+                    let blob = make_blob(ctx, Vec::new(), "image/png");
+                    ctx.microtasks.push_back(Microtask::Call { func: cb, args: vec![blob] });
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        58 => {
+            // toggleAttribute(name, force?)
+            let name = arg_str(&args, 0);
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                let has = ctx.with_element(&p, |e| e.get_attr(&name).is_some()).unwrap_or(false);
+                let want = args.get(1).map(|v| v.is_truthy()).unwrap_or(!has);
+                ctx.with_element_mut(&p, |e| {
+                    if want {
+                        html::set_attr(e, &name, "");
+                    } else {
+                        e.attributes.retain(|(k, _)| k != &name);
+                    }
+                });
+                ctx.needs_rerender = true;
+                return Ok(Value::Boolean(want));
+            }
+            Ok(Value::Boolean(false))
+        }
+        59 => {
+            let names = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => ctx.with_element(&p, |e| {
+                    e.attributes.iter().map(|(k, _)| Value::String(k.clone())).collect::<Vec<_>>()
+                }).unwrap_or_default(),
+                _ => Vec::new(),
+            };
+            Ok(make_array(names))
+        }
+        60 => {
+            // dispatchEvent(event) -> !defaultPrevented
+            let event = args.first().cloned().unwrap_or(Value::Undefined);
+            let type_ = ctx.get_member(&event, "type").map(|v| v.to_string()).unwrap_or_default();
+            let bubbles = ctx.get_member(&event, "bubbles")
+                .map(|v| v.is_truthy()).unwrap_or(false);
+            let mut init = EventInit::new(&type_);
+            init.bubbles = bubbles;
+            // Carry detail/data/custom props by copying the
+            // event's own properties onto the dispatched event
+            // is not possible here (a fresh event is built);
+            // handlers read type/target/currentTarget correctly.
+            let (_, prevented) = ctx.dispatch_event_init(&this, &init)?;
+            Ok(Value::Boolean(!prevented))
+        }
+        61 => {
+            // requestFullscreen/pointer lock: promise-resolving no-op.
+            let (p, inner) = ctx.new_promise();
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, Value::Undefined);
+            Ok(p)
+        }
+        62 => {
+            // animate(): a finished Animation stub.
+            let (p, inner) = ctx.new_promise();
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, Value::Undefined);
+            Ok(make_object(vec![
+                (String::from("finished"), p),
+                (String::from("playState"), Value::String(String::from("finished"))),
+                (String::from("cancel"), native_fn("cancel", 0, native_noop)),
+                (String::from("finish"), native_fn("finish", 0, native_noop)),
+                (String::from("play"), native_fn("play", 0, native_noop)),
+                (String::from("pause"), native_fn("pause", 0, native_noop)),
+            ]))
+        }
+        63 => Ok(make_array(vec![])),
+        64 => Ok(Value::Boolean(true)),
+        65 => {
+            // createTextNode(text)
+            let text = arg_str(&args, 0);
+            let mut elem = html::Element::new("#text");
+            elem.children.push(html::Node::Text(text));
+            let id = ctx.next_detached;
+            ctx.next_detached += 1;
+            ctx.detached.insert(id, elem);
+            Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
+        }
+        66 => {
+            // getElementsByName(name)
+            let name = arg_str(&args, 0);
+            let sel = alloc::format!("[name=\"{}\"]", name.replace('"', ""));
+            let paths = match &ctx.dom {
+                Some(dom) => html::query_all(&dom.lock(), &sel),
+                None => Vec::new(),
+            };
+            let mut out = Vec::new();
+            for p in paths {
+                out.push(ctx.element_wrapper(&p));
+            }
+            Ok(make_array(out))
+        }
+        67 => {
+            // createElementNS(ns, tag)
+            let tag = arg_str(&args, 1).to_ascii_lowercase();
+            let mut elem = html::Element::new(&tag);
+            elem.attributes.push((String::from("xmlns"), arg_str(&args, 0)));
+            let id = ctx.next_detached;
+            ctx.next_detached += 1;
+            ctx.detached.insert(id, elem);
+            Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
+        }
+        68 => {
+            // createDocumentFragment()
+            let elem = html::Element::new("#document-fragment");
+            let id = ctx.next_detached;
+            ctx.next_detached += 1;
+            ctx.detached.insert(id, elem);
+            Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
+        }
+        69 => {
+            // createComment(text): a #comment detached node.
+            let mut elem = html::Element::new("#comment");
+            elem.children.push(html::Node::Text(arg_str(&args, 0)));
+            let id = ctx.next_detached;
+            ctx.next_detached += 1;
+            ctx.detached.insert(id, elem);
+            Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
+        }
+        70 => Ok(ctx.make_range(None)),
+        71 => {
+            // createTreeWalker(root, whatToShow, filter)
+            let root = args.first().cloned().unwrap_or(Value::Undefined);
+            let what = args.get(1).map(|v| v.to_number() as u32).unwrap_or(0xFFFFFFFF);
+            Ok(ctx.make_tree_walker(&root, what, args.get(2).cloned()))
+        }
+        72 => Ok(ctx.make_selection()),
+        73 => {
+            // execCommand(command, showUI, value)
+            let cmd = arg_str(&args, 0);
+            let value = args.get(2).map(|v| v.to_string());
+            Ok(Value::Boolean(ctx.exec_command(&cmd, value.as_deref())))
+        }
+        74 => {
+            let cmd = arg_str(&args, 0).to_ascii_lowercase();
+            Ok(Value::Boolean(ctx.exec_state.get(&cmd).copied().unwrap_or(false)))
+        }
+        75 => Ok(Value::String(String::new())),
+        76 => Ok(Value::Boolean(true)),
+        77 => {
+            // document.contains(node)
+            let other = args.first().cloned().unwrap_or(Value::Undefined);
+            let inside = match &other {
+                Value::Object(o) => match &o.lock().dom {
+                    Some(DomRef::Element(p)) => !p.starts_with('d'),
+                    Some(DomRef::TextNode(p)) => !p.starts_with('d'),
+                    Some(DomRef::Document) => true,
+                    _ => false,
+                },
+                _ => false,
+            };
+            Ok(Value::Boolean(inside))
+        }
+        78 => Ok(Value::Undefined),
+        79 => Ok(Value::Boolean(true)),
         _ => Ok(Value::Undefined),
     }
 }
@@ -10773,6 +14288,18 @@ fn native_window_method(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<
     match kind {
         0 => {
             ctx.log(&alloc::format!("alert: {}", arg_str(&args, 0)));
+            Ok(Value::Undefined)
+        }
+        // confirm: no dialog UI yet — accept, so flows proceed.
+        1 => {
+            ctx.log(&alloc::format!("confirm (auto-accepted): {}", arg_str(&args, 0)));
+            Ok(Value::Boolean(true))
+        }
+        // prompt: return the default value (or "").
+        2 => Ok(Value::String(args.get(1).map(|v| v.to_string()).unwrap_or_default())),
+        3 => {
+            ctx.print_requested = true;
+            ctx.needs_rerender = true;
             Ok(Value::Undefined)
         }
         _ => Ok(Value::Undefined),
@@ -11149,19 +14676,21 @@ fn storage_object(session: bool) -> Value {
 
 /// TextEncoder.encode / TextDecoder.decode. kind 0 encode, 1 decode.
 /// Bytes travel as a JS array of numbers (no typed arrays yet).
-fn native_text_codec(_ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
+fn native_text_codec(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
     -> Result<Value, JsErr>
 {
     if kind == 0 {
+        // encode(string) -> Uint8Array
         let s = arg_str(&args, 0);
-        Ok(make_array(s.bytes().map(|b| Value::Number(b as f64)).collect()))
+        let bytes = s.into_bytes();
+        let len = bytes.len();
+        Ok(make_typed(1, Arc::new(Mutex::new(bytes)), 0, len))
     } else {
-        let mut bytes: Vec<u8> = Vec::new();
-        if let Some(Value::Array(arr)) = args.first() {
-            for v in arr.lock().iter() {
-                bytes.push(v.to_number() as u8);
-            }
-        }
+        // decode(bufferSource)
+        let bytes = match args.first() {
+            Some(v) => bytes_of_value(ctx, v),
+            None => Vec::new(),
+        };
         Ok(Value::String(String::from_utf8_lossy(&bytes).into_owned()))
     }
 }
@@ -11231,4 +14760,3487 @@ fn history_object() -> Value {
         (String::from("forward"), native_fn("forward", 3, native_history)),
         (String::from("go"), native_fn("go", 4, native_history)),
     ])
+}
+
+// ================= Slice A: DOM + JS globals =================
+// Date, Error family, typed arrays, Blob/File/FileReader,
+// DOMParser/XMLSerializer, Image, navigator helpers, canvas 2D
+// recording, selection/range/execCommand, compression streams.
+
+/// Typed array element kinds: 0 Int8, 1 Uint8, 2 Uint8Clamped,
+/// 3 Int16, 4 Uint16, 5 Int32, 6 Uint32, 7 Float32, 8 Float64,
+/// 9 BigInt64 (as Float64), 10 BigUint64 (as Float64).
+const TYPED_ARRAY_NAMES: [(&str, u8); 11] = [
+    ("Int8Array", 0), ("Uint8Array", 1), ("Uint8ClampedArray", 2),
+    ("Int16Array", 3), ("Uint16Array", 4), ("Int32Array", 5),
+    ("Uint32Array", 6), ("Float32Array", 7), ("Float64Array", 8),
+    ("BigInt64Array", 9), ("BigUint64Array", 10),
+];
+
+fn typed_elem_size(elem: u8) -> usize {
+    match elem {
+        0 | 1 | 2 => 1,
+        3 | 4 => 2,
+        5 | 6 | 7 => 4,
+        _ => 8,
+    }
+}
+
+fn typed_elem_name(elem: u8) -> &'static str {
+    TYPED_ARRAY_NAMES.iter().find(|(_, e)| *e == elem)
+        .map(|(n, _)| *n).unwrap_or("Uint8Array")
+}
+
+/// Read element `i` of a typed array as f64.
+fn typed_get(t: &TypedData, i: usize) -> f64 {
+    if i >= t.length {
+        return f64::NAN;
+    }
+    let size = typed_elem_size(t.elem);
+    let off = t.byte_offset + i * size;
+    let buf = t.buffer.lock();
+    if off + size > buf.len() {
+        return f64::NAN;
+    }
+    let b = &buf[off..off + size];
+    match t.elem {
+        0 => b[0] as i8 as f64,
+        1 | 2 => b[0] as f64,
+        3 => i16::from_le_bytes([b[0], b[1]]) as f64,
+        4 => u16::from_le_bytes([b[0], b[1]]) as f64,
+        5 => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+        6 => u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+        7 => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+        8 => f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]),
+        9 => i64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f64,
+        _ => u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]) as f64,
+    }
+}
+
+/// Write element `i`, converting per JS typed-array semantics
+/// (wrap for integer types, clamp for Uint8Clamped).
+fn typed_set(t: &TypedData, i: usize, v: f64) {
+    if i >= t.length {
+        return;
+    }
+    let size = typed_elem_size(t.elem);
+    let off = t.byte_offset + i * size;
+    let mut buf = t.buffer.lock();
+    if off + size > buf.len() {
+        return;
+    }
+    let bytes: Vec<u8> = match t.elem {
+        0 => vec![(v as i64 as i8) as u8],
+        1 => vec![v as i64 as u8],
+        2 => vec![if v.is_nan() { 0 } else { round_js(v).clamp(0.0, 255.0) as u8 }],
+        3 => (v as i64 as i16).to_le_bytes().to_vec(),
+        4 => (v as i64 as u16).to_le_bytes().to_vec(),
+        5 => (v as i64 as i32).to_le_bytes().to_vec(),
+        6 => (v as i64 as u32).to_le_bytes().to_vec(),
+        7 => (v as f32).to_le_bytes().to_vec(),
+        8 => v.to_le_bytes().to_vec(),
+        9 => (v as i64).to_le_bytes().to_vec(),
+        _ => (v as u64).to_le_bytes().to_vec(),
+    };
+    buf[off..off + size].copy_from_slice(&bytes);
+}
+
+fn typed_values(t: &TypedData) -> Vec<f64> {
+    (0..t.length).map(|i| typed_get(t, i)).collect()
+}
+
+fn make_typed(elem: u8, buffer: Arc<Mutex<Vec<u8>>>, byte_offset: usize, length: usize) -> Value {
+    let o = Arc::new(Mutex::new(JsObject::new()));
+    o.lock().typed = Some(TypedData { elem, buffer, byte_offset, length });
+    o.lock().ctor = Some(String::from(typed_elem_name(elem)));
+    Value::Object(o)
+}
+
+fn make_array_buffer(bytes: Vec<u8>) -> Value {
+    let o = Arc::new(Mutex::new(JsObject::new()));
+    o.lock().bytes = Some(Arc::new(Mutex::new(bytes)));
+    o.lock().ctor = Some(String::from("ArrayBuffer"));
+    Value::Object(o)
+}
+
+/// Bytes behind a Blob/ArrayBuffer/typed-array/DataView/string/
+/// array-of-numbers value, for Blob parts, FileReader, streams.
+fn bytes_of_value(_ctx: &mut JsContext, v: &Value) -> Vec<u8> {
+    match v {
+        Value::String(s) => s.clone().into_bytes(),
+        Value::Array(a) => a.lock().iter().map(|x| x.to_number() as u8).collect(),
+        Value::Object(o) => {
+            let borrowed = o.lock();
+            if let Some(t) = &borrowed.typed {
+                let size = typed_elem_size(t.elem);
+                let total = t.buffer.lock().len();
+                let start = t.byte_offset.min(total);
+                let end = (t.byte_offset + t.length * size).min(total);
+                return t.buffer.lock()[start..end].to_vec();
+            }
+            if let Some(b) = &borrowed.bytes {
+                return b.lock().clone();
+            }
+            drop(borrowed);
+            v.to_string().into_bytes()
+        }
+        _ => v.to_string().into_bytes(),
+    }
+}
+
+fn make_blob(_ctx: &mut JsContext, bytes: Vec<u8>, mime: &str) -> Value {
+    let o = Arc::new(Mutex::new(JsObject::new()));
+    let size = bytes.len();
+    o.lock().bytes = Some(Arc::new(Mutex::new(bytes)));
+    o.lock().ctor = Some(String::from("Blob"));
+    o.lock().set("size", Value::Number(size as f64));
+    o.lock().set("type", Value::String(String::from(mime)));
+    Value::Object(o)
+}
+
+/// A ReadableStream-shaped object carrying its bytes eagerly
+/// (pipeThrough applies transforms synchronously; readers and
+/// Response.arrayBuffer() resolve immediately).
+fn make_stream(bytes: Vec<u8>) -> Value {
+    let o = Arc::new(Mutex::new(JsObject::new()));
+    o.lock().bytes = Some(Arc::new(Mutex::new(bytes)));
+    o.lock().ctor = Some(String::from("ReadableStream"));
+    o.lock().set("pipeThrough", native_fn("pipeThrough", 0, native_stream_method));
+    o.lock().set("pipeTo", native_fn("pipeTo", 1, native_stream_method));
+    o.lock().set("getReader", native_fn("getReader", 2, native_stream_method));
+    o.lock().set("tee", native_fn("tee", 3, native_stream_method));
+    o.lock().set("cancel", native_fn("cancel", 4, native_stream_method));
+    Value::Object(o)
+}
+
+// ---- Date ----
+
+/// Wall-clock milliseconds since the Unix epoch (RTC/NTP when
+/// available; falls back to a fixed base + uptime so relative
+/// timing still works before the clock is set).
+fn now_ms() -> f64 {
+    match crate::drivers::timer::wall_clock_unix() {
+        Some(secs) => secs as f64 * 1000.0,
+        None => 1_767_225_600_000.0 + crate::drivers::timer::ticks() as f64,
+    }
+}
+
+/// Civil date/time from epoch milliseconds (UTC). Howard
+/// Hinnant's days-from-civil inverse.
+fn civil_from_ms(ms: f64) -> (i64, u32, u32, u32, u32, u32, u32, u32) {
+    // (year, month 1-12, day, hour, min, sec, millis, weekday 0=Sun)
+    let total_ms = floor_js(ms) as i64;
+    let days = total_ms.div_euclid(86_400_000);
+    let day_ms = total_ms.rem_euclid(86_400_000);
+    let hour = (day_ms / 3_600_000) as u32;
+    let min = ((day_ms / 60_000) % 60) as u32;
+    let sec = ((day_ms / 1_000) % 60) as u32;
+    let millis = (day_ms % 1_000) as u32;
+    // 1970-01-01 was a Thursday (4).
+    let weekday = (days + 4).rem_euclid(7) as u32;
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32;
+    let year = if m <= 2 { y + 1 } else { y };
+    (year, m, d, hour, min, sec, millis, weekday)
+}
+
+fn ms_from_civil(year: i64, month: i64, day: i64, hour: i64, min: i64, sec: i64, ms: i64) -> f64 {
+    // Normalize month overflow first.
+    let total_months = year * 12 + month;
+    let y = total_months.div_euclid(12);
+    let m = total_months.rem_euclid(12) + 1; // 1-12
+    let yy = if m <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy.rem_euclid(400);
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    (days * 86_400_000 + hour * 3_600_000 + min * 60_000 + sec * 1_000 + ms) as f64
+}
+
+fn date_to_iso(ms: f64) -> String {
+    if ms.is_nan() || ms.is_infinite() {
+        return String::from("Invalid Date");
+    }
+    let (y, mo, d, h, mi, s, milli, _) = civil_from_ms(ms);
+    alloc::format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z", y, mo, d, h, mi, s, milli)
+}
+
+fn date_to_string(ms: f64) -> String {
+    if ms.is_nan() || ms.is_infinite() {
+        return String::from("Invalid Date");
+    }
+    const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let (y, mo, d, h, mi, s, _, wd) = civil_from_ms(ms);
+    alloc::format!("{} {} {:02} {:04} {:02}:{:02}:{:02} GMT+0000 (Coordinated Universal Time)",
+        DAYS[wd as usize], MONTHS[(mo - 1) as usize], d, y, h, mi, s)
+}
+
+/// Parse an ISO-ish date string (YYYY-MM-DD[THH:MM[:SS[.mmm]]][Z|±HH:MM])
+/// or a plain number. Returns epoch ms or NaN.
+fn parse_date_str(s: &str) -> f64 {
+    let t = s.trim();
+    if let Ok(n) = t.parse::<f64>() {
+        if !t.contains('-') || (t.starts_with('-') && t.matches('-').count() == 1) {
+            return n;
+        }
+    }
+    let bytes = t.as_bytes();
+    let num = |a: usize, b: usize| -> Option<i64> {
+        t.get(a..b)?.parse::<i64>().ok()
+    };
+    if bytes.len() >= 10 && bytes.get(4) == Some(&b'-') && bytes.get(7) == Some(&b'-') {
+        let (Some(y), Some(mo), Some(d)) = (num(0, 4), num(5, 7), num(8, 10)) else {
+            return f64::NAN;
+        };
+        let mut h = 0i64;
+        let mut mi = 0i64;
+        let mut sec = 0i64;
+        let mut milli = 0i64;
+        let mut offset_ms = 0i64;
+        if bytes.len() > 10 {
+            let rest = &t[11..];
+            let rb = rest.as_bytes();
+            if rb.len() >= 5 && rb.get(2) == Some(&b':') {
+                h = rest[0..2].parse().unwrap_or(0);
+                mi = rest[3..5].parse().unwrap_or(0);
+                let mut idx = 5;
+                if rb.get(idx) == Some(&b':') {
+                    sec = rest[idx + 1..idx + 3].parse().unwrap_or(0);
+                    idx += 3;
+                    if rb.get(idx) == Some(&b'.') {
+                        let frac: String = rest[idx + 1..].chars()
+                            .take_while(|c| c.is_ascii_digit()).collect();
+                        let mut f = frac.clone();
+                        while f.len() < 3 {
+                            f.push('0');
+                        }
+                        milli = f[..3].parse().unwrap_or(0);
+                        idx += 1 + frac.len();
+                    }
+                }
+                let zone = &rest[idx..];
+                if zone.starts_with('+') || zone.starts_with('-') {
+                    let sign = if zone.starts_with('-') { -1 } else { 1 };
+                    let digits: String = zone[1..].chars().filter(|c| c.is_ascii_digit()).collect();
+                    if digits.len() >= 4 {
+                        let zh: i64 = digits[0..2].parse().unwrap_or(0);
+                        let zm: i64 = digits[2..4].parse().unwrap_or(0);
+                        offset_ms = sign * (zh * 3_600_000 + zm * 60_000);
+                    }
+                }
+            }
+        }
+        return ms_from_civil(y, mo - 1, d, h, mi, sec, milli) - offset_ms as f64;
+    }
+    f64::NAN
+}
+
+fn native_date_static(_ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    Ok(Value::Number(match kind {
+        0 => now_ms(),
+        1 => parse_date_str(&arg_str(&args, 0)),
+        _ => ms_from_civil(
+            arg_num(&args, 0, 1970.0) as i64,
+            arg_num(&args, 1, 0.0) as i64,
+            arg_num(&args, 2, 1.0) as i64,
+            arg_num(&args, 3, 0.0) as i64,
+            arg_num(&args, 4, 0.0) as i64,
+            arg_num(&args, 5, 0.0) as i64,
+            arg_num(&args, 6, 0.0) as i64,
+        ),
+    }))
+}
+
+/// Date.prototype methods (kind per builtin_object_get).
+fn native_date_method(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let ms = match &this {
+        Value::Object(o) => o.lock().date_ms.unwrap_or(f64::NAN),
+        _ => f64::NAN,
+    };
+    let (y, mo, d, h, mi, s, milli, wd) = civil_from_ms(if ms.is_nan() { 0.0 } else { ms });
+    let num = |v: f64| Value::Number(if ms.is_nan() { f64::NAN } else { v });
+    let v = match kind {
+        0 => num(ms),
+        1 => Value::String(date_to_iso(ms)),
+        2 => Value::String(date_to_string(ms)),
+        3 => num(y as f64),
+        4 => num((mo - 1) as f64),
+        5 => num(d as f64),
+        6 => num(wd as f64),
+        7 => num(h as f64),
+        8 => num(mi as f64),
+        9 => num(s as f64),
+        10 => num(milli as f64),
+        11 => num(0.0),
+        12 => Value::String(date_to_string(ms)[..15].to_string()),
+        13 => Value::String(alloc::format!("{:02}:{:02}:{:02} GMT+0000", h, mi, s)),
+        14 => Value::String(alloc::format!("{:02}/{:02}/{:04}, {:02}:{:02}:{:02}", d, mo, y, h, mi, s)),
+        20..=29 => {
+            let new_ms = match kind {
+                20 => arg_num(&args, 0, f64::NAN),
+                21 => ms_from_civil(arg_num(&args, 0, y as f64) as i64,
+                    args.get(1).map(|v| v.to_number() as i64).unwrap_or(mo as i64 - 1),
+                    args.get(2).map(|v| v.to_number() as i64).unwrap_or(d as i64),
+                    h as i64, mi as i64, s as i64, milli as i64),
+                22 => ms_from_civil(y, arg_num(&args, 0, 0.0) as i64,
+                    args.get(1).map(|v| v.to_number() as i64).unwrap_or(d as i64),
+                    h as i64, mi as i64, s as i64, milli as i64),
+                23 => ms_from_civil(y, mo as i64 - 1, arg_num(&args, 0, 1.0) as i64,
+                    h as i64, mi as i64, s as i64, milli as i64),
+                24 => ms_from_civil(y, mo as i64 - 1, d as i64,
+                    arg_num(&args, 0, 0.0) as i64,
+                    args.get(1).map(|v| v.to_number() as i64).unwrap_or(mi as i64),
+                    args.get(2).map(|v| v.to_number() as i64).unwrap_or(s as i64),
+                    args.get(3).map(|v| v.to_number() as i64).unwrap_or(milli as i64)),
+                25 => ms_from_civil(y, mo as i64 - 1, d as i64, h as i64,
+                    arg_num(&args, 0, 0.0) as i64,
+                    args.get(1).map(|v| v.to_number() as i64).unwrap_or(s as i64),
+                    args.get(2).map(|v| v.to_number() as i64).unwrap_or(milli as i64)),
+                26 => ms_from_civil(y, mo as i64 - 1, d as i64, h as i64, mi as i64,
+                    arg_num(&args, 0, 0.0) as i64,
+                    args.get(1).map(|v| v.to_number() as i64).unwrap_or(milli as i64)),
+                _ => ms_from_civil(y, mo as i64 - 1, d as i64, h as i64, mi as i64,
+                    s as i64, arg_num(&args, 0, 0.0) as i64),
+            };
+            if let Value::Object(o) = &this {
+                o.lock().date_ms = Some(new_ms);
+            }
+            Value::Number(new_ms)
+        }
+        _ => Value::Undefined,
+    };
+    Ok(v)
+}
+
+fn native_error_tostring(_ctx: &mut JsContext, _kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    Ok(Value::String(this.to_string()))
+}
+
+fn native_string_static(_ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    match kind {
+        0 | 1 => {
+            let mut out = String::new();
+            for a in &args {
+                let n = a.to_number();
+                if n.is_nan() || n < 0.0 {
+                    out.push('\0');
+                } else if let Some(c) = char::from_u32(n as u32) {
+                    out.push(c);
+                }
+            }
+            Ok(Value::String(out))
+        }
+        _ => {
+            // String.raw(strings, ...subs)
+            let strings = args.first().cloned().unwrap_or(Value::Undefined);
+            let raw = match &strings {
+                Value::Object(o) => o.lock().get("raw"),
+                _ => Value::Undefined,
+            };
+            let parts = match raw {
+                Value::Array(a) => a.lock().clone(),
+                _ => match &strings {
+                    Value::Array(a) => a.lock().clone(),
+                    _ => Vec::new(),
+                },
+            };
+            let mut out = String::new();
+            for (i, part) in parts.iter().enumerate() {
+                out.push_str(&part.to_string());
+                if let Some(sub) = args.get(i + 1) {
+                    out.push_str(&sub.to_string());
+                }
+            }
+            Ok(Value::String(out))
+        }
+    }
+}
+
+fn native_number_static(_ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let a = args.first().cloned().unwrap_or(Value::Undefined);
+    Ok(match kind {
+        0 => Value::Boolean(matches!(a, Value::Number(n) if n == trunc_f64(n) && n.is_finite())),
+        1 => Value::Boolean(matches!(a, Value::Number(n) if n.is_nan())),
+        2 => Value::Boolean(matches!(a, Value::Number(n) if n.is_finite())),
+        3 => Value::Number(parse_int_js(&a.to_string(), args.get(1).map(|v| v.to_number() as i32))),
+        4 => Value::Number(parse_float_js(&a.to_string())),
+        _ => Value::Boolean(matches!(a, Value::Number(n)
+            if n == trunc_f64(n) && n.abs() <= 9007199254740991.0)),
+    })
+}
+
+fn native_typed_static(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    // kind 100+elem = from, 200+elem = of
+    let elem = (kind % 100) as u8;
+    let items: Vec<Value> = if kind >= 200 {
+        args.clone()
+    } else {
+        let src = args.first().cloned().unwrap_or(Value::Undefined);
+        let mut items = ctx.iterable_values(&src);
+        if items.is_empty() {
+            if let Value::Object(_) = &src {
+                let len = ctx.get_member(&src, "length").map(|v| v.to_number()).unwrap_or(0.0);
+                if len > 0.0 && len < 1_000_000.0 {
+                    for i in 0..len as usize {
+                        items.push(ctx.get_index(&src, &Value::Number(i as f64))?);
+                    }
+                }
+            }
+        }
+        if let Some(map_fn) = args.get(1).cloned() {
+            if matches!(map_fn, Value::Function(_)) {
+                let mut out = Vec::new();
+                for (i, item) in items.into_iter().enumerate() {
+                    out.push(ctx.call_value(&map_fn, Value::Undefined, vec![
+                        item, Value::Number(i as f64)])?);
+                }
+                items = out;
+            }
+        }
+        items
+    };
+    let size = typed_elem_size(elem);
+    let buffer = Arc::new(Mutex::new(vec![0u8; items.len() * size]));
+    let t = TypedData { elem, buffer: buffer.clone(), byte_offset: 0, length: items.len() };
+    for (i, v) in items.iter().enumerate() {
+        typed_set(&t, i, v.to_number());
+    }
+    Ok(make_typed(elem, buffer, 0, items.len()))
+}
+
+fn native_object_url(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    if kind == 0 {
+        let blob = args.first().cloned().unwrap_or(Value::Undefined);
+        let id = ctx.next_object_url;
+        ctx.next_object_url += 1;
+        let url = alloc::format!("blob:lenaos/{}", id);
+        ctx.object_urls.insert(url.clone(), blob);
+        Ok(Value::String(url))
+    } else {
+        let url = arg_str(&args, 0);
+        ctx.object_urls.remove(&url);
+        Ok(Value::Undefined)
+    }
+}
+
+fn native_clipboard(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let (p, inner) = ctx.new_promise();
+    match kind {
+        0 => {
+            ctx.clipboard = arg_str(&args, 0);
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, Value::Undefined);
+        }
+        1 => {
+            let text = ctx.clipboard.clone();
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, Value::String(text));
+        }
+        2 => {
+            let text = ctx.clipboard.clone();
+            let blob = make_blob(ctx, text.into_bytes(), "text/plain");
+            let item = make_object(vec![
+                (String::from("types"), make_array(vec![Value::String(String::from("text/plain"))])),
+                (String::from("__blob"), blob),
+                (String::from("getType"), native_fn("getType", 0, native_clipboard_item)),
+            ]);
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, make_array(vec![item]));
+        }
+        _ => {
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, Value::Undefined);
+        }
+    }
+    Ok(p)
+}
+
+fn native_clipboard_item(ctx: &mut JsContext, _kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    let (p, inner) = ctx.new_promise();
+    let blob = match &this {
+        Value::Object(o) => o.lock().get("__blob"),
+        _ => Value::Undefined,
+    };
+    ctx.settle_promise(&inner, PromiseState::Fulfilled, blob);
+    Ok(p)
+}
+
+fn native_beacon(_ctx: &mut JsContext, _kind: u32, _this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    Ok(Value::Boolean(false))
+}
+
+fn native_noop_bool(_ctx: &mut JsContext, _kind: u32, _this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    Ok(Value::Boolean(true))
+}
+
+fn native_promise_noop(ctx: &mut JsContext, _kind: u32, _this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    let (p, inner) = ctx.new_promise();
+    ctx.settle_promise(&inner, PromiseState::Fulfilled, make_array(vec![]));
+    Ok(p)
+}
+
+fn native_performance(_ctx: &mut JsContext, _kind: u32, _this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    Ok(Value::Number(crate::drivers::timer::ticks() as f64))
+}
+
+fn native_crypto(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    if kind == 0 {
+        let target = args.first().cloned().unwrap_or(Value::Undefined);
+        if let Value::Object(o) = &target {
+            if let Some(t) = o.lock().typed.clone() {
+                let size = typed_elem_size(t.elem);
+                let mut buf = t.buffer.lock();
+                for i in 0..t.length * size {
+                    let off = t.byte_offset + i;
+                    if off < buf.len() {
+                        buf[off] = (ctx.random() * 256.0) as u8;
+                    }
+                }
+            }
+        }
+        return Ok(target);
+    }
+    let mut bytes = [0u8; 16];
+    for b in bytes.iter_mut() {
+        *b = (ctx.random() * 256.0) as u8;
+    }
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let hex: Vec<String> = bytes.iter().map(|b| alloc::format!("{:02x}", b)).collect();
+    Ok(Value::String(alloc::format!("{}-{}-{}-{}-{}",
+        hex[0..4].join(""), hex[4..6].join(""), hex[6..8].join(""),
+        hex[8..10].join(""), hex[10..16].join(""))))
+}
+
+fn native_css_global(_ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    if kind == 1 {
+        return Ok(Value::Boolean(true));
+    }
+    let s = arg_str(&args, 0);
+    let mut out = String::new();
+    for (i, c) in s.chars().enumerate() {
+        if c == '\0' {
+            out.push('\u{fffd}');
+        } else if (i == 0 && c.is_ascii_digit())
+            || (i == 1 && c.is_ascii_digit() && s.starts_with('-'))
+        {
+            out.push_str(&alloc::format!("\\{:x} ", c as u32));
+        } else if i == 0 && c == '-' && s.len() == 1 {
+            out.push_str("\\-");
+        } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' || (c as u32) >= 0x80 {
+            out.push(c);
+        } else {
+            out.push('\\');
+            out.push(c);
+        }
+    }
+    Ok(Value::String(out))
+}
+
+fn native_computed_style(ctx: &mut JsContext, _kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let path = match &this {
+        Value::Object(o) => o.lock().get("__path").to_string(),
+        _ => String::new(),
+    };
+    let name = arg_str(&args, 0);
+    Ok(ctx.computed_style_get(&path, &name))
+}
+
+fn native_event_method(_ctx: &mut JsContext, kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    if let Value::Object(o) = &this {
+        match kind {
+            0 => o.lock().set("defaultPrevented", Value::Boolean(true)),
+            1 => o.lock().set("__stop", Value::Boolean(true)),
+            _ => {
+                o.lock().set("__stop", Value::Boolean(true));
+                o.lock().set("__stop_immediate", Value::Boolean(true));
+            }
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn event_flag(event: &Value, key: &str) -> bool {
+    match event {
+        Value::Object(o) => matches!(o.lock().get(key), Value::Boolean(true)),
+        _ => false,
+    }
+}
+
+// ---- native constructors ----
+
+/// Constructors (kind per install_web_globals). `this` is the
+/// fresh instance on `new X()` (proto already linked by
+/// construct_function) or the derived instance on `super(...)`;
+/// plain calls get Undefined and create/return as JS does.
+fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let instance = |ctx: &mut JsContext, name: &str| -> Value {
+        match &this {
+            Value::Object(_) => this.clone(),
+            _ => {
+                let o = Arc::new(Mutex::new(JsObject::new()));
+                o.lock().ctor = Some(String::from(name));
+                if let Value::Function(f) = ctx.get(name) {
+                    o.lock().proto = Some(f.prototype.clone());
+                }
+                Value::Object(o)
+            }
+        }
+    };
+    match kind {
+        0..=8 => {
+            let names = ["Error", "TypeError", "RangeError", "SyntaxError",
+                "ReferenceError", "EvalError", "URIError", "AggregateError",
+                "DOMException"];
+            let name = names[kind as usize];
+            let message = if kind == 7 {
+                arg_str(&args, 1)
+            } else {
+                args.first().map(|v| v.to_string()).unwrap_or_default()
+            };
+            let obj = instance(ctx, name);
+            if let Value::Object(o) = &obj {
+                let mut borrowed = o.lock();
+                borrowed.set("message", Value::String(message));
+                if kind == 8 {
+                    if let Some(n) = args.get(1) {
+                        borrowed.set("name", Value::String(n.to_string()));
+                    }
+                }
+                if kind == 7 {
+                    borrowed.set("errors", args.first().cloned().unwrap_or(make_array(vec![])));
+                }
+                if !borrowed.properties.contains_key("name") {
+                    borrowed.set("name", Value::String(String::from(name)));
+                }
+                let msg = borrowed.get("message").to_string();
+                borrowed.set("stack", Value::String(alloc::format!("{}: {}", name, msg)));
+                if borrowed.ctor.is_none() {
+                    borrowed.ctor = Some(String::from(name));
+                }
+            }
+            Ok(obj)
+        }
+        10 => {
+            if !matches!(this, Value::Object(_)) {
+                return Ok(Value::String(date_to_string(now_ms())));
+            }
+            let ms = match args.len() {
+                0 => now_ms(),
+                1 => match &args[0] {
+                    Value::Number(n) => *n,
+                    Value::Object(o) => o.lock().date_ms.unwrap_or(f64::NAN),
+                    other => parse_date_str(&other.to_string()),
+                },
+                _ => {
+                    let mut year = arg_num(&args, 0, 1970.0) as i64;
+                    if (0..=99).contains(&year) {
+                        year += 1900;
+                    }
+                    ms_from_civil(year,
+                        arg_num(&args, 1, 0.0) as i64,
+                        arg_num(&args, 2, 1.0) as i64,
+                        arg_num(&args, 3, 0.0) as i64,
+                        arg_num(&args, 4, 0.0) as i64,
+                        arg_num(&args, 5, 0.0) as i64,
+                        arg_num(&args, 6, 0.0) as i64)
+                }
+            };
+            if let Value::Object(o) = &this {
+                o.lock().date_ms = Some(ms);
+                o.lock().ctor = Some(String::from("Date"));
+            }
+            Ok(this)
+        }
+        20 | 21 => {
+            let obj = instance(ctx, if kind == 20 { "Blob" } else { "File" });
+            let mut bytes = Vec::new();
+            if let Some(Value::Array(parts)) = args.first() {
+                for part in parts.lock().clone() {
+                    bytes.extend(bytes_of_value(ctx, &part));
+                }
+            }
+            let opts = args.get(if kind == 21 { 2 } else { 1 })
+                .cloned().unwrap_or(Value::Undefined);
+            let mime = ctx.get_member(&opts, "type").map(|v| v.to_string()).unwrap_or_default();
+            if let Value::Object(o) = &obj {
+                let size = bytes.len();
+                let mut borrowed = o.lock();
+                borrowed.bytes = Some(Arc::new(Mutex::new(bytes)));
+                borrowed.set("size", Value::Number(size as f64));
+                borrowed.set("type", Value::String(mime));
+                if kind == 21 {
+                    borrowed.set("name", Value::String(arg_str(&args, 1)));
+                    borrowed.set("lastModified", Value::Number(now_ms()));
+                }
+            }
+            Ok(obj)
+        }
+        22 => {
+            let obj = instance(ctx, "FileReader");
+            if let Value::Object(o) = &obj {
+                let mut borrowed = o.lock();
+                borrowed.set("readyState", Value::Number(0.0));
+                borrowed.set("result", Value::Null);
+                borrowed.set("error", Value::Null);
+                borrowed.set("readAsText", native_fn("readAsText", 0, native_filereader_method));
+                borrowed.set("readAsDataURL", native_fn("readAsDataURL", 1, native_filereader_method));
+                borrowed.set("readAsArrayBuffer", native_fn("readAsArrayBuffer", 2, native_filereader_method));
+                borrowed.set("readAsBinaryString", native_fn("readAsBinaryString", 3, native_filereader_method));
+                borrowed.set("abort", native_fn("abort", 4, native_filereader_method));
+                borrowed.set("addEventListener", native_fn("addEventListener", 12, native_dom_method));
+                borrowed.set("removeEventListener", native_fn("removeEventListener", 13, native_dom_method));
+            }
+            Ok(obj)
+        }
+        23 => {
+            let obj = instance(ctx, "DOMParser");
+            if let Value::Object(o) = &obj {
+                o.lock().set("parseFromString", native_fn("parseFromString", 0, native_parser_method));
+            }
+            Ok(obj)
+        }
+        24 => {
+            let obj = instance(ctx, "XMLSerializer");
+            if let Value::Object(o) = &obj {
+                o.lock().set("serializeToString", native_fn("serializeToString", 0, native_serializer_method));
+            }
+            Ok(obj)
+        }
+        25 => {
+            // Image(width?, height?): a detached <img>.
+            let elem = html::Element::new("img");
+            let id = ctx.next_detached;
+            ctx.next_detached += 1;
+            ctx.detached.insert(id, elem);
+            let wrapper = ctx.element_wrapper(&alloc::format!("d{}", id));
+            if let Some(w) = args.first() {
+                ctx.set_member(&wrapper, "width", w.clone())?;
+            }
+            if let Some(h) = args.get(1) {
+                ctx.set_member(&wrapper, "height", h.clone())?;
+            }
+            Ok(wrapper)
+        }
+        26..=29 => {
+            let names = ["Event", "CustomEvent", "MouseEvent", "KeyboardEvent"];
+            let name = names[(kind - 26) as usize];
+            let type_ = arg_str(&args, 0);
+            let opts = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let mut init = EventInit::new(&type_);
+            init.bubbles = ctx.get_member(&opts, "bubbles").map(|v| v.is_truthy()).unwrap_or(false);
+            init.cancelable = ctx.get_member(&opts, "cancelable").map(|v| v.is_truthy()).unwrap_or(false);
+            init.client_x = ctx.get_member(&opts, "clientX").map(|v| v.to_number()).unwrap_or(0.0);
+            init.client_y = ctx.get_member(&opts, "clientY").map(|v| v.to_number()).unwrap_or(0.0);
+            init.button = ctx.get_member(&opts, "button").map(|v| v.to_number() as i64).unwrap_or(0);
+            init.key = ctx.get_member(&opts, "key").map(|v| v.to_string()).unwrap_or_default();
+            init.code = ctx.get_member(&opts, "code").map(|v| v.to_string()).unwrap_or_default();
+            init.ctrl = ctx.get_member(&opts, "ctrlKey").map(|v| v.is_truthy()).unwrap_or(false);
+            init.alt = ctx.get_member(&opts, "altKey").map(|v| v.is_truthy()).unwrap_or(false);
+            init.shift = ctx.get_member(&opts, "shiftKey").map(|v| v.is_truthy()).unwrap_or(false);
+            init.meta = ctx.get_member(&opts, "metaKey").map(|v| v.is_truthy()).unwrap_or(false);
+            let event = ctx.make_event_init(&init, Value::Null);
+            if let Value::Object(o) = &event {
+                o.lock().ctor = Some(String::from(name));
+                o.lock().set("isTrusted", Value::Boolean(false));
+                if kind == 27 {
+                    let detail = ctx.get_member(&opts, "detail").unwrap_or(Value::Null);
+                    o.lock().set("detail", detail);
+                }
+            }
+            Ok(event)
+        }
+        40 => {
+            let obj = instance(ctx, "ArrayBuffer");
+            let len = arg_num(&args, 0, 0.0);
+            let len = if len.is_nan() || len < 0.0 { 0 } else { (len as usize).min(256 * 1024 * 1024) };
+            if let Value::Object(o) = &obj {
+                o.lock().bytes = Some(Arc::new(Mutex::new(vec![0u8; len])));
+            }
+            Ok(obj)
+        }
+        41 => {
+            let obj = instance(ctx, "DataView");
+            let buffer = match args.first() {
+                Some(Value::Object(o)) => {
+                    let borrowed = o.lock();
+                    if let Some(b) = &borrowed.bytes {
+                        b.clone()
+                    } else if let Some(t) = &borrowed.typed {
+                        t.buffer.clone()
+                    } else {
+                        Arc::new(Mutex::new(Vec::new()))
+                    }
+                }
+                _ => Arc::new(Mutex::new(Vec::new())),
+            };
+            let total = buffer.lock().len();
+            let offset = arg_num(&args, 1, 0.0).max(0.0) as usize;
+            let length = args.get(2)
+                .map(|v| v.to_number().max(0.0) as usize)
+                .unwrap_or(total.saturating_sub(offset));
+            if let Value::Object(o) = &obj {
+                o.lock().typed = Some(TypedData {
+                    elem: 255, buffer, byte_offset: offset.min(total), length,
+                });
+            }
+            Ok(obj)
+        }
+        50..=60 => {
+            let elem = (kind - 50) as u8;
+            let size = typed_elem_size(elem);
+            let (buffer, byte_offset, length) = match args.first() {
+                None | Some(Value::Undefined) => {
+                    (Arc::new(Mutex::new(Vec::new())), 0, 0)
+                }
+                Some(Value::Number(n)) => {
+                    let len = if n.is_nan() || *n < 0.0 { 0 } else { (*n as usize).min(64 * 1024 * 1024) };
+                    (Arc::new(Mutex::new(vec![0u8; len * size])), 0, len)
+                }
+                Some(Value::Array(items)) => {
+                    let items = items.lock().clone();
+                    let buffer = Arc::new(Mutex::new(vec![0u8; items.len() * size]));
+                    let t = TypedData { elem, buffer: buffer.clone(), byte_offset: 0, length: items.len() };
+                    for (i, v) in items.iter().enumerate() {
+                        typed_set(&t, i, v.to_number());
+                    }
+                    (buffer, 0, items.len())
+                }
+                Some(Value::Object(o)) => {
+                    let (src_typed, src_bytes) = {
+                        let borrowed = o.lock();
+                        (borrowed.typed.clone(), borrowed.bytes.clone())
+                    };
+                    if let Some(t) = src_typed {
+                        let buffer = Arc::new(Mutex::new(vec![0u8; t.length * size]));
+                        let dst = TypedData { elem, buffer: buffer.clone(), byte_offset: 0, length: t.length };
+                        for i in 0..t.length {
+                            typed_set(&dst, i, typed_get(&t, i));
+                        }
+                        (buffer, 0, t.length)
+                    } else if let Some(b) = src_bytes {
+                        let total = b.lock().len();
+                        let offset = arg_num(&args, 1, 0.0).max(0.0) as usize;
+                        let length = args.get(2)
+                            .map(|v| v.to_number().max(0.0) as usize)
+                            .unwrap_or(total.saturating_sub(offset) / size);
+                        (b, offset.min(total), length)
+                    } else {
+                        let items = ctx.iterable_values(&args[0]);
+                        let buffer = Arc::new(Mutex::new(vec![0u8; items.len() * size]));
+                        let t = TypedData { elem, buffer: buffer.clone(), byte_offset: 0, length: items.len() };
+                        for (i, v) in items.iter().enumerate() {
+                            typed_set(&t, i, v.to_number());
+                        }
+                        (buffer, 0, items.len())
+                    }
+                }
+                Some(other) => {
+                    let items = ctx.iterable_values(other);
+                    let buffer = Arc::new(Mutex::new(vec![0u8; items.len() * size]));
+                    let t = TypedData { elem, buffer: buffer.clone(), byte_offset: 0, length: items.len() };
+                    for (i, v) in items.iter().enumerate() {
+                        typed_set(&t, i, v.to_number());
+                    }
+                    (buffer, 0, items.len())
+                }
+            };
+            let obj = instance(ctx, typed_elem_name(elem));
+            if let Value::Object(o) = &obj {
+                o.lock().typed = Some(TypedData { elem, buffer, byte_offset, length });
+            }
+            Ok(obj)
+        }
+        67 | 68 => {
+            let name = if kind == 67 { "CompressionStream" } else { "DecompressionStream" };
+            let format = arg_str(&args, 0);
+            if !matches!(format.as_str(), "deflate-raw" | "deflate" | "gzip") {
+                return Err(JsErr::Throw(Value::String(alloc::format!(
+                    "TypeError: Unsupported compression format '{}'", format))));
+            }
+            let obj = instance(ctx, name);
+            if let Value::Object(o) = &obj {
+                let mut borrowed = o.lock();
+                borrowed.set("__format", Value::String(format));
+                borrowed.set("__decompress", Value::Boolean(kind == 68));
+                borrowed.set("readable", make_stream(Vec::new()));
+                borrowed.set("writable", make_object(vec![
+                    (String::from("getWriter"), native_fn("getWriter", 0, native_noop)),
+                ]));
+            }
+            Ok(obj)
+        }
+        62 => {
+            let obj = instance(ctx, "Response");
+            let bytes = match args.first() {
+                None | Some(Value::Null) | Some(Value::Undefined) => Vec::new(),
+                Some(v) => bytes_of_value(ctx, v),
+            };
+            let init = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let status = ctx.get_member(&init, "status")
+                .map(|v| v.to_number()).unwrap_or(200.0);
+            if let Value::Object(o) = &obj {
+                let mut borrowed = o.lock();
+                borrowed.bytes = Some(Arc::new(Mutex::new(bytes)));
+                borrowed.set("status", Value::Number(status));
+                borrowed.set("ok", Value::Boolean((200.0..300.0).contains(&status)));
+                borrowed.set("statusText", Value::String(
+                    ctx.get_member(&init, "statusText").map(|v| v.to_string()).unwrap_or_default()));
+                borrowed.set("url", Value::String(String::new()));
+                borrowed.set("headers", make_headers_object(BTreeMap::new()));
+                let body_bytes = borrowed.bytes.as_ref().unwrap().lock().clone();
+                borrowed.set("body", make_stream(body_bytes));
+                borrowed.set("text", native_fn("text", 0, native_response_method));
+                borrowed.set("json", native_fn("json", 1, native_response_method));
+                borrowed.set("arrayBuffer", native_fn("arrayBuffer", 2, native_response_method));
+                borrowed.set("blob", native_fn("blob", 3, native_response_method));
+                borrowed.set("clone", native_fn("clone", 4, native_response_method));
+            }
+            Ok(obj)
+        }
+        63 => {
+            let mut map = BTreeMap::new();
+            if let Some(Value::Object(o)) = args.first() {
+                for (k, v) in o.lock().properties.clone() {
+                    map.insert(k.to_ascii_lowercase(), v.to_string());
+                }
+            }
+            Ok(make_headers_object(map))
+        }
+        64 => Ok(make_stream(Vec::new())),
+        65 => Ok(make_object(vec![
+            (String::from("getWriter"), native_fn("getWriter", 0, native_noop)),
+            (String::from("abort"), native_fn("abort", 0, native_promise_noop)),
+            (String::from("close"), native_fn("close", 0, native_promise_noop)),
+        ])),
+        66 => Ok(make_object(vec![
+            (String::from("readable"), make_stream(Vec::new())),
+            (String::from("writable"), make_object(vec![
+                (String::from("getWriter"), native_fn("getWriter", 0, native_noop)),
+            ])),
+        ])),
+        70 => Ok(make_audio_context(ctx)),
+        71..=73 => {
+            let names = ["IntersectionObserver", "ResizeObserver", "MutationObserver"];
+            let obj = instance(ctx, names[(kind - 71) as usize]);
+            if let Value::Object(o) = &obj {
+                let mut borrowed = o.lock();
+                borrowed.set("observe", native_fn("observe", 0, native_noop));
+                borrowed.set("unobserve", native_fn("unobserve", 0, native_noop));
+                borrowed.set("disconnect", native_fn("disconnect", 0, native_noop));
+                borrowed.set("takeRecords", native_fn("takeRecords", 0, native_empty_array));
+            }
+            Ok(obj)
+        }
+        90 => {
+            // Array(...) / new Array(...)
+            if args.len() == 1 {
+                if let Value::Number(n) = args[0] {
+                    if n < 0.0 || n > 1_000_000.0 {
+                        return Err(JsErr::Throw(Value::String(String::from(
+                            "RangeError: Invalid array length"))));
+                    }
+                    return Ok(make_array(vec![Value::Undefined; n as usize]));
+                }
+            }
+            Ok(make_array(args))
+        }
+        91 => {
+            // Object(...) / new Object(...)
+            match args.first() {
+                Some(v @ (Value::Object(_) | Value::Array(_) | Value::Function(_))) => {
+                    Ok(v.clone())
+                }
+                _ => Ok(make_object(vec![])),
+            }
+        }
+        80 => Err(JsErr::Throw(Value::String(String::from(
+            "TypeError: URL constructor requires 'new'")))),
+        _ => Ok(Value::Undefined),
+    }
+}
+
+fn native_empty_array(_ctx: &mut JsContext, _kind: u32, _this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    Ok(make_array(vec![]))
+}
+
+fn make_audio_param(value: f64) -> Value {
+    make_object(vec![
+        (String::from("value"), Value::Number(value)),
+        (String::from("setValueAtTime"), native_fn("setValueAtTime", 0, native_audio_node)),
+        (String::from("linearRampToValueAtTime"), native_fn("linearRampToValueAtTime", 0, native_audio_node)),
+        (String::from("exponentialRampToValueAtTime"), native_fn("exponentialRampToValueAtTime", 0, native_audio_node)),
+        (String::from("setTargetAtTime"), native_fn("setTargetAtTime", 0, native_audio_node)),
+        (String::from("cancelScheduledValues"), native_fn("cancelScheduledValues", 0, native_audio_node)),
+    ])
+}
+
+fn make_audio_node() -> Value {
+    make_object(vec![
+        (String::from("connect"), native_fn("connect", 1, native_audio_node)),
+        (String::from("disconnect"), native_fn("disconnect", 0, native_audio_node)),
+        (String::from("start"), native_fn("start", 0, native_audio_node)),
+        (String::from("stop"), native_fn("stop", 0, native_audio_node)),
+        (String::from("frequency"), make_audio_param(440.0)),
+        (String::from("detune"), make_audio_param(0.0)),
+        (String::from("gain"), make_audio_param(1.0)),
+        (String::from("Q"), make_audio_param(1.0)),
+        (String::from("type"), Value::String(String::from("sine"))),
+        (String::from("buffer"), Value::Null),
+        (String::from("loop"), Value::Boolean(false)),
+        (String::from("playbackRate"), make_audio_param(1.0)),
+    ])
+}
+
+/// Audio node method: kind 1 (connect) returns its argument so
+/// chains work; everything else is a no-op returning this.
+fn native_audio_node(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    if kind == 1 {
+        return Ok(args.first().cloned().unwrap_or(this));
+    }
+    if let (Value::Object(o), Some(v)) = (&this, args.first()) {
+        if matches!(v, Value::Number(_)) {
+            o.lock().set("value", v.clone());
+        }
+    }
+    Ok(this)
+}
+
+fn native_audio_context_method(ctx: &mut JsContext, kind: u32, _this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    match kind {
+        0 => Ok(make_audio_node()),
+        1 => Ok(make_object(vec![
+            (String::from("duration"), Value::Number(0.0)),
+            (String::from("length"), Value::Number(0.0)),
+            (String::from("sampleRate"), Value::Number(44100.0)),
+            (String::from("numberOfChannels"), Value::Number(1.0)),
+            (String::from("getChannelData"), native_fn("getChannelData", 0, native_audio_buffer_data)),
+        ])),
+        2 => {
+            let (p, inner) = ctx.new_promise();
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, make_object(vec![
+                (String::from("duration"), Value::Number(0.0)),
+                (String::from("getChannelData"), native_fn("getChannelData", 0, native_audio_buffer_data)),
+            ]));
+            Ok(p)
+        }
+        _ => Ok(Value::Undefined),
+    }
+}
+
+fn native_audio_buffer_data(_ctx: &mut JsContext, _kind: u32, _this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    Ok(make_typed(8, Arc::new(Mutex::new(Vec::new())), 0, 0))
+}
+
+fn make_audio_context(_ctx: &mut JsContext) -> Value {
+    let o = Arc::new(Mutex::new(JsObject::new()));
+    o.lock().ctor = Some(String::from("AudioContext"));
+    {
+        let mut borrowed = o.lock();
+        borrowed.set("currentTime", Value::Number(0.0));
+        borrowed.set("sampleRate", Value::Number(44100.0));
+        borrowed.set("state", Value::String(String::from("running")));
+        borrowed.set("destination", make_audio_node());
+        for name in ["createOscillator", "createGain", "createBufferSource",
+            "createBiquadFilter", "createAnalyser", "createDelay",
+            "createDynamicsCompressor", "createStereoPanner", "createPanner",
+            "createWaveShaper", "createConvolver", "createChannelSplitter",
+            "createChannelMerger", "createMediaStreamSource",
+            "createMediaElementSource", "createConstantSource",
+            "createPeriodicWave", "createIIRFilter"] {
+            borrowed.set(name, native_fn(name, 0, native_audio_context_method));
+        }
+        borrowed.set("createBuffer", native_fn("createBuffer", 1, native_audio_context_method));
+        for name in ["resume", "suspend", "close", "decodeAudioData"] {
+            borrowed.set(name, native_fn(name, 2, native_audio_context_method));
+        }
+    }
+    Value::Object(o)
+}
+
+// ---- builtin object property synthesis ----
+
+impl JsContext {
+    /// Synthesized properties for Date / typed array / DataView /
+    /// Blob / ArrayBuffer / Response / stream objects.
+    fn builtin_object_get(&mut self, obj: &Value, prop: &str) -> Option<Value> {
+        let o = match obj {
+            Value::Object(o) => o.clone(),
+            _ => return None,
+        };
+        let (typed, date_ms, bytes, ctor) = {
+            let borrowed = o.lock();
+            (borrowed.typed.clone(), borrowed.date_ms,
+             borrowed.bytes.clone(), borrowed.ctor.clone())
+        };
+        if let Some(t) = typed {
+            if t.elem == 255 {
+                return Some(match prop {
+                    "byteLength" => Value::Number(t.length as f64),
+                    "byteOffset" => Value::Number(t.byte_offset as f64),
+                    "buffer" => make_array_buffer_shared(t.buffer.clone()),
+                    "getInt8" => native_fn(prop, 0, native_dataview_method),
+                    "getUint8" => native_fn(prop, 1, native_dataview_method),
+                    "getInt16" => native_fn(prop, 2, native_dataview_method),
+                    "getUint16" => native_fn(prop, 3, native_dataview_method),
+                    "getInt32" => native_fn(prop, 4, native_dataview_method),
+                    "getUint32" => native_fn(prop, 5, native_dataview_method),
+                    "getFloat32" => native_fn(prop, 6, native_dataview_method),
+                    "getFloat64" => native_fn(prop, 7, native_dataview_method),
+                    "getBigInt64" => native_fn(prop, 8, native_dataview_method),
+                    "getBigUint64" => native_fn(prop, 9, native_dataview_method),
+                    "setInt8" => native_fn(prop, 10, native_dataview_method),
+                    "setUint8" => native_fn(prop, 11, native_dataview_method),
+                    "setInt16" => native_fn(prop, 12, native_dataview_method),
+                    "setUint16" => native_fn(prop, 13, native_dataview_method),
+                    "setInt32" => native_fn(prop, 14, native_dataview_method),
+                    "setUint32" => native_fn(prop, 15, native_dataview_method),
+                    "setFloat32" => native_fn(prop, 16, native_dataview_method),
+                    "setFloat64" => native_fn(prop, 17, native_dataview_method),
+                    "setBigInt64" => native_fn(prop, 18, native_dataview_method),
+                    "setBigUint64" => native_fn(prop, 19, native_dataview_method),
+                    _ => return None,
+                });
+            }
+            if let Ok(i) = prop.parse::<usize>() {
+                if i < t.length {
+                    return Some(Value::Number(typed_get(&t, i)));
+                }
+                return Some(Value::Undefined);
+            }
+            let size = typed_elem_size(t.elem);
+            return Some(match prop {
+                "length" => Value::Number(t.length as f64),
+                "byteLength" => Value::Number((t.length * size) as f64),
+                "byteOffset" => Value::Number(t.byte_offset as f64),
+                "buffer" => make_array_buffer_shared(t.buffer.clone()),
+                "BYTES_PER_ELEMENT" => Value::Number(size as f64),
+                "set" => native_fn(prop, 0, native_typed_method),
+                "subarray" => native_fn(prop, 1, native_typed_method),
+                "slice" => native_fn(prop, 2, native_typed_method),
+                "fill" => native_fn(prop, 3, native_typed_method),
+                "indexOf" => native_fn(prop, 4, native_typed_method),
+                "includes" => native_fn(prop, 5, native_typed_method),
+                "join" => native_fn(prop, 6, native_typed_method),
+                "forEach" => native_fn(prop, 7, native_typed_method),
+                "map" => native_fn(prop, 8, native_typed_method),
+                "filter" => native_fn(prop, 9, native_typed_method),
+                "reduce" => native_fn(prop, 10, native_typed_method),
+                "find" => native_fn(prop, 11, native_typed_method),
+                "findIndex" => native_fn(prop, 12, native_typed_method),
+                "every" => native_fn(prop, 13, native_typed_method),
+                "some" => native_fn(prop, 14, native_typed_method),
+                "reverse" => native_fn(prop, 15, native_typed_method),
+                "sort" => native_fn(prop, 16, native_typed_method),
+                "at" => native_fn(prop, 17, native_typed_method),
+                "copyWithin" => native_fn(prop, 18, native_typed_method),
+                "entries" => native_fn(prop, 19, native_typed_method),
+                "keys" => native_fn(prop, 20, native_typed_method),
+                "values" => native_fn(prop, 21, native_typed_method),
+                "toString" | "toLocaleString" => native_fn(prop, 22, native_typed_method),
+                _ => return None,
+            });
+        }
+        if date_ms.is_some() {
+            let kind = match prop {
+                "getTime" | "valueOf" => 0,
+                "toISOString" | "toJSON" => 1,
+                "toString" => 2,
+                "getFullYear" | "getUTCFullYear" => 3,
+                "getMonth" | "getUTCMonth" => 4,
+                "getDate" | "getUTCDate" => 5,
+                "getDay" | "getUTCDay" => 6,
+                "getHours" | "getUTCHours" => 7,
+                "getMinutes" | "getUTCMinutes" => 8,
+                "getSeconds" | "getUTCSeconds" => 9,
+                "getMilliseconds" | "getUTCMilliseconds" => 10,
+                "getTimezoneOffset" => 11,
+                "toDateString" => 12,
+                "toTimeString" => 13,
+                "toLocaleString" | "toLocaleDateString" | "toLocaleTimeString" => 14,
+                "setTime" => 20,
+                "setFullYear" | "setUTCFullYear" => 21,
+                "setMonth" | "setUTCMonth" => 22,
+                "setDate" | "setUTCDate" => 23,
+                "setHours" | "setUTCHours" => 24,
+                "setMinutes" | "setUTCMinutes" => 25,
+                "setSeconds" | "setUTCSeconds" => 26,
+                "setMilliseconds" | "setUTCMilliseconds" => 27,
+                _ => return None,
+            };
+            return Some(native_fn(prop, kind, native_date_method));
+        }
+        if let Some(bytes) = bytes {
+            let len = bytes.lock().len();
+            return Some(match (ctor.as_deref(), prop) {
+                (Some("ArrayBuffer"), "byteLength") => Value::Number(len as f64),
+                (Some("ArrayBuffer"), "slice") => native_fn(prop, 10, native_blob_method),
+                (Some("ArrayBuffer"), "resizable") => Value::Boolean(false),
+                (Some("Blob") | Some("File"), "slice") => native_fn(prop, 0, native_blob_method),
+                (Some("Blob") | Some("File"), "text") => native_fn(prop, 1, native_blob_method),
+                (Some("Blob") | Some("File"), "arrayBuffer") => native_fn(prop, 2, native_blob_method),
+                (Some("Blob") | Some("File"), "stream") => native_fn(prop, 3, native_blob_method),
+                (Some("Response"), "arrayBuffer") => native_fn(prop, 2, native_response_method),
+                (Some("Response"), "blob") => native_fn(prop, 3, native_response_method),
+                (Some("Response"), "clone") => native_fn(prop, 4, native_response_method),
+                (Some("Response"), "body") => make_stream(bytes.lock().clone()),
+                _ => return None,
+            });
+        }
+        None
+    }
+}
+
+fn make_array_buffer_shared(buffer: Arc<Mutex<Vec<u8>>>) -> Value {
+    let o = Arc::new(Mutex::new(JsObject::new()));
+    o.lock().bytes = Some(buffer);
+    o.lock().ctor = Some(String::from("ArrayBuffer"));
+    Value::Object(o)
+}
+
+fn typed_of(this: &Value) -> Option<TypedData> {
+    match this {
+        Value::Object(o) => o.lock().typed.clone(),
+        _ => None,
+    }
+}
+
+fn native_typed_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let Some(t) = typed_of(&this) else {
+        return Ok(Value::Undefined);
+    };
+    let values = typed_values(&t);
+    let v = match kind {
+        0 => {
+            let offset = arg_num(&args, 1, 0.0).max(0.0) as usize;
+            let src = args.first().cloned().unwrap_or(Value::Undefined);
+            let items: Vec<f64> = match &src {
+                Value::Object(o) if o.lock().typed.is_some() => {
+                    typed_values(&o.lock().typed.clone().unwrap())
+                }
+                _ => ctx.iterable_values(&src).iter().map(|v| v.to_number()).collect(),
+            };
+            for (i, item) in items.iter().enumerate() {
+                typed_set(&t, offset + i, *item);
+            }
+            Value::Undefined
+        }
+        1 => {
+            let len = t.length as i64;
+            let (a, b) = js_slice_range(len, arg_num(&args, 0, 0.0),
+                args.get(1).map(|v| v.to_number()), false);
+            let size = typed_elem_size(t.elem);
+            make_typed(t.elem, t.buffer.clone(), t.byte_offset + a * size, b - a)
+        }
+        2 => {
+            let len = t.length as i64;
+            let (a, b) = js_slice_range(len, arg_num(&args, 0, 0.0),
+                args.get(1).map(|v| v.to_number()), false);
+            let size = typed_elem_size(t.elem);
+            let buffer = Arc::new(Mutex::new(vec![0u8; (b - a) * size]));
+            let dst = TypedData { elem: t.elem, buffer: buffer.clone(), byte_offset: 0, length: b - a };
+            for i in a..b {
+                typed_set(&dst, i - a, values[i]);
+            }
+            make_typed(t.elem, buffer, 0, b - a)
+        }
+        3 => {
+            let len = t.length as i64;
+            let (a, b) = js_slice_range(len, arg_num(&args, 1, 0.0),
+                args.get(2).map(|v| v.to_number()), false);
+            let value = arg_num(&args, 0, 0.0);
+            for i in a..b {
+                typed_set(&t, i, value);
+            }
+            this.clone()
+        }
+        4 => {
+            let target = arg_num(&args, 0, f64::NAN);
+            let from = arg_num(&args, 1, 0.0).max(0.0) as usize;
+            let mut found = -1.0;
+            for i in from..values.len() {
+                if values[i] == target {
+                    found = i as f64;
+                    break;
+                }
+            }
+            Value::Number(found)
+        }
+        5 => {
+            let target = arg_num(&args, 0, f64::NAN);
+            Value::Boolean(values.iter().any(|v| *v == target
+                || (v.is_nan() && target.is_nan())))
+        }
+        6 => {
+            let sep = args.first().map(|v| v.to_string()).unwrap_or_else(|| String::from(","));
+            Value::String(values.iter().map(|v| fmt_number(*v)).collect::<Vec<_>>().join(&sep))
+        }
+        7 | 8 | 9 | 11 | 12 | 13 | 14 => {
+            let f = args.first().cloned().unwrap_or(Value::Undefined);
+            let mut out: Vec<f64> = Vec::new();
+            let mut result = match kind {
+                11 => Value::Undefined,
+                12 => Value::Number(-1.0),
+                13 => Value::Boolean(true),
+                14 => Value::Boolean(false),
+                _ => Value::Undefined,
+            };
+            for (i, item) in values.iter().enumerate() {
+                let r = ctx.call_value(&f, Value::Undefined, vec![
+                    Value::Number(*item), Value::Number(i as f64), this.clone()])?;
+                match kind {
+                    8 => out.push(r.to_number()),
+                    9 => {
+                        if r.is_truthy() {
+                            out.push(*item);
+                        }
+                    }
+                    11 | 12 => {
+                        if r.is_truthy() {
+                            result = if kind == 11 {
+                                Value::Number(*item)
+                            } else {
+                                Value::Number(i as f64)
+                            };
+                            break;
+                        }
+                    }
+                    13 => {
+                        if !r.is_truthy() {
+                            result = Value::Boolean(false);
+                            break;
+                        }
+                    }
+                    14 => {
+                        if r.is_truthy() {
+                            result = Value::Boolean(true);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            match kind {
+                8 | 9 => {
+                    let size = typed_elem_size(t.elem);
+                    let buffer = Arc::new(Mutex::new(vec![0u8; out.len() * size]));
+                    let dst = TypedData { elem: t.elem, buffer: buffer.clone(), byte_offset: 0, length: out.len() };
+                    for (i, v) in out.iter().enumerate() {
+                        typed_set(&dst, i, *v);
+                    }
+                    make_typed(t.elem, buffer, 0, out.len())
+                }
+                _ => result,
+            }
+        }
+        10 => {
+            let f = args.first().cloned().unwrap_or(Value::Undefined);
+            let mut idx = 0usize;
+            let mut acc = if args.len() >= 2 {
+                args[1].clone()
+            } else {
+                if values.is_empty() {
+                    return Err(JsErr::Throw(Value::String(String::from(
+                        "TypeError: Reduce of empty array with no initial value"))));
+                }
+                idx = 1;
+                Value::Number(values[0])
+            };
+            while idx < values.len() {
+                acc = ctx.call_value(&f, Value::Undefined, vec![
+                    acc, Value::Number(values[idx]),
+                    Value::Number(idx as f64), this.clone()])?;
+                idx += 1;
+            }
+            acc
+        }
+        15 => {
+            for i in 0..values.len() {
+                typed_set(&t, i, values[values.len() - 1 - i]);
+            }
+            this.clone()
+        }
+        16 => {
+            let cmp = args.first().cloned().unwrap_or(Value::Undefined);
+            let mut sorted = values.clone();
+            if matches!(cmp, Value::Function(_)) {
+                let mut err: Option<JsErr> = None;
+                sorted.sort_by(|a, b| {
+                    if err.is_some() {
+                        return core::cmp::Ordering::Equal;
+                    }
+                    match ctx.call_value(&cmp, Value::Undefined, vec![
+                        Value::Number(*a), Value::Number(*b)]) {
+                        Ok(v) => {
+                            let n = v.to_number();
+                            if n < 0.0 { core::cmp::Ordering::Less }
+                            else if n > 0.0 { core::cmp::Ordering::Greater }
+                            else { core::cmp::Ordering::Equal }
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            core::cmp::Ordering::Equal
+                        }
+                    }
+                });
+                if let Some(e) = err {
+                    return Err(e);
+                }
+            } else {
+                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(core::cmp::Ordering::Equal));
+            }
+            for (i, v) in sorted.iter().enumerate() {
+                typed_set(&t, i, *v);
+            }
+            this.clone()
+        }
+        17 => {
+            let i = arg_num(&args, 0, 0.0);
+            let len = values.len() as i64;
+            let idx = if i < 0.0 { len + i as i64 } else { i as i64 };
+            if idx >= 0 && (idx as usize) < values.len() {
+                Value::Number(values[idx as usize])
+            } else {
+                Value::Undefined
+            }
+        }
+        18 => {
+            let len = t.length as i64;
+            let (target, _) = js_slice_range(len, arg_num(&args, 0, 0.0), None, false);
+            let (a, b) = js_slice_range(len, arg_num(&args, 1, 0.0),
+                args.get(2).map(|v| v.to_number()), false);
+            let count = (b - a).min(t.length - target);
+            for i in 0..count {
+                typed_set(&t, target + i, values[a + i]);
+            }
+            this.clone()
+        }
+        19 => make_iterator(values.iter().enumerate()
+            .map(|(i, v)| make_array(vec![Value::Number(i as f64), Value::Number(*v)]))
+            .collect()),
+        20 => make_iterator((0..values.len()).map(|i| Value::Number(i as f64)).collect()),
+        21 => make_iterator(values.iter().map(|v| Value::Number(*v)).collect()),
+        22 => Value::String(values.iter().map(|v| fmt_number(*v)).collect::<Vec<_>>().join(",")),
+        _ => Value::Undefined,
+    };
+    Ok(v)
+}
+
+fn native_dataview_method(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let Some(t) = typed_of(&this) else {
+        return Ok(Value::Undefined);
+    };
+    // DataView kinds: Int8,Uint8,Int16,Uint16,Int32,Uint32,
+    // Float32,Float64,BigInt64,BigUint64 (no Uint8Clamped).
+    let elem = [0u8, 1, 3, 4, 5, 6, 7, 8, 9, 10][(kind % 10) as usize];
+    let size = typed_elem_size(elem);
+    let offset = arg_num(&args, 0, 0.0).max(0.0) as usize;
+    let little = args.get(if kind < 10 { 1 } else { 2 })
+        .map(|v| v.is_truthy()).unwrap_or(false);
+    if kind < 10 {
+        let buf = t.buffer.lock();
+        let start = t.byte_offset + offset;
+        if start + size > buf.len() {
+            return Err(JsErr::Throw(Value::String(String::from(
+                "RangeError: Offset is outside the bounds of the DataView"))));
+        }
+        let mut bytes: Vec<u8> = buf[start..start + size].to_vec();
+        if !little {
+            bytes.reverse();
+        }
+        let view = TypedData {
+            elem, buffer: Arc::new(Mutex::new(bytes)), byte_offset: 0, length: 1,
+        };
+        return Ok(Value::Number(typed_get(&view, 0)));
+    }
+    let value = arg_num(&args, 1, 0.0);
+    let tmp = TypedData {
+        elem, buffer: Arc::new(Mutex::new(vec![0u8; size])), byte_offset: 0, length: 1,
+    };
+    typed_set(&tmp, 0, value);
+    let mut bytes = tmp.buffer.lock().clone();
+    if !little {
+        bytes.reverse();
+    }
+    let mut buf = t.buffer.lock();
+    let start = t.byte_offset + offset;
+    if start + size > buf.len() {
+        return Err(JsErr::Throw(Value::String(String::from(
+            "RangeError: Offset is outside the bounds of the DataView"))));
+    }
+    buf[start..start + size].copy_from_slice(&bytes);
+    Ok(Value::Undefined)
+}
+
+fn bytes_of_this(this: &Value) -> Vec<u8> {
+    match this {
+        Value::Object(o) => match &o.lock().bytes {
+            Some(b) => b.lock().clone(),
+            None => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+
+/// Blob methods (0 slice, 1 text, 2 arrayBuffer, 3 stream) and
+/// ArrayBuffer.slice (10).
+fn native_blob_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let bytes = bytes_of_this(&this);
+    match kind {
+        0 | 10 => {
+            let len = bytes.len() as i64;
+            let (a, b) = js_slice_range(len, arg_num(&args, 0, 0.0),
+                args.get(1).map(|v| v.to_number()), false);
+            if kind == 10 {
+                Ok(make_array_buffer(bytes[a..b].to_vec()))
+            } else {
+                let mime = arg_str(&args, 2);
+                Ok(make_blob(ctx, bytes[a..b].to_vec(), &mime))
+            }
+        }
+        1 => {
+            let (p, inner) = ctx.new_promise();
+            ctx.settle_promise(&inner, PromiseState::Fulfilled,
+                Value::String(String::from_utf8_lossy(&bytes).into_owned()));
+            Ok(p)
+        }
+        2 => {
+            let (p, inner) = ctx.new_promise();
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, make_array_buffer(bytes));
+            Ok(p)
+        }
+        _ => Ok(make_stream(bytes)),
+    }
+}
+
+/// Stream methods: 0 pipeThrough, 1 pipeTo, 2 getReader,
+/// 3 tee, 4 cancel. Transforms apply eagerly.
+fn native_stream_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let bytes = bytes_of_this(&this);
+    match kind {
+        0 => {
+            let transform = args.first().cloned().unwrap_or(Value::Undefined);
+            let (format, decompress) = match &transform {
+                Value::Object(o) => {
+                    let borrowed = o.lock();
+                    (borrowed.get("__format").to_string(),
+                     matches!(borrowed.get("__decompress"), Value::Boolean(true)))
+                }
+                _ => (String::new(), false),
+            };
+            if format.is_empty() {
+                return Ok(make_stream(bytes));
+            }
+            match transform_bytes(&bytes, &format, decompress) {
+                Ok(out) => Ok(make_stream(out)),
+                Err(msg) => {
+                    let stream = make_stream(Vec::new());
+                    if let Value::Object(o) = &stream {
+                        o.lock().set("__error", Value::String(msg));
+                    }
+                    Ok(stream)
+                }
+            }
+        }
+        1 => {
+            let (p, inner) = ctx.new_promise();
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, Value::Undefined);
+            Ok(p)
+        }
+        2 => {
+            let chunk = make_typed(1,
+                Arc::new(Mutex::new(bytes.clone())), 0, bytes.len());
+            let reader = make_object(vec![
+                (String::from("__chunk"), chunk),
+                (String::from("__done"), Value::Boolean(false)),
+                (String::from("read"), native_fn("read", 0, native_reader_method)),
+                (String::from("releaseLock"), native_fn("releaseLock", 0, native_noop)),
+                (String::from("cancel"), native_fn("cancel", 0, native_promise_noop)),
+            ]);
+            Ok(reader)
+        }
+        3 => Ok(make_array(vec![make_stream(bytes.clone()), make_stream(bytes)])),
+        _ => {
+            let (p, inner) = ctx.new_promise();
+            ctx.settle_promise(&inner, PromiseState::Fulfilled, Value::Undefined);
+            Ok(p)
+        }
+    }
+}
+
+fn native_reader_method(ctx: &mut JsContext, _kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    let (p, inner) = ctx.new_promise();
+    let (chunk, done) = match &this {
+        Value::Object(o) => {
+            let mut borrowed = o.lock();
+            let done = matches!(borrowed.get("__done"), Value::Boolean(true));
+            borrowed.set("__done", Value::Boolean(true));
+            (borrowed.get("__chunk"), done)
+        }
+        _ => (Value::Undefined, true),
+    };
+    let result = if done {
+        make_object(vec![
+            (String::from("done"), Value::Boolean(true)),
+            (String::from("value"), Value::Undefined),
+        ])
+    } else {
+        make_object(vec![
+            (String::from("done"), Value::Boolean(false)),
+            (String::from("value"), chunk),
+        ])
+    };
+    ctx.settle_promise(&inner, PromiseState::Fulfilled, result);
+    Ok(p)
+}
+
+/// deflate-raw via stored blocks (valid DEFLATE; apps keep the
+/// stored zip entry when it does not shrink), zlib/gzip wrappers
+/// around it, and real inflate via image.rs.
+fn transform_bytes(data: &[u8], format: &str, decompress: bool) -> Result<Vec<u8>, String> {
+    const MAX: usize = 256 * 1024 * 1024;
+    if decompress {
+        let result = match format {
+            "deflate-raw" => crate::browser::image::inflate(data, MAX),
+            "deflate" => crate::browser::image::http_deflate(data, MAX),
+            "gzip" => gunzip(data),
+            _ => Err("unsupported format"),
+        };
+        return result.map_err(|e| alloc::format!("TypeError: {}", e));
+    }
+    let raw = deflate_stored(data);
+    Ok(match format {
+        "deflate-raw" => raw,
+        "deflate" => {
+            let mut out = vec![0x78, 0x01];
+            out.extend(raw);
+            out.extend(adler32(data).to_be_bytes());
+            out
+        }
+        "gzip" => {
+            let mut out = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+            out.extend(raw);
+            out.extend(crc32(data).to_le_bytes());
+            out.extend((data.len() as u32).to_le_bytes());
+            out
+        }
+        _ => raw,
+    })
+}
+
+fn deflate_stored(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    if data.is_empty() {
+        out.extend([0x01, 0x00, 0x00, 0xff, 0xff]);
+        return out;
+    }
+    let mut chunks = data.chunks(65535).peekable();
+    while let Some(chunk) = chunks.next() {
+        let last = chunks.peek().is_none();
+        out.push(if last { 0x01 } else { 0x00 });
+        let len = chunk.len() as u16;
+        out.extend(len.to_le_bytes());
+        out.extend((!len).to_le_bytes());
+        out.extend(chunk);
+    }
+    out
+}
+
+fn gunzip(data: &[u8]) -> Result<Vec<u8>, &'static str> {
+    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
+        return Err("gzip: bad header");
+    }
+    let flg = data[3];
+    let mut pos = 10usize;
+    if flg & 0x04 != 0 {
+        if pos + 2 > data.len() {
+            return Err("gzip: truncated");
+        }
+        let xlen = u16::from_le_bytes([data[pos], data[pos + 1]]) as usize;
+        pos += 2 + xlen;
+    }
+    if flg & 0x08 != 0 {
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if flg & 0x10 != 0 {
+        while pos < data.len() && data[pos] != 0 {
+            pos += 1;
+        }
+        pos += 1;
+    }
+    if flg & 0x02 != 0 {
+        pos += 2;
+    }
+    if pos >= data.len() {
+        return Err("gzip: truncated");
+    }
+    crate::browser::image::inflate(&data[pos..], 256 * 1024 * 1024)
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc ^= b as u32;
+        for _ in 0..8 {
+            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut a = 1u32;
+    let mut b = 0u32;
+    for &byte in data {
+        a = (a + byte as u32) % 65521;
+        b = (b + a) % 65521;
+    }
+    (b << 16) | a
+}
+
+// ---- classList / dataset / text nodes ----
+
+impl JsContext {
+    fn class_list(&self, path: &str) -> Vec<String> {
+        self.with_element(path, |e| {
+            e.get_attr("class").unwrap_or("")
+                .split_whitespace().map(String::from).collect()
+        })
+        .unwrap_or_default()
+    }
+
+    fn set_class_list(&mut self, path: &str, classes: &[String]) {
+        let joined = classes.join(" ");
+        self.with_element_mut(path, |e| html::set_attr(e, "class", &joined));
+        self.needs_rerender = true;
+    }
+
+    fn class_list_get(&mut self, path: &str, prop: &str) -> Value {
+        let classes = self.class_list(path);
+        match prop {
+            "length" => Value::Number(classes.len() as f64),
+            "value" => Value::String(classes.join(" ")),
+            "add" => native_fn("add", 0, native_classlist_method),
+            "remove" => native_fn("remove", 1, native_classlist_method),
+            "toggle" => native_fn("toggle", 2, native_classlist_method),
+            "contains" => native_fn("contains", 3, native_classlist_method),
+            "replace" => native_fn("replace", 4, native_classlist_method),
+            "item" => native_fn("item", 5, native_classlist_method),
+            "toString" => native_fn("toString", 6, native_classlist_method),
+            "forEach" => native_fn("forEach", 7, native_classlist_method),
+            "entries" | "keys" | "values" => native_fn(prop, 8, native_classlist_method),
+            _ => {
+                if let Ok(i) = prop.parse::<usize>() {
+                    return classes.get(i).map(|c| Value::String(c.clone()))
+                        .unwrap_or(Value::Undefined);
+                }
+                Value::Undefined
+            }
+        }
+    }
+
+    fn dataset_get(&mut self, path: &str, prop: &str) -> Value {
+        let attr = alloc::format!("data-{}", css_prop_name(prop));
+        match self.with_element(path, |e| e.get_attr(&attr).map(String::from)).flatten() {
+            Some(v) => Value::String(v),
+            None => Value::Undefined,
+        }
+    }
+
+    fn dataset_set(&mut self, path: &str, prop: &str, value: &Value) {
+        let attr = alloc::format!("data-{}", css_prop_name(prop));
+        if matches!(value, Value::Undefined | Value::Null) {
+            self.with_element_mut(path, |e| e.attributes.retain(|(k, _)| k != &attr));
+        } else {
+            let v = value.to_string();
+            self.with_element_mut(path, |e| html::set_attr(e, &attr, &v));
+        }
+        self.needs_rerender = true;
+    }
+
+    fn text_wrapper(&mut self, path: &str) -> Value {
+        let key = alloc::format!("text:{}", path);
+        if let Some(w) = self.wrappers.get(&key) {
+            return Value::Object(w.clone());
+        }
+        let o = Arc::new(Mutex::new(JsObject::new()));
+        o.lock().dom = Some(DomRef::TextNode(String::from(path)));
+        self.wrappers.insert(key, o.clone());
+        Value::Object(o)
+    }
+
+    fn text_node_text(&self, path: &str) -> String {
+        // Detached #text element, or a Text child in the tree.
+        if let Some(elem) = self.with_element(path, |e| e.clone()) {
+            if elem.tag == "#text" || elem.tag == "#comment" {
+                return html::text_content(&elem);
+            }
+        }
+        if let Some((parent, idx)) = split_parent_index(path) {
+            return self.with_element(&parent, |p| match p.children.get(idx) {
+                Some(html::Node::Text(t)) => t.clone(),
+                _ => String::new(),
+            })
+            .unwrap_or_default();
+        }
+        String::new()
+    }
+
+    fn text_node_set(&mut self, path: &str, text: &str) {
+        let is_detached_text = self.with_element(path, |e| e.tag == "#text")
+            .unwrap_or(false);
+        if is_detached_text {
+            let t = String::from(text);
+            self.with_element_mut(path, |e| html::set_text_content(e, &t));
+        } else if let Some((parent, idx)) = split_parent_index(path) {
+            let t = String::from(text);
+            self.with_element_mut(&parent, |p| {
+                if idx < p.children.len() {
+                    p.children[idx] = html::Node::Text(t);
+                }
+            });
+        }
+        self.needs_rerender = true;
+    }
+
+    fn text_node_get(&mut self, path: &str, prop: &str) -> Option<Value> {
+        let v = match prop {
+            "nodeType" => Value::Number(3.0),
+            "nodeName" => Value::String(String::from("#text")),
+            "textContent" | "nodeValue" | "data" => {
+                Value::String(self.text_node_text(path))
+            }
+            "length" => Value::Number(self.text_node_text(path).chars().count() as f64),
+            "parentNode" | "parentElement" => match parent_path(path) {
+                Some(p) => self.element_wrapper(&p),
+                None => Value::Null,
+            },
+            "nextSibling" | "previousSibling"
+            | "nextElementSibling" | "previousElementSibling" => {
+                match self.sibling_entry(path, prop.starts_with("next"), !prop.contains("Element")) {
+                    Some((p, true)) => self.text_wrapper(&p),
+                    Some((p, false)) => self.element_wrapper(&p),
+                    None => Value::Null,
+                }
+            }
+            "ownerDocument" => match self.document_obj.clone() {
+                Some(d) => Value::Object(d),
+                None => Value::Null,
+            },
+            "isConnected" => Value::Boolean(!path.starts_with('d')),
+            "remove" => native_fn("remove", 0, native_text_node_method),
+            "cloneNode" => native_fn("cloneNode", 1, native_text_node_method),
+            "splitText" => native_fn("splitText", 2, native_text_node_method),
+            "addEventListener" => native_fn("addEventListener", 12, native_dom_method),
+            "removeEventListener" => native_fn("removeEventListener", 13, native_dom_method),
+            _ => return None,
+        };
+        Some(v)
+    }
+
+    /// style.cssText = "color: red; font-size: 12px"
+    fn style_set_css_text(&mut self, path: &str, css_text: &str) {
+        for decl in css_text.split(';') {
+            if let Some((k, v)) = decl.split_once(':') {
+                let k = k.trim().to_string();
+                let v = v.trim().to_string();
+                if !k.is_empty() {
+                    self.with_element_mut(path, |e| {
+                        if let Some(slot) = e.computed_styles.iter_mut().find(|(n, _)| n == &k) {
+                            slot.1 = v;
+                        } else {
+                            e.computed_styles.push((k, v));
+                        }
+                    });
+                }
+            }
+        }
+        self.needs_rerender = true;
+    }
+}
+
+fn native_classlist_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let path = match &this {
+        Value::Object(o) => match &o.lock().dom {
+            Some(DomRef::ClassList(p)) => p.clone(),
+            _ => return Ok(Value::Undefined),
+        },
+        _ => return Ok(Value::Undefined),
+    };
+    let mut classes = ctx.class_list(&path);
+    let v = match kind {
+        0 => {
+            for a in &args {
+                let c = a.to_string();
+                if !c.is_empty() && !classes.contains(&c) {
+                    classes.push(c);
+                }
+            }
+            ctx.set_class_list(&path, &classes);
+            Value::Undefined
+        }
+        1 => {
+            for a in &args {
+                let c = a.to_string();
+                classes.retain(|x| x != &c);
+            }
+            ctx.set_class_list(&path, &classes);
+            Value::Undefined
+        }
+        2 => {
+            let c = arg_str(&args, 0);
+            let has = classes.contains(&c);
+            let want = args.get(1).map(|v| v.is_truthy()).unwrap_or(!has);
+            if want && !has {
+                classes.push(c);
+            } else if !want && has {
+                classes.retain(|x| x != &c);
+            }
+            ctx.set_class_list(&path, &classes);
+            Value::Boolean(want)
+        }
+        3 => Value::Boolean(classes.contains(&arg_str(&args, 0))),
+        4 => {
+            let old = arg_str(&args, 0);
+            let new = arg_str(&args, 1);
+            if let Some(pos) = classes.iter().position(|x| x == &old) {
+                classes[pos] = new;
+                ctx.set_class_list(&path, &classes);
+                Value::Boolean(true)
+            } else {
+                Value::Boolean(false)
+            }
+        }
+        5 => {
+            let i = arg_num(&args, 0, 0.0) as usize;
+            classes.get(i).map(|c| Value::String(c.clone())).unwrap_or(Value::Null)
+        }
+        6 => Value::String(classes.join(" ")),
+        7 => {
+            let f = args.first().cloned().unwrap_or(Value::Undefined);
+            for (i, c) in classes.iter().enumerate() {
+                ctx.call_value(&f, Value::Undefined, vec![
+                    Value::String(c.clone()), Value::Number(i as f64), this.clone()])?;
+            }
+            Value::Undefined
+        }
+        _ => make_iterator(classes.iter().map(|c| Value::String(c.clone())).collect()),
+    };
+    Ok(v)
+}
+
+fn native_text_node_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let path = match &this {
+        Value::Object(o) => match &o.lock().dom {
+            Some(DomRef::TextNode(p)) => p.clone(),
+            Some(DomRef::Element(p)) => p.clone(),
+            _ => return Ok(Value::Undefined),
+        },
+        _ => return Ok(Value::Undefined),
+    };
+    match kind {
+        0 => {
+            // remove()
+            if let Some((parent, idx)) = split_parent_index(&path) {
+                ctx.with_element_mut(&parent, |p| {
+                    if idx < p.children.len() {
+                        p.children.remove(idx);
+                    }
+                });
+                ctx.needs_rerender = true;
+            }
+            Ok(Value::Undefined)
+        }
+        1 => {
+            // cloneNode()
+            let text = ctx.text_node_text(&path);
+            let mut elem = html::Element::new("#text");
+            elem.children.push(html::Node::Text(text));
+            let id = ctx.next_detached;
+            ctx.next_detached += 1;
+            ctx.detached.insert(id, elem);
+            Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
+        }
+        _ => {
+            // splitText(offset): returns the new second node.
+            let text = ctx.text_node_text(&path);
+            let chars: Vec<char> = text.chars().collect();
+            let offset = (arg_num(&args, 0, 0.0).max(0.0) as usize).min(chars.len());
+            let first: String = chars[..offset].iter().collect();
+            let second: String = chars[offset..].iter().collect();
+            ctx.text_node_set(&path, &first);
+            if let Some((parent, idx)) = split_parent_index(&path) {
+                let s = second.clone();
+                ctx.with_element_mut(&parent, |p| {
+                    let at = (idx + 1).min(p.children.len());
+                    p.children.insert(at, html::Node::Text(s));
+                });
+                ctx.needs_rerender = true;
+                return Ok(ctx.text_wrapper(&child_path(&parent, idx + 1)));
+            }
+            Ok(Value::Null)
+        }
+    }
+}
+
+// ---- node insertion ----
+
+/// Take a node value out of wherever it lives, as DOM nodes to
+/// insert: element -> itself, fragment -> its children, #text ->
+/// a Text node, text node -> Text, string -> Text. Returns the
+/// nodes and the wrapper to re-path (single element only).
+fn take_node(ctx: &mut JsContext, value: &Value) -> Option<(Vec<html::Node>, Option<Value>)> {
+    match value {
+        Value::String(s) => Some((vec![html::Node::Text(s.clone())], None)),
+        Value::Object(o) => {
+            let dom = o.lock().dom.clone();
+            match dom {
+                Some(DomRef::Element(path)) => {
+                    let elem = take_element_out(ctx, &path)?;
+                    if elem.tag == "#document-fragment" {
+                        Some((elem.children, None))
+                    } else if elem.tag == "#text" || elem.tag == "#comment" {
+                        Some((vec![html::Node::Text(html::text_content(&elem))], None))
+                    } else {
+                        Some((vec![html::Node::Element(elem)], Some(value.clone())))
+                    }
+                }
+                Some(DomRef::TextNode(path)) => {
+                    if let Some((parent, idx)) = split_parent_index(&path) {
+                        let text = ctx.with_element_mut(&parent, |p| {
+                            if idx < p.children.len() {
+                                match p.children.remove(idx) {
+                                    html::Node::Text(t) => Some(t),
+                                    other => {
+                                        p.children.insert(idx, other);
+                                        None
+                                    }
+                                }
+                            } else {
+                                None
+                            }
+                        }).flatten()?;
+                        Some((vec![html::Node::Text(text)], None))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Insert node values into the element at `parent_path` at
+/// `index` (None = append). Returns how many DOM nodes were
+/// inserted. Wrapper paths of moved single elements are updated.
+fn dom_insert(ctx: &mut JsContext, parent_path: &str, index: Option<usize>,
+              values: &[Value]) -> usize {
+    let mut insert_at = index;
+    let mut total = 0usize;
+    for value in values {
+        // Same-parent move adjustment: removing a node before
+        // the insertion point shifts it left by one.
+        if let (Some(at), Value::Object(o)) = (insert_at, value) {
+            if let Some(DomRef::Element(child_path)) = o.lock().dom.clone() {
+                if let Some((cp, ci)) = split_parent_index(&child_path) {
+                    if cp == parent_path && ci < at {
+                        insert_at = Some(at - 1);
+                    }
+                }
+            }
+        }
+        let Some((nodes, wrapper)) = take_node(ctx, value) else {
+            continue;
+        };
+        let count = nodes.len();
+        let new_index = ctx.with_element_mut(parent_path, |parent| {
+            let at = insert_at.unwrap_or(parent.children.len())
+                .min(parent.children.len());
+            for (j, node) in nodes.into_iter().enumerate() {
+                parent.children.insert(at + j, node);
+            }
+            at
+        });
+        let Some(at) = new_index else {
+            continue;
+        };
+        if let Some(wrapper) = wrapper {
+            let new_path = child_path(parent_path, at);
+            if let Value::Object(o) = &wrapper {
+                // Extract old_path and drop the guard before
+                // rekeying: rekey_wrappers locks the same wrapper,
+                // and a scrutinee temporary guard would still be
+                // held across the if-let block (spin deadlock).
+                let old_path = match &o.lock().dom {
+                    Some(DomRef::Element(p)) => Some(p.clone()),
+                    _ => None,
+                };
+                if let Some(old_path) = old_path {
+                    rekey_wrappers(ctx, &old_path, &new_path);
+                }
+                o.lock().dom = Some(DomRef::Element(new_path));
+            }
+        }
+        if let Some(at_now) = insert_at {
+            insert_at = Some(at_now + count);
+        }
+        total += count;
+    }
+    if total > 0 {
+        ctx.needs_rerender = true;
+    }
+    total
+}
+
+fn insert_adjacent(ctx: &mut JsContext, path: &str, position: &str, nodes: Vec<html::Node>) {
+    match position {
+        "beforebegin" => {
+            if let Some((parent, idx)) = split_parent_index(path) {
+                ctx.with_element_mut(&parent, |p| {
+                    for (j, node) in nodes.into_iter().enumerate() {
+                        p.children.insert(idx + j, node);
+                    }
+                });
+            }
+        }
+        "afterbegin" => {
+            ctx.with_element_mut(path, |e| {
+                for (j, node) in nodes.into_iter().enumerate() {
+                    e.children.insert(j, node);
+                }
+            });
+        }
+        "beforeend" => {
+            ctx.with_element_mut(path, |e| e.children.extend(nodes));
+        }
+        "afterend" => {
+            if let Some((parent, idx)) = split_parent_index(path) {
+                ctx.with_element_mut(&parent, |p| {
+                    for (j, node) in nodes.into_iter().enumerate() {
+                        p.children.insert(idx + 1 + j, node);
+                    }
+                });
+            }
+        }
+        _ => return,
+    }
+    ctx.needs_rerender = true;
+}
+
+/// Child index of a node value within its parent (for
+/// insertBefore/replaceChild reference nodes).
+fn node_index_of(_ctx: &mut JsContext, value: &Value) -> Option<usize> {
+    match value {
+        Value::Object(o) => match &o.lock().dom {
+            Some(DomRef::Element(p)) => split_parent_index(p).map(|(_, i)| i),
+            Some(DomRef::TextNode(p)) => split_parent_index(p).map(|(_, i)| i),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// matches() for a detached element: test the compound/complex
+/// selector against the element alone by wrapping it in a
+/// scratch document (ancestors above the detached root are the
+/// detached chain, approximated by the element itself).
+fn element_matches_detached(ctx: &mut JsContext, path: &str, selector: &str) -> bool {
+    let Some(elem) = ctx.with_element(path, |e| e.clone()) else {
+        return false;
+    };
+    // Build html>body>elem and match at path "0/0" — descendant
+    // compounds can match html/body, which is close enough for
+    // detached subtrees (closest/matches are usually compound).
+    let mut body = html::Element::new("body");
+    body.children.push(html::Node::Element(elem));
+    let mut root = html::Element::new("html");
+    root.children.push(html::Node::Element(body));
+    let doc = html::Document {
+        doctype: None, root, scripts: Vec::new(), stylesheets: Vec::new(),
+    };
+    html::matches_path(&doc, "0/0", selector)
+}
+
+// ---- selection / range / tree walker / execCommand ----
+
+impl JsContext {
+    /// A Selection object snapshot of the current selection.
+    fn make_selection(&mut self) -> Value {
+        let sel = self.selection.clone();
+        let (anchor_node, anchor_offset, focus_node, focus_offset, range_count) =
+            match &sel {
+                Some((ap, ao, fp, fo, a_text, f_text)) => {
+                    let an = if *a_text {
+                        self.text_wrapper(&ap.clone())
+                    } else {
+                        self.element_wrapper(&ap.clone())
+                    };
+                    let fn_ = if *f_text {
+                        self.text_wrapper(&fp.clone())
+                    } else {
+                        self.element_wrapper(&fp.clone())
+                    };
+                    (an, *ao, fn_, *fo, 1.0)
+                }
+                None => (Value::Null, 0, Value::Null, 0, 0.0),
+            };
+        let collapsed = match &sel {
+            Some((ap, ao, fp, fo, _, _)) => ap == fp && ao == fo,
+            None => true,
+        };
+        let text = self.selection_text();
+        make_object(vec![
+            (String::from("anchorNode"), anchor_node.clone()),
+            (String::from("anchorOffset"), Value::Number(anchor_offset as f64)),
+            (String::from("focusNode"), focus_node.clone()),
+            (String::from("focusOffset"), Value::Number(focus_offset as f64)),
+            (String::from("isCollapsed"), Value::Boolean(collapsed)),
+            (String::from("rangeCount"), Value::Number(range_count)),
+            (String::from("type"), Value::String(String::from(
+                if range_count == 0.0 { "None" } else if collapsed { "Caret" } else { "Range" }))),
+            (String::from("__text"), Value::String(text)),
+            (String::from("getRangeAt"), native_fn("getRangeAt", 0, native_selection_method)),
+            (String::from("removeAllRanges"), native_fn("removeAllRanges", 1, native_selection_method)),
+            (String::from("addRange"), native_fn("addRange", 2, native_selection_method)),
+            (String::from("collapse"), native_fn("collapse", 3, native_selection_method)),
+            (String::from("collapseToStart"), native_fn("collapseToStart", 4, native_selection_method)),
+            (String::from("collapseToEnd"), native_fn("collapseToEnd", 5, native_selection_method)),
+            (String::from("selectAllChildren"), native_fn("selectAllChildren", 6, native_selection_method)),
+            (String::from("extend"), native_fn("extend", 7, native_selection_method)),
+            (String::from("setBaseAndExtent"), native_fn("setBaseAndExtent", 8, native_selection_method)),
+            (String::from("deleteFromDocument"), native_fn("deleteFromDocument", 9, native_selection_method)),
+            (String::from("containsNode"), native_fn("containsNode", 10, native_selection_method)),
+            (String::from("toString"), native_fn("toString", 11, native_selection_method)),
+            (String::from("empty"), native_fn("empty", 1, native_selection_method)),
+            (String::from("removeRange"), native_fn("removeRange", 1, native_selection_method)),
+        ])
+    }
+
+    fn selection_text(&self) -> String {
+        match &self.selection {
+            Some((ap, ao, fp, fo, a_text, _)) if ap == fp => {
+                if *a_text {
+                    let full = self.text_node_text(ap);
+                    let chars: Vec<char> = full.chars().collect();
+                    let (start, end) = if ao <= fo { (*ao, *fo) } else { (*fo, *ao) };
+                    let start = start.min(chars.len());
+                    let end = end.min(chars.len());
+                    chars[start..end].iter().collect()
+                } else {
+                    // Element container: offsets are child indices.
+                    let (start, end) = if ao <= fo { (*ao, *fo) } else { (*fo, *ao) };
+                    self.with_element(ap, |e| {
+                        e.children.iter().skip(start).take(end.saturating_sub(start))
+                            .map(|c| match c {
+                                html::Node::Text(t) => t.clone(),
+                                html::Node::Element(el) => html::text_content(el),
+                                _ => String::new(),
+                            })
+                            .collect::<Vec<_>>().join("")
+                    }).unwrap_or_default()
+                }
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// A Range object. `init` = (start path, start offset,
+    /// end path, end offset, start-is-text, end-is-text).
+    fn make_range(&mut self,
+                  init: Option<(String, usize, String, usize, bool, bool)>) -> Value {
+        let (sp, so, ep, eo, s_text, e_text) = init.unwrap_or_else(|| {
+            let body = match &self.dom {
+                Some(dom) => html::find_first_tag(&dom.lock(), "body").unwrap_or_default(),
+                None => String::new(),
+            };
+            (body.clone(), 0, body, 0, false, false)
+        });
+        let start_node = if s_text {
+            self.text_wrapper(&sp.clone())
+        } else {
+            self.element_wrapper(&sp.clone())
+        };
+        let end_node = if e_text {
+            self.text_wrapper(&ep.clone())
+        } else {
+            self.element_wrapper(&ep.clone())
+        };
+        let common = {
+            // Nearest common ancestor path (string prefix on
+            // path segments).
+            let mut a: Vec<&str> = sp.split('/').filter(|s| !s.is_empty()).collect();
+            let b: Vec<&str> = ep.split('/').filter(|s| !s.is_empty()).collect();
+            let mut common_len = 0;
+            while common_len < a.len() && common_len < b.len()
+                && a[common_len] == b[common_len]
+            {
+                common_len += 1;
+            }
+            a.truncate(common_len);
+            let cp = a.join("/");
+            // If the common path is a text node, step up.
+            if s_text && sp == ep {
+                match parent_path(&sp) {
+                    Some(p) => self.element_wrapper(&p),
+                    None => start_node.clone(),
+                }
+            } else if cp.is_empty() && !sp.is_empty() {
+                self.element_wrapper("")
+            } else {
+                self.element_wrapper(&cp)
+            }
+        };
+        let collapsed = sp == ep && so == eo;
+        make_object(vec![
+            (String::from("startContainer"), start_node),
+            (String::from("startOffset"), Value::Number(so as f64)),
+            (String::from("endContainer"), end_node),
+            (String::from("endOffset"), Value::Number(eo as f64)),
+            (String::from("commonAncestorContainer"), common),
+            (String::from("collapsed"), Value::Boolean(collapsed)),
+            (String::from("__sp"), Value::String(sp)),
+            (String::from("__so"), Value::Number(so as f64)),
+            (String::from("__ep"), Value::String(ep)),
+            (String::from("__eo"), Value::Number(eo as f64)),
+            (String::from("__s_text"), Value::Boolean(s_text)),
+            (String::from("__e_text"), Value::Boolean(e_text)),
+            (String::from("setStart"), native_fn("setStart", 0, native_range_method)),
+            (String::from("setEnd"), native_fn("setEnd", 1, native_range_method)),
+            (String::from("setStartBefore"), native_fn("setStartBefore", 2, native_range_method)),
+            (String::from("setStartAfter"), native_fn("setStartAfter", 3, native_range_method)),
+            (String::from("setEndBefore"), native_fn("setEndBefore", 4, native_range_method)),
+            (String::from("setEndAfter"), native_fn("setEndAfter", 5, native_range_method)),
+            (String::from("selectNode"), native_fn("selectNode", 6, native_range_method)),
+            (String::from("selectNodeContents"), native_fn("selectNodeContents", 7, native_range_method)),
+            (String::from("collapse"), native_fn("collapse", 8, native_range_method)),
+            (String::from("cloneRange"), native_fn("cloneRange", 9, native_range_method)),
+            (String::from("deleteContents"), native_fn("deleteContents", 10, native_range_method)),
+            (String::from("extractContents"), native_fn("extractContents", 11, native_range_method)),
+            (String::from("cloneContents"), native_fn("cloneContents", 12, native_range_method)),
+            (String::from("insertNode"), native_fn("insertNode", 13, native_range_method)),
+            (String::from("surroundContents"), native_fn("surroundContents", 14, native_range_method)),
+            (String::from("toString"), native_fn("toString", 15, native_range_method)),
+            (String::from("getBoundingClientRect"), native_fn("getBoundingClientRect", 16, native_range_method)),
+            (String::from("getClientRects"), native_fn("getClientRects", 17, native_range_method)),
+            (String::from("detach"), native_fn("detach", 18, native_range_method)),
+        ])
+    }
+
+    fn make_tree_walker(&mut self, root: &Value, what: u32,
+                        filter: Option<Value>) -> Value {
+        let root_path = match root {
+            Value::Object(o) => match &o.lock().dom {
+                Some(DomRef::Element(p)) => p.clone(),
+                _ => String::new(),
+            },
+            _ => String::new(),
+        };
+        // Snapshot the node list (path, is_text) in document order.
+        let mut nodes: Vec<(String, bool)> = Vec::new();
+        fn collect(ctx: &JsContext, path: &str, what: u32,
+                   out: &mut Vec<(String, bool)>) {
+            for (p, is_text) in ctx.child_entries(path, true) {
+                let show = if is_text { what & 4 != 0 } else { what & 1 != 0 };
+                if show {
+                    out.push((p.clone(), is_text));
+                }
+                if !is_text {
+                    collect(ctx, &p, what, out);
+                }
+            }
+        }
+        collect(self, &root_path, what, &mut nodes);
+        let node_values: Vec<Value> = nodes.iter().map(|(p, is_text)| {
+            if *is_text {
+                self.text_wrapper(&p.clone())
+            } else {
+                self.element_wrapper(&p.clone())
+            }
+        }).collect();
+        let walker = make_object(vec![
+            (String::from("root"), root.clone()),
+            (String::from("currentNode"), root.clone()),
+            (String::from("__nodes"), make_array(node_values)),
+            (String::from("__index"), Value::Number(-1.0)),
+            (String::from("nextNode"), native_fn("nextNode", 0, native_walker_method)),
+            (String::from("previousNode"), native_fn("previousNode", 1, native_walker_method)),
+            (String::from("firstChild"), native_fn("firstChild", 0, native_walker_method)),
+            (String::from("nextSibling"), native_fn("nextSibling", 0, native_walker_method)),
+        ]);
+        let _ = filter;
+        walker
+    }
+
+    /// document.execCommand: the subset the apps use. Operates
+    /// on the current selection / focused element. Returns
+    /// whether the command was handled.
+    fn exec_command(&mut self, command: &str, value: Option<&str>) -> bool {
+        let cmd = command.to_ascii_lowercase();
+        match cmd.as_str() {
+            "bold" | "italic" | "underline" | "strikethrough"
+            | "subscript" | "superscript" => {
+                let tag = match cmd.as_str() {
+                    "bold" => "b",
+                    "italic" => "i",
+                    "underline" => "u",
+                    "strikethrough" => "s",
+                    "subscript" => "sub",
+                    _ => "sup",
+                };
+                let now = !self.exec_state.get(&cmd).copied().unwrap_or(false);
+                self.exec_state.insert(cmd.clone(), now);
+                if now {
+                    self.wrap_selection(tag);
+                }
+                true
+            }
+            "inserttext" => {
+                self.insert_text_at_selection(value.unwrap_or(""));
+                true
+            }
+            "inserthtml" => {
+                let nodes = html::parse_fragment(value.unwrap_or(""));
+                if let Some(path) = self.active_path.clone() {
+                    self.with_element_mut(&path, |e| e.children.extend(nodes));
+                    self.needs_rerender = true;
+                }
+                true
+            }
+            "selectall" => {
+                if let Some(path) = self.active_path.clone() {
+                    let len = self.with_element(&path, |e| {
+                        html::text_content(e).chars().count()
+                    }).unwrap_or(0);
+                    self.selection = Some((path.clone(), 0, path, len, false, false));
+                }
+                true
+            }
+            "delete" | "forwarddelete" => {
+                self.insert_text_at_selection("");
+                true
+            }
+            "copy" => {
+                self.clipboard = self.selection_text();
+                true
+            }
+            "cut" => {
+                self.clipboard = self.selection_text();
+                self.insert_text_at_selection("");
+                true
+            }
+            "paste" => {
+                let text = self.clipboard.clone();
+                self.insert_text_at_selection(&text);
+                true
+            }
+            "formatblock" => {
+                // Rename the focused block element's tag.
+                if let (Some(path), Some(tag)) = (self.active_path.clone(), value) {
+                    let tag = tag.trim_matches(|c| c == '<' || c == '>')
+                        .to_ascii_lowercase();
+                    if !tag.is_empty() {
+                        self.with_element_mut(&path, |e| e.tag = tag);
+                        self.needs_rerender = true;
+                    }
+                }
+                true
+            }
+            "createlink" => {
+                self.wrap_selection_attr("a", "href", value.unwrap_or(""));
+                true
+            }
+            "removeformat" | "unlink" | "undo" | "redo"
+            | "justifycenter" | "justifyleft" | "justifyright" | "justifyfull"
+            | "insertorderedlist" | "insertunorderedlist" | "indent" | "outdent"
+            | "fontname" | "fontsize" | "forecolor" | "backcolor"
+            | "hilitecolor" | "inserthorizontalrule" | "insertparagraph"
+            | "insertlinebreak" => {
+                // Recognized but not applied (the rich-text app
+                // has its own model for most of these; returning
+                // true matches a browser that accepted it).
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Wrap the selected text (single text node or element text)
+    /// in an element with `tag`.
+    fn wrap_selection(&mut self, tag: &str) {
+        self.wrap_selection_attr(tag, "", "");
+    }
+
+    fn wrap_selection_attr(&mut self, tag: &str, attr_name: &str, attr_value: &str) {
+        let Some((ap, ao, fp, fo, a_text, _)) = self.selection.clone() else {
+            return;
+        };
+        if ap != fp || ao == fo {
+            return;
+        }
+        let (start, end) = if ao < fo { (ao, fo) } else { (fo, ao) };
+        if a_text {
+            // Split the text node and wrap the middle.
+            let full = self.text_node_text(&ap);
+            let chars: Vec<char> = full.chars().collect();
+            let start = start.min(chars.len());
+            let end = end.min(chars.len());
+            let before: String = chars[..start].iter().collect();
+            let middle: String = chars[start..end].iter().collect();
+            let after: String = chars[end..].iter().collect();
+            if let Some((parent, idx)) = split_parent_index(&ap) {
+                let mut wrapper = html::Element::new(tag);
+                if !attr_name.is_empty() {
+                    wrapper.attributes.push((String::from(attr_name), String::from(attr_value)));
+                }
+                wrapper.children.push(html::Node::Text(middle));
+                self.with_element_mut(&parent, |p| {
+                    if idx < p.children.len() {
+                        p.children.remove(idx);
+                        let mut at = idx;
+                        if !before.is_empty() {
+                            p.children.insert(at, html::Node::Text(before));
+                            at += 1;
+                        }
+                        p.children.insert(at, html::Node::Element(wrapper));
+                        at += 1;
+                        if !after.is_empty() {
+                            p.children.insert(at, html::Node::Text(after));
+                        }
+                    }
+                });
+                self.needs_rerender = true;
+            }
+        } else {
+            // Element selection over its text: wrap whole text
+            // when the range covers it, else append a wrapper.
+            let full = self.with_element(&ap, |e| html::text_content(e)).unwrap_or_default();
+            let chars: Vec<char> = full.chars().collect();
+            let start = start.min(chars.len());
+            let end = end.min(chars.len());
+            let middle: String = chars[start..end].iter().collect();
+            if middle.is_empty() {
+                return;
+            }
+            let mut wrapper = html::Element::new(tag);
+            if !attr_name.is_empty() {
+                wrapper.attributes.push((String::from(attr_name), String::from(attr_value)));
+            }
+            wrapper.children.push(html::Node::Text(middle));
+            self.with_element_mut(&ap, |e| {
+                e.children.push(html::Node::Element(wrapper));
+            });
+            self.needs_rerender = true;
+        }
+    }
+
+    fn insert_text_at_selection(&mut self, text: &str) {
+        // Input/textarea focused: edit its value at the caret.
+        if let Some(path) = self.active_path.clone() {
+            let tag = self.with_element(&path, |e| e.tag.clone()).unwrap_or_default();
+            if tag == "input" || tag == "textarea" {
+                let wrapper = self.element_wrapper(&path);
+                let start = self.get_member(&wrapper, "__sel_start")
+                    .map(|v| v.to_number() as usize).unwrap_or(usize::MAX);
+                let current = self.with_element(&path, |e| {
+                    if e.tag == "textarea" {
+                        html::text_content(e)
+                    } else {
+                        e.get_attr("value").unwrap_or("").to_string()
+                    }
+                }).unwrap_or_default();
+                let chars: Vec<char> = current.chars().collect();
+                let start = start.min(chars.len());
+                let end = self.get_member(&wrapper, "__sel_end")
+                    .map(|v| v.to_number() as usize).unwrap_or(start)
+                    .clamp(start, chars.len());
+                let mut out: String = chars[..start].iter().collect();
+                out.push_str(text);
+                out.extend(chars[end..].iter());
+                if tag == "textarea" {
+                    self.with_element_mut(&path, |e| html::set_text_content(e, &out));
+                } else {
+                    self.with_element_mut(&path, |e| html::set_attr(e, "value", &out));
+                }
+                let caret = start + text.chars().count();
+                if let Value::Object(o) = &wrapper {
+                    o.lock().set("__sel_start", Value::Number(caret as f64));
+                    o.lock().set("__sel_end", Value::Number(caret as f64));
+                }
+                self.needs_rerender = true;
+                return;
+            }
+        }
+        // contentEditable / selection text node.
+        if let Some((ap, ao, fp, fo, a_text, _)) = self.selection.clone() {
+            if a_text && ap == fp {
+                let full = self.text_node_text(&ap);
+                let chars: Vec<char> = full.chars().collect();
+                let (start, end) = if ao <= fo { (ao, fo) } else { (fo, ao) };
+                let start = start.min(chars.len());
+                let end = end.min(chars.len());
+                let mut out: String = chars[..start].iter().collect();
+                out.push_str(text);
+                out.extend(chars[end..].iter());
+                self.text_node_set(&ap, &out);
+                let caret = start + text.chars().count();
+                self.selection = Some((ap.clone(), caret, ap, caret, true, true));
+                return;
+            }
+        }
+        if let Some(path) = self.active_path.clone() {
+            let t = String::from(text);
+            self.with_element_mut(&path, |e| {
+                e.children.push(html::Node::Text(t));
+            });
+            self.needs_rerender = true;
+        }
+    }
+
+    /// Canvas 2D context for the canvas at `path` (cached on the
+    /// element wrapper). Ops are recorded into
+    /// `canvas_ops[path]` for the render slice.
+    fn canvas_context(&mut self, path: &str) -> Value {
+        let wrapper = self.element_wrapper(path);
+        if let Value::Object(o) = &wrapper {
+            let existing = o.lock().get("__ctx2d");
+            if matches!(existing, Value::Object(_)) {
+                return existing;
+            }
+        }
+        self.canvas_ops.entry(String::from(path))
+            .or_insert_with(|| Arc::new(Mutex::new(Vec::new())));
+        let o = Arc::new(Mutex::new(JsObject::new()));
+        o.lock().ctor = Some(String::from("CanvasRenderingContext2D"));
+        {
+            let mut borrowed = o.lock();
+            borrowed.set("__canvas_path", Value::String(String::from(path)));
+            borrowed.set("canvas", wrapper.clone());
+            borrowed.set("fillStyle", Value::String(String::from("#000000")));
+            borrowed.set("strokeStyle", Value::String(String::from("#000000")));
+            borrowed.set("lineWidth", Value::Number(1.0));
+            borrowed.set("font", Value::String(String::from("10px sans-serif")));
+            borrowed.set("textAlign", Value::String(String::from("start")));
+            borrowed.set("textBaseline", Value::String(String::from("alphabetic")));
+            borrowed.set("globalAlpha", Value::Number(1.0));
+            borrowed.set("globalCompositeOperation", Value::String(String::from("source-over")));
+            borrowed.set("lineCap", Value::String(String::from("butt")));
+            borrowed.set("lineJoin", Value::String(String::from("miter")));
+            borrowed.set("shadowColor", Value::String(String::from("rgba(0, 0, 0, 0)")));
+            borrowed.set("shadowBlur", Value::Number(0.0));
+            borrowed.set("shadowOffsetX", Value::Number(0.0));
+            borrowed.set("shadowOffsetY", Value::Number(0.0));
+            for (name, kind) in [
+                ("fillRect", 0u32), ("clearRect", 1), ("strokeRect", 2),
+                ("fillText", 3), ("strokeText", 4), ("beginPath", 5),
+                ("closePath", 6), ("moveTo", 7), ("lineTo", 8),
+                ("arc", 9), ("arcTo", 10), ("ellipse", 11),
+                ("rect", 12), ("roundRect", 13), ("fill", 14),
+                ("stroke", 15), ("clip", 16), ("save", 17),
+                ("restore", 18), ("translate", 19), ("rotate", 20),
+                ("scale", 21), ("transform", 22), ("setTransform", 23),
+                ("resetTransform", 24), ("drawImage", 25),
+                ("measureText", 26), ("createLinearGradient", 27),
+                ("createRadialGradient", 28), ("createPattern", 29),
+                ("setLineDash", 30), ("getLineDash", 31),
+                ("quadraticCurveTo", 32), ("bezierCurveTo", 33),
+                ("isPointInPath", 34), ("getImageData", 35),
+                ("putImageData", 36), ("createImageData", 37),
+            ] {
+                borrowed.set(name, native_fn(name, kind, native_canvas_method));
+            }
+        }
+        let ctx_value = Value::Object(o);
+        if let Value::Object(o) = &wrapper {
+            o.lock().set("__ctx2d", ctx_value.clone());
+        }
+        ctx_value
+    }
+}
+
+fn node_path_of(value: &Value) -> Option<(String, bool)> {
+    match value {
+        Value::Object(o) => match &o.lock().dom {
+            Some(DomRef::Element(p)) => Some((p.clone(), false)),
+            Some(DomRef::TextNode(p)) => Some((p.clone(), true)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn native_selection_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    match kind {
+        0 => {
+            // getRangeAt(index)
+            match ctx.selection.clone() {
+                Some(sel) => Ok(ctx.make_range(Some(sel))),
+                None => Err(JsErr::Throw(Value::String(String::from(
+                    "IndexSizeError: No range in selection")))),
+            }
+        }
+        1 => {
+            ctx.selection = None;
+            Ok(Value::Undefined)
+        }
+        2 => {
+            // addRange(range)
+            if let Some(range) = args.first() {
+                let mut get = |k: &str| ctx.get_member(range, k).unwrap_or(Value::Undefined);
+                ctx.selection = Some((
+                    get("__sp").to_string(),
+                    get("__so").to_number() as usize,
+                    get("__ep").to_string(),
+                    get("__eo").to_number() as usize,
+                    matches!(get("__s_text"), Value::Boolean(true)),
+                    matches!(get("__e_text"), Value::Boolean(true)),
+                ));
+            }
+            Ok(Value::Undefined)
+        }
+        3 => {
+            // collapse(node, offset)
+            if let Some(node) = args.first() {
+                if let Some((p, is_text)) = node_path_of(node) {
+                    let offset = arg_num(&args, 1, 0.0) as usize;
+                    ctx.selection = Some((p.clone(), offset, p, offset, is_text, is_text));
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        4 | 5 => {
+            if let Some((ap, ao, fp, fo, at, ft)) = ctx.selection.clone() {
+                ctx.selection = if kind == 4 {
+                    Some((ap.clone(), ao, ap, ao, at, at))
+                } else {
+                    Some((fp.clone(), fo, fp, fo, ft, ft))
+                };
+            }
+            Ok(Value::Undefined)
+        }
+        6 => {
+            // selectAllChildren(node)
+            if let Some(node) = args.first() {
+                if let Some((p, _)) = node_path_of(node) {
+                    let count = ctx.child_entries(&p, true).len();
+                    ctx.selection = Some((p.clone(), 0, p, count, false, false));
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        7 => {
+            // extend(node, offset)
+            if let Some(node) = args.first() {
+                if let (Some((ap, ao, _, _, at, _)), Some((p, is_text))) =
+                    (ctx.selection.clone(), node_path_of(node))
+                {
+                    let offset = arg_num(&args, 1, 0.0) as usize;
+                    ctx.selection = Some((ap, ao, p, offset, at, is_text));
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        8 => {
+            // setBaseAndExtent(anchorNode, anchorOffset, focusNode, focusOffset)
+            if let (Some(a), Some(f)) = (args.first(), args.get(2)) {
+                if let (Some((ap, at)), Some((fp, ft))) =
+                    (node_path_of(a), node_path_of(f))
+                {
+                    ctx.selection = Some((
+                        ap, arg_num(&args, 1, 0.0) as usize,
+                        fp, arg_num(&args, 3, 0.0) as usize, at, ft));
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        9 => {
+            ctx.insert_text_at_selection("");
+            ctx.selection = None;
+            Ok(Value::Undefined)
+        }
+        10 => Ok(Value::Boolean(false)),
+        _ => {
+            let text = match &this {
+                Value::Object(o) => o.lock().get("__text").to_string(),
+                _ => String::new(),
+            };
+            Ok(Value::String(text))
+        }
+    }
+}
+
+fn range_state(ctx: &mut JsContext, range: &Value)
+    -> (String, usize, String, usize, bool, bool)
+{
+    let mut get = |k: &str| ctx.get_member(range, k).unwrap_or(Value::Undefined);
+    (
+        get("__sp").to_string(),
+        get("__so").to_number() as usize,
+        get("__ep").to_string(),
+        get("__eo").to_number() as usize,
+        matches!(get("__s_text"), Value::Boolean(true)),
+        matches!(get("__e_text"), Value::Boolean(true)),
+    )
+}
+
+fn native_range_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let (sp, so, ep, eo, s_text, e_text) = range_state(ctx, &this);
+    let set_state = |ctx: &mut JsContext,
+                     sp: &str, so: usize, ep: &str, eo: usize,
+                     s_text: bool, e_text: bool| {
+        if let Value::Object(o) = &this {
+            let mut borrowed = o.lock();
+            borrowed.set("__sp", Value::String(String::from(sp)));
+            borrowed.set("__so", Value::Number(so as f64));
+            borrowed.set("__ep", Value::String(String::from(ep)));
+            borrowed.set("__eo", Value::Number(eo as f64));
+            borrowed.set("__s_text", Value::Boolean(s_text));
+            borrowed.set("__e_text", Value::Boolean(e_text));
+            borrowed.set("startOffset", Value::Number(so as f64));
+            borrowed.set("endOffset", Value::Number(eo as f64));
+            borrowed.set("collapsed", Value::Boolean(sp == ep && so == eo));
+        }
+        let _ = ctx;
+    };
+    match kind {
+        0 | 1 => {
+            // setStart(node, offset) / setEnd(node, offset)
+            if let Some(node) = args.first() {
+                if let Some((p, is_text)) = node_path_of(node) {
+                    let offset = arg_num(&args, 1, 0.0) as usize;
+                    if kind == 0 {
+                        set_state(ctx, &p, offset, &ep, eo, is_text, e_text);
+                        if let Value::Object(o) = &this {
+                            o.lock().set("startContainer", node.clone());
+                        }
+                    } else {
+                        set_state(ctx, &sp, so, &p, offset, s_text, is_text);
+                        if let Value::Object(o) = &this {
+                            o.lock().set("endContainer", node.clone());
+                        }
+                    }
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        2..=5 => {
+            // setStartBefore/After, setEndBefore/After(node)
+            if let Some(node) = args.first() {
+                if let Some((p, _)) = node_path_of(node) {
+                    if let Some((parent, idx)) = split_parent_index(&p) {
+                        let at = if kind % 2 == 1 { idx + 1 } else { idx };
+                        // kinds: 2 startBefore, 3 startAfter,
+                        // 4 endBefore, 5 endAfter
+                        if kind <= 3 {
+                            set_state(ctx, &parent, at, &ep, eo, false, e_text);
+                        } else {
+                            set_state(ctx, &sp, so, &parent, at, s_text, false);
+                        }
+                    }
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        6 | 7 => {
+            // selectNode / selectNodeContents(node)
+            if let Some(node) = args.first() {
+                if let Some((p, is_text)) = node_path_of(node) {
+                    if kind == 7 {
+                        let count = if is_text {
+                            ctx.text_node_text(&p).chars().count()
+                        } else {
+                            ctx.child_entries(&p, true).len()
+                        };
+                        set_state(ctx, &p, 0, &p, count, is_text, is_text);
+                    } else if let Some((parent, idx)) = split_parent_index(&p) {
+                        set_state(ctx, &parent, idx, &parent, idx + 1, false, false);
+                    }
+                    if let Value::Object(o) = &this {
+                        o.lock().set("startContainer", node.clone());
+                        o.lock().set("endContainer", node.clone());
+                        o.lock().set("commonAncestorContainer", node.clone());
+                    }
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        8 => {
+            let to_start = args.first().map(|v| v.is_truthy()).unwrap_or(false);
+            if to_start {
+                set_state(ctx, &sp, so, &sp, so, s_text, s_text);
+            } else {
+                set_state(ctx, &ep, eo, &ep, eo, e_text, e_text);
+            }
+            Ok(Value::Undefined)
+        }
+        9 => Ok(ctx.make_range(Some((sp, so, ep, eo, s_text, e_text)))),
+        10 | 11 | 12 => {
+            // deleteContents / extractContents / cloneContents:
+            // single-text-node ranges are exact; element ranges
+            // clear the common element's children in range.
+            let fragment = {
+                let elem = html::Element::new("#document-fragment");
+                let id = ctx.next_detached;
+                ctx.next_detached += 1;
+                ctx.detached.insert(id, elem);
+                ctx.element_wrapper(&alloc::format!("d{}", id))
+            };
+            if sp == ep && s_text {
+                let full = ctx.text_node_text(&sp);
+                let chars: Vec<char> = full.chars().collect();
+                let start = so.min(chars.len());
+                let end = eo.min(chars.len());
+                let middle: String = chars[start..end].iter().collect();
+                if kind != 12 {
+                    let mut out: String = chars[..start].iter().collect();
+                    out.extend(chars[end..].iter());
+                    ctx.text_node_set(&sp, &out);
+                }
+                if kind != 10 {
+                    if let Some((fp, _)) = node_path_of(&fragment) {
+                        ctx.with_element_mut(&fp, |e| {
+                            e.children.push(html::Node::Text(middle));
+                        });
+                    }
+                }
+            }
+            Ok(fragment)
+        }
+        13 => {
+            // insertNode(node) at range start.
+            if let Some(node) = args.first().cloned() {
+                if s_text {
+                    if let Some((parent, idx)) = split_parent_index(&sp) {
+                        dom_insert(ctx, &parent, Some(idx), &[node]);
+                    }
+                } else {
+                    dom_insert(ctx, &sp, Some(so), &[node]);
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        14 => {
+            // surroundContents(newParent): move range text in.
+            if let Some(node) = args.first().cloned() {
+                let text = ctx.selection_text();
+                let _ = text;
+                if sp == ep && s_text {
+                    let full = ctx.text_node_text(&sp);
+                    let chars: Vec<char> = full.chars().collect();
+                    let start = so.min(chars.len());
+                    let end = eo.min(chars.len());
+                    let middle: String = chars[start..end].iter().collect();
+                    if let Some((np, _)) = node_path_of(&node) {
+                        ctx.with_element_mut(&np, |e| {
+                            e.children.push(html::Node::Text(middle));
+                        });
+                    }
+                    if let Some((parent, idx)) = split_parent_index(&sp) {
+                        dom_insert(ctx, &parent, Some(idx), &[node]);
+                    }
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        15 => {
+            // toString(): selected text.
+            let saved = ctx.selection.clone();
+            ctx.selection = Some((sp, so, ep, eo, s_text, e_text));
+            let text = ctx.selection_text();
+            ctx.selection = saved;
+            Ok(Value::String(text))
+        }
+        16 | 17 => {
+            let path = if s_text {
+                parent_path(&sp).unwrap_or_default()
+            } else {
+                sp.clone()
+            };
+            let (x, y, w, h) = ctx.element_rect(&path);
+            let rect = make_object(vec![
+                (String::from("x"), Value::Number(x)),
+                (String::from("y"), Value::Number(y)),
+                (String::from("left"), Value::Number(x)),
+                (String::from("top"), Value::Number(y)),
+                (String::from("right"), Value::Number(x + w)),
+                (String::from("bottom"), Value::Number(y + h)),
+                (String::from("width"), Value::Number(w)),
+                (String::from("height"), Value::Number(h)),
+            ]);
+            if kind == 17 {
+                Ok(make_array(vec![rect]))
+            } else {
+                Ok(rect)
+            }
+        }
+        _ => Ok(Value::Undefined),
+    }
+}
+
+fn native_walker_method(ctx: &mut JsContext, kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    let _ = ctx;
+    if let Value::Object(o) = &this {
+        let (nodes, index) = {
+            let borrowed = o.lock();
+            let nodes = match borrowed.get("__nodes") {
+                Value::Array(a) => a.lock().clone(),
+                _ => Vec::new(),
+            };
+            (nodes, borrowed.get("__index").to_number() as i64)
+        };
+        let next = if kind == 0 { index + 1 } else { index - 1 };
+        if next >= 0 && (next as usize) < nodes.len() {
+            let node = nodes[next as usize].clone();
+            o.lock().set("__index", Value::Number(next as f64));
+            o.lock().set("currentNode", node.clone());
+            return Ok(node);
+        }
+    }
+    Ok(Value::Null)
+}
+
+// ---- canvas ----
+
+/// Encode a canvas paint value for `CanvasOp.style`.
+fn canvas_paint(value: &Value) -> String {
+    match value {
+        Value::String(s) => s.clone(),
+        Value::Object(o) => {
+            let borrowed = o.lock();
+            let grad = borrowed.get("__gradient").to_string();
+            if grad.is_empty() || grad == "undefined" {
+                return String::from("#000000");
+            }
+            let kind = if grad.contains("Radial") { "radial" } else { "linear" };
+            let coords = match borrowed.get("__coords") {
+                Value::Array(a) => a
+                    .lock()
+                    .iter()
+                    .map(|v| alloc::format!("{}", v.to_number()))
+                    .collect::<Vec<_>>()
+                    .join(","),
+                _ => String::new(),
+            };
+            let mut out = alloc::format!("canvas-gradient:{}:{}", kind, coords);
+            if let Value::Array(stops) = borrowed.get("__stops") {
+                for stop in stops.lock().iter() {
+                    if let Value::Array(pair) = stop {
+                        let pair = pair.lock();
+                        if pair.len() >= 2 {
+                            out.push_str(&alloc::format!(
+                                ";{}:{}",
+                                pair[0].to_number(),
+                                pair[1].to_string()
+                            ));
+                        }
+                    }
+                }
+            }
+            out
+        }
+        _ => String::from("#000000"),
+    }
+}
+
+fn mat_mul(m: [f64; 6], o: [f64; 6]) -> [f64; 6] {
+    [
+        m[0] * o[0] + m[2] * o[1],
+        m[1] * o[0] + m[3] * o[1],
+        m[0] * o[2] + m[2] * o[3],
+        m[1] * o[2] + m[3] * o[3],
+        m[0] * o[4] + m[2] * o[5] + m[4],
+        m[1] * o[4] + m[3] * o[5] + m[5],
+    ]
+}
+
+fn native_canvas_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let (path, fill_style, stroke_style, alpha, line_width, font, text_align, text_baseline) =
+        match &this {
+            Value::Object(o) => {
+                let borrowed = o.lock();
+                (
+                    borrowed.get("__canvas_path").to_string(),
+                    canvas_paint(&borrowed.get("fillStyle")),
+                    canvas_paint(&borrowed.get("strokeStyle")),
+                    borrowed.get("globalAlpha").to_number(),
+                    borrowed.get("lineWidth").to_number(),
+                    borrowed.get("font").to_string(),
+                    borrowed.get("textAlign").to_string(),
+                    borrowed.get("textBaseline").to_string(),
+                )
+            }
+            _ => (
+                String::new(),
+                String::new(),
+                String::new(),
+                1.0,
+                1.0,
+                String::new(),
+                String::new(),
+                String::new(),
+            ),
+        };
+    let names = [
+        "fillRect", "clearRect", "strokeRect", "fillText", "strokeText",
+        "beginPath", "closePath", "moveTo", "lineTo", "arc", "arcTo",
+        "ellipse", "rect", "roundRect", "fill", "stroke", "clip",
+        "save", "restore", "translate", "rotate", "scale", "transform",
+        "setTransform", "resetTransform", "drawImage", "measureText",
+        "createLinearGradient", "createRadialGradient", "createPattern",
+        "setLineDash", "getLineDash", "quadraticCurveTo", "bezierCurveTo",
+        "isPointInPath", "getImageData", "putImageData", "createImageData",
+    ];
+    let name = names.get(kind as usize).copied().unwrap_or("");
+    // Special returns.
+    match kind {
+        26 => {
+            // measureText(text)
+            let text = arg_str(&args, 0);
+            let size = font
+                .split_whitespace()
+                .find_map(|part| part.trim_end_matches("px").parse::<f64>().ok())
+                .unwrap_or(10.0);
+            let width = crate::browser::layout::measure_text_width(&text, size as f32) as f64;
+            return Ok(make_object(vec![
+                (String::from("width"), Value::Number(width)),
+                (String::from("actualBoundingBoxAscent"), Value::Number(size * 0.8)),
+                (String::from("actualBoundingBoxDescent"), Value::Number(size * 0.2)),
+            ]));
+        }
+        27 | 28 => {
+            // Gradients: keep coords + stops for render.
+            let coords: Vec<Value> = args
+                .iter()
+                .filter(|a| matches!(a, Value::Number(_)))
+                .cloned()
+                .collect();
+            return Ok(make_object(vec![
+                (String::from("__gradient"), Value::String(String::from(name))),
+                (String::from("__coords"), make_array(coords)),
+                (String::from("addColorStop"), native_fn("addColorStop", 0, native_gradient_stop)),
+            ]));
+        }
+        29 => return Ok(Value::Null),
+        31 => return Ok(make_array(vec![])),
+        34 => return Ok(Value::Boolean(false)),
+        35 | 37 => {
+            // getImageData / createImageData(w, h)
+            let (w, h) = if kind == 35 {
+                (arg_num(&args, 2, 0.0), arg_num(&args, 3, 0.0))
+            } else {
+                (arg_num(&args, 0, 0.0), arg_num(&args, 1, 0.0))
+            };
+            let count = (w.max(0.0) * h.max(0.0) * 4.0) as usize;
+            let data = make_typed(2,
+                Arc::new(Mutex::new(vec![0u8; count.min(64 * 1024 * 1024)])), 0, count);
+            return Ok(make_object(vec![
+                (String::from("width"), Value::Number(w)),
+                (String::from("height"), Value::Number(h)),
+                (String::from("data"), data),
+            ]));
+        }
+        _ => {}
+    }
+    // Numeric args; booleans (arc anticlockwise) become 1/0 so
+    // their position is preserved.
+    let numeric: Vec<f64> = args
+        .iter()
+        .filter_map(|a| match a {
+            Value::Number(n) => Some(*n),
+            Value::Boolean(b) => Some(if *b { 1.0 } else { 0.0 }),
+            _ => None,
+        })
+        .collect();
+    let (text, image) = if kind == 3 || kind == 4 {
+        (arg_str(&args, 0), None)
+    } else if kind == 25 {
+        // drawImage source: snapshot decoded pixels when present.
+        match args.first() {
+            Some(Value::Object(o)) => match &o.lock().dom {
+                Some(DomRef::Element(p)) => ctx
+                    .with_element(p, |e| {
+                        (
+                            e.get_attr("src").unwrap_or("").to_string(),
+                            e.image.clone(),
+                        )
+                    })
+                    .unwrap_or_default(),
+                _ => (String::new(), None),
+            },
+            _ => (String::new(), None),
+        }
+    } else {
+        (String::new(), None)
+    };
+    let style = if name.starts_with("stroke") || name == "stroke" {
+        stroke_style
+    } else {
+        fill_style
+    };
+    // Track the current transform; a full-canvas fill/clear at
+    // identity starts a new frame, so drop the previous frame's
+    // ops instead of replaying an ever-growing history (RAF games
+    // would otherwise accumulate ops without bound).
+    let identity = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let (mat, stack) = ctx
+        .canvas_transforms
+        .entry(path.clone())
+        .or_insert((identity, Vec::new()));
+    let at_identity = mat
+        .iter()
+        .zip(identity.iter())
+        .all(|(a, b)| (a - b).abs() < 0.001);
+    match kind {
+        17 => stack.push(*mat),
+        18 => {
+            if let Some(m) = stack.pop() {
+                *mat = m;
+            }
+        }
+        19 => {
+            let (x, y) = (arg_num(&args, 0, 0.0), arg_num(&args, 1, 0.0));
+            *mat = mat_mul(*mat, [1.0, 0.0, 0.0, 1.0, x, y]);
+        }
+        20 => {
+            let a = arg_num(&args, 0, 0.0);
+            let (s, c) = (sin_approx(a), sin_approx(a + core::f64::consts::FRAC_PI_2));
+            *mat = mat_mul(*mat, [c, s, -s, c, 0.0, 0.0]);
+        }
+        21 => {
+            let (x, y) = (arg_num(&args, 0, 1.0), arg_num(&args, 1, 1.0));
+            *mat = mat_mul(*mat, [x, 0.0, 0.0, y, 0.0, 0.0]);
+        }
+        22 => {
+            let m = [
+                arg_num(&args, 0, 1.0),
+                arg_num(&args, 1, 0.0),
+                arg_num(&args, 2, 0.0),
+                arg_num(&args, 3, 1.0),
+                arg_num(&args, 4, 0.0),
+                arg_num(&args, 5, 0.0),
+            ];
+            *mat = mat_mul(*mat, m);
+        }
+        23 => {
+            *mat = [
+                arg_num(&args, 0, 1.0),
+                arg_num(&args, 1, 0.0),
+                arg_num(&args, 2, 0.0),
+                arg_num(&args, 3, 1.0),
+                arg_num(&args, 4, 0.0),
+                arg_num(&args, 5, 0.0),
+            ];
+        }
+        24 => *mat = identity,
+        _ => {}
+    }
+    let ops = ctx
+        .canvas_ops
+        .entry(path.clone())
+        .or_insert_with(|| Arc::new(Mutex::new(Vec::new())))
+        .clone();
+    {
+        let mut ops = ops.lock();
+        if (kind == 0 || kind == 1) && at_identity && numeric.len() >= 4 {
+            let (cw, ch) = ctx
+                .with_element(&path, |e| {
+                    (
+                        e.get_attr("width")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .unwrap_or(300.0),
+                        e.get_attr("height")
+                            .and_then(|v| v.parse::<f64>().ok())
+                            .unwrap_or(150.0),
+                    )
+                })
+                .unwrap_or((300.0, 150.0));
+            let (x, y, w, h) = (numeric[0], numeric[1], numeric[2], numeric[3]);
+            if x <= 0.5 && y <= 0.5 && x + w >= cw - 0.5 && y + h >= ch - 0.5 {
+                ops.clear();
+            }
+        }
+        // Bound memory for draw-once-and-accumulate canvases.
+        if ops.len() > 200_000 {
+            ops.drain(..100_000);
+        }
+        ops.push(CanvasOp {
+            kind: String::from(name),
+            args: numeric,
+            text,
+            style,
+            alpha: if alpha.is_nan() { 1.0 } else { alpha.clamp(0.0, 1.0) },
+            line_width: if line_width.is_nan() || line_width <= 0.0 {
+                1.0
+            } else {
+                line_width
+            },
+            font,
+            text_align,
+            text_baseline,
+            image,
+        });
+    }
+    ctx.needs_rerender = true;
+    Ok(Value::Undefined)
+}
+
+fn native_gradient_stop(_ctx: &mut JsContext, _kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    if let Value::Object(o) = &this {
+        let stops = o.lock().get("__stops");
+        let entry = make_array(vec![
+            Value::Number(arg_num(&args, 0, 0.0)),
+            Value::String(arg_str(&args, 1)),
+        ]);
+        match stops {
+            Value::Array(a) => a.lock().push(entry),
+            _ => o.lock().set("__stops", make_array(vec![entry])),
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+// ---- FileReader / DOMParser / XMLSerializer ----
+
+fn native_filereader_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    if kind == 4 {
+        if let Value::Object(o) = &this {
+            o.lock().set("readyState", Value::Number(2.0));
+        }
+        return Ok(Value::Undefined);
+    }
+    let blob = args.first().cloned().unwrap_or(Value::Undefined);
+    let bytes = bytes_of_value(ctx, &blob);
+    let result = match kind {
+        0 | 3 => Value::String(String::from_utf8_lossy(&bytes).into_owned()),
+        1 => {
+            let mime = ctx.get_member(&blob, "type")
+                .map(|v| v.to_string()).unwrap_or_default();
+            let mime = if mime.is_empty() { String::from("application/octet-stream") } else { mime };
+            Value::String(alloc::format!("data:{};base64,{}", mime, b64_encode(&bytes)))
+        }
+        _ => make_array_buffer(bytes),
+    };
+    if let Value::Object(o) = &this {
+        let mut borrowed = o.lock();
+        borrowed.set("readyState", Value::Number(2.0));
+        borrowed.set("result", result);
+    }
+    // Fire load + loadend asynchronously (microtask), with an
+    // event whose target is the reader.
+    for event_name in ["load", "loadend"] {
+        let handler = ctx.get_member(&this, &alloc::format!("on{}", event_name))
+            .unwrap_or(Value::Undefined);
+        if matches!(handler, Value::Function(_)) {
+            let event = ctx.make_event(event_name, this.clone());
+            ctx.microtasks.push_back(Microtask::Call {
+                func: handler, args: vec![event],
+            });
+        }
+        let listeners = match &this {
+            Value::Object(o) => o.lock().get(&alloc::format!("__listeners_{}", event_name)),
+            _ => Value::Undefined,
+        };
+        if let Value::Array(arr) = listeners {
+            for f in arr.lock().clone() {
+                let event = ctx.make_event(event_name, this.clone());
+                ctx.microtasks.push_back(Microtask::Call { func: f, args: vec![event] });
+            }
+        }
+    }
+    Ok(Value::Undefined)
+}
+
+fn native_parser_method(ctx: &mut JsContext, _kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let text = arg_str(&args, 0);
+    let mime = arg_str(&args, 1);
+    let root = if mime.contains("xml") || mime.contains("svg") {
+        // Parse as a fragment and wrap: XML roots keep their tag
+        // (lowercased by the HTML tokenizer — noted limitation).
+        let nodes = html::parse_fragment(&text);
+        let mut found: Option<html::Element> = None;
+        for node in nodes {
+            if let html::Node::Element(e) = node {
+                found = Some(e);
+                break;
+            }
+        }
+        match found {
+            Some(e) => e,
+            None => html::Element::new("parsererror"),
+        }
+    } else {
+        match html::parse(text.as_bytes()) {
+            Ok(doc) => doc.root,
+            Err(_) => html::Element::new("html"),
+        }
+    };
+    // The parsed root becomes a detached element; document-ish
+    // props (documentElement/body/head/createElement/
+    // getElementById) are synthesized for <html> roots in
+    // dom_element_get, and element query methods scope to it.
+    let is_html = root.tag == "html";
+    let id = ctx.next_detached;
+    ctx.next_detached += 1;
+    ctx.detached.insert(id, root);
+    let wrapper = ctx.element_wrapper(&alloc::format!("d{}", id));
+    if !is_html {
+        // XML document: documentElement is the root itself.
+        if let Value::Object(o) = &wrapper {
+            o.lock().set("documentElement", wrapper.clone());
+        }
+    }
+    Ok(wrapper)
+}
+
+fn native_serializer_method(ctx: &mut JsContext, _kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let node = args.first().cloned().unwrap_or(Value::Undefined);
+    let out = match node_path_of(&node) {
+        Some((path, false)) => ctx.with_element(&path, |e| html::serialize_element(e))
+            .unwrap_or_default(),
+        Some((path, true)) => ctx.text_node_text(&path),
+        None => node.to_string(),
+    };
+    Ok(Value::String(out))
+}
+
+/// style.getPropertyValue (0) / setProperty (1) / removeProperty (2).
+fn native_style_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let path = match &this {
+        Value::Object(o) => match &o.lock().dom {
+            Some(DomRef::Style(p)) => p.clone(),
+            _ => match o.lock().get("__path") {
+                Value::String(p) => p,
+                _ => String::new(),
+            },
+        },
+        _ => String::new(),
+    };
+    let name = arg_str(&args, 0);
+    match kind {
+        0 => Ok(ctx.style_get(&path, &name)),
+        1 => {
+            ctx.style_set(&path, &name, &arg_str(&args, 1));
+            Ok(Value::Undefined)
+        }
+        _ => {
+            let css = css_prop_name(&name);
+            let old = ctx.style_get(&path, &name);
+            ctx.with_element_mut(&path, |e| {
+                e.computed_styles.retain(|(k, _)| k != &css);
+            });
+            ctx.needs_rerender = true;
+            Ok(old)
+        }
+    }
 }

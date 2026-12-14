@@ -69,6 +69,19 @@ enum WinId {
     App,
 }
 
+/// Slice C: one physical key event from the desktop loop,
+/// with modifiers and press/release (the old char batch lost
+/// both, so games could not see keyup or Shift/Ctrl state).
+#[derive(Debug, Clone, Copy)]
+pub struct KeyEvent {
+    pub ch: char,
+    pub ascii: u8,
+    pub keycode: u16,
+    /// drivers::input MOD_* bits.
+    pub modifiers: u8,
+    pub down: bool,
+}
+
 /// Desktop UI state
 pub struct DesktopUI {
     menu_bar_height: u32,
@@ -99,6 +112,13 @@ pub struct DesktopUI {
     browser_forward: Vec<String>,
     /// Whether the URL bar has keyboard focus (typing goes to it)
     browser_url_focused: bool,
+    /// Slice C: a pointer press landed in the page area (so the
+    /// matching release fires mouseup/click there, not on chrome).
+    page_pressed: bool,
+    /// Slice C: keys currently held, by keycode, so a release
+    /// (which arrives with ascii=0) can be paired with the key
+    /// name/code its press produced: (keycode, key, code).
+    pressed_keys: Vec<(u16, String, String)>,
     /// File Manager window (lists the boot disk root; see Stage 9).
     filemanager_open: bool,
     /// Root-directory names shown in the File Manager window, loaded
@@ -147,7 +167,6 @@ const BROWSER_X: i32 = 100;
 const BROWSER_Y: i32 = 50;
 /// Toolbar layout (relative to the window origin; the origin itself
 /// is `browser_pos` now that windows move — TK-11).
-const BROWSER_URL_W: u32 = BROWSER_WIDTH - 160;
 const BROWSER_URL_H: u32 = 28;
 const BROWSER_GO_W: u32 = 60;
 const BROWSER_GO_H: u32 = 28;
@@ -188,6 +207,8 @@ impl DesktopUI {
             browser_back: Vec::new(),
             browser_forward: Vec::new(),
             browser_url_focused: false,
+            page_pressed: false,
+            pressed_keys: Vec::new(),
             filemanager_open: false,
             filemanager_entries: Vec::new(),
             fm_scroll: 0,
@@ -252,6 +273,52 @@ impl DesktopUI {
     /// Get mouse position
     pub fn mouse_position(&self) -> (i32, i32) {
         (self.mouse_x, self.mouse_y)
+    }
+
+    /// Slice C: browser window rect. Fullscreen present mode
+    /// (element.requestFullscreen) maximises the window below
+    /// the menu bar; the toolbar stays so close/URL still work
+    /// and Escape exits fullscreen.
+    fn browser_rect(&self) -> (i32, i32, u32, u32) {
+        if crate::browser::is_fullscreen() {
+            (0, 24, 1280, 776)
+        } else {
+            (self.browser_pos.0, self.browser_pos.1, BROWSER_WIDTH, BROWSER_HEIGHT)
+        }
+    }
+    /// Page content rect inside the browser window (below the
+    /// 80 px toolbar). Page coordinates are relative to this,
+    /// 1:1 with the page viewport (see sync_browser_viewport).
+    fn browser_content_rect(&self) -> (i32, i32, u32, u32) {
+        let (bx, by, bw, bh) = self.browser_rect();
+        (bx, by + 80, bw, bh - 80)
+    }
+    /// Keep the page viewport equal to the content area, so
+    /// layout, hit-testing and scroll limits match what is
+    /// visible (fullscreen included). Returns true if it changed.
+    fn sync_browser_viewport(&mut self) -> bool {
+        if !self.browser_open {
+            return false;
+        }
+        let (_, _, cw, ch) = self.browser_content_rect();
+        if crate::browser::viewport() != (cw, ch) {
+            crate::browser::set_viewport(cw, ch);
+            return true;
+        }
+        false
+    }
+    /// Screen coords -> page coords, if inside the content area
+    /// and the browser is the top window there.
+    fn page_coords(&self, x: i32, y: i32) -> Option<(f32, f32)> {
+        if !self.browser_open || self.top_window_at(x, y) != Some(WinId::Browser) {
+            return None;
+        }
+        let (cx, cy, cw, ch) = self.browser_content_rect();
+        if x >= cx && x < cx + cw as i32 && y >= cy && y < cy + ch as i32 {
+            Some(((x - cx) as f32, (y - cy) as f32))
+        } else {
+            None
+        }
     }
 
     fn setup_dock_icons(&mut self) {
@@ -571,8 +638,9 @@ impl DesktopUI {
 
         // Check if inside browser window
         if self.browser_open {
-            if x >= self.browser_pos.0 && x < (self.browser_pos.0 + BROWSER_WIDTH as i32) &&
-               y >= self.browser_pos.1 && y < (self.browser_pos.1 + BROWSER_HEIGHT as i32) {
+            let (bx, by, bw, bh) = self.browser_rect();
+            if x >= bx && x < (bx + bw as i32) &&
+               y >= by && y < (by + bh as i32) {
                 // Inside browser - would need more detailed check
                 return palette::window_bg();
             }
@@ -622,31 +690,33 @@ impl DesktopUI {
     /// Draw browser window
     fn draw_browser_window(&self, driver: &mut VesaDriver) {
         // TK-11: the window moves, so geometry is local, not the constants.
-        let (bx, by) = self.browser_pos;
+        // Slice C: fullscreen maximises it (browser_rect).
+        let (bx, by, bw, bh) = self.browser_rect();
+        let url_w = bw - 160;
         let url_x = bx + 80;
         let url_y = by + 40;
-        let go_x = bx + BROWSER_WIDTH as i32 - 70;
+        let go_x = bx + bw as i32 - 70;
         let go_y = by + 40;
         let content_x = bx;
         let content_y = by + 80;
         // Window shadow (optional, simple darkening)
         // TK-02: blended shadow — the old raw shadow fill was written
         // unblended and read as opaque black, blacking the frame out.
-        driver.fill_rounded_rect_blend(bx + 4, by + 4, BROWSER_WIDTH, BROWSER_HEIGHT, WINDOW_RADIUS);
+        driver.fill_rounded_rect_blend(bx + 4, by + 4, bw, bh, WINDOW_RADIUS);
 
         // Rounded corners: the page blit below is rectangular and
         // would paint over the bottom corners. Save what is behind
         // the window *after* the shadow, so the restore puts the
         // shadowed desktop back (the shadow legitimately darkens
         // the bottom-right cutout) instead of erasing the shadow.
-        let cutouts = Self::corner_cutout_pixels(driver, bx, by, BROWSER_WIDTH as i32, BROWSER_HEIGHT as i32, WINDOW_RADIUS);
+        let cutouts = Self::corner_cutout_pixels(driver, bx, by, bw as i32, bh as i32, WINDOW_RADIUS);
 
         // Window background + 1 px border, both rounded.
         driver.fill_rounded_rect_border(
             bx,
             by,
-            BROWSER_WIDTH,
-            BROWSER_HEIGHT,
+            bw,
+            bh,
             WINDOW_RADIUS,
             0xFF888888,
             palette::window_bg()
@@ -657,7 +727,7 @@ impl DesktopUI {
         driver.fill_rounded_rect_top(
             bx + 1,
             by + 1,
-            BROWSER_WIDTH - 2,
+            bw - 2,
             32,
             WINDOW_RADIUS - 1,
             palette::window_title()
@@ -669,7 +739,13 @@ impl DesktopUI {
         // behind them, so they promised controls that did not exist —
         // leaving only the red close circle, as on app windows, so
         // the title goes back to bx+40, clear of it).
-        driver.draw_text_prop("WebbOS Browser", bx + 40, by + 10, palette::text_black(), 1);
+        let title = crate::browser::get_title();
+        let title = if title.is_empty() || title == "New Tab" {
+            String::from("WebbOS Browser")
+        } else {
+            alloc::format!("WebbOS Browser - {}", title)
+        };
+        driver.draw_text_prop(&title, bx + 40, by + 10, palette::text_black(), 1);
 
         // Traffic light button: close (red) only. TK2-12 removed the
         // yellow (minimise) and green (maximise) circles — no such
@@ -681,14 +757,14 @@ impl DesktopUI {
         driver.fill_rect(
             url_x,
             url_y,
-            BROWSER_URL_W,
+            url_w,
             BROWSER_URL_H,
             0xFFFFFFFF
         );
         driver.draw_rect(
             url_x,
             url_y,
-            BROWSER_URL_W,
+            url_w,
             BROWSER_URL_H,
             if self.browser_url_focused { 0xFF4488FF } else { 0xFFCCCCCC }
         );
@@ -729,7 +805,7 @@ impl DesktopUI {
             driver.blit_clipped(
                 data, w, h,
                 content_x, content_y,
-                BROWSER_WIDTH, BROWSER_HEIGHT - 80,
+                bw, bh - 80,
             );
         });
         if page_drawn.is_none() {
@@ -1582,7 +1658,7 @@ impl DesktopUI {
     /// Current top-left corner of a window (TK-11).
     fn win_pos(&self, win: WinId) -> (i32, i32) {
         match win {
-            WinId::Browser => self.browser_pos,
+            WinId::Browser => { let (x, y, _, _) = self.browser_rect(); (x, y) }
             WinId::FileManager => self.fm_pos,
             WinId::App => self
                 .app_window
@@ -1593,9 +1669,9 @@ impl DesktopUI {
     }
 
     /// Size of a window (all three are fixed-size).
-    fn win_size(win: WinId) -> (i32, i32) {
+    fn win_size(&self, win: WinId) -> (i32, i32) {
         match win {
-            WinId::Browser => (BROWSER_WIDTH as i32, BROWSER_HEIGHT as i32),
+            WinId::Browser => { let (_, _, w, h) = self.browser_rect(); (w as i32, h as i32) }
             WinId::FileManager => (FM_WIDTH as i32, FM_HEIGHT as i32),
             WinId::App => (
                 crate::desktop::apps::APP_W,
@@ -1608,7 +1684,9 @@ impl DesktopUI {
     fn set_win_pos(&mut self, win: WinId, x: i32, y: i32) -> bool {
         match win {
             WinId::Browser => {
-                if self.browser_pos != (x, y) {
+                if crate::browser::is_fullscreen() {
+                    false // maximised: no dragging
+                } else if self.browser_pos != (x, y) {
                     self.browser_pos = (x, y);
                     true
                 } else {
@@ -1640,7 +1718,7 @@ impl DesktopUI {
     /// Is (x, y) on the window's title bar (top 32 px)?
     fn on_title_bar(&self, win: WinId, x: i32, y: i32) -> bool {
         let (wx, wy) = self.win_pos(win);
-        let (w, _) = Self::win_size(win);
+        let (w, _) = self.win_size(win);
         x >= wx && x < wx + w && y >= wy && y < wy + 32
     }
 
@@ -1661,11 +1739,12 @@ impl DesktopUI {
         for win in self.z_order.iter().rev() {
             let inside = match win {
                 WinId::Browser => {
+                    let (bx, by, bw, bh) = self.browser_rect();
                     self.browser_open
-                        && x >= self.browser_pos.0
-                        && x < self.browser_pos.0 + BROWSER_WIDTH as i32
-                        && y >= self.browser_pos.1
-                        && y < self.browser_pos.1 + BROWSER_HEIGHT as i32
+                        && x >= bx
+                        && x < bx + bw as i32
+                        && y >= by
+                        && y < by + bh as i32
                 }
                 WinId::FileManager => {
                     self.filemanager_open
@@ -1763,8 +1842,9 @@ impl DesktopUI {
     /// Click inside the browser window: close circle, Go button,
     /// URL-bar focus, or drop focus when clicking elsewhere in it.
     fn handle_browser_click(&mut self, x: i32, y: i32) -> bool {
-        let (bx, by) = self.browser_pos;
-        let go_x = bx + BROWSER_WIDTH as i32 - 70;
+        self.sync_browser_viewport();
+        let (bx, by, bw, _bh) = self.browser_rect();
+        let go_x = bx + bw as i32 - 70;
         let go_y = by + 40;
         let url_x = bx + 80;
         let url_y = by + 40;
@@ -1776,6 +1856,8 @@ impl DesktopUI {
             println!("[desktop] Closing browser window");
             self.browser_open = false;
             self.browser_url_focused = false;
+            self.page_pressed = false;
+            crate::browser::set_fullscreen(false);
             return true; // Redraw needed
         }
 
@@ -1812,7 +1894,7 @@ impl DesktopUI {
         }
 
         // Address bar: focus it for typing
-        if x >= url_x && x < url_x + BROWSER_URL_W as i32 &&
+        if x >= url_x && x < url_x + (bw - 160) as i32 &&
            y >= url_y && y < url_y + BROWSER_URL_H as i32 {
             if !self.browser_url_focused {
                 self.browser_url_focused = true;
@@ -1821,20 +1903,17 @@ impl DesktopUI {
             return false;
         }
 
-        // Click inside the page area (below the URL bar): dispatch
-        // to the JS engine (TK-22) — the deepest element at the
-        // point gets a click event, and the page re-renders if the
-        // DOM changed. The page framebuffer is blitted at
-        // (bx, by+80), so page coordinates are relative to that.
-        let content_y = by + 80;
-        if y >= content_y {
-            let px = x - bx;
-            let py = y - content_y;
-            if px >= 0 && px < BROWSER_WIDTH as i32 && py >= 0 && py < (BROWSER_HEIGHT - 80) as i32 {
-                crate::browser::dispatch_click_at(px as f32, py as f32);
-                self.browser_url_focused = false;
-                return true; // Redraw (the page may have re-rendered)
-            }
+        // Press inside the page area: pointerdown/mousedown +
+        // focus/caret default action (slice C). The matching
+        // release (handle_mouse_release) fires mouseup/click/
+        // dblclick. Page coordinates are relative to the
+        // content rect, 1:1 with the page viewport.
+        if let Some((px, py)) = self.page_coords(x, y) {
+            crate::browser::pointer_down(px, py, 0, 0);
+            self.page_pressed = true;
+            self.browser_url_focused = false;
+            self.sync_browser_viewport();
+            return true; // Redraw (focus/caret/page may have changed)
         }
 
         // Click elsewhere inside the browser window: drop URL focus
@@ -1887,6 +1966,7 @@ impl DesktopUI {
                         if app_name == "browser" {
                             println!("[desktop] Opening browser window");
                             self.browser_open = true;  // Use UI's own browser flag
+                            self.sync_browser_viewport();
                             // TK-10: a newly opened window comes to the front.
                             self.raise(WinId::Browser);
                             if self.browser_url.is_empty() {
@@ -2094,7 +2174,180 @@ impl DesktopUI {
             }
             return true;
         }
+        // Slice C: non-ASCII text into the page (focused
+        // input/textarea/contentEditable, keydown/input events).
+        if self.page_is_key_target() {
+            let key = alloc::format!("{}", ch);
+            let down = crate::browser::dispatch_key_event(&key, "Unidentified", Some(ch), 0, true, false);
+            let up = crate::browser::dispatch_key_event(&key, "Unidentified", Some(ch), 0, false, false);
+            return down || up;
+        }
         false
+    }
+
+    /// Is the page (not URL bar / app / File Manager) the
+    /// keyboard target?
+    fn page_is_key_target(&self) -> bool {
+        self.browser_open
+            && !self.browser_url_focused
+            && self.app_window.is_none()
+            && !(self.filemanager_open && self.z_order.last() == Some(&WinId::FileManager))
+    }
+
+    /// Slice C: rich key event. Page-targeted keys dispatch to
+    /// the browser engine (keydown/keypress/keyup, editing, Tab
+    /// traversal, scrolling); everything else takes the existing
+    /// chrome/app/URL-bar/dock path on press.
+    pub fn handle_key_event(&mut self, ev: &KeyEvent) -> bool {
+        // Tab from the URL bar moves into the page focus order;
+        // Ctrl+L from the page focuses the URL bar.
+        if ev.down && ev.ascii == 9 && self.browser_open && self.browser_url_focused
+            && self.app_window.is_none()
+        {
+            self.browser_url_focused = false;
+            let shift = ev.modifiers & crate::drivers::input::MOD_SHIFT != 0;
+            crate::browser::focus_next(shift);
+            return true;
+        }
+        if ev.down && ev.ascii == 12 && self.page_is_key_target() {
+            self.browser_url_focused = true;
+            return true;
+        }
+        if !self.page_is_key_target() {
+            if !ev.down {
+                return false;
+            }
+            if (ev.ch as u32) >= 0x80 {
+                return self.handle_char(ev.ch);
+            }
+            // Extended keys arrive as ascii 0x81.. (KEY_UP etc.)
+            // or ascii 0 with a keycode (Delete/Insert/F-keys/
+            // modifiers): route those the old path understands,
+            // ignore the rest.
+            if ev.ascii != 0 {
+                return self.handle_key(ev.ascii);
+            }
+            return false;
+        }
+        self.sync_browser_viewport();
+        // Screen reader on: Tab walks reading stops (Stage 76)
+        // instead of page focus traversal.
+        if ev.down && ev.ascii == 9 && crate::platform::screen_reader() {
+            return self.handle_key(9);
+        }
+        let (key, code, text, mods, repeat) = self.map_key_event(ev);
+        if key.is_empty() {
+            return false;
+        }
+        let consumed = crate::browser::dispatch_key_event(&key, &code, text, mods, ev.down, repeat);
+        // Ctrl+C with no page selection/handler: keep the old
+        // behaviour of copying the page URL.
+        if ev.down && !consumed && mods & crate::browser::MOD_CTRL != 0 && key == "c" {
+            crate::platform::clipboard_set(&crate::browser::current_url());
+            return true;
+        }
+        let geom = self.sync_browser_viewport();
+        // Link/form navigation from Enter may change the URL.
+        let url = crate::browser::current_url();
+        if !url.is_empty() && url != self.browser_url {
+            self.browser_url = url;
+        }
+        consumed || geom
+    }
+
+    /// Map a driver key event to DOM key/code/text/modifiers,
+    /// pairing releases with their press by keycode.
+    fn map_key_event(&mut self, ev: &KeyEvent) -> (String, String, Option<char>, u8, bool) {
+        use crate::drivers::input as input;
+        let mut mods = 0u8;
+        if ev.modifiers & input::MOD_SHIFT != 0 {
+            mods |= crate::browser::MOD_SHIFT;
+        }
+        if ev.modifiers & input::MOD_CTRL != 0 {
+            mods |= crate::browser::MOD_CTRL;
+        }
+        if ev.modifiers & input::MOD_ALT != 0 || ev.modifiers & input::MOD_ALTGR != 0 {
+            mods |= crate::browser::MOD_ALT;
+        }
+        if !ev.down {
+            if let Some(pos) = self.pressed_keys.iter().position(|(k, _, _)| *k == ev.keycode) {
+                let (_, key, code) = self.pressed_keys.remove(pos);
+                let text = if key.chars().count() == 1 { key.chars().next() } else { None };
+                return (key, code, text, mods, false);
+            }
+            // Unpaired release (press went to chrome): map by
+            // keycode for modifier/navigation keys only.
+            let (key, code) = match ev.keycode {
+                0x2A | 0x36 => ("Shift", "ShiftLeft"),
+                0x1D => ("Control", "ControlLeft"),
+                0x38 => ("Alt", "AltLeft"),
+                0x3A => ("CapsLock", "CapsLock"),
+                _ => return (String::new(), String::new(), None, mods, false),
+            };
+            return (String::from(key), String::from(code), None, mods, false);
+        }
+        let repeat = self.pressed_keys.iter().any(|(k, _, _)| *k == ev.keycode) && ev.keycode != 0;
+        let (key, code, text): (String, String, Option<char>) = match ev.ascii {
+            input::KEY_UP => (String::from("ArrowUp"), String::from("ArrowUp"), None),
+            input::KEY_DOWN => (String::from("ArrowDown"), String::from("ArrowDown"), None),
+            input::KEY_LEFT => (String::from("ArrowLeft"), String::from("ArrowLeft"), None),
+            input::KEY_RIGHT => (String::from("ArrowRight"), String::from("ArrowRight"), None),
+            input::KEY_PGUP => (String::from("PageUp"), String::from("PageUp"), None),
+            input::KEY_PGDN => (String::from("PageDown"), String::from("PageDown"), None),
+            input::KEY_HOME => (String::from("Home"), String::from("Home"), None),
+            input::KEY_END => (String::from("End"), String::from("End"), None),
+            8 | 127 => (String::from("Backspace"), String::from("Backspace"), None),
+            9 => (String::from("Tab"), String::from("Tab"), Some('\t')),
+            10 | 13 => (String::from("Enter"), String::from("Enter"), Some('\n')),
+            27 => (String::from("Escape"), String::from("Escape"), None),
+            1..=26 => {
+                // Ctrl+letter arrives as a control code.
+                mods |= crate::browser::MOD_CTRL;
+                let c = (b'a' + ev.ascii - 1) as char;
+                let key = if mods & crate::browser::MOD_SHIFT != 0 {
+                    alloc::format!("{}", c.to_ascii_uppercase())
+                } else {
+                    alloc::format!("{}", c)
+                };
+                (key, alloc::format!("Key{}", c.to_ascii_uppercase()), Some(c))
+            }
+            32..=126 => {
+                let c = ev.ascii as char;
+                let (key, code) = crate::browser::key_name_for_char(c);
+                (key, code, Some(c))
+            }
+            _ => {
+                if (ev.ch as u32) >= 0x80 {
+                    (alloc::format!("{}", ev.ch), String::from("Unidentified"), Some(ev.ch))
+                } else {
+                    match ev.keycode {
+                        0x2A => (String::from("Shift"), String::from("ShiftLeft"), None),
+                        0x36 => (String::from("Shift"), String::from("ShiftRight"), None),
+                        0x1D => (String::from("Control"), String::from("ControlLeft"), None),
+                        0x38 => (String::from("Alt"), String::from("AltLeft"), None),
+                        0x3A => (String::from("CapsLock"), String::from("CapsLock"), None),
+                        0x45 => (String::from("NumLock"), String::from("NumLock"), None),
+                        0x52 => (String::from("Insert"), String::from("Insert"), None),
+                        0x53 => (String::from("Delete"), String::from("Delete"), None),
+                        0x5B | 0x5C => {
+                            mods |= crate::browser::MOD_META;
+                            (String::from("Meta"), String::from("MetaLeft"), None)
+                        }
+                        0x3B..=0x44 => {
+                            let n = ev.keycode - 0x3B + 1;
+                            (alloc::format!("F{}", n), alloc::format!("F{}", n), None)
+                        }
+                        0x57 => (String::from("F11"), String::from("F11"), None),
+                        0x58 => (String::from("F12"), String::from("F12"), None),
+                        _ => return (String::new(), String::new(), None, mods, false),
+                    }
+                }
+            }
+        };
+        if ev.keycode != 0 && !repeat {
+            self.pressed_keys.push((ev.keycode, key.clone(), code.clone()));
+        }
+        (key, code, text, mods, repeat)
     }
 
     /// Route a typed key to the browser URL bar when it has focus.
@@ -2356,7 +2609,94 @@ impl DesktopUI {
         }
     }
 
+    /// Slice C: pointer move. Dispatches hover/mousemove to the
+    /// page when the browser is topmost at the point (or a page
+    /// press is in progress, for drags). Returns redraw-needed:
+    /// only when a handler ran or the page repainted, so plain
+    /// cursor motion over a static page stays cursor-only.
+    pub fn handle_mouse_move(&mut self, x: i32, y: i32, buttons: u8) -> bool {
+        if !self.browser_open {
+            return false;
+        }
+        if self.browser_url_focused && !self.page_pressed {
+            // URL bar is the input target; page hover waits.
+            // A page drag in progress continues regardless.
+            return false;
+        }
+        let coords = self.page_coords(x, y).or_else(|| {
+            if self.page_pressed {
+                let (cx, cy, _, _) = self.browser_content_rect();
+                Some(((x - cx) as f32, (y - cy) as f32))
+            } else {
+                None
+            }
+        });
+        let Some((px, py)) = coords else { return false };
+        // DOM button bits: left=1, right=2, middle=4 (same as PS/2).
+        let r = crate::browser::pointer_move(px, py, buttons, 0);
+        r.handled || crate::browser::take_page_dirty() || self.sync_browser_viewport()
+    }
+
+    /// Slice C: pointer release. Left release after a page press
+    /// fires mouseup/click/dblclick; right release fires
+    /// mouseup/contextmenu; middle fires auxclick.
+    pub fn handle_mouse_release(&mut self, x: i32, y: i32, button: u8) -> bool {
+        if !self.browser_open {
+            return false;
+        }
+        let was_pressed = self.page_pressed;
+        if button == 0 {
+            self.page_pressed = false;
+        }
+        let coords = self.page_coords(x, y).or_else(|| {
+            if was_pressed {
+                let (cx, cy, _, _) = self.browser_content_rect();
+                Some(((x - cx) as f32, (y - cy) as f32))
+            } else {
+                None
+            }
+        });
+        let Some((px, py)) = coords else { return false };
+        if button == 0 && !was_pressed {
+            return false; // press was on chrome/dock, not the page
+        }
+        crate::browser::pointer_up(px, py, button, 0);
+        self.sync_browser_viewport();
+        // Link navigation may have changed the URL.
+        let url = crate::browser::current_url();
+        if !url.is_empty() && url != self.browser_url {
+            self.browser_url = url;
+        }
+        true
+    }
+
+    /// Slice C: right/middle press in the page
+    /// (pointerdown/mousedown; contextmenu fires on release).
+    pub fn handle_mouse_button_press(&mut self, x: i32, y: i32, button: u8) -> bool {
+        let Some((px, py)) = self.page_coords(x, y) else { return false };
+        self.raise(WinId::Browser);
+        crate::browser::pointer_down(px, py, button, 0);
+        self.browser_url_focused = false;
+        true
+    }
+
+    /// Slice C: wheel over the page. delta_y positive = scroll
+    /// down, in px. (No PS/2 wheel source yet — the input driver
+    /// is 3-byte; this is ready for IntelliMouse/USB scroll and
+    /// is exercised by the serial `browser wheel` hook.)
+    pub fn handle_wheel(&mut self, x: i32, y: i32, delta_y: i32) -> bool {
+        let Some((px, py)) = self.page_coords(x, y) else { return false };
+        crate::browser::wheel_at(px, py, 0.0, delta_y as f32, 0);
+        true
+    }
+
     pub fn handle_double_click(&mut self, x: i32, y: i32) -> bool {
+        // Slice C: a double-click press in the page is a normal
+        // press; the browser derives detail=2 and fires dblclick
+        // after the second click on release.
+        if self.page_coords(x, y).is_some() {
+            return self.handle_click(x, y);
+        }
         // TK2-30: a double-click on a File Manager row navigates
         // into a directory.
         if let Some(WinId::FileManager) = self.top_window_at(x, y) {
@@ -2562,7 +2902,15 @@ pub fn update_mouse(x: i32, y: i32) {
         crate::println!("[mouse-trace] drawing cursor...");
     }
     desktop.draw_mouse_cursor(&mut driver);
-    
+
+    // Slice C: page hover/mousemove/drag. Only redraws when a
+    // handler ran or the page repainted (games, drags); plain
+    // motion over a static page stays cursor-only above.
+    let buttons = crate::drivers::input::mouse_buttons();
+    if desktop.handle_mouse_move(x, y, buttons) {
+        desktop.draw(&mut driver);
+    }
+
     if should_trace {
         crate::println!("[mouse-trace] update_mouse done");
     }
@@ -2621,7 +2969,7 @@ pub fn update_drag(buttons: u8, x: i32, y: i32) {
     let Some((win, dx, dy)) = desktop.drag else {
         return;
     };
-    let (w, h) = DesktopUI::win_size(win);
+    let (w, h) = desktop.win_size(win);
     // Screen is 1280x800 (VESA mode); keep the window reachable.
     let at = |px: i32, py: i32| -> (i32, i32) {
         (
@@ -2744,4 +3092,88 @@ pub fn handle_double_click(x: i32, y: i32) {
 /// Check if desktop is active
 pub fn is_active() -> bool {
     true // Desktop is always active after login
+}
+
+/// Slice C: batch of rich key events (press/release/modifiers)
+/// with a single redraw at the end, like handle_keys.
+pub fn handle_key_events(events: &[KeyEvent]) {
+    let mut driver = vesa::driver().lock();
+    if !driver.is_initialized() {
+        return;
+    }
+    let mut desktop = DESKTOP_UI.lock();
+    let mut consumed = false;
+    for ev in events {
+        if desktop.handle_key_event(ev) {
+            consumed = true;
+        }
+    }
+    if consumed {
+        desktop.draw(&mut driver);
+    }
+}
+
+/// Slice C: pointer release (button: 0 left, 1 middle, 2 right).
+pub fn handle_mouse_release(x: i32, y: i32, button: u8) {
+    let mut driver = vesa::driver().lock();
+    if !driver.is_initialized() {
+        return;
+    }
+    let mut desktop = DESKTOP_UI.lock();
+    if desktop.handle_mouse_release(x, y, button) {
+        desktop.draw(&mut driver);
+    }
+}
+
+/// Slice C: right/middle pointer press in the page.
+pub fn handle_mouse_button_press(x: i32, y: i32, button: u8) {
+    let mut driver = vesa::driver().lock();
+    if !driver.is_initialized() {
+        return;
+    }
+    let mut desktop = DESKTOP_UI.lock();
+    if desktop.handle_mouse_button_press(x, y, button) {
+        desktop.draw(&mut driver);
+    }
+}
+
+/// Slice C: wheel over the page (delta_y px, positive = down).
+pub fn handle_wheel(x: i32, y: i32, delta_y: i32) {
+    let mut driver = vesa::driver().lock();
+    if !driver.is_initialized() {
+        return;
+    }
+    let mut desktop = DESKTOP_UI.lock();
+    if desktop.handle_wheel(x, y, delta_y) {
+        desktop.draw(&mut driver);
+    }
+}
+
+/// Slice C: repaint if the browser window is open (JS timer /
+/// animation mutations re-render the page framebuffer in
+/// poll_timers, but nothing repainted the desktop with it).
+pub fn redraw_if_browser_open() {
+    let mut driver = vesa::driver().lock();
+    if !driver.is_initialized() {
+        return;
+    }
+    let mut desktop = DESKTOP_UI.lock();
+    if desktop.browser_open {
+        desktop.sync_browser_viewport();
+        desktop.draw(&mut driver);
+    }
+}
+
+/// Slice C: per-tick geometry sync — requestFullscreen from a
+/// timer/handler maximises the window and resizes the viewport;
+/// exiting restores it. Redraws only on change.
+pub fn sync_browser_geometry() {
+    let mut driver = vesa::driver().lock();
+    if !driver.is_initialized() {
+        return;
+    }
+    let mut desktop = DESKTOP_UI.lock();
+    if desktop.browser_open && desktop.sync_browser_viewport() {
+        desktop.draw(&mut driver);
+    }
 }
