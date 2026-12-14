@@ -105,6 +105,47 @@ for IDT entries, index loops driving MMIO/parallel arrays,
   regressions in the spreadsheet/wordprocessor for no gain.
   Prettier is not a gate (see above).
 
+## Re-run, 14 Dec 2026 (evening, correctness-only policy)
+
+Same tools, no formatting/whitespace checks at all. Compared with
+the first run above:
+
+- **clippy kernel: 903 diagnostics in 91 files** (42 errors,
+  861 warnings), down from 907 (44/863). The first run's fixes are
+  verified gone: `absurd_extreme_comparisons` 2→0,
+  `cast_abs_to_unsigned` 1→0, `dropping_references` 1→0,
+  `if_same_then_else` 2→1. Top categories unchanged: `dead_code`
+  429 (deliberate register-map/API surface), `approx_constant` 41
+  errors, `unused_imports` 34, `excessive_precision` 33,
+  `needless_range_loop` 29, `fn_to_numeric_cast` 27 (IDT —
+  intentional), `too_many_arguments` 26, `explicit_auto_deref` 23
+  (NVMe — intentional), `static_mut_refs` 13 and `mut_from_ref` 1
+  still queued as the real soundness fixes. One new
+  `unused_variables` (`is_of` in browser/js.rs) is in the
+  in-flight browser-compliance work, left for that change.
+- **clippy bootloader: 14 warnings**, identical to first run
+  (12 dead code, 2 style suggestions).
+- **cargo audit: still not installed** in the dev VM, not run.
+- **ruff (22 tracked Python files): 123 findings**, exactly the
+  post-fix first-run count including the new eval-dataset script —
+  no regression. Correctness subset (`E9,F,B,PLW,PLE,S110,S112`):
+  16, none undefined-name/syntax; the two `PLW1510`
+  subprocess-without-check hits both inspect `returncode`/stderr,
+  and `B023` loop closures are called synchronously — noise, not
+  bugs. The rest is style/modernisation (`SIM115` 28, `EXE001` 20,
+  `UP031`/`I001` 17 each), not whitespace. (9 further findings are
+  in the untracked in-flight browser-compliance test script.)
+- **Apps JS (30 HTML, judge.html now excluded; 29 extracted +
+  28 service workers): `node --check` 57/57 parse clean. ESLint
+  correctness with proper browser globals: 4 errors, all known
+  false positives** (`status()` shadowing `window.status` ×3,
+  `var i` redeclare in sudoku), **62 warnings identical to first
+  run** (53 empty catch blocks, 9 unused variables). No eval, no
+  unreachable code, no duplicate keys.
+- **No new real bugs found this run; nothing to fix.** Queued
+  real items remain `static_mut_refs` (13), `mut_from_ref` (1),
+  and `approx_constant` (41, mostly render/image/audio literals).
+
 ## Policy
 
 - Report first, fix real bugs. No mass reformatting, and no

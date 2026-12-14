@@ -219,13 +219,6 @@ image links resolve once uploaded.
 ![Decision Fatigue in LenaOS](screenshots/lenaos-2026-12-14-decision.png)
 *Decision Fatigue in LenaOS*
 
-Swans (the Swansea-vs-Cardiff derby game) needs WebGL, which
-LenaOS's browser does not provide, so in LenaOS it loads Three.js
-and shows a clear "needs WebGL" message instead of failing — that
-fallback is verified by the pipeline test, but the screenshot
-capture of it comes out black, so it is kept in `screenshots/`
-(`lenaos-2026-12-14-swans.png`) rather than embedded here.
-
 ## Office apps and games
 
 LenaOS is an appliance OS: no third-party apps, ever. What it runs
@@ -279,12 +272,10 @@ import/export.
   and the earlier games: **Solitaire**
   (Klondike with proven auto-complete), **Mahjongg** (3D-stacked
   tiles), Backgammon, Space Invaders, Platform, Chicken Darts and
-  Decision Fatigue and Swans — a Swansea-vs-Cardiff football-throwing
-  derby game (Three.js; eight switchable derbies: South Wales,
-  Merseyside, Manchester, Old Firm, Tyne–Wear, North London,
-  West London, Second City, with swap-sides; needs WebGL,
-  so in LenaOS it loads and shows a clear "needs WebGL" message
-  rather than failing). All 28 apps/games pass the pipeline test
+  Decision Fatigue. (The apps repo's Swans derby game is
+  deliberately not vendored either: Jeff, 14 Dec 2026, it is not
+  in keeping with LenaOS; `scripts/sync-apps.py` excludes it and
+  its three.min.js.) All 27 apps/games pass the pipeline test
   clean, no exceptions.
 
 Screenshots of all of the above are in the gallery above.
@@ -496,7 +487,7 @@ From the original specification (`urs.md`):
 - **Regression gate (every checkin):** the 37-case AI eval seed set
   (`python3 scripts/eval-rag.py --baseline eval/baseline.json`, and
   `ai eval` in the guest; QEMU gate in `tests/ai_eval.py`), plus the
-  QEMU test drivers in `tests/` (28 apps/games pipeline,
+  QEMU test drivers in `tests/` (27 apps/games pipeline,
   platformtest, settings jobs, entropy/RAG). First eval run: 37/37,
   retrieval/answer/citation/hallucination-detection 1.0000.
 - **External LLM eval datasets (periodic / on-demand, not every
@@ -526,12 +517,14 @@ From the original specification (`urs.md`):
   ESLint correctness rules + `node --check` for the single-file
   apps. Formatting/whitespace is deliberately not checked:
   rustfmt, Prettier and `ruff format` are not gates, because
-  mass reformatting is pure code-review noise. First run
-  14 Dec 2026: clippy 907 kernel diagnostics (429 dead code, much
+  mass reformatting is pure code-review noise. Re-run 14 Dec 2026
+  (evening, correctness-only): clippy 903 kernel diagnostics
+  (429 dead code, much
   of it deliberate register-map surface; 13 `static_mut_refs` and
-  one `mut_from_ref` queued as real fixes), ruff 126 findings with
-  no undefined names, ESLint 0 real errors once browser globals
-  are declared. Real bugs found were fixed (including three test
+  one `mut_from_ref` queued as real fixes), ruff 123 findings with
+  no undefined names, ESLint 4 known false-positive errors and
+  62 warnings; no new real bugs. The first run that morning
+  found real bugs, since fixed (including three test
   false-pass risks); mass reformatting was measured — rustfmt
   48k changed lines, Prettier +56% app lines — and rejected.
   Full report and policy in [docs/QUALITY.md](docs/QUALITY.md).
