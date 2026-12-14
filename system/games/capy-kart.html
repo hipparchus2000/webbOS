@@ -1,0 +1,919 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="description" content="Capy Kart — The Unhurried Grand Prix. A software-3D kart racer starring a capybara in helmet and goggles.">
+<meta name="theme-color" content="#2e7d32">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Capy Kart">
+<link rel="manifest" href="./capy-kart.manifest.json">
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' rx='18' fill='%232e7d32'/%3E%3Cellipse cx='50' cy='58' rx='34' ry='24' fill='%238d6e63'/%3E%3Cpath d='M22 52a28 22 0 0 1 56 0z' fill='%23e53935'/%3E%3Ccircle cx='38' cy='54' r='8' fill='none' stroke='%23222' stroke-width='5'/%3E%3Ccircle cx='62' cy='54' r='8' fill='none' stroke='%23222' stroke-width='5'/%3E%3C/svg%3E">
+<title>Capy Kart — The Unhurried Grand Prix</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box}
+body{font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif;background:linear-gradient(160deg,#12351c,#2e7d32 60%,#66bb6a);min-height:100vh;color:#fff;display:flex;flex-direction:column;align-items:center;padding:12px}
+h1{font-size:26px;letter-spacing:.5px;text-shadow:0 2px 0 rgba(0,0,0,.35)}
+.sub{opacity:.9;font-size:14px;margin:2px 0 8px;text-align:center}
+#wrap{position:relative;width:min(96vw,880px)}
+canvas{display:block;width:100%;height:auto;background:#87ceeb;border:3px solid #1b3a22;border-radius:10px;box-shadow:0 10px 30px rgba(0,0,0,.45);touch-action:none}
+.bar{display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin:10px 0;align-items:center}
+button{padding:10px 18px;font-size:15px;font-weight:700;border:none;border-radius:8px;cursor:pointer;background:#fff8e1;color:#2e4a22;box-shadow:0 3px 0 rgba(0,0,0,.3)}
+button:active{background:#ffb300;transform:translateY(2px);box-shadow:none}
+#touch{display:none;gap:8px;justify-content:center;margin-top:4px}
+#touch button{width:74px;height:58px;font-size:22px;padding:0}
+@media(pointer:coarse){#touch{display:flex}}
+.help{opacity:.92;font-size:13px;margin-top:8px;text-align:center;max-width:760px;line-height:1.45}
+</style>
+</head>
+<body>
+<h1>🏎️ Capy Kart</h1>
+<div class="sub">The Unhurried Grand Prix — software 3D, no libraries, one very calm driver</div>
+<div id="wrap"><canvas id="game" width="880" height="495"></canvas></div>
+<div class="bar">
+<button id="startBtn">▶ Start race</button>
+<button id="skipBtn">Skip intro ⏭</button>
+<button id="restartBtn">↺ Restart</button>
+</div>
+<div id="touch">
+<button id="tLeft">◀</button><button id="tGas">▲</button><button id="tBrake">▼</button><button id="tRight">▶</button><button id="tItem">🍊</button>
+</div>
+<div class="help">Arrow keys / WASD to drive, <b>Space</b> to eat an orange for boost. Three laps against seven rivals.
+The capybara will saunter to his kart first — he is never in a hurry, except on the track.
+Rendered with a hand-written software 3D engine on a 2D canvas (no WebGL), so it runs in LenaOS too.</div>
+<script>
+'use strict';
+/* ================================================================
+   Capy Kart — The Unhurried Grand Prix
+   A software 3D kart racer: polygon projection, painter's sort,
+   low-poly karts and capybara, all drawn on a 2D canvas.
+   No libraries, no WebGL — a graphics test for LenaOS's browser.
+   ES5-style JS for maximum engine compatibility.
+   ================================================================ */
+var W=880,H=495;
+var canvas=document.getElementById('game');
+var ctx=canvas.getContext('2d');
+
+/* ---------- small maths helpers ---------- */
+function clamp(v,a,b){return v<a?a:(v>b?b:v);}
+function lerp(a,b,t){return a+(b-a)*t;}
+function mod(n,m){return ((n%m)+m)%m;}
+function rand(seed){var x=Math.sin(seed*127.1+311.7)*43758.5453;return x-Math.floor(x);}
+function shade(hex,f){
+  var r=parseInt(hex.substr(1,2),16),g=parseInt(hex.substr(3,2),16),b=parseInt(hex.substr(5,2),16);
+  r=clamp(Math.round(r*f),0,255);g=clamp(Math.round(g*f),0,255);b=clamp(Math.round(b*f),0,255);
+  return 'rgb('+r+','+g+','+b+')';
+}
+
+/* ---------- 3D core ---------- */
+var cam={pos:[0,3,10],right:[1,0,0],up:[0,1,0],fwd:[0,0,-1],focal:620};
+function vsub(a,b){return [a[0]-b[0],a[1]-b[1],a[2]-b[2]];}
+function vadd(a,b){return [a[0]+b[0],a[1]+b[1],a[2]+b[2]];}
+function vscale(a,s){return [a[0]*s,a[1]*s,a[2]*s];}
+function vdot(a,b){return a[0]*b[0]+a[1]*b[1]+a[2]*b[2];}
+function vcross(a,b){return [a[1]*b[2]-a[2]*b[1],a[2]*b[0]-a[0]*b[2],a[0]*b[1]-a[1]*b[0]];}
+function vnorm(a){var l=Math.sqrt(vdot(a,a))||1;return [a[0]/l,a[1]/l,a[2]/l];}
+function setCamera(pos,target){
+  cam.pos=pos;
+  cam.fwd=vnorm(vsub(target,pos));
+  cam.right=vnorm(vcross(cam.fwd,[0,1,0]));
+  cam.up=vcross(cam.right,cam.fwd);
+}
+function project(p){
+  var d=vsub(p,cam.pos);
+  var z=vdot(d,cam.fwd);
+  if(z<0.4)return null;
+  var s=cam.focal/z;
+  return [W/2+vdot(d,cam.right)*s, H/2-vdot(d,cam.up)*s, z, s];
+}
+var polyCount=0;
+function poly(pts,color){
+  var sp=[],i,q;
+  for(i=0;i<pts.length;i++){q=project(pts[i]);if(!q)return;sp.push(q);}
+  ctx.fillStyle=color;ctx.beginPath();
+  ctx.moveTo(sp[0][0],sp[0][1]);
+  for(i=1;i<sp.length;i++)ctx.lineTo(sp[i][0],sp[i][1]);
+  ctx.closePath();ctx.fill();polyCount++;
+}
+/* Box in a local frame: origin o, right r, up u, fwd f (unit vectors),
+   centre offset c, half-sizes hs. Faces painter-sorted by depth. */
+function box(o,r,u,f,c,hs,color){
+  var corners=[],i,j,k,faces=[];
+  var faceIdx=[[0,1,3,2],[4,6,7,5],[0,4,5,1],[2,3,7,6],[0,2,6,4],[1,5,7,3]];
+  var faceShade=[0.72,1.12,0.88,0.95,0.8,1.0];
+  for(i=0;i<8;i++){
+    var sx=(i&1)?1:-1, sy=(i&2)?1:-1, sz=(i&4)?1:-1;
+    corners.push(vadd(o,vadd(vscale(r,c[0]+sx*hs[0]),vadd(vscale(u,c[1]+sy*hs[1]),vscale(f,c[2]+sz*hs[2])))));
+  }
+  for(i=0;i<6;i++){
+    var pts=[],depth=0;
+    for(j=0;j<4;j++){pts.push(corners[faceIdx[i][j]]);depth+=vdot(vsub(corners[faceIdx[i][j]],cam.pos),cam.fwd);}
+    faces.push({pts:pts,depth:depth/4,col:shade(color,faceShade[i])});
+  }
+  faces.sort(function(a,b){return b.depth-a.depth;});
+  for(k=0;k<faces.length;k++)poly(faces[k].pts,faces[k].col);
+}
+/* Low-poly ellipsoid in a local frame. latFrom/latTo allow a helmet dome. */
+function ellipsoid(o,r,u,f,c,rad,color,latFrom,latTo){
+  var NLAT=4,NLON=8,i,j,k;
+  if(latFrom===undefined)latFrom=-Math.PI/2;
+  if(latTo===undefined)latTo=Math.PI/2;
+  function pt(lat,lon){
+    var cl=Math.cos(lat);
+    return vadd(o,vadd(vscale(r,c[0]+rad[0]*cl*Math.cos(lon)),
+                vadd(vscale(u,c[1]+rad[1]*Math.sin(lat)),vscale(f,c[2]+rad[2]*cl*Math.sin(lon)))));
+  }
+  var quads=[];
+  for(i=0;i<NLAT;i++){
+    var la0=latFrom+(latTo-latFrom)*i/NLAT, la1=latFrom+(latTo-latFrom)*(i+1)/NLAT;
+    for(j=0;j<NLON;j++){
+      var lo0=j/NLON*Math.PI*2, lo1=(j+1)/NLON*Math.PI*2;
+      var pts=[pt(la0,lo0),pt(la0,lo1),pt(la1,lo1),pt(la1,lo0)];
+      var depth=0;for(k=0;k<4;k++)depth+=vdot(vsub(pts[k],cam.pos),cam.fwd);
+      var bright=0.82+0.24*Math.max(0,Math.sin((la0+la1)/2))+0.1*Math.cos((lo0+lo1)/2);
+      quads.push({pts:pts,depth:depth/4,col:shade(color,bright)});
+    }
+  }
+  quads.sort(function(a,b){return b.depth-a.depth;});
+  for(i=0;i<quads.length;i++)poly(quads[i].pts,quads[i].col);
+}
+function disc(o,r,u,f,c,rad,color){
+  var pts=[],i;
+  for(i=0;i<12;i++){
+    var a=i/12*Math.PI*2;
+    pts.push(vadd(o,vadd(vscale(r,c[0]+Math.cos(a)*rad[0]),vadd(vscale(u,c[1]+Math.sin(a)*rad[1]),vscale(f,c[2])))));
+  }
+  poly(pts,color);
+}
+function shadowBlob(pos,rad,alpha){
+  var pts=[],i;
+  for(i=0;i<12;i++){
+    var a=i/12*Math.PI*2;
+    pts.push([pos[0]+Math.cos(a)*rad,pos[1]+0.04,pos[2]+Math.sin(a)*rad*0.8]);
+  }
+  ctx.globalAlpha=alpha;poly(pts,'#14301a');ctx.globalAlpha=1;
+}
+
+/* ---------- capybara & kart models ----------
+   Local frame: +x right, +y up, +z forward (direction of travel). */
+var CAPY='#8d6e63', CAPY_D='#6d4c41', CAPY_L='#a1887f', CREAM='#d7ccc8';
+function drawCapyHead(o,r,u,f,c,scale,helmetCol,lookSide){
+  /* head: blunt, rectangular-ish — a capybara's defining feature */
+  ellipsoid(o,r,u,f,c,[0.34*scale,0.30*scale,0.42*scale],CAPY);
+  /* snout */
+  box(o,r,u,f,[c[0],c[1]-0.08*scale,c[2]+0.38*scale],[0.24*scale,0.17*scale,0.16*scale],CAPY_L);
+  box(o,r,u,f,[c[0],c[1]-0.02*scale,c[2]+0.53*scale],[0.15*scale,0.07*scale,0.03*scale],CAPY_D); /* nose */
+  /* ears */
+  disc(o,r,u,f,[c[0]-0.26*scale,c[1]+0.26*scale,c[2]-0.05*scale],[0.09*scale,0.11*scale],CAPY_D);
+  disc(o,r,u,f,[c[0]+0.26*scale,c[1]+0.26*scale,c[2]-0.05*scale],[0.09*scale,0.11*scale],CAPY_D);
+  /* eyes (small, serene) */
+  disc(o,r,u,f,[c[0]-0.20*scale+lookSide*0.05,c[1]+0.08*scale,c[2]+0.34*scale],[0.045*scale,0.055*scale],'#212121');
+  disc(o,r,u,f,[c[0]+0.20*scale+lookSide*0.05,c[1]+0.08*scale,c[2]+0.34*scale],[0.045*scale,0.055*scale],'#212121');
+  /* helmet dome + stripe + brim */
+  ellipsoid(o,r,u,f,[c[0],c[1]+0.07*scale,c[2]-0.03*scale],[0.40*scale,0.36*scale,0.46*scale],helmetCol,-0.12,Math.PI/2);
+  box(o,r,u,f,[c[0],c[1]+0.40*scale,c[2]-0.03*scale],[0.07*scale,0.05*scale,0.40*scale],'#fff8e1');
+  disc(o,r,u,f,[c[0],c[1]+0.10*scale,c[2]+0.42*scale],[0.34*scale,0.05*scale],shade(helmetCol,0.8));
+  /* goggles: strap + two lenses, worn over the eyes */
+  box(o,r,u,f,[c[0],c[1]+0.10*scale,c[2]+0.30*scale],[0.36*scale,0.045*scale,0.10*scale],'#37474f');
+  disc(o,r,u,f,[c[0]-0.19*scale,c[1]+0.10*scale,c[2]+0.40*scale],[0.13*scale,0.13*scale],'#263238');
+  disc(o,r,u,f,[c[0]+0.19*scale,c[1]+0.10*scale,c[2]+0.40*scale],[0.13*scale,0.13*scale],'#263238');
+  disc(o,r,u,f,[c[0]-0.19*scale,c[1]+0.10*scale,c[2]+0.42*scale],[0.10*scale,0.10*scale],'#81d4fa');
+  disc(o,r,u,f,[c[0]+0.19*scale,c[1]+0.10*scale,c[2]+0.42*scale],[0.10*scale,0.10*scale],'#81d4fa');
+  disc(o,r,u,f,[c[0]-0.22*scale,c[1]+0.15*scale,c[2]+0.44*scale],[0.035*scale,0.035*scale],'#ffffff');
+  disc(o,r,u,f,[c[0]+0.16*scale,c[1]+0.15*scale,c[2]+0.44*scale],[0.035*scale,0.035*scale],'#ffffff');
+  /* side lenses so the goggles read in profile too */
+  disc(o,f,u,r,[c[2]+0.16*scale,c[1]+0.10*scale,c[0]-0.35*scale],[0.13*scale,0.13*scale],'#263238');
+  disc(o,f,u,r,[c[2]+0.16*scale,c[1]+0.10*scale,c[0]+0.35*scale],[0.13*scale,0.13*scale],'#263238');
+  disc(o,f,u,r,[c[2]+0.16*scale,c[1]+0.10*scale,c[0]-0.37*scale],[0.10*scale,0.10*scale],'#81d4fa');
+  disc(o,f,u,r,[c[2]+0.16*scale,c[1]+0.10*scale,c[0]+0.37*scale],[0.10*scale,0.10*scale],'#81d4fa');
+}
+/* Standing/walking capybara. walkPhase swings the legs; body bobs.
+   Origin at ground under body centre. */
+function drawCapybara(o,r,u,f,walkPhase,helmetCol,lookSide){
+  var bob=Math.abs(Math.sin(walkPhase))*0.05;
+  var bodyC=[0,0.78+bob,0];
+  /* legs */
+  var legPos=[[-0.24,0.42],[0.24,0.42],[-0.24,-0.45],[0.24,-0.45]];
+  for(var i=0;i<4;i++){
+    var swing=Math.sin(walkPhase+(i%2?Math.PI:0)+(i>1?0.5:0))*0.22;
+    box(o,r,u,f,[legPos[i][0],0.26,legPos[i][1]+swing],[0.10,0.27,0.11],CAPY_D);
+    box(o,r,u,f,[legPos[i][0],0.05,legPos[i][1]+swing+0.05],[0.11,0.05,0.15],CAPY_D); /* foot */
+  }
+  /* barrel body */
+  ellipsoid(o,r,u,f,bodyC,[0.46,0.42,0.78],CAPY);
+  ellipsoid(o,r,u,f,[0,0.62+bob,0.1],[0.40,0.34,0.66],CAPY_L); /* belly */
+  /* head at the front, held high and calm */
+  drawCapyHead(o,r,u,f,[0,1.14+bob,0.84],1.12,helmetCol,lookSide||0);
+}
+/* Kart with seated driver. steer = -1..1 (front wheels + lean),
+   wheelSpin radians, driverCol = fur, helmetCol, kartCol. */
+function drawKart(o,r,u,f,opts){
+  var steer=opts.steer||0, spin=opts.spin||0;
+  /* wheels: tyre boxes with hub discs; front pair steers */
+  var wheelPos=[[-0.62,0.62],[0.62,0.62],[-0.66,-0.62],[0.66,-0.62]];
+  for(var i=0;i<4;i++){
+    var front=i<2, wr=front?0.30:0.36;
+    var yaw=front?steer*0.45:0;
+    var wrVec=vnorm(vadd(vscale(r,Math.cos(yaw)),vscale(f,Math.sin(yaw))));
+    var wfVec=vnorm(vadd(vscale(f,Math.cos(yaw)),vscale(r,-Math.sin(yaw))));
+    box(o,wrVec,u,wfVec,[wheelPos[i][0],wr,wheelPos[i][1]],[0.13,wr,wr],'#212121');
+    disc(o,wfVec,u,wrVec,[wheelPos[i][1],wr,wheelPos[i][0]+(wheelPos[i][0]<0?-0.14:0.14)],[wr*0.55,wr*0.55],'#cfd8dc');
+    /* spoke marker so spin reads */
+    var sa=spin+(i%2)*1.7;
+    disc(o,wfVec,u,wrVec,[wheelPos[i][1]+Math.cos(sa)*wr*0.4,wr+Math.sin(sa)*wr*0.4,wheelPos[i][0]+(wheelPos[i][0]<0?-0.15:0.15)],[0.07,0.07],'#ffb300');
+  }
+  /* chassis + nose + side pods + rear wing */
+  box(o,r,u,f,[0,0.34,0],[0.52,0.14,0.95],opts.kartCol);
+  box(o,r,u,f,[0,0.42,0.85],[0.34,0.12,0.35],shade(opts.kartCol,1.0)===''?'#e53935':opts.kartCol);
+  box(o,r,u,f,[0,0.55,1.12],[0.40,0.05,0.16],'#263238');            /* front wing */
+  box(o,r,u,f,[-0.55,0.42,-0.1],[0.14,0.16,0.55],opts.kartCol);    /* pods */
+  box(o,r,u,f,[0.55,0.42,-0.1],[0.14,0.16,0.55],opts.kartCol);
+  box(o,r,u,f,[0,0.52,-0.78],[0.46,0.22,0.14],'#37474f');           /* seat back */
+  box(o,r,u,f,[-0.3,0.78,-0.95],[0.05,0.28,0.05],'#263238');        /* wing struts */
+  box(o,r,u,f,[0.3,0.78,-0.95],[0.05,0.28,0.05],'#263238');
+  box(o,r,u,f,[0,1.06,-0.98],[0.62,0.05,0.24],opts.kartCol);        /* rear wing */
+  box(o,r,u,f,[0,1.12,-0.98],[0.62,0.03,0.10],'#fff8e1');
+  /* exhausts */
+  box(o,r,u,f,[-0.22,0.38,-0.98],[0.07,0.07,0.14],'#90a4ae');
+  box(o,r,u,f,[0.22,0.38,-0.98],[0.07,0.07,0.14],'#90a4ae');
+  if(opts.noDriver)return;
+  /* driver: body, arms to wheel, head with helmet+goggles, scarf */
+  var lean=steer*0.10;
+  ellipsoid(o,r,u,f,[lean,0.78,-0.35],[0.40,0.38,0.44],opts.furCol||CAPY);
+  box(o,r,u,f,[-0.34+lean,0.82,0.05],[0.09,0.09,0.34],opts.furCol||CAPY_D); /* arms */
+  box(o,r,u,f,[0.34+lean,0.82,0.05],[0.09,0.09,0.34],opts.furCol||CAPY_D);
+  /* steering wheel (tilted disc) */
+  var wheelC=vadd(o,vadd(vscale(r,lean),vadd(vscale(u,0.88),vscale(f,0.32))));
+  var wpts=[],wi;
+  for(wi=0;wi<14;wi++){
+    var wa=wi/14*Math.PI*2+steer*0.7;
+    wpts.push(vadd(wheelC,vadd(vscale(r,Math.cos(wa)*0.26),vadd(vscale(u,Math.sin(wa)*0.26),vscale(f,Math.sin(wa)*0.10)))));
+  }
+  ctx.globalAlpha=1;
+  var sp=[],q;
+  for(wi=0;wi<wpts.length;wi++){q=project(wpts[wi]);if(q)sp.push(q);}
+  if(sp.length>2){ctx.strokeStyle='#263238';ctx.lineWidth=5;ctx.beginPath();
+    ctx.moveTo(sp[0][0],sp[0][1]);for(wi=1;wi<sp.length;wi++)ctx.lineTo(sp[wi][0],sp[wi][1]);
+    ctx.closePath();ctx.stroke();polyCount++;}
+  drawCapyHead(o,r,u,f,[lean,1.28,-0.28],0.92,opts.helmetCol,steer);
+  if(opts.scarf){
+    var fl=Math.sin(opts.time*9)*0.08*(opts.speedFrac||0);
+    box(o,r,u,f,[lean,1.02,-0.62],[0.20,0.07,0.10],'#e53935');
+    box(o,r,u,f,[lean+fl,0.98,-0.92],[0.15,0.05,0.30],'#c62828');
+    box(o,r,u,f,[lean+fl*1.8,0.94+fl,-1.24],[0.12,0.04,0.24],'#e53935');
+  }
+}
+
+/* ---------- track: closed Catmull-Rom loop ---------- */
+var CTRL=[
+  [0,0,-190],[95,2,-165],[150,5,-95],[128,8,-10],[165,4,70],[120,0,140],
+  [35,-2,175],[-55,0,150],[-95,6,80],[-150,10,5],[-140,6,-80],[-80,2,-150]
+];
+var NSEG=288, ROAD_W=7.2;
+var track=[]; /* {p, tan, right, curve} */
+(function buildTrack(){
+  var pts=[],i,j;
+  var per=Math.floor(NSEG/CTRL.length);
+  for(i=0;i<CTRL.length;i++){
+    var p0=CTRL[mod(i-1,CTRL.length)],p1=CTRL[i],p2=CTRL[mod(i+1,CTRL.length)],p3=CTRL[mod(i+2,CTRL.length)];
+    for(j=0;j<per;j++){
+      var t=j/per,t2=t*t,t3=t2*t,pt=[0,0,0];
+      for(var k=0;k<3;k++){
+        pt[k]=0.5*((2*p1[k])+(-p0[k]+p2[k])*t+(2*p0[k]-5*p1[k]+4*p2[k]-p3[k])*t2+(-p0[k]+3*p1[k]-3*p2[k]+p3[k])*t3);
+      }
+      pts.push(pt);
+    }
+  }
+  for(i=0;i<pts.length;i++){
+    var a=pts[mod(i-1,pts.length)],b=pts[mod(i+1,pts.length)];
+    var tan=vnorm(vsub(b,a));
+    var right=vnorm(vcross(tan,[0,1,0]));
+    track.push({p:pts[i],tan:tan,right:right,curve:0});
+  }
+  for(i=0;i<track.length;i++){
+    var t0=track[mod(i-2,track.length)].tan,t1=track[mod(i+2,track.length)].tan;
+    track[i].curve=(t0[2]*t1[0]-t0[0]*t1[2]); /* signed turn rate */
+  }
+})();
+function trackAt(s){
+  var i=mod(Math.floor(s),NSEG), f=s-Math.floor(s);
+  var a=track[i],b=track[mod(i+1,NSEG)];
+  return {
+    p:[lerp(a.p[0],b.p[0],f),lerp(a.p[1],b.p[1],f),lerp(a.p[2],b.p[2],f)],
+    tan:vnorm([lerp(a.tan[0],b.tan[0],f),lerp(a.tan[1],b.tan[1],f),lerp(a.tan[2],b.tan[2],f)]),
+    right:vnorm([lerp(a.right[0],b.right[0],f),0,lerp(a.right[2],b.right[2],f)]),
+    curve:lerp(a.curve,b.curve,f)
+  };
+}
+var SEG_LEN=0;
+(function(){var d=0;for(var i=0;i<NSEG;i++){var a=track[i].p,b=track[mod(i+1,NSEG)].p;
+  d+=Math.sqrt(Math.pow(b[0]-a[0],2)+Math.pow(b[2]-a[2],2));}SEG_LEN=d/NSEG;})();
+
+/* ---------- scenery ---------- */
+function drawTree(base,scale,seed){
+  var greens=['#2e7d32','#388e3c','#43a047','#1b5e20'];
+  var col=greens[Math.floor(rand(seed)*4)];
+  var r=[1,0,0],u=[0,1,0],f=[0,0,1];
+  box(base,r,u,f,[0,0.9*scale,0],[0.16*scale,0.9*scale,0.16*scale],'#5d4037');
+  ellipsoid(base,r,u,f,[0,2.5*scale,0],[1.25*scale,1.5*scale,1.25*scale],col);
+  /* oranges in the tree, naturally */
+  for(var i=0;i<3;i++){
+    var a=rand(seed+i*7)*Math.PI*2, yy=(1.8+rand(seed+i*13)*1.4)*scale;
+    disc(base,r,u,f,[Math.cos(a)*1.15*scale,yy,Math.sin(a)*1.15*scale],[0.13*scale,0.13*scale],'#fb8c00');
+  }
+}
+function drawSign(base,right,tan,text,col){
+  var u=[0,1,0];
+  box(base,right,u,tan,[-1.3,1.1,0],[0.07,1.1,0.07],'#6d4c41');
+  box(base,right,u,tan,[1.3,1.1,0],[0.07,1.1,0.07],'#6d4c41');
+  box(base,right,u,tan,[0,2.5,0],[1.7,0.55,0.08],col);
+  var c=vadd(base,[0,2.5,0]);var q=project(vadd(c,vscale(tan,-0.12)));
+  if(q&&q[2]<90){
+    ctx.fillStyle='#ffffff';ctx.font='bold '+Math.max(9,Math.round(1.5*q[3]*0.28))+'px sans-serif';
+    ctx.textAlign='center';ctx.textBaseline='middle';
+    ctx.fillText(text,q[0],q[1]);
+  }
+}
+function drawItemBox(pos,time,seed){
+  var bobY=1.0+Math.sin(time*2.4+seed)*0.18;
+  var a=time*1.8+seed;
+  var r=[Math.cos(a),0,-Math.sin(a)],f=[Math.sin(a),0,Math.cos(a)],u=[0,1,0];
+  var o=[pos[0],pos[1]+bobY,pos[2]];
+  ctx.globalAlpha=0.92;
+  box(o,r,u,f,[0,0,0],[0.55,0.55,0.55],'#29b6f6');
+  ctx.globalAlpha=1;
+  /* orange inside, visible through the glass */
+  ellipsoid(o,r,u,f,[0,0,0],[0.34,0.34,0.34],'#fb8c00');
+  box(o,r,u,f,[0,0.38,0],[0.05,0.10,0.05],'#2e7d32');
+}
+var clouds=[];
+(function(){for(var i=0;i<26;i++)clouds.push({a:rand(i*3+1)*Math.PI*2,h:26+rand(i*5+2)*46,s:0.7+rand(i*7+3)*1.3});})();
+function drawSky(heading,time){
+  var g=ctx.createLinearGradient(0,0,0,H*0.72);
+  g.addColorStop(0,'#4aa3df');g.addColorStop(0.55,'#87ceeb');g.addColorStop(1,'#dff3fb');
+  ctx.fillStyle=g;ctx.fillRect(0,0,W,H);
+  /* sun */
+  var sunX=W*0.78-mod(heading,Math.PI*2)/(Math.PI*2)*W*0.6;
+  ctx.fillStyle='#fff59d';ctx.beginPath();ctx.arc(sunX,74,30,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#ffee58';ctx.beginPath();ctx.arc(sunX,74,23,0,Math.PI*2);ctx.fill();
+  /* parallax mountain layers */
+  var layers=[{col:'#7fa8c9',base:252,amp:64,par:90,seed:3},{col:'#5d8f6a',base:282,amp:44,par:170,seed:11}];
+  for(var L=0;L<2;L++){
+    var lay=layers[L];
+    ctx.fillStyle=lay.col;ctx.beginPath();ctx.moveTo(0,H);
+    for(var x=0;x<=W;x+=22){
+      var wx=x+heading*lay.par;
+      var y=lay.base-Math.abs(Math.sin(wx*0.011+lay.seed))*lay.amp-Math.sin(wx*0.031+lay.seed*2)*12;
+      ctx.lineTo(x,y);
+    }
+    ctx.lineTo(W,H);ctx.closePath();ctx.fill();
+  }
+  /* clouds drift slowly, parallax with heading */
+  ctx.fillStyle='rgba(255,255,255,0.92)';
+  for(var i=0;i<clouds.length;i++){
+    var c=clouds[i];
+    var rel=mod(c.a-heading+Math.PI,Math.PI*2)-Math.PI;
+    if(Math.abs(rel)>1.25)continue;
+    var cx=W/2+rel*W*0.62, cy=26+c.h*0.55, s=c.s*0.62;
+    ctx.beginPath();
+    ctx.ellipse(cx,cy,44*s,15*s,0,0,Math.PI*2);
+    ctx.ellipse(cx-30*s,cy+5*s,30*s,11*s,0,0,Math.PI*2);
+    ctx.ellipse(cx+32*s,cy+5*s,32*s,12*s,0,0,Math.PI*2);
+    ctx.fill();
+  }
+  /* distant hot-air balloon, because why not */
+  var bx=W*0.16+Math.sin(time*0.05)*30-mod(heading,Math.PI*2)*40, by=96+Math.sin(time*0.3)*6;
+  if(bx>-60&&bx<W+60){
+    ctx.fillStyle='#e53935';ctx.beginPath();ctx.ellipse(bx,by,17,20,0,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#fff8e1';ctx.beginPath();ctx.ellipse(bx,by,7,20,0,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#6d4c41';ctx.fillRect(bx-5,by+24,10,8);
+  }
+}
+
+/* ---------- game state ---------- */
+var RIVALS=[
+  {name:'Pesto', fur:'#795548', helmet:'#fb8c00', kart:'#fb8c00'},
+  {name:'Mochi', fur:'#bcaaa4', helmet:'#8e24aa', kart:'#8e24aa'},
+  {name:'Bramble',fur:'#5d4037', helmet:'#00897b', kart:'#00897b'},
+  {name:'Toffee', fur:'#a1887f', helmet:'#3949ab', kart:'#3949ab'},
+  {name:'Pickle', fur:'#6d4c41', helmet:'#7cb342', kart:'#7cb342'},
+  {name:'Sundae', fur:'#d7ccc8', helmet:'#d81b60', kart:'#d81b60'},
+  {name:'Wombat', fur:'#4e342e', helmet:'#fdd835', kart:'#fdd835'}
+];
+var ITEM_SPOTS=[];
+(function(){for(var i=0;i<10;i++)ITEM_SPOTS.push({s:24+i*28,x:(i%3-1)*3.4,takenLap:-1});})();
+var G=null;
+function newGame(){
+  var rivals=[],i;
+  for(i=0;i<RIVALS.length;i++){
+    rivals.push({
+      name:RIVALS[i].name,fur:RIVALS[i].fur,helmet:RIVALS[i].helmet,kart:RIVALS[i].kart,
+      s:-4-Math.floor(i/2)*3.2, x:(i%2?2.6:-2.6), speed:0,
+      base:33.2+rand(i*17+4)*3.2, phase:rand(i*29+8)*10, lap:0,total:0,boost:0,spin:0,finished:0
+    });
+  }
+  G={
+    phase:'intro', t:0, introT:0, countT:0, raceT:0,
+    player:{s:-7.5,x:0,speed:0,lap:0,total:0,steer:0,spin:0,boost:0,oranges:0,finished:0,lapStart:0,bestLap:0,lastLap:0},
+    rivals:rivals, particles:[], msg:'', msgT:0, shake:0, finalPos:0
+  };
+  for(i=0;i<ITEM_SPOTS.length;i++)ITEM_SPOTS[i].takenLap=-1;
+}
+newGame();
+var keys={};
+function setMsg(m){G.msg=m;G.msgT=2.6;}
+function playerPos(){var a=trackAt(G.player.s);return vadd(a.p,vscale(a.right,G.player.x));}
+function racerTotal(r){return r.lap*NSEG+r.s;}
+function computePosition(){
+  var pt=racerTotal(G.player),pos=1,i;
+  for(i=0;i<G.rivals.length;i++)if(racerTotal(G.rivals[i])>pt)pos++;
+  return pos;
+}
+function spawnParticle(pos,vel,col,life,size){
+  if(G.particles.length>240)G.particles.shift();
+  G.particles.push({p:pos,v:vel,col:col,life:life,max:life,size:size});
+}
+function updateParticles(dt){
+  for(var i=G.particles.length-1;i>=0;i--){
+    var p=G.particles[i];p.life-=dt;
+    if(p.life<=0){G.particles.splice(i,1);continue;}
+    p.p=vadd(p.p,vscale(p.v,dt));p.v[1]+=2.2*dt; /* exhaust drifts up */
+  }
+}
+function startCountdown(){G.phase='count';G.countT=0;}
+function updateRace(dt,driving){
+  var p=G.player,i;
+  var here=trackAt(p.s);
+  var offroad=Math.abs(p.x)>ROAD_W;
+  var maxSpeed=(p.boost>0?47:38)*(offroad?0.45:1);
+  if(driving){
+    if(keys.up)p.speed+=17*dt*(p.boost>0?1.5:1);
+    else p.speed-=6*dt;
+    if(keys.down)p.speed-=26*dt;
+  }else p.speed-=10*dt;
+  p.speed=clamp(p.speed,0,maxSpeed);
+  if(p.boost>0)p.boost-=dt;
+  var steerIn=(keys.left?-1:0)+(keys.right?1:0);
+  p.steer=lerp(p.steer,driving?steerIn:0,Math.min(1,dt*7));
+  var latSpeed=p.steer*(4.5+p.speed*0.16);
+  /* centrifugal push on curves — lift off or steer into it */
+  latSpeed+=here.curve*p.speed*p.speed*0.0035;
+  if(driving)p.x+=latSpeed*dt;
+  p.x=clamp(p.x,-ROAD_W-5.5,ROAD_W+5.5);
+  var prevS=p.s;
+  p.s+=p.speed*dt/SEG_LEN;
+  p.spin+=p.speed*dt*2.4;
+  if(Math.floor(prevS/NSEG)!==Math.floor(p.s/NSEG)||(prevS<0&&p.s>=0&&p.lap===0&&G.raceT>1)){
+    /* crossed start/finish */
+  }
+  if(p.s>=NSEG){p.s-=NSEG;p.lap++;
+    if(p.lap>=1&&p.lap<=3){
+      p.lastLap=G.raceT-p.lapStart;p.lapStart=G.raceT;
+      if(!p.bestLap||p.lastLap<p.bestLap)p.bestLap=p.lastLap;
+    }
+    if(p.lap>=3&&!p.finished){p.finished=G.raceT;G.finalPos=computePosition();G.phase='finish';
+      setMsg('Finished P'+G.finalPos+'!');}
+    else if(p.lap===2)setMsg('Final lap!');
+    else if(p.lap>=1)setMsg('Lap '+(p.lap+1)+' of 3');
+  }
+  /* item boxes */
+  for(i=0;i<ITEM_SPOTS.length;i++){
+    var it=ITEM_SPOTS[i];
+    if(it.takenLap===p.lap)continue;
+    var ds=Math.abs(mod(p.s-it.s+NSEG/2,NSEG)-NSEG/2);
+    if(ds<1.6&&Math.abs(p.x-it.x)<1.7){
+      it.takenLap=p.lap;p.oranges=Math.min(3,p.oranges+1);
+      setMsg('Orange! Space for boost ('+p.oranges+')');
+      var ip=playerPos();
+      for(var k=0;k<14;k++)spawnParticle(vadd(ip,[0,1.2,0]),
+        [(rand(k*3+G.raceT)-0.5)*5,2+rand(k*7)*3,(rand(k*11)-0.5)*5],'#fb8c00',0.7,0.14);
+    }
+  }
+  /* rivals */
+  for(i=0;i<G.rivals.length;i++){
+    var r=G.rivals[i];
+    var gap=racerTotal(r)-racerTotal(p);
+    var target=r.base+clamp(-gap*0.02,-3.0,4.2); /* gentle rubber-banding */
+    if(r.boost>0){target+=8;r.boost-=dt;}
+    else if(rand(Math.floor(G.raceT*2)+i*101)>0.997)r.boost=1.6;
+    if(!driving)target=0;
+    r.speed=lerp(r.speed,target,Math.min(1,dt*0.55));
+    r.s+=r.speed*dt/SEG_LEN;
+    r.spin+=r.speed*dt*2.4;
+    if(r.s>=NSEG){r.s-=NSEG;r.lap++;if(r.lap>=3&&!r.finished)r.finished=G.raceT;}
+    var wantX=Math.sin(G.raceT*0.35+r.phase)*3.6;
+    r.x=lerp(r.x,wantX,Math.min(1,dt*0.5));
+    /* bump with player */
+    var ds2=mod(r.s-p.s+NSEG/2,NSEG)-NSEG/2;
+    if(Math.abs(ds2)<1.1&&Math.abs(r.x-p.x)<1.5&&driving){
+      p.speed*=0.94;r.x+=r.x<p.x?-1.4*dt*8:1.4*dt*8;G.shake=Math.max(G.shake,0.25);
+      setMsg('Bump with '+r.name+'!');
+    }
+  }
+  /* exhaust + offroad dust + boost flames */
+  var pp=playerPos(),back=vscale(here.tan,-1.2);
+  if(p.speed>4&&rand(G.raceT*60)>0.35){
+    spawnParticle(vadd(pp,vadd(back,[0,0.4,0])),
+      vadd(vscale(here.tan,-p.speed*0.25),[(rand(G.raceT*91)-0.5)*1.5,1.2,0]),
+      p.boost>0?'#ff7043':(offroad?'#a1887f':'rgba(220,225,230,0.9)'),0.55,p.boost>0?0.30:0.17);
+  }
+  if(offroad&&p.speed>10)G.shake=Math.max(G.shake,0.12);
+  G.shake=Math.max(0,G.shake-dt*1.4);
+  updateParticles(dt);
+  if(G.msgT>0)G.msgT-=dt;
+}
+function useOrange(){
+  var p=G.player;
+  if(G.phase==='race'&&p.oranges>0&&p.boost<=0){
+    p.oranges--;p.boost=2.6;setMsg('BOOST!');
+  }
+}
+
+/* ---------- race rendering ---------- */
+function segQuad(a,b,halfW,yOff,col){
+  poly([
+    vadd(a.p,vadd(vscale(a.right,-halfW),[0,yOff,0])),
+    vadd(a.p,vadd(vscale(a.right,halfW),[0,yOff,0])),
+    vadd(b.p,vadd(vscale(b.right,halfW),[0,yOff,0])),
+    vadd(b.p,vadd(vscale(b.right,-halfW),[0,yOff,0]))
+  ],col);
+}
+function renderRace(){
+  var p=G.player;
+  var here=trackAt(p.s);
+  var pp=vadd(here.p,vscale(here.right,p.x));
+  var shakeX=(rand(G.t*47)-0.5)*G.shake*0.5, shakeY=(rand(G.t*59)-0.5)*G.shake*0.35;
+  var camPos=vadd(pp,vadd(vscale(here.tan,-10.5),[shakeX,4.1+shakeY,0]));
+  var look=vadd(pp,vadd(vscale(here.tan,14),[0,1.1,0]));
+  setCamera(camPos,look);
+  cam.focal=p.boost>0?560:620; /* boost widens the view */
+  var heading=Math.atan2(here.tan[0],here.tan[2]);
+  drawSky(heading,G.t);
+  polyCount=0;
+  poly([[-420,-0.35,-420],[420,-0.35,-420],[420,-0.35,420],[-420,-0.35,420]],'#4c9440');
+  var base=Math.floor(p.s), DRAW=56, i;
+  /* ground + road, far to near */
+  for(i=DRAW;i>=0;i--){
+    var idx=mod(base+i,NSEG);
+    var a=track[idx],b=track[mod(idx+1,NSEG)];
+    var stripe=Math.floor(idx/3)%2===0;
+    segQuad(a,b,42,-0.25,stripe?'#57a047':'#4c9440');              /* grass */
+    segQuad(a,b,ROAD_W+1.1,0.0,stripe?'#e53935':'#fafafa');        /* rumble */
+    segQuad(a,b,ROAD_W,0.02,stripe?'#5a5f66':'#53575e');           /* tarmac */
+    if(idx%4<2)segQuad(a,b,0.28,0.045,'#f5f5f5');                  /* centre dashes */
+    if(idx===0){ /* start/finish checker */
+      for(var cx=-3;cx<4;cx++)for(var cz=0;cz<2;cz++){
+        if((cx+cz)%2===0){
+          var s0=trackAt(cz*0.5),s1=trackAt(cz*0.5+0.5);
+          poly([vadd(s0.p,vscale(s0.right,cx*2)),vadd(s0.p,vscale(s0.right,cx*2+2)),
+                vadd(s1.p,vscale(s1.right,cx*2+2)),vadd(s1.p,vscale(s1.right,cx*2))],'#212121');
+        }
+      }
+    }
+  }
+  /* collect drawables with depth for painter's sort */
+  var drawables=[];
+  for(i=0;i<DRAW;i++){
+    var idx2=mod(base+i,NSEG), seg=track[idx2];
+    var depth=vdot(vsub(seg.p,cam.pos),cam.fwd);
+    if(idx2%6===0){ /* trees alternate sides */
+      var side=(idx2/6)%2===0?1:-1;
+      var tp=vadd(seg.p,vscale(seg.right,side*(ROAD_W+6+rand(idx2)*9)));
+      tp[1]=seg.p[1]-0.2;
+      drawables.push({d:depth,f:(function(tp,seed){return function(){drawTree(tp,0.9+rand(seed)*0.9,seed);};})(tp,idx2)});
+    }
+    if(idx2%17===0){
+      var tp2=vadd(seg.p,vscale(seg.right,-(ROAD_W+8+rand(idx2*3)*7)));tp2[1]=seg.p[1]-0.2;
+      drawables.push({d:depth,f:(function(tp,seed){return function(){drawTree(tp,1.1,seed);};})(tp2,idx2*3+1)});
+    }
+    if(idx2===40||idx2===150||idx2===238){
+      var signs={40:'CAPY CORNER',150:'ORANGE STRAIGHT',238:'SAUNTER HILL'};
+      var sp2=vadd(seg.p,vscale(seg.right,ROAD_W+4.5));sp2[1]=seg.p[1];
+      drawables.push({d:depth,f:(function(b,r,t,txt){return function(){drawSign(b,r,t,txt,'#2e7d32');};})(sp2,seg.right,seg.tan,signs[idx2])});
+    }
+    if(idx2===2){ /* start gantry */
+      var gp=seg.p,gr=seg.right,gt=seg.tan;
+      drawables.push({d:depth,f:function(){
+        var u=[0,1,0];
+        box(gp,gr,u,gt,[-(ROAD_W+1),3.4,0],[0.3,3.4,0.3],'#37474f');
+        box(gp,gr,u,gt,[ROAD_W+1,3.4,0],[0.3,3.4,0.3],'#37474f');
+        box(gp,gr,u,gt,[0,6.9,0],[ROAD_W+1.4,0.85,0.35],'#1b5e20');
+        var q=project(vadd(gp,[0,6.9,0]));
+        if(q){ctx.fillStyle='#fff';ctx.font='bold '+Math.max(10,Math.round(2.2*q[3]*0.30))+'px sans-serif';
+          ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText('CAPY KART',q[0],q[1]);}
+      }});
+    }
+  }
+  for(i=0;i<ITEM_SPOTS.length;i++){
+    var it=ITEM_SPOTS[i];
+    if(it.takenLap===p.lap)continue;
+    var ds=mod(it.s-p.s+NSEG/2,NSEG)-NSEG/2;
+    if(ds>-2&&ds<DRAW){
+      var ia=trackAt(it.s),ip=vadd(ia.p,vscale(ia.right,it.x));
+      drawables.push({d:vdot(vsub(ip,cam.pos),cam.fwd),
+        f:(function(ip,seed){return function(){drawItemBox(ip,G.t,seed);};})(ip,i*2.3)});
+    }
+  }
+  for(i=0;i<G.rivals.length;i++){
+    var r=G.rivals[i];
+    var dsr=mod(r.s-p.s+NSEG/2,NSEG)-NSEG/2;
+    if(dsr<-3||dsr>DRAW)continue;
+    var ra=trackAt(r.s),rp=vadd(ra.p,vscale(ra.right,r.x));
+    drawables.push({d:vdot(vsub(rp,cam.pos),cam.fwd),f:(function(r,rp,ra){
+      return function(){
+        shadowBlob(rp,1.25,0.35);
+        var up=[0,1,0];
+        drawKart(rp,ra.right,up,ra.tan,{steer:Math.sin(G.t*0.8+r.phase)*0.4,spin:r.spin,
+          kartCol:r.kart,helmetCol:r.helmet,furCol:r.fur,time:G.t,speedFrac:r.speed/40});
+        var q=project(vadd(rp,[0,2.15,0]));
+        if(q&&q[2]<70){ctx.fillStyle='rgba(255,255,255,0.92)';
+          ctx.font='bold '+clamp(Math.round(0.55*q[3]*0.30),9,17)+'px sans-serif';
+          ctx.textAlign='center';ctx.fillText(r.name,q[0],q[1]);}
+      };})(r,rp,ra)});
+  }
+  drawables.sort(function(a,b){return b.d-a.d;});
+  for(i=0;i<drawables.length;i++)drawables[i].f();
+  /* particles */
+  for(i=0;i<G.particles.length;i++){
+    var pt=G.particles[i],q=project(pt.p);
+    if(!q)continue;
+    ctx.globalAlpha=clamp(pt.life/pt.max,0,1)*0.85;
+    ctx.fillStyle=pt.col;ctx.beginPath();
+    ctx.arc(q[0],q[1],Math.max(1.5,pt.size*q[3]),0,Math.PI*2);ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  /* player kart, big in frame */
+  shadowBlob(pp,1.35,0.4);
+  drawKart(pp,here.right,[0,1,0],here.tan,{steer:p.steer,spin:p.spin,kartCol:'#e53935',
+    helmetCol:'#e53935',furCol:CAPY,scarf:true,time:G.t,speedFrac:p.speed/40});
+  if(p.boost>0){ /* speed lines */
+    ctx.strokeStyle='rgba(255,255,255,0.55)';ctx.lineWidth=3;
+    for(i=0;i<10;i++){
+      var a=rand(i*7+Math.floor(G.t*14))*Math.PI*2;
+      var x1=W/2+Math.cos(a)*W*0.36,y1=H/2+Math.sin(a)*H*0.36;
+      ctx.beginPath();ctx.moveTo(x1,y1);
+      ctx.lineTo(W/2+Math.cos(a)*W*0.48,H/2+Math.sin(a)*H*0.48);ctx.stroke();
+    }
+  }
+  drawHUD();
+}
+function fmtTime(s){
+  if(!s)return '--:--.-';
+  var m=Math.floor(s/60),sec=s-m*60;
+  return m+':'+(sec<10?'0':'')+sec.toFixed(1);
+}
+function drawHUD(){
+  var p=G.player;
+  ctx.textAlign='left';ctx.textBaseline='top';
+  /* position + lap panel */
+  ctx.fillStyle='rgba(18,40,24,0.72)';
+  ctx.beginPath();ctx.roundRect(14,14,196,86,12);ctx.fill();
+  ctx.fillStyle='#fff';ctx.font='bold 40px sans-serif';
+  ctx.fillText('P'+computePosition(),26,22);
+  ctx.font='bold 17px sans-serif';ctx.fillStyle='#c8e6c9';
+  ctx.fillText('/ 8',104,44);
+  ctx.font='bold 18px sans-serif';ctx.fillStyle='#fff';
+  ctx.fillText('Lap '+Math.min(3,p.lap+1)+' / 3',26,68);
+  /* times */
+  ctx.fillStyle='rgba(18,40,24,0.72)';
+  ctx.beginPath();ctx.roundRect(W-214,14,200,86,12);ctx.fill();
+  ctx.fillStyle='#fff';ctx.font='bold 19px sans-serif';ctx.textAlign='right';
+  ctx.fillText(fmtTime(G.raceT),W-28,22);
+  ctx.font='14px sans-serif';ctx.fillStyle='#c8e6c9';
+  ctx.fillText('last '+fmtTime(p.lastLap),W-28,50);
+  ctx.fillText('best '+fmtTime(p.bestLap),W-28,70);
+  ctx.textAlign='left';
+  /* oranges + speed */
+  ctx.font='bold 19px sans-serif';ctx.fillStyle='#ffb74d';
+  var oranges=p.oranges?('Oranges x'+p.oranges):'';
+  ctx.fillText(oranges||'·',18,H-44);
+  ctx.textAlign='right';ctx.fillStyle='#fff';ctx.font='bold 30px sans-serif';
+  ctx.fillText(Math.round(p.speed*3.2)+' ',W-76,H-46);
+  ctx.font='bold 15px sans-serif';ctx.fillText('km/h',W-16,H-32);
+  ctx.textAlign='left';
+  /* minimap */
+  var mx=W-128,my=H-158,ms=0.30,i2;
+  ctx.fillStyle='rgba(18,40,24,0.55)';
+  ctx.beginPath();ctx.roundRect(mx-52,my-58,116,116,12);ctx.fill();
+  ctx.strokeStyle='rgba(255,255,255,0.85)';ctx.lineWidth=3;ctx.beginPath();
+  for(i2=0;i2<=NSEG;i2+=6){
+    var tp=track[mod(i2,NSEG)].p;
+    var x=mx+tp[0]*ms,y=my+tp[2]*ms;
+    if(i2===0)ctx.moveTo(x,y);else ctx.lineTo(x,y);
+  }
+  ctx.closePath();ctx.stroke();
+  for(i2=0;i2<G.rivals.length;i2++){
+    var rp=trackAt(G.rivals[i2].s).p;
+    ctx.fillStyle=G.rivals[i2].kart;ctx.beginPath();
+    ctx.arc(mx+rp[0]*ms,my+rp[2]*ms,3.4,0,Math.PI*2);ctx.fill();
+  }
+  var pp2=trackAt(p.s).p;
+  ctx.fillStyle='#fff';ctx.beginPath();ctx.arc(mx+pp2[0]*ms,my+pp2[2]*ms,5,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#e53935';ctx.beginPath();ctx.arc(mx+pp2[0]*ms,my+pp2[2]*ms,3.2,0,Math.PI*2);ctx.fill();
+  if(G.msgT>0&&G.msg){
+    ctx.globalAlpha=clamp(G.msgT,0,1);
+    ctx.fillStyle='rgba(18,40,24,0.8)';
+    ctx.font='bold 25px sans-serif';ctx.textAlign='center';
+    var tw=ctx.measureText(G.msg).width;
+    ctx.beginPath();ctx.roundRect(W/2-tw/2-18,118,tw+36,44,12);ctx.fill();
+    ctx.fillStyle='#fff8e1';ctx.fillText(G.msg,W/2,126);
+    ctx.globalAlpha=1;ctx.textAlign='left';
+  }
+  if(G.phase==='count'){
+    var n=3-Math.floor(G.countT);
+    ctx.textAlign='center';
+    ctx.font='bold 120px sans-serif';
+    ctx.fillStyle='rgba(0,0,0,0.35)';ctx.fillText(n>0?n:'GO!',W/2+4,H/2-66);
+    ctx.fillStyle=n>0?'#fdd835':'#69f0ae';ctx.fillText(n>0?n:'GO!',W/2,H/2-70);
+    ctx.font='bold 22px sans-serif';ctx.fillStyle='#fff';
+    ctx.fillText('Hold ▲ / W to rev…',W/2,H/2+62);
+    ctx.textAlign='left';
+  }
+  if(G.phase==='finish'){
+    ctx.fillStyle='rgba(10,30,16,0.62)';ctx.fillRect(0,0,W,H);
+    ctx.textAlign='center';ctx.fillStyle='#fff8e1';
+    ctx.font='bold 58px sans-serif';
+    ctx.fillText(G.finalPos===1?'You win!':'Finished P'+G.finalPos,W/2,H/2-110);
+    ctx.font='24px sans-serif';ctx.fillStyle='#fff';
+    ctx.fillText('The capybara remains calm. He always knew.',W/2,H/2-58);
+    ctx.font='20px sans-serif';
+    ctx.fillText('Time '+fmtTime(G.player.finished)+'   ·   Best lap '+fmtTime(G.player.bestLap),W/2,H/2-18);
+    ctx.font='bold 22px sans-serif';ctx.fillStyle='#fdd835';
+    ctx.fillText('Press R or Restart to race again',W/2,H/2+34);
+    ctx.textAlign='left';
+  }
+}
+
+/* ---------- intro: the saunter ----------
+   Timeline (seconds):
+     0.0–3.4  capybara saunters in from the left, helmet & goggles on
+     3.4–4.6  climbs into the kart (a dignified hop)
+     4.6–6.2  settles, grips the wheel, revs; title appears
+     6.2      countdown begins                                        */
+function renderIntro(){
+  var t=G.introT;
+  var camX=lerp(-1.6,0.6,clamp(t/5,0,1));
+  setCamera([camX,2.6,11.5],[0.4,1.05,0]);
+  cam.focal=640;
+  drawSky(2.6,G.t);
+  polyCount=0;
+  /* ground, dirt patch, pond */
+  poly([[-40,0,-16],[40,0,-16],[40,0,34],[-40,0,34]],'#57a047');
+  poly([[-14,0.02,-7],[14,0.02,-7],[14,0.02,5],[-14,0.02,5]],'#66bb6a');
+  var pond=[],i;
+  for(i=0;i<16;i++){var a=i/16*Math.PI*2;pond.push([-6.4+Math.cos(a)*3.4,0.05,-4.6+Math.sin(a)*1.7]);}
+  poly(pond,'#4fc3f7');
+  for(i=0;i<4;i++)disc([-7.6+i*1.1,0.10,-4.4+Math.sin(G.t*1.3+i)*0.14],[1,0,0],[0,1,0],[0,0,1],[0,0,0],[0.20,0.20],'#fb8c00');
+  /* chequered start strip under the kart */
+  for(i=0;i<10;i++)for(var j=0;j<2;j++){
+    poly([[0.2+i*0.62,0.04,-1.5+j*0.62],[0.82+i*0.62,0.04,-1.5+j*0.62],
+          [0.82+i*0.62,0.04,-0.88+j*0.62],[0.2+i*0.62,0.04,-0.88+j*0.62]],
+         (i+j)%2?'#212121':'#fafafa');
+  }
+  /* fence + trees + flowers */
+  for(i=0;i<12;i++){
+    box([-13+i*2.4,0,-6.5],[1,0,0],[0,1,0],[0,0,1],[0,0.55,0],[0.09,0.55,0.09],'#8d6e63');
+  }
+  box([0,0,-6.5],[1,0,0],[0,1,0],[0,0,1],[0,0.85,0],[14,0.07,0.05],'#a1887f');
+  box([0,0,-6.5],[1,0,0],[0,1,0],[0,0,1],[0,0.45,0],[14,0.07,0.05],'#a1887f');
+  drawTree([-10.5,0,-8],1.5,5);drawTree([9.5,0,-8.5],1.7,9);drawTree([13,0,-5],1.2,14);
+  drawTree([-13.5,0,-4],1.1,21);
+  for(i=0;i<40;i++){
+    var fx=-13+rand(i*3+40)*26, fz=-5.5+rand(i*7+41)*9;
+    if(Math.abs(fz-1.8)<1.2)continue;
+    disc([fx,0.16,fz],[1,0,0],[0,1,0],[0,0,1],[0,0,0],[0.09,0.09],
+      ['#ffeb3b','#f48fb1','#ffffff','#ce93d8'][i%4]);
+  }
+  /* the kart, side-on, facing right */
+  var kartO=[2.1,0,0.2], kr=[0,0,1], ku=[0,1,0], kf=[1,0,0];
+  var revving=t>4.6;
+  if(revving)kartO[1]=Math.abs(Math.sin(G.t*46))*0.025;
+  shadowBlob([2.1,0,0.2],1.7,0.35);
+  drawKart(kartO,kr,ku,kf,{steer:0,spin:revving?G.t*3:0,kartCol:'#e53935',helmetCol:'#e53935',
+    furCol:CAPY,scarf:true,time:G.t,speedFrac:revving?0.35:0,noDriver:t<4.55});
+  if(revving&&rand(G.t*60)>0.3){
+    spawnParticle([0.9,0.45,0.2],[-2.6-rand(G.t*31)*1.6,0.9,(rand(G.t*17)-0.5)*0.8],
+      'rgba(220,225,230,0.9)',0.7,0.16);
+  }
+  /* capybara: walk, then climb, then he's in */
+  if(t<4.55){
+    var pos,walkPhase;
+    if(t<3.4){
+      var wt=t/3.4, ease=wt<0.85?wt:0.85+(wt-0.85)*0.55; /* slows as he arrives */
+      pos=[lerp(-7.2,0.75,ease/0.9325>1?1:ease/0.9325),0,1.85];
+      walkPhase=t*5.2;
+    }else{
+      var ct=(t-3.4)/1.15; /* climb: arc up and over into the seat */
+      pos=[lerp(0.75,1.78,ct),Math.sin(ct*Math.PI)*1.05,lerp(1.85,0.2,ct)];
+      walkPhase=3.4*5.2+ct*2.2; /* legs paddle gently mid-hop */
+    }
+    shadowBlob([pos[0],0,pos[2]],0.95,0.35);
+    var look=t>2.6&&t<3.4?Math.sin((t-2.6)*4)*0.7:0; /* glances at camera */
+    drawCapybara(pos,[0,0,1],[0,1,0],[1,0,0],walkPhase,'#e53935',look);
+  }
+  /* particles */
+  for(i=0;i<G.particles.length;i++){
+    var pt=G.particles[i],q=project(pt.p);
+    if(!q)continue;
+    ctx.globalAlpha=clamp(pt.life/pt.max,0,1)*0.85;
+    ctx.fillStyle=pt.col;ctx.beginPath();
+    ctx.arc(q[0],q[1],Math.max(1.5,pt.size*q[3]),0,Math.PI*2);ctx.fill();
+  }
+  ctx.globalAlpha=1;
+  /* title */
+  var titleA=clamp((t-0.7)/1.1,0,1);
+  ctx.globalAlpha=titleA;ctx.textAlign='center';
+  ctx.font='bold 64px sans-serif';
+  ctx.fillStyle='rgba(0,0,0,0.35)';ctx.fillText('CAPY KART',W/2+3,86);
+  ctx.fillStyle='#fff8e1';ctx.fillText('CAPY KART',W/2,83);
+  ctx.font='bold 24px sans-serif';ctx.fillStyle='#1b5e20';
+  ctx.fillText('· The Unhurried Grand Prix ·',W/2,118);
+  ctx.globalAlpha=1;
+  if(t>4.6){
+    ctx.font='bold 21px sans-serif';ctx.fillStyle='#ffffff';
+    ctx.globalAlpha=0.75+0.25*Math.sin(G.t*5);
+    ctx.fillText('He is ready. Are you?',W/2,H-34);
+    ctx.globalAlpha=1;
+  }else{
+    ctx.font='16px sans-serif';ctx.fillStyle='rgba(255,255,255,0.9)';
+    ctx.fillText('the capybara is sauntering to his kart…  (Enter to skip)',W/2,H-26);
+  }
+  ctx.textAlign='left';
+}
+
+/* ---------- main loop ---------- */
+var lastTs=0;
+function frame(ts){
+  var dt=Math.min(0.05,(ts-lastTs)/1000||0.016);lastTs=ts;
+  G.t+=dt;
+  if(G.phase==='intro'){
+    G.introT+=dt;updateParticles(dt);
+    renderIntro();
+    if(G.introT>=6.2)startCountdown();
+  }else if(G.phase==='count'){
+    G.countT+=dt;
+    updateRace(dt,false);
+    if(keys.up&&rand(G.t*40)>0.4){var pp=playerPos(),a=trackAt(G.player.s);
+      spawnParticle(vadd(pp,vscale(a.tan,-1.2)),vadd(vscale(a.tan,-4),[0,1.4,0]),'rgba(220,225,230,0.9)',0.5,0.18);}
+    renderRace();
+    if(G.countT>=3.6){G.phase='race';G.raceT=0;G.player.lapStart=0;setMsg('GO! GO! GO!');}
+  }else if(G.phase==='race'){
+    G.raceT+=dt;updateRace(dt,true);renderRace();
+  }else if(G.phase==='finish'){
+    G.raceT+=dt;updateRace(dt,false);renderRace();
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* ---------- input ---------- */
+function keyName(e){
+  var k=e.key||'';
+  if(k==='ArrowUp'||k==='w'||k==='W')return 'up';
+  if(k==='ArrowDown'||k==='s'||k==='S')return 'down';
+  if(k==='ArrowLeft'||k==='a'||k==='A')return 'left';
+  if(k==='ArrowRight'||k==='d'||k==='D')return 'right';
+  return null;
+}
+document.addEventListener('keydown',function(e){
+  var n=keyName(e);
+  if(n){keys[n]=true;if(e.preventDefault)e.preventDefault();}
+  if(e.key===' '){useOrange();if(e.preventDefault)e.preventDefault();}
+  if(e.key==='Enter'&&G.phase==='intro')startCountdown();
+  if((e.key==='r'||e.key==='R')){newGame();startCountdown();}
+});
+document.addEventListener('keyup',function(e){
+  var n=keyName(e);if(n)keys[n]=false;
+});
+function bindHold(id,name){
+  var el=document.getElementById(id);
+  if(!el)return;
+  el.addEventListener('touchstart',function(e){keys[name]=true;e.preventDefault();});
+  el.addEventListener('touchend',function(e){keys[name]=false;e.preventDefault();});
+  el.addEventListener('mousedown',function(){keys[name]=true;});
+  el.addEventListener('mouseup',function(){keys[name]=false;});
+}
+bindHold('tLeft','left');bindHold('tRight','right');
+bindHold('tGas','up');bindHold('tBrake','down');
+document.getElementById('tItem').addEventListener('click',useOrange);
+document.getElementById('startBtn').addEventListener('click',function(){
+  if(G.phase==='intro')startCountdown();
+  else{newGame();startCountdown();}
+});
+document.getElementById('skipBtn').addEventListener('click',function(){
+  if(G.phase==='intro')startCountdown();
+});
+document.getElementById('restartBtn').addEventListener('click',function(){newGame();});
+canvas.addEventListener('click',function(){
+  if(G.phase==='intro')startCountdown();
+});
+if('serviceWorker' in navigator){
+  try{navigator.serviceWorker.register('./capy-kart-sw.js');}catch(e){}
+}
+/* exposed for automated tests */
+window.CapyKart={state:function(){return G;},newGame:newGame,startCountdown:startCountdown,
+  updateRace:updateRace,useOrange:useOrange,computePosition:computePosition,
+  trackAt:trackAt,polyCount:function(){return polyCount;},keys:keys,NSEG:NSEG};
+</script>
+</body>
+</html>

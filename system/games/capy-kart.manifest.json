@@ -1,0 +1,28 @@
+{
+  "name": "Capy Kart \u2014 The Unhurried Grand Prix",
+  "short_name": "Capy Kart",
+  "description": "Software-3D kart racer starring a capybara in helmet and goggles",
+  "start_url": "./capy-kart.html",
+  "display": "standalone",
+  "background_color": "#12351c",
+  "theme_color": "#2e7d32",
+  "orientation": "landscape",
+  "icons": [
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20192%20192%27%3E%3Crect%20width%3D%27192%27%20height%3D%27192%27%20rx%3D%2719%27%20fill%3D%27%232e7d32%27%2F%3E%3Cellipse%20cx%3D%2796%27%20cy%3D%27112%27%20rx%3D%2764%27%20ry%3D%2746%27%20fill%3D%27%238d6e63%27%2F%3E%3Cpath%20d%3D%27M42%20100a54%2042%200%200%201%20108%200z%27%20fill%3D%27%23e53935%27%2F%3E%3Ccircle%20cx%3D%2772%27%20cy%3D%27104%27%20r%3D%2715%27%20fill%3D%27%2381d4fa%27%20stroke%3D%27%23263238%27%20stroke-width%3D%278%27%2F%3E%3Ccircle%20cx%3D%27120%27%20cy%3D%27104%27%20r%3D%2715%27%20fill%3D%27%2381d4fa%27%20stroke%3D%27%23263238%27%20stroke-width%3D%278%27%2F%3E%3C/svg%3E",
+      "sizes": "192x192",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    },
+    {
+      "src": "data:image/svg+xml,%3Csvg%20xmlns%3D%27http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%27%20viewBox%3D%270%200%20192%20192%27%3E%3Crect%20width%3D%27192%27%20height%3D%27192%27%20rx%3D%2719%27%20fill%3D%27%232e7d32%27%2F%3E%3Cellipse%20cx%3D%2796%27%20cy%3D%27112%27%20rx%3D%2764%27%20ry%3D%2746%27%20fill%3D%27%238d6e63%27%2F%3E%3Cpath%20d%3D%27M42%20100a54%2042%200%200%201%20108%200z%27%20fill%3D%27%23e53935%27%2F%3E%3Ccircle%20cx%3D%2772%27%20cy%3D%27104%27%20r%3D%2715%27%20fill%3D%27%2381d4fa%27%20stroke%3D%27%23263238%27%20stroke-width%3D%278%27%2F%3E%3Ccircle%20cx%3D%27120%27%20cy%3D%27104%27%20r%3D%2715%27%20fill%3D%27%2381d4fa%27%20stroke%3D%27%23263238%27%20stroke-width%3D%278%27%2F%3E%3C/svg%3E",
+      "sizes": "512x512",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ],
+  "categories": [
+    "games",
+    "entertainment"
+  ]
+}
