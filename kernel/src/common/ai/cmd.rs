@@ -41,6 +41,8 @@ pub fn handle_command(rest: &str) {
         Some("ask") => super::ask::cmd_ask(rest),
         Some("asktoy") => super::ask::cmd_asktoy(),
         Some("askreset") => super::ask::cmd_askreset(),
+        Some("entropy") => super::knowledge::cmd_entropy(rest),
+        Some("know") => super::knowledge::cmd_know(rest),
         Some("dotbench") => super::ask::cmd_dotbench(rest),
         Some("transcribe") => super::whisper::cmd_transcribe(rest),
         Some("listen") => super::whisper::cmd_listen(rest),
@@ -74,6 +76,8 @@ fn print_usage() {
     crate::println!("[ai]   ai ask <model> <table> <prompt...>  - tool loop (KV-prefix session)");
     crate::println!("[ai]   ai asktoy                           - scripted tool-loop legs");
     crate::println!("[ai]   ai askreset                         - drop ask session / model cache");
+    crate::println!("[ai]   ai entropy [nats]                   - show/set lookup threshold");
+    crate::println!("[ai]   ai know <query...>                  - search local knowledge store");
     crate::println!("[ai]   ai dotbench [model]                 - scalar vs SIMD dot + batched prefill bench");
     crate::println!("[ai]   ai transcribe <model> <wav|record[:ms]> - Whisper speech-to-text");
     crate::println!("[ai]   ai listen <model> [ms]              - HDA capture + VAD + transcribe");

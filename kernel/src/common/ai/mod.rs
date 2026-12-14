@@ -28,10 +28,14 @@
 //! `ai transcribe`/`listen`/`voiceask`). Stage 74: `piper`
 //! (speech-out: VITS text encoder + SDP mean path + coupling
 //! flow + HiFi-GAN, `audio saypiper` / `ai piper`).
+//! Entropy-triggered local knowledge lookup: `knowledge`
+//! (per-token entropy; high entropy consults a local article
+//! store and regenerates grounded, with citation).
 pub mod ask;
 pub mod cmd;
 pub mod dequant;
 pub mod gguf;
+pub mod knowledge;
 pub mod math;
 pub mod matmul;
 pub mod piper;

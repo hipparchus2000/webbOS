@@ -33,6 +33,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::knowledge::{self, EntropyAcc, EntropyStats};
 use super::stream::GgufStream;
 use super::tokenizer::Tokenizer;
 use super::tools;
@@ -57,6 +58,32 @@ pub struct LoopOutcome {
     pub generations: usize,
     pub tool_calls: usize,
     pub malformed: usize,
+    /// Entropy of the first plain answer (the one judged).
+    pub entropy: EntropyStats,
+    /// True when high entropy triggered a local knowledge lookup.
+    pub lookup_triggered: bool,
+    /// Citation title when the answer was grounded in a passage.
+    pub citation: Option<String>,
+}
+
+/// One generation: text plus its token-entropy statistics.
+pub struct GenOutput {
+    pub text: String,
+    pub entropy: EntropyStats,
+}
+
+impl GenOutput {
+    pub fn scripted(text: String, mean_entropy: f32) -> Self {
+        GenOutput {
+            text,
+            entropy: EntropyStats {
+                tokens: 1,
+                mean_entropy,
+                max_entropy: mean_entropy,
+                mean_top_prob: 0.0,
+            },
+        }
+    }
 }
 
 /// The tool loop, generic over the generator so the scripted
@@ -64,20 +91,43 @@ pub struct LoopOutcome {
 /// drives. `generate(None)` produces the first assistant text;
 /// `generate(Some(feedback))` appends `feedback` as a
 /// tool-response turn and produces the next assistant text.
-pub fn run_tool_loop<F>(mut generate: F) -> Result<LoopOutcome, String>
+pub fn run_tool_loop<F>(prompt: &str, generate: F) -> Result<LoopOutcome, String>
 where
-    F: FnMut(Option<&str>) -> Result<String, String>,
+    F: FnMut(Option<&str>) -> Result<GenOutput, String>,
+{
+    run_tool_loop_with(prompt, generate, |q| knowledge::lookup_chain(q))
+}
+
+/// Tool loop with an injectable lookup (scripted legs exercise
+/// the local / online / don't-know branches deterministically;
+/// production passes `knowledge::lookup_chain`).
+pub fn run_tool_loop_with<F, L>(
+    prompt: &str,
+    mut generate: F,
+    mut lookup: L,
+) -> Result<LoopOutcome, String>
+where
+    F: FnMut(Option<&str>) -> Result<GenOutput, String>,
+    L: FnMut(&str) -> Option<(knowledge::Passage, knowledge::LookupSource)>,
 {
     let mut outcome = LoopOutcome {
         answer: String::new(),
         generations: 0,
         tool_calls: 0,
         malformed: 0,
+        entropy: EntropyStats::default(),
+        lookup_triggered: false,
+        citation: None,
     };
     let mut feedback: Option<String> = None;
+    let mut grounded = false;
     loop {
-        let text = generate(feedback.as_deref())?;
+        let gen = generate(feedback.as_deref())?;
+        let text = gen.text;
         outcome.generations += 1;
+        if outcome.generations == 1 {
+            outcome.entropy = gen.entropy;
+        }
         let calls = tools::parse_tool_calls(&text);
         if calls.is_empty() {
             if tools::has_tool_call_marker(&text) {
@@ -91,7 +141,43 @@ where
                 ));
                 continue;
             }
+            // Entropy gate: a plain answer whose mean token
+            // entropy exceeds the threshold is the model
+            // guessing. Consult the local knowledge store once
+            // and regenerate grounded in the passage; if no
+            // local source exists, say so rather than present
+            // the guess as fact. Tool calls above take
+            // precedence — state changes are not factual recall.
+            if !grounded && gen.entropy.is_high() {
+                outcome.lookup_triggered = true;
+                crate::println!(
+                    "[ai] ask entropy {:.2} nats > {:.2} threshold: local lookup",
+                    gen.entropy.mean_entropy,
+                    knowledge::threshold()
+                );
+                match lookup(prompt) {
+                    Some((passage, _src)) => {
+                        grounded = true;
+                        outcome.citation = Some(passage.title.clone());
+                        feedback = Some(knowledge::grounding_feedback(&passage));
+                        continue;
+                    }
+                    None => {
+                        // No local source and no connection:
+                        // discard the guess, say so plainly.
+                        outcome.answer = String::from(
+                            "I don't know, and I can't look it up right now (no local source and no connection).",
+                        );
+                        return Ok(outcome);
+                    }
+                }
+            }
             outcome.answer = text.trim().into();
+            if let Some(title) = &outcome.citation {
+                if !outcome.answer.contains(title.as_str()) {
+                    outcome.answer = format!("{} [{}]", outcome.answer, title);
+                }
+            }
             return Ok(outcome);
         }
         if outcome.tool_calls >= MAX_TOOL_ITERS {
@@ -323,12 +409,19 @@ impl Session {
     }
 
     /// Greedy-generate from the current logits at `pos` (the next
-    /// free KV position). Returns (text, new_pos, n_tokens, ms).
-    /// Stops at <|im_end|> (not written to KV) or the token cap.
-    fn generate(&mut self, mut pos: usize) -> Result<(String, usize, usize, u64), String> {
+    /// free KV position). Returns (text, new_pos, n_tokens, ms,
+    /// entropy stats). Stops at <|im_end|> (not written to KV)
+    /// or the token cap. Entropy is measured on the distribution
+    /// each token was chosen from, before the forward pass.
+    fn generate(
+        &mut self,
+        mut pos: usize,
+    ) -> Result<(String, usize, usize, u64, EntropyStats), String> {
         let t0 = ticks();
         let mut generated: Vec<u32> = Vec::new();
+        let mut acc = EntropyAcc::new();
         loop {
+            acc.push_logits(&self.st.logits);
             let next = argmax(&self.st.logits) as u32;
             if next == self.im_end || generated.len() >= MAX_GEN_TOKENS {
                 break;
@@ -349,7 +442,13 @@ impl Session {
             pos += 1;
         }
         let ms = ticks().saturating_sub(t0);
-        Ok((self.tok.decode(&generated), pos, generated.len(), ms))
+        Ok((
+            self.tok.decode(&generated),
+            pos,
+            generated.len(),
+            ms,
+            acc.finish(),
+        ))
     }
 
     fn ask(&mut self, prompt: &str) -> Result<LoopOutcome, String> {
@@ -383,7 +482,7 @@ impl Session {
             // KV position shared with the generator closure.
             let pos_cell = core::cell::RefCell::new(pos);
             let session = &mut *self;
-            run_tool_loop(|feedback| {
+            run_tool_loop(prompt, |feedback| {
                 if let Some(fb) = feedback {
                     let body = format!("<tool_response>\n{}\n</tool_response>", fb.trim());
                     let mut fids = session.turn_ids("user", &body)?;
@@ -417,24 +516,49 @@ impl Session {
                     *pos_cell.borrow_mut() = new_pos;
                 }
                 let cur = *pos_cell.borrow();
-                let (text, new_pos, n, ms) = session.generate(cur)?;
+                let (text, new_pos, n, ms, entropy) = session.generate(cur)?;
                 *pos_cell.borrow_mut() = new_pos;
                 gen_count += 1;
                 crate::println!(
-                    "[ai] ask gen{}: {} tokens in {} ms ({:.2} tok/s): {}",
+                    "[ai] ask gen{}: {} tokens in {} ms ({:.2} tok/s) entropy {:.2} nats top {:.2}: {}",
                     gen_count,
                     n,
                     ms,
                     n as f32 * 1000.0 / ms.max(1) as f32,
+                    entropy.mean_entropy,
+                    entropy.mean_top_prob,
                     text.trim()
                 );
-                Ok(text)
+                Ok(GenOutput { text, entropy })
             })?
         };
         pos = self.prefix_len; // next ask reuses prefix, drops turn
         let _ = pos;
         Ok(outcome)
     }
+}
+
+/// One tool-loop turn for programmatic callers (scheduled jobs in
+/// `crate::scheduler`). Same resident session, same allowlisted
+/// tools as `ai ask`; returns the answer text instead of printing.
+pub fn ask_once(model_path: &str, table_path: &str, prompt: &str) -> Result<String, String> {
+    let mut guard = SESSION.lock();
+    let need_build = match guard.as_ref() {
+        Some(s) => s.model_path != model_path || s.table_path != table_path,
+        None => true,
+    };
+    if need_build {
+        *guard = None; // free old RAM cache before loading new
+        *guard = Some(Session::build(model_path, table_path)?);
+    }
+    let session = guard.as_mut().unwrap();
+    let outcome = session.ask(prompt)?;
+    crate::println!(
+        "[ai] ask_once done: {} generation(s), {} tool call(s)",
+        outcome.generations,
+        outcome.tool_calls
+    );
+    Ok(outcome.answer)
 }
 
 /// `ai ask <model> <table> <prompt...>`: one tool-loop turn.
@@ -473,10 +597,12 @@ pub fn cmd_ask(rest: &str) {
         Ok(outcome) => {
             crate::println!("[ai] ask answer: {}", outcome.answer);
             crate::println!(
-                "[ai] ask done: {} generation(s), {} tool call(s), {} malformed, total {} ms",
+                "[ai] ask done: {} generation(s), {} tool call(s), {} malformed, entropy {:.2} nats, lookup {}, total {} ms",
                 outcome.generations,
                 outcome.tool_calls,
                 outcome.malformed,
+                outcome.entropy.mean_entropy,
+                outcome.lookup_triggered,
                 ticks().saturating_sub(t_start)
             );
             // Stage 74: optional Piper voice reply (ai pipervoice).
@@ -515,7 +641,7 @@ pub fn cmd_asktoy() {
     };
 
     // 1. Plain answer, no tool call.
-    let out = run_tool_loop(|_| Ok(String::from("Paris."))).unwrap();
+    let out = run_tool_loop("test prompt", |_| Ok(GenOutput::scripted(String::from("Paris."), 0.2))).unwrap();
     leg(
         "plain",
         out.answer == "Paris." && out.generations == 1,
@@ -523,10 +649,8 @@ pub fn cmd_asktoy() {
     );
 
     // 2. Mutation: templated confirmation, exactly one generation.
-    let out = run_tool_loop(|_| {
-        Ok(String::from(
-            "<tool_call>\n{\"name\": \"add_todo\", \"arguments\": {\"item\": \"buy milk stage72\"}}\n</tool_call>",
-        ))
+    let out = run_tool_loop("test prompt", |_| {
+        Ok(GenOutput::scripted(String::from("<tool_call>\n{\"name\": \"add_todo\", \"arguments\": {\"item\": \"buy milk stage72\"}}\n</tool_call>"), 0.2))
     })
     .unwrap();
     leg(
@@ -537,15 +661,13 @@ pub fn cmd_asktoy() {
 
     // 3. List: tool result fed back, model answers.
     let mut step = 0;
-    let out = run_tool_loop(|fb| {
+    let out = run_tool_loop("test prompt", |fb| {
         step += 1;
         if step == 1 {
-            Ok(String::from(
-                "<tool_call>{\"name\": \"list_todo\", \"arguments\": {}}</tool_call>",
-            ))
+            Ok(GenOutput::scripted(String::from("<tool_call>{\"name\": \"list_todo\", \"arguments\": {}}</tool_call>"), 0.2))
         } else {
             let fb = fb.unwrap_or("");
-            Ok(format!("Your list: {}", fb.trim().replace('\n', "; ")))
+            Ok(GenOutput::scripted(format!("Your list: {}", fb.trim().replace('\n', "; ")), 0.2))
         }
     })
     .unwrap();
@@ -556,10 +678,8 @@ pub fn cmd_asktoy() {
     );
 
     // 4. Remove by substring: templated, restores the file.
-    let out = run_tool_loop(|_| {
-        Ok(String::from(
-            "Sure. <tool_call>{\"name\": \"remove_todo\", \"arguments\": {\"item\": \"milk stage72\"}}</tool_call>",
-        ))
+    let out = run_tool_loop("test prompt", |_| {
+        Ok(GenOutput::scripted(String::from("Sure. <tool_call>{\"name\": \"remove_todo\", \"arguments\": {\"item\": \"milk stage72\"}}</tool_call>"), 0.2))
     })
     .unwrap();
     leg(
@@ -570,13 +690,13 @@ pub fn cmd_asktoy() {
 
     // 5. Malformed call, then recovery.
     let mut step = 0;
-    let out = run_tool_loop(|fb| {
+    let out = run_tool_loop("test prompt", |fb| {
         step += 1;
         if step == 1 {
-            Ok(String::from("<tool_call>{not json</tool_call>"))
+            Ok(GenOutput::scripted(String::from("<tool_call>{not json</tool_call>"), 0.2))
         } else {
             assert!(fb.unwrap_or("").contains("bad tool call"));
-            Ok(String::from("Recovered."))
+            Ok(GenOutput::scripted(String::from("Recovered."), 0.2))
         }
     })
     .unwrap();
@@ -587,7 +707,7 @@ pub fn cmd_asktoy() {
     );
 
     // 6. Malformed twice: templated apology, no third generation.
-    let out = run_tool_loop(|_| Ok(String::from("<tool_call>{\"name\": 42}</tool_call>"))).unwrap();
+    let out = run_tool_loop("test prompt", |_| Ok(GenOutput::scripted(String::from("<tool_call>{\"name\": 42}</tool_call>"), 0.2))).unwrap();
     leg(
         "malformed-twice",
         out.malformed == 2 && out.generations == 2 && out.answer.starts_with("Sorry"),
@@ -596,14 +716,12 @@ pub fn cmd_asktoy() {
 
     // 7. Unknown tool: error fed back, model answers.
     let mut step = 0;
-    let out = run_tool_loop(|fb| {
+    let out = run_tool_loop("test prompt", |fb| {
         step += 1;
         if step == 1 {
-            Ok(String::from(
-                "<tool_call>{\"name\": \"delete_everything\", \"arguments\": {}}</tool_call>",
-            ))
+            Ok(GenOutput::scripted(String::from("<tool_call>{\"name\": \"delete_everything\", \"arguments\": {}}</tool_call>"), 0.2))
         } else {
-            Ok(format!("Tool said: {}", fb.unwrap_or("").trim()))
+            Ok(GenOutput::scripted(format!("Tool said: {}", fb.unwrap_or("").trim()), 0.2))
         }
     })
     .unwrap();
@@ -615,10 +733,8 @@ pub fn cmd_asktoy() {
 
     // 8. Iteration cap: model calls list_todo forever; exactly
     // MAX_TOOL_ITERS dispatches, then templated limit answer.
-    let out = run_tool_loop(|_| {
-        Ok(String::from(
-            "<tool_call>{\"name\": \"list_todo\", \"arguments\": {}}</tool_call>",
-        ))
+    let out = run_tool_loop("test prompt", |_| {
+        Ok(GenOutput::scripted(String::from("<tool_call>{\"name\": \"list_todo\", \"arguments\": {}}</tool_call>"), 0.2))
     })
     .unwrap();
     leg(
@@ -629,10 +745,8 @@ pub fn cmd_asktoy() {
 
     // 9. Bare JSON call with no <tool_call> tags (what the real
     // 0.5B actually emitted, Stage 72): parsed + dispatched.
-    let out = run_tool_loop(|_| {
-        Ok(String::from(
-            "{\"name\": \"add_todo\", \"arguments\": {\"item\": \"bare json stage72\"}}",
-        ))
+    let out = run_tool_loop("test prompt", |_| {
+        Ok(GenOutput::scripted(String::from("{\"name\": \"add_todo\", \"arguments\": {\"item\": \"bare json stage72\"}}"), 0.2))
     })
     .unwrap();
     leg(
@@ -640,15 +754,114 @@ pub fn cmd_asktoy() {
         out.answer == "Added: bare json stage72" && out.tool_calls == 1,
         &out.answer,
     );
-    let out = run_tool_loop(|_| {
-        Ok(String::from(
-            "{\"name\": \"remove_todo\", \"arguments\": {\"item\": \"bare json stage72\"}}",
-        ))
+    let out = run_tool_loop("test prompt", |_| {
+        Ok(GenOutput::scripted(String::from("{\"name\": \"remove_todo\", \"arguments\": {\"item\": \"bare json stage72\"}}"), 0.2))
     })
     .unwrap();
     leg(
         "bare-json-remove",
         out.answer == "Removed: bare json stage72",
+        &out.answer,
+    );
+
+
+    // 10. Low entropy: answered directly, no lookup.
+    let out = run_tool_loop("What is the capital of Wales?", |_| {
+        Ok(GenOutput::scripted(String::from("Cardiff."), 0.2))
+    })
+    .unwrap();
+    leg(
+        "entropy-low-direct",
+        out.answer == "Cardiff." && !out.lookup_triggered && out.generations == 1,
+        &out.answer,
+    );
+
+    // 11. High entropy: lookup triggers, grounded regeneration
+    // with citation appended.
+    let mut step = 0;
+    let out = run_tool_loop("Tell me about the Aberystwyth cliff railway", |fb| {
+        step += 1;
+        if step == 1 {
+            Ok(GenOutput::scripted(
+                String::from("It is a railway, probably."),
+                3.5,
+            ))
+        } else {
+            let fb = fb.unwrap_or("");
+            assert!(fb.contains("Local knowledge lookup"), "fb: {}", fb);
+            Ok(GenOutput::scripted(
+                String::from("Grounded answer from the passage."),
+                0.3,
+            ))
+        }
+    })
+    .unwrap();
+    leg(
+        "entropy-high-lookup",
+        out.lookup_triggered
+            && out.generations == 2
+            && out.citation.is_some()
+            && out.answer.contains("Grounded answer"),
+        &out.answer,
+    );
+
+    // 12. High entropy, no local source: uncertainty disclosed.
+    let out = run_tool_loop("What is the zqxjkvb blorple coefficient?", |_| {
+        Ok(GenOutput::scripted(String::from("It is 42."), 3.5))
+    })
+    .unwrap();
+    leg(
+        "entropy-high-no-source",
+        out.lookup_triggered && out.answer.contains("I don't know"),
+        &out.answer,
+    );
+
+    // 13. Entropy maths: peaked distribution ~0, flat = ln(n).
+    let (h_peaked, top) = knowledge::entropy_of_logits(&[10.0, 0.0, 0.0, 0.0]);
+    let (h_flat, _) = knowledge::entropy_of_logits(&[0.0, 0.0, 0.0, 0.0]);
+    leg(
+        "entropy-maths",
+        h_peaked < 0.01 && top > 0.99 && (h_flat - 1.386).abs() < 0.01,
+        &format!("peaked {:.4} flat {:.4}", h_peaked, h_flat),
+    );
+
+
+    // 14. High entropy, local miss, online hit (injected):
+    // grounded regeneration with citation.
+    let mut step = 0;
+    let out = run_tool_loop_with(
+        "What is the zqxjkvb blorple coefficient?",
+        |fb| {
+            step += 1;
+            if step == 1 {
+                Ok(GenOutput::scripted(String::from("It is 42."), 3.5))
+            } else {
+                assert!(fb.unwrap_or("").contains("Blorple"));
+                Ok(GenOutput::scripted(
+                    String::from("The blorple coefficient is 7."),
+                    0.3,
+                ))
+            }
+        },
+        |_| {
+            Some((
+                knowledge::Passage {
+                    title: String::from("Blorple coefficient"),
+                    source: String::from("Wikipedia (online)"),
+                    text: String::from("The blorple coefficient is 7."),
+                    score: 1,
+                },
+                knowledge::LookupSource::Online,
+            ))
+        },
+    )
+    .unwrap();
+    leg(
+        "entropy-high-online",
+        out.lookup_triggered
+            && out.generations == 2
+            && out.answer.contains("blorple coefficient is 7")
+            && out.answer.contains("[Blorple coefficient]"),
         &out.answer,
     );
 

@@ -1,0 +1,143 @@
+@title Aberystwyth
+@source LenaOS seed corpus (original summary, Dec 2026)
+Aberystwyth is a coastal town in Ceredigion, on the west coast of Wales,
+where the rivers Rheidol and Ystwyth meet Cardigan Bay. Its Welsh name
+means roughly "mouth of the Ystwyth". The town grew around a castle built
+under Edward I in the thirteenth century, whose ruins still stand above
+the harbour, and later became a Victorian seaside resort with a long
+promenade facing the Irish Sea. It is home to Aberystwyth University,
+founded in 1872 as the first university institution in Wales, and to the
+National Library of Wales. The narrow-gauge Vale of Rheidol Railway runs
+from the town inland to Devil's Bridge.
+@@
+@title Aberystwyth cliff railway
+@source LenaOS seed corpus (original summary, Dec 2026)
+The Aberystwyth Cliff Railway, Rheilffordd y Graig in Welsh, is a funicular
+railway at the northern end of Aberystwyth promenade, carrying passengers
+up Constitution Hill. It opened on 1 August 1896 and is 778 feet (237
+metres) long, making it the second longest funicular railway in the British
+Isles and the longest electrically operated cliff railway in the United
+Kingdom. It was designed by engineer George Croydon Marks, later Lord
+Marks, as part of a Victorian leisure development on the hill. The two
+counterbalanced carriages, named Lord Geraint and Lord Marks, originally
+worked by water balance; the line was electrified in 1921. It became a
+Grade II listed structure in 1987 and is now run by Constitution Hill Ltd,
+a registered charity. A camera obscura stands near the summit station.
+@@
+@title Cardiff
+@source LenaOS seed corpus (original summary, Dec 2026)
+Cardiff is the capital and largest city of Wales, with a population of
+about 360,000. It stands on the River Taff near the Severn Estuary in the
+south of the country. Cardiff was designated capital of Wales in 1955.
+The city grew rapidly in the nineteenth century as a coal-exporting port,
+and its docks have since been redeveloped as Cardiff Bay, where the Senedd,
+the Welsh Parliament, has its debating chamber. Cardiff Castle, of Norman
+origin on a Roman site, stands in the city centre beside Bute Park.
+@@
+@title Wales
+@source LenaOS seed corpus (original summary, Dec 2026)
+Wales, Cymru in Welsh, is a country of the United Kingdom occupying the
+western part of the island of Great Britain, with a population of about
+3.1 million and its capital at Cardiff. It is a largely mountainous
+country; its highest peak is Yr Wyddfa, also called Snowdon, at 1,085
+metres in the north-west. Wales has its own parliament, the Senedd, with
+powers over matters such as health, education and transport, while defence
+and foreign policy remain with the United Kingdom government. Welsh and
+English are both official languages.
+@@
+@title Welsh language
+@source LenaOS seed corpus (original summary, Dec 2026)
+Welsh, called Cymraeg by its speakers, is a Celtic language of the
+Brythonic branch, related to Cornish and Breton. It is one of the oldest
+living languages in Europe and has official status in Wales alongside
+English. The 2021 census recorded about 538,000 Welsh speakers in Wales,
+roughly 18 percent of the population, with the highest proportions in the
+north-west. Welsh is taught in schools, used in the Senedd, and broadcast
+by the television channel S4C. Its spelling is largely phonetic, and the
+letters w and y act as vowels.
+@@
+@title National Library of Wales
+@source LenaOS seed corpus (original summary, Dec 2026)
+The National Library of Wales, Llyfrgell Genedlaethol Cymru, stands on a
+hill above Aberystwyth and was founded in 1907. It is one of the legal
+deposit libraries of the United Kingdom and Ireland, entitled to a copy of
+every book published in Britain and Ireland. Its collections include Welsh
+manuscripts, maps, photographs, sound recordings and film, as well as
+printed books in many languages. Among its treasures are early Welsh
+poetry manuscripts and the first book printed in Welsh, published in 1546.
+@@
+@title LenaOS
+@source LenaOS project README (Dec 2026)
+LenaOS is a complete operating system for x86_64 and ARM64 computers,
+written in Rust, with its own browser, desktop and local inference engine.
+It is built to facilitate airgapped local intelligence: a tiny attack
+surface by design, so it can run usefully with no network at all, though
+networking is there when wanted. Almost everything is written from scratch
+in-tree, including the JavaScript engine, TLS 1.3, filesystems and the LLM
+inference engine, with only six small utility crates and the UEFI bindings
+taken from outside. It runs local language models such as Qwen2.5, speech
+recognition with Whisper and speech synthesis with Piper, on bare metal.
+Formerly called webbOS, it was renamed LenaOS in December 2026 and is
+released under the MIT licence.
+@@
+@title Raspberry Pi
+@source LenaOS seed corpus (original summary, Dec 2026)
+The Raspberry Pi is a series of small single-board computers developed in
+the United Kingdom by the Raspberry Pi Foundation and Raspberry Pi Ltd.
+The first model was released in 2012, aimed at teaching computer science
+in schools, and the boards became popular for hobbyist electronics, home
+servers and embedded projects. A Pi contains a processor, memory, USB and
+networking ports, and general-purpose input and output pins on one circuit
+board, and typically boots from a microSD card. The Raspberry Pi 5, released
+in 2023, uses a quad-core Arm Cortex-A76 processor.
+@@
+@title Wikipedia
+@source LenaOS seed corpus (original summary, Dec 2026)
+Wikipedia is a free online encyclopedia written and edited by volunteers,
+launched on 15 January 2001 by Jimmy Wales and Larry Sanger. It is hosted
+by the non-profit Wikimedia Foundation and published in hundreds of
+languages; the English edition alone contains more than six million
+articles. Most of its text is available under the Creative Commons
+Attribution-ShareAlike licence, so it can be copied and redistributed with
+attribution. Because anyone can edit it, Wikipedia is broad and current
+but uneven in quality, and its articles are best treated as a starting
+point rather than a final authority.
+@@
+@title Kiwix
+@source LenaOS seed corpus (original summary, Dec 2026)
+Kiwix is a free, open-source offline reader that makes web content,
+especially Wikipedia, available without an internet connection. Content is
+stored in ZIM files, a compressed archive format developed by the openZIM
+project, which bundle articles, images and a search index into a single
+file. Kiwix is used in schools, libraries and remote areas where
+connectivity is poor or absent, and by anyone who wants a local copy of a
+reference work. ZIM files range from small topic selections to a complete
+copy of English Wikipedia of many tens of gigabytes.
+@@
+@title Entropy
+@source LenaOS seed corpus (original summary, Dec 2026)
+Entropy is a measure of how many microscopic arrangements correspond to the
+macroscopic state of a system, or informally of how dispersed its energy
+and matter are. Ludwig Boltzmann expressed it as S = k log W, where W is
+the number of microstates. The second law of thermodynamics says the
+entropy of an isolated system never decreases, which is why heat flows from
+hot to cold and why perpetual motion machines fail. In information theory,
+Claude Shannon used the same word for the uncertainty of a message source:
+the entropy of a probability distribution, measured in bits or nats, sets
+the limit on how far it can be compressed and how surprised we should be by
+its output.
+@@
+@title Large language model
+@source LenaOS seed corpus (original summary, Dec 2026)
+A large language model is a neural network trained on very large amounts
+of text to predict the next token in a sequence. Most current models use
+the transformer architecture, whose attention mechanism lets each token
+weigh the relevance of earlier tokens. After training, a model can answer
+questions, summarise and write code, but it generates plausible text rather
+than retrieving facts, so it can state falsehoods confidently, an effect
+called hallucination. Small models can run locally on a personal computer,
+especially in quantised form, which keeps data private and works offline.
+Grounding a model in retrieved documents, such as a local encyclopedia,
+reduces hallucination because the model can base its answer on supplied
+text and cite it.
+@@
