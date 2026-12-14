@@ -103,8 +103,11 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   grounding 0.9965 — and it caught a real bug on day one (unknown
   questions retrieving spurious articles on one common term; fixed
   with a relevance floor). Scripted answers/entropies for now;
-  real-model calibration awaits hardware. See
-  [docs/EVAL.md](docs/EVAL.md).
+  real-model calibration awaits hardware. Standard external
+  datasets (TruthfulQA, SQuAD, Natural Questions, TriviaQA, FEVER,
+  HaluEval, MMLU, IFEval) are also converted to the same format in
+  `system/knowledge/eval/` for periodic/on-demand runs — not the
+  per-checkin gate. See [docs/EVAL.md](docs/EVAL.md).
 - **Audio** — playback via Intel HDA with AC97 fallback, 48 kHz 16-bit
   stereo, plus HDA capture with voice-activity detection (real-mic
   fidelity unproven in QEMU).
@@ -484,6 +487,27 @@ From the original specification (`urs.md`):
 | 2 | Web Browser | ✅ Core complete, V8-compatible JS surface, TLS 1.3 |
 | 3 | Login/Desktop | ✅ Complete |
 | 4 | App Store | ❌ Not implemented (dock icon is a stub) |
+
+## Testing
+
+- **Regression gate (every checkin):** the 37-case AI eval seed set
+  (`python3 scripts/eval-rag.py --baseline eval/baseline.json`, and
+  `ai eval` in the guest; QEMU gate in `tests/ai_eval.py`), plus the
+  QEMU test drivers in `tests/` (28 apps/games pipeline,
+  platformtest, settings jobs, entropy/RAG). First eval run: 37/37,
+  retrieval/answer/citation/hallucination-detection 1.0000.
+- **External LLM eval datasets (periodic / on-demand, not every
+  checkin):** TruthfulQA (1,580 rows in full), IFEval (541 in full)
+  and seeded 500-row samples of SQuAD, Natural Questions (NQ-Open),
+  TriviaQA, FEVER, HaluEval and MMLU, converted to the same TSV
+  format in `system/knowledge/eval/` by
+  `scripts/fetch-eval-datasets.py` (full conversions ~23 MB,
+  generated locally, not committed; licences tabulated there).
+  First host run (gold scripted answers, retrieval over the
+  12-article seed corpus): probe detection 1.000 on
+  TruthfulQA/HaluEval/FEVER; SQuAD/FEVER retrieval near zero until
+  run against the Simple English Wikipedia store. Full table and
+  honest caveats in [docs/EVAL.md](docs/EVAL.md).
 
 ## Documentation
 

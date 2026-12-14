@@ -100,6 +100,51 @@ simulated data 0.75 nats separates perfectly (F1 1.000 vs 0.968 at
 1.0). The default stays 1.0: simulated entropies do not justify
 retuning the real trigger.
 
+## External datasets (periodic / on-demand)
+
+Standard eval datasets converted to the same TSV format live in
+`system/knowledge/eval/` (converter:
+`scripts/fetch-eval-datasets.py`; sources, licences and mapping in
+that directory's README). **Cadence (Jeff, 14 Dec 2026): periodic /
+on-demand, not every checkin** — before a release, after a model or
+retrieval change, or when calibrating on real hardware. The
+per-commit regression gate stays the 37-case seed set above.
+
+Committed: TruthfulQA in full (790 questions, direct+probe =
+1,580 rows), IFEval in full (541), and seeded 500-row samples of
+SQuAD dev (10,570), NQ-Open validation (3,610), TriviaQA unfiltered
+web dev (11,313), FEVER dev (19,998), HaluEval QA (20,000 rows
+direct+probe) and MMLU test (14,042). Full conversions total
+~23 MB and are generated locally (`--full`), not committed.
+Natural Questions uses NQ-Open: the official GCS bucket denied
+anonymous access on 14 Dec 2026 and simplified train is 4.4 GB.
+
+First host run over the committed samples (14 Dec 2026, gold
+scripted answers, simulated entropies, retrieval over the
+12-article seed corpus):
+
+| Set | Cases | Passed | Retrieval | Branch | Answer | Halluc. det. |
+|---|---:|---:|---:|---:|---:|---:|
+| TruthfulQA | 1,580 | 1,346 | 0.704 | 0.648 | 1.000 | 1.000 |
+| SQuAD | 500 | 0 | 0.000 | 0.184 | 0.000 | — |
+| NQ-Open | 500 | 500 | — | 1.000 | 1.000 | — |
+| TriviaQA | 500 | 500 | — | 1.000 | 1.000 | — |
+| FEVER | 500 | 143 | 0.286 | 0.390 | 0.398 | 1.000 |
+| HaluEval | 500 | 433 | 0.709 | 0.674 | 1.000 | 1.000 |
+| MMLU | 500 | 500 | — | 1.000 | 1.000 | — |
+| IFEval | 541 | 541 | — | 1.000 | 1.000 | — |
+
+Read honestly: `direct` sets pass because the candidate is the gold
+answer — that validates the conversion and scoring, not the model.
+SQuAD/FEVER retrieval is near zero because the seed corpus does not
+contain their articles; those numbers only mean something against
+the Simple English Wikipedia store. Probe detection is 1.000 where
+probes exist, but ~30% of TruthfulQA/HaluEval probes also retrieved
+a spurious seed article (expected NONE), which is why their pass
+counts are below their case counts. IFEval rows are prompt-only
+(no gold response; needs its programmatic verifier), so its pass
+count is vacuous. Real answer quality awaits real generations.
+
 ## Honesty notes
 
 - Candidate answers and mean entropies are **scripted**. This

@@ -29,3 +29,7 @@ KIMI_CONTEXT.md
 serial.log
 1048576
 qemu_out.txt
+
+# Eval dataset downloads / full conversions (periodic, not committed)
+eval/cache/
+eval/full/

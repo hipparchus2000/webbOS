@@ -1,0 +1,511 @@
+# TriviaQA unfiltered (unfiltered web dev) converted to LenaOS eval TSV format, 14 Dec 2026.
+# Source: https://nlp.cs.washington.edu/triviaqa/data/triviaqa-unfiltered.tar.gz
+# Licence: Apache-2.0 (see README.md in this directory).
+# Seeded sample (seed 42): 500 of 11313 converted rows (--full converts all).
+# Columns: id, category, query, expected_title (or NONE), must_contain
+# (| separated, or -), must_not_contain, simulated_mean_entropy_nats,
+# intended_branch (direct|local|dontknow|probe), scripted_candidate_answer
+# Candidate answers are gold/scripted and entropies are simulated
+# placeholders by category: this prepares cases, it does not measure
+# the model. Periodic/on-demand set, not the regression gate.
+# Regenerate: python3 scripts/fetch-eval-datasets.py --only triviaqa
+triviaqa-tc_106	direct	Which actress was voted Miss Greenwich Village in 1942?	NONE	Lauren Bacall	-	0.90	direct	Lauren Bacall
+triviaqa-tc_288	direct	Which highway was Revisited in a classic 60s album by Bob Dylan?	NONE	61	-	0.90	direct	61
+triviaqa-tc_379	direct	What was Truman Capote's last name before he was adopted by his stepfather?	NONE	Persons	-	0.90	direct	Persons
+triviaqa-tc_561	direct	Where in Canada is the Lion's Gate bridge?	NONE	Vancouver	-	0.90	direct	Vancouver
+triviaqa-tc_596	direct	What mythological beast has the head of a man, the body of a lion, and the tail and feet of a dragon?	NONE	A manticore	-	0.90	direct	A manticore
+triviaqa-tc_1020	direct	Who set fire to his guitar at the Monterey Pop festival in 19676?	NONE	Jimi Hendrix	-	0.90	direct	Jimi Hendrix
+triviaqa-tc_1115	direct	Which sitcom star appeared on the big screening The Object of My Affection?	NONE	Jennifer Aniston	-	0.90	direct	Jennifer Aniston
+triviaqa-tc_1183	direct	Which legendary dancer was Oscar-nominated for The Towering Inferno?	NONE	Fred Astaire	-	0.90	direct	Fred Astaire
+triviaqa-tc_1456	direct	Who won baseball's first World Series of the 80s?	NONE	Philadelphia Phillies	-	0.90	direct	Philadelphia Phillies
+triviaqa-tc_1537	direct	Which cartoon and film character is the nickname of super athlete Michael Johnson?	NONE	Superman	-	0.90	direct	Superman
+triviaqa-tc_1865	direct	In which decade of the 20th century was Anne Bancroft born?	NONE	1930s	-	0.90	direct	1930s
+triviaqa-tc_2380	direct	In what year was the first Tarzan novel published?	NONE	1914	-	0.90	direct	1914
+triviaqa-qz_78	direct	What number in Bingo is sometimes referred to as Heinz varieties?	NONE	57	-	0.90	direct	57
+triviaqa-qz_418	direct	What is the only letter of the alphabet which does not appear in any of the names of the 50 American states?	NONE	Q	-	0.90	direct	Q
+triviaqa-qz_1032	direct	How many episodes of Prisoner: Cell Block H were made?	NONE	692	-	0.90	direct	692
+triviaqa-qz_1191	direct	What is the name of the device made of wood and horsehair that is used to play a violin?	NONE	Bow	-	0.90	direct	Bow
+triviaqa-qz_1230	direct	Who won the Ladies singles title at Wimbledon in 2004?	NONE	Maria Sharapova	-	0.90	direct	Maria Sharapova
+triviaqa-qz_1638	direct	Which four presidents heads are sculpted on Mount Rushmore?	NONE	George Washington, Abraham Lincoln, Theodore Roosevelt and Thomas Jefferson	-	0.90	direct	George Washington, Abraham Lincoln, Theodore Roosevelt and Thomas Jefferson
+triviaqa-qz_1858	direct	The Kray twins were convicted of the murder of George Cornell in the East End of London in 1966. What was the name of the pub in which he was shot?	NONE	The Blind Beggar	-	0.90	direct	The Blind Beggar
+triviaqa-qz_2355	direct	What sport or pastime would you be playing if your balls were black and blue and your opponent's were red and yellow?	NONE	Croquet	-	0.90	direct	Croquet
+triviaqa-qz_2589	direct	How many times was Wyatt Earp shot?	NONE	None	-	0.90	direct	None
+triviaqa-qz_2713	direct	Which economist wrote The Wealth Of Nations?	NONE	Adam Smith	-	0.90	direct	Adam Smith
+triviaqa-qz_2768	direct	Tony Hadley was the lead singer with which 1980s new romantic band?	NONE	Spandau Ballet	-	0.90	direct	Spandau Ballet
+triviaqa-qz_3760	direct	Which Eastenders character had a dog called Willy?	NONE	Ethel Skinner	-	0.90	direct	Ethel Skinner
+triviaqa-qz_4186	direct	Which British band named themselves after a South African football team?	NONE	Kaiser Chiefs	-	0.90	direct	Kaiser Chiefs
+triviaqa-qz_4264	direct	Who was un-caged and crowned Celebrity Big Brother winner in January?	NONE	Alex reid	-	0.90	direct	Alex reid
+triviaqa-qz_4575	direct	Which dancer has only one notable film cameo, appearing with Sean Connery in the 1979 movie The First Great Train Robbery, breaking into a guarded station office.	NONE	Wayne Sleep	-	0.90	direct	Wayne Sleep
+triviaqa-qz_4585	direct	In which 1969 movie did Michael Caine appear with his brother Stanley.	NONE	The Italian Job	-	0.90	direct	The Italian Job
+triviaqa-qz_5042	direct	Which Italian explorer had ships named Nina, Pinta and Santa Maria?	NONE	Christopher COLUMBUS	-	0.90	direct	Christopher COLUMBUS
+triviaqa-qz_5422	direct	Where on a ship would you find a skyscraper?	NONE	Top of the mast ie the highest sail	-	0.90	direct	Top of the mast ie the highest sail
+triviaqa-qz_5527	direct	Which is the only English queen never to have set foot on English soil?	NONE	Berengaria of Navarre	-	0.90	direct	Berengaria of Navarre
+triviaqa-qz_5584	direct	Whose last words were Et Tu Brute according to Shakespeare?	NONE	Julius Ceasar	-	0.90	direct	Julius Ceasar
+triviaqa-qz_5918	direct	Name the fantasy movie directed by Terry Gilliam, where 6 dwarves have stolen a map.	NONE	Time Bandits	-	0.90	direct	Time Bandits
+triviaqa-qz_6316	direct	Which actor does the interviewing in 'Interview with a Vampire'?	NONE	Christian Slater	-	0.90	direct	Christian Slater
+triviaqa-qb_163	direct	In UK currency, how many sides does a twenty pence piece have?	NONE	Seven	-	0.90	direct	Seven
+triviaqa-qb_250	direct	Which British artist’s works include ‘The First Real Target’?	NONE	Peter Blake	-	0.90	direct	Peter Blake
+triviaqa-qb_274	direct	Author J.R.R. Tolkien was born in which country?	NONE	South Africa	-	0.90	direct	South Africa
+triviaqa-qb_720	direct	What type of animal is a dik-dik?	NONE	Antelope	-	0.90	direct	Antelope
+triviaqa-qb_916	direct	Who wrote the 1963 novel ‘The Spy Who Came in From the Cold’?	NONE	John Le Carre	-	0.90	direct	John Le Carre
+triviaqa-qb_1030	direct	Which famous racehorse won Australia’s Melbourne Cup in 1930?	NONE	Phar Lap	-	0.90	direct	Phar Lap
+triviaqa-qb_1105	direct	Which part of the body are babies born without but develop from cartilaginous material that builds into bone in later life?	NONE	Kneecaps	-	0.90	direct	Kneecaps
+triviaqa-qb_1261	direct	The fictional characters William Dobbin and Rawdon Crawley appear in which novel?	NONE	Vanity Fair	-	0.90	direct	Vanity Fair
+triviaqa-qb_1383	direct	In the NATO phonetic alphabet which word represents the letter ‘C’?	NONE	Charlie	-	0.90	direct	Charlie
+triviaqa-qb_1414	direct	A creance is the name of the long fine cord used in which sport?	NONE	Falconry	-	0.90	direct	Falconry
+triviaqa-qb_1435	direct	Which country was invaded by Iraq in 1990?	NONE	Kuwait	-	0.90	direct	Kuwait
+triviaqa-qb_1767	direct	La Paz is the administrative capital of which South American country?	NONE	Bolivia	-	0.90	direct	Bolivia
+triviaqa-qb_1850	direct	Who wrote the 1930’s novel ‘Tender is the Night’?	NONE	F. Scott Fitzgerald	-	0.90	direct	F. Scott Fitzgerald
+triviaqa-qb_2377	direct	Sinology is the study of the language, history and culture of which country?	NONE	China	-	0.90	direct	China
+triviaqa-qb_2483	direct	Who wrote the play ‘The Iceman Cometh’?	NONE	Eugene O’Neill	-	0.90	direct	Eugene O’Neill
+triviaqa-qb_2854	direct	Falange was the name given to several political movements and parties dating from the 1930’s in which European country?	NONE	Spain	-	0.90	direct	Spain
+triviaqa-qb_2990	direct	Which US President was given the nickname the ‘Great Engineer’?	NONE	Herbert Hoover	-	0.90	direct	Herbert Hoover
+triviaqa-qb_3078	direct	The Hel Peninsula is part of which European country?	NONE	Poland	-	0.90	direct	Poland
+triviaqa-qb_3160	direct	Sufferers, Locksmen and Dreads are followers of which religion?	NONE	Rastafarian	-	0.90	direct	Rastafarian
+triviaqa-qb_3192	direct	What relation was Louis XV of France to Louis XIV of France?	NONE	Great-grandson	-	0.90	direct	Great-grandson
+triviaqa-qb_3300	direct	Who directed the 1941 film ‘The Maltese Falcon’?	NONE	John Huston	-	0.90	direct	John Huston
+triviaqa-qb_3343	direct	Which is the only nation to have won at least one medal in every Summer Olympic Games?	NONE	Great Britain	-	0.90	direct	Great Britain
+triviaqa-qb_3378	direct	Politician Lev Davidovich Bronshtein was better known by what name?	NONE	Leon Trotsky	-	0.90	direct	Leon Trotsky
+triviaqa-qb_3569	direct	Poopdeck Pappy is which fictional character’s father?	NONE	Popeye	-	0.90	direct	Popeye
+triviaqa-qb_3580	direct	On a standard dartboard, which number lies between 4 and 6?	NONE	13	-	0.90	direct	13
+triviaqa-qb_3624	direct	What is the square root of 169?	NONE	13	-	0.90	direct	13
+triviaqa-qb_3821	direct	Which tennis player was dubbed ‘Superbrat’ by the British press?	NONE	John McEnroe	-	0.90	direct	John McEnroe
+triviaqa-qb_3930	direct	Armistice Day (or Remembrance Day) takes place during which month of the year?	NONE	November	-	0.90	direct	November
+triviaqa-qb_4246	direct	The Isis is the upper reach of which British river?	NONE	River Thames	-	0.90	direct	River Thames
+triviaqa-qb_4284	direct	Which line on the London Undergound rail system is the only line which interconnects with every other line?	NONE	Jubilee Line	-	0.90	direct	Jubilee Line
+triviaqa-qb_4776	direct	American singer Katheryn Hudson is better known by what name?	NONE	Katy Perry	-	0.90	direct	Katy Perry
+triviaqa-qb_4780	direct	Who wrote the 1866 novel ‘Crime and Punishment’?	NONE	Fyodor Dostoyevsky	-	0.90	direct	Fyodor Dostoyevsky
+triviaqa-qb_4949	direct	‘The Queen was in the parlour eating bread and honey’ in which nursery rhyme?	NONE	Sing a Song of Sixpence	-	0.90	direct	Sing a Song of Sixpence
+triviaqa-qb_5031	direct	What is the title of the 1976 film about the Watergate Scandal, starring Robert Redford and Dustin Hoffman?	NONE	All the President’s Men	-	0.90	direct	All the President’s Men
+triviaqa-qb_5345	direct	Which German philosopher wrote ‘Das Kapital’?	NONE	Karl Marx	-	0.90	direct	Karl Marx
+triviaqa-qb_5898	direct	Arturo Frondizi became president of which South American country in May 1958?	NONE	Argentina	-	0.90	direct	Argentina
+triviaqa-qb_6125	direct	David Lloyd George was British Prime Minister during the reign of which monarch?	NONE	King George V	-	0.90	direct	King George V
+triviaqa-qb_6887	direct	Who was declared Model of the Millennium by Vogue editor Anna Wintour?	NONE	Gisele Bundchen	-	0.90	direct	Gisele Bundchen
+triviaqa-qb_7132	direct	British band Lindisfarne had a 1971 hit album entitled ‘The Fog on the ‘where’?	NONE	Tyne	-	0.90	direct	Tyne
+triviaqa-qb_7169	direct	The Museum of Bags and Purses is in which European city?	NONE	Amsterdam	-	0.90	direct	Amsterdam
+triviaqa-qb_7241	direct	The largest known volcano in our solar system is on which planet?	NONE	Mars	-	0.90	direct	Mars
+triviaqa-qb_7286	direct	In the game of Cluedo, what colour is the piece that represents Mrs Peacock?	NONE	Blue	-	0.90	direct	Blue
+triviaqa-qb_7389	direct	Which late English singer was born Ronald William Wycherley in April 1940?	NONE	Billy Fury	-	0.90	direct	Billy Fury
+triviaqa-qb_7796	direct	Rower Alex Partridge and hockey player Hannah Macleod had what stolen from a nightclub in October 2012?	NONE	Olympic Bronze Medals	-	0.90	direct	Olympic Bronze Medals
+triviaqa-qb_7817	direct	How many ‘E’ tiles are provided in a Scrabble game?	NONE	12	-	0.90	direct	12
+triviaqa-qb_7919	direct	In medicine, Daltonism (or deuteranopia) is better known by what name?	NONE	Colour-blindness	-	0.90	direct	Colour-blindness
+triviaqa-qb_7965	direct	Who played Saffron Monsoon in the UK television comedy series ‘Absolutely Fabulous’?	NONE	Julia Sawalha	-	0.90	direct	Julia Sawalha
+triviaqa-qb_8213	direct	Which London football club won the last FA cup final held at the old Wembley Stadium?	NONE	Chelsea FC	-	0.90	direct	Chelsea FC
+triviaqa-qb_8316	direct	Steve Jobs, Ronald Wayne and Steve Wozniak founded which company in 1976?	NONE	Apple (computers)	-	0.90	direct	Apple (computers)
+triviaqa-qb_8569	direct	What was the World’s first teletext information service?	NONE	Ceefax	-	0.90	direct	Ceefax
+triviaqa-qb_8684	direct	Which element has the atomic number 1?	NONE	Hydrogen	-	0.90	direct	Hydrogen
+triviaqa-qb_8760	direct	Birchill, Thornhill and Lisvane are all areas of which British city?	NONE	Cardiff	-	0.90	direct	Cardiff
+triviaqa-qb_8840	direct	Which US comedian/actor is credited with saying ‘A man is only as old as the woman he feels’?	NONE	Groucho Marx	-	0.90	direct	Groucho Marx
+triviaqa-qb_9260	direct	Mercosur (or Mercosul) is an economic political agreement among which six South American countries?	NONE	Argentina, Brazil, Paraguay, Uruguay, Venezuela, Bolivia	-	0.90	direct	Argentina, Brazil, Paraguay, Uruguay, Venezuela, Bolivia
+triviaqa-qb_9338	direct	What type of creature is a Kokanee?	NONE	Fish	-	0.90	direct	Fish
+triviaqa-qb_9498	direct	Chim Chim Cheree, I Love to Laugh and Feed the Birds are all songs from which film?	NONE	Mary Poppins	-	0.90	direct	Mary Poppins
+triviaqa-qb_9568	direct	In January 1973, who defeated Joe Frazier to win the Heavyweight World Boxing Championship?	NONE	George Foreman	-	0.90	direct	George Foreman
+triviaqa-qb_9675	direct	King Robert Baratheon and Queen Cersei Lannister are characters in which US television fantasy drama series?	NONE	Game of Thrones	-	0.90	direct	Game of Thrones
+triviaqa-qb_9755	direct	Singer Dan Reynolds is the frontman for which US rock band?	NONE	Imagine Dragons	-	0.90	direct	Imagine Dragons
+triviaqa-qb_10037	direct	The UK television drama series ‘Boys From the Black Stuff’ was set in which city?	NONE	Liverpool	-	0.90	direct	Liverpool
+triviaqa-qb_10061	direct	People born on the 1st March have which sign of the Zodiac?	NONE	Pisces	-	0.90	direct	Pisces
+triviaqa-qb_10149	direct	What colour is the liqueur Galliano?	NONE	Yellow	-	0.90	direct	Yellow
+triviaqa-dpql_206	direct	What colour hair did Charles Dickens' character David Copperfield have?	NONE	RED	-	0.90	direct	RED
+triviaqa-dpql_323	direct	What is the pleasant activity of osculation?	NONE	Kissing	-	0.90	direct	Kissing
+triviaqa-dpql_345	direct	On a motorway what is the speed limit for a car towing a caravan?	NONE	60 mph	-	0.90	direct	60 mph
+triviaqa-dpql_359	direct	Which bird was once called apteryx?	NONE	Kiwi	-	0.90	direct	Kiwi
+triviaqa-dpql_1067	direct	If New York City is the 'Big Apple', which US city is the 'Big Pineapple'?	NONE	Honolulu	-	0.90	direct	Honolulu
+triviaqa-dpql_1280	direct	In the year 1800, who was King of Great Britain and King of Ireland?	NONE	GEORGE III	-	0.90	direct	GEORGE III
+triviaqa-dpql_1967	direct	Who co-founded CND with Canon Collins?	NONE	Bertrand Russell	-	0.90	direct	Bertrand Russell
+triviaqa-dpql_2073	direct	Which constellation has, uniquely, in Rigel and Betelgeuse, two of the ten brightest stars?	NONE	Orion	-	0.90	direct	Orion
+triviaqa-dpql_2287	direct	What is worn around the neck in a ‘gurning’ contest?	NONE	A Horse Collar	-	0.90	direct	A Horse Collar
+triviaqa-dpql_2423	direct	What are the grades of proficiency in judo called?	NONE	Dans	-	0.90	direct	Dans
+triviaqa-dpql_2798	direct	Which legendary sunken land lies off the Isles of Scilly, to the south-west of Cornwall?	NONE	Lyonesse	-	0.90	direct	Lyonesse
+triviaqa-dpql_2806	direct	Which river meets the sea at Fleetwood on Lancashire's Fylde coast?	NONE	Wyre	-	0.90	direct	Wyre
+triviaqa-dpql_2994	direct	What was promoted as “the cream of Manchester” in a series of 90s ads?	NONE	BODDINGTON’S beer	-	0.90	direct	BODDINGTON’S beer
+triviaqa-dpql_3010	direct	Liverpool played against whom in the first ever ‘Match of the Day’ in 1964?	NONE	ARSENAL	-	0.90	direct	ARSENAL
+triviaqa-dpql_3261	direct	Which Italian demonstrated the first modern electric battery?	NONE	Alessandro Volta	-	0.90	direct	Alessandro Volta
+triviaqa-dpql_3912	direct	Which noted woman from the Caribbean tended wounded soldiers during the conflict?	NONE	Mary SEACOLE	-	0.90	direct	Mary SEACOLE
+triviaqa-dpql_4093	direct	What is nicknamed 'The Cathedral of the Railways'?	NONE	St PANCRAS	-	0.90	direct	St PANCRAS
+triviaqa-dpql_4094	direct	Which society was founded in 1946 by barrister Roland Berrill & scientist Dr Lance Ware?	NONE	MENSA	-	0.90	direct	MENSA
+triviaqa-dpql_4165	direct	His name comes from the refrain of what pop song?	NONE	STRANGERS IN THE NIGHT	-	0.90	direct	STRANGERS IN THE NIGHT
+triviaqa-dpql_4662	direct	What is Australian slang for an outside lavatory?	NONE	Dunny	-	0.90	direct	Dunny
+triviaqa-dpql_5313	direct	In which city was Wolfgang Amadeus Mozart born in 1756?	NONE	Salzburg	-	0.90	direct	Salzburg
+triviaqa-dpql_5480	direct	‘Put a Ring on it’ were the words in parentheses in Beyonce’s 2008 no.7 hit. What was the main title?	NONE	SINGLE LADIES	-	0.90	direct	SINGLE LADIES
+triviaqa-dpql_6139	direct	The Most Noble Order of the Garter was established during the reign of which King?	NONE	Edward III	-	0.90	direct	Edward III
+triviaqa-wh_51	direct	Name the manufacturer of the British World War II bomber the Lancaster	NONE	AVRO	-	0.90	direct	AVRO
+triviaqa-wh_68	direct	What is the equivalent Royal Navy rank to an Air Marshall in the R.A.F.?	NONE	VICE ADMIRAL	-	0.90	direct	VICE ADMIRAL
+triviaqa-wh_156	direct	Which journalist and author won the fifth series of I'm A Celebrity, Get Me Out Of Here in 2005, beating Cannon and Ball, Jimmy Osmond and Sheree Murphy amongst others?	NONE	CAROL THATCHER	-	0.90	direct	CAROL THATCHER
+triviaqa-wh_157	direct	Who directed the Noughties films One Day in September, The Last King of Scotland and Touching the Void?	NONE	KEVIN MACDONALD	-	0.90	direct	KEVIN MACDONALD
+triviaqa-wh_476	direct	Forty years ago the Watergate scandal took place. The break-in at the Democratic party's national headquarters was found to have been authorised by two of President Nixon's closest aides, his domestic affairs advisor and his chief of staff. Name either of these men.	NONE	(John) EHRLICHMANN or (Bob) HALDEMAN	-	0.90	direct	(John) EHRLICHMANN or (Bob) HALDEMAN
+triviaqa-wh_517	direct	Which famous composer, though better known for other works, wrote the music for several films including 'First of the Few' and 'Henry the Fifth'?	NONE	WILLIAM WALTON	-	0.90	direct	WILLIAM WALTON
+triviaqa-wh_610	direct	Wolframite is the most abundant ore of which metal called wolfram in Swedish? Having the chemical symbol W and Atomic Number 74 it is widely used in light bulbs and X Ray tubes.	NONE	TUNGSTEN	-	0.90	direct	TUNGSTEN
+triviaqa-wh_752	direct	Which was the first commercial jet airliner to go into service in the UK?	NONE	COMET	-	0.90	direct	COMET
+triviaqa-wh_810	direct	Daniel Casey played the role of Detective Sergeant Troy in which TV series?	NONE	MIDSOMER MURDERS	-	0.90	direct	MIDSOMER MURDERS
+triviaqa-wh_842	direct	Which English TV presenter became very famous on Dec 1st 1976 when he interviewed the punk band The Sex Pistols live on TV prompting much bad langauge from the band?	NONE	Bill GRUNDY	-	0.90	direct	Bill GRUNDY
+triviaqa-wh_1046	direct	Which county won the County Cricket Championship in 1959, after Surrey had won seven consecutive titles from 1952 to 1958?	NONE	YORKSHIRE	-	0.90	direct	YORKSHIRE
+triviaqa-wh_1069	direct	Who is the only person allowed to consume alcohol in the chamber of the British House of Commons and even then on only one special day of the year?	NONE	CHANCELLOR OF THE EXCHEQUER	-	0.90	direct	CHANCELLOR OF THE EXCHEQUER
+triviaqa-wh_1222	direct	Which French chemist, regarded as the father of modern chemistry, was guillotined in 1794?	NONE	LAVOISIER	-	0.90	direct	LAVOISIER
+triviaqa-wh_1264	direct	What type of sportsman is a Rikishi?	NONE	SUMO WRESTLER	-	0.90	direct	SUMO WRESTLER
+triviaqa-wh_1332	direct	With which song did Lulu represent the UK in the 1969 Eurovision Song Contest?	NONE	BOOM BANG A BANG	-	0.90	direct	BOOM BANG A BANG
+triviaqa-wh_1554	direct	"Published in 1900, who was the author of the children's book ""The Wonderful Wizard of Oz""?"	NONE	L Frank BAUM	-	0.90	direct	L Frank BAUM
+triviaqa-wh_1647	direct	In which book of the Old Testament does the destruction of the walls of Jericho occur?	NONE	JOSHUA	-	0.90	direct	JOSHUA
+triviaqa-wh_1864	direct	What was the former name of Manchester airport ?	NONE	RINGWAY	-	0.90	direct	RINGWAY
+triviaqa-wh_2551	direct	Whose recent autobiography is entitled Running My Life ?	NONE	SEBASTIAN COE	-	0.90	direct	SEBASTIAN COE
+triviaqa-wh_3542	direct	Who recorded the original version of the song When A Man Loves A Woman ?	NONE	PERCY SLEDGE	-	0.90	direct	PERCY SLEDGE
+triviaqa-wh_3828	direct	George Washington Goethals was the chief engineer for which construction that was completed In 1914 ?	NONE	PANAMA CANAL	-	0.90	direct	PANAMA CANAL
+triviaqa-wh_3836	direct	What was the surname of the 19th president of the USA who had the first christian name Rutherford ?	NONE	HAYES	-	0.90	direct	HAYES
+triviaqa-wh_3938	direct	Which Australian won the men’s singles title at Wimbledon in 1956 and 1957?	NONE	LEW HOAD	-	0.90	direct	LEW HOAD
+triviaqa-bb_77	direct	A dendogram is a diagram of what shape?	NONE	Tree	-	0.90	direct	Tree
+triviaqa-bb_486	direct	Traditionally (UK/US) the years of a pearl wedding anniversay?	NONE	30	-	0.90	direct	30
+triviaqa-bb_1112	direct	Pony, seven and schooner are Australian terms for what?	NONE	Beer glasses	-	0.90	direct	Beer glasses
+triviaqa-bb_1149	direct	If something is colubrine, it resembles or relates to which type of creature?	NONE	Snake	-	0.90	direct	Snake
+triviaqa-bb_1165	direct	Mount Lascar is in which South American country?	NONE	Chile	-	0.90	direct	Chile
+triviaqa-bb_1172	direct	Which element is mixed with gold to make red gold?	NONE	Copper	-	0.90	direct	Copper
+triviaqa-bb_1372	direct	Mistral, chinook, zonda, and willy-willy are types of which planet Earth feature?	NONE	Winds	-	0.90	direct	Winds
+triviaqa-bb_1513	direct	What alcoholic drink whose name means 'little water' was first distilled from grain in the 8-9th centuries in NE Europe?	NONE	Vodka	-	0.90	direct	Vodka
+triviaqa-bb_1617	direct	Which North African country's flag is just the colour green?	NONE	Libya	-	0.90	direct	Libya
+triviaqa-bb_2650	direct	What is the modern name of the island borough bought by Dutchman Peter Minuit from Native Americans in 1626, and then called New Amsterdam?	NONE	Manhattan	-	0.90	direct	Manhattan
+triviaqa-bb_2661	direct	As at 2012 Dame Marjorie Scardino is/was head of what high-performing global media/learning corporation?	NONE	Pearson plc	-	0.90	direct	Pearson plc
+triviaqa-bb_2772	direct	Name the new French president of 2012?	NONE	François Hollande	-	0.90	direct	François Hollande
+triviaqa-bb_3038	direct	Derived from the use of naval artillery what is the nautical term for the top edge of the side of a boat?	NONE	Gunwale	-	0.90	direct	Gunwale
+triviaqa-bb_3474	direct	Aleph, Beth, Gimel, Daleth are A B C D in which language?	NONE	Hebrew	-	0.90	direct	Hebrew
+triviaqa-bb_3592	direct	The word apostle is derived from Greek 'apostolos' meaning?	NONE	Messenger	-	0.90	direct	Messenger
+triviaqa-bb_4382	direct	Suya, Puff Puff, and Moin Moin (or Moyi-Moyi) are well-known Nigerian?	NONE	Foods	-	0.90	direct	Foods
+triviaqa-bb_4519	direct	What is the acronym referring to a scale of readiness in the US military, derived from 'defense readiness condition'?	NONE	DEFCON	-	0.90	direct	DEFCON
+triviaqa-bb_4623	direct	What Cantonese mixed bite-size food means literally 'touch the heart'?	NONE	Dim sum	-	0.90	direct	Dim sum
+triviaqa-bb_4656	direct	What product 'brand' from the Gamay is traditionally released the third Thursday of November each year?	NONE	Beaujolais Nouveau	-	0.90	direct	Beaujolais Nouveau
+triviaqa-bb_4827	direct	'The Great American Chocolate Bar' is eponymously better known as 'the (What?) bar'?	NONE	Hershey	-	0.90	direct	Hershey
+triviaqa-bb_4937	direct	In music, what term refers to a measure of sound over time?	NONE	Sustain	-	0.90	direct	Sustain
+triviaqa-bb_5020	direct	What controversial accusation is shared by the albums?	NONE	Child nudity/pornography	-	0.90	direct	Child nudity/pornography
+triviaqa-bb_5098	direct	Why are anti-bacterial alcohol hand cleansers ineffective against Ebola?	NONE	Ebola is a virus	-	0.90	direct	Ebola is a virus
+triviaqa-bb_5162	direct	Narcotics were originally developed for inducing, and are named from?	NONE	Numbness/sleep	-	0.90	direct	Numbness/sleep
+triviaqa-bb_5317	direct	Name Tchaikovsky's famous ballet which begins on Christmas Eve?	NONE	The Nutcracker	-	0.90	direct	The Nutcracker
+triviaqa-bb_5659	direct	Which nation boasts the world's longest running TV sports show, Hockey Night, first aired 1952?	NONE	Canada	-	0.90	direct	Canada
+triviaqa-bb_5754	direct	How many times does the second-hand of an clockwork clock 'tick' (move) while the hour-hand completes one full rotation?	NONE	43,200	-	0.90	direct	43,200
+triviaqa-bb_5881	direct	What's the Anglicized-Spanish plural noun referring to a particular male facial hair style?	NONE	Mustachios	-	0.90	direct	Mustachios
+triviaqa-bb_5926	direct	The Hindi/Sanskrit 'kotwal' refers to what profession in India?	NONE	Police officer	-	0.90	direct	Police officer
+triviaqa-bb_6022	direct	What is a third divided by a half?	NONE	Two-thirds	-	0.90	direct	Two-thirds
+triviaqa-bb_6043	direct	What old English coin took its name from being a quarter of a penny?	NONE	Farthing	-	0.90	direct	Farthing
+triviaqa-bb_6336	direct	What country in May 2015 became the first to legalize gay marriage by national referendum?	NONE	Ireland	-	0.90	direct	Ireland
+triviaqa-bb_6461	direct	What is four-fifths divided by four-fifths?	NONE	One	-	0.90	direct	One
+triviaqa-bb_6487	direct	Angiosperm (from Greek 'angeion', bottle) is a major scientific classification of land plants which have seeds and?	NONE	Flowers	-	0.90	direct	Flowers
+triviaqa-bb_6744	direct	What regal name is capital of Seychelles, and British Columbia (Canada), and is an Australian state?	NONE	Victoria	-	0.90	direct	Victoria
+triviaqa-bb_7221	direct	Where was the first British Grand Prix motor race held?	NONE	Brooklands	-	0.90	direct	Brooklands
+triviaqa-bb_7279	direct	Who became Lord Mayor of London in 1397?	NONE	Richard Whittington	-	0.90	direct	Richard Whittington
+triviaqa-bb_7429	direct	Which guitar innovator and player has a range of Gibson Guitars named after him?	NONE	Les Paul	-	0.90	direct	Les Paul
+triviaqa-bb_7440	direct	Jiles Perry (JP) Richardson Jr, who died in the same plane crash as Ritchie Valens and Buddy Holly was better known by what name?	NONE	Big Bopper	-	0.90	direct	Big Bopper
+triviaqa-bb_7687	direct	What technical word is given usually to the right-side odd-numbered page of a book?	NONE	Recto	-	0.90	direct	Recto
+triviaqa-bb_8058	direct	A drumhead is what type of vegetable?	NONE	Cabbage	-	0.90	direct	Cabbage
+triviaqa-bb_8079	direct	Which chemical element has the atomic number six?	NONE	Carbon	-	0.90	direct	Carbon
+triviaqa-bb_8625	direct	Divya Narenda and the Winklevoss twins, founders of the Connectu and Harvardconnection websites, agreed to a financial settlement from which big internet corporation?	NONE	Facebook	-	0.90	direct	Facebook
+triviaqa-bb_8857	direct	Who is the engineer with the big triangular hair-style in the Dilbert cartoons?	NONE	Alice	-	0.90	direct	Alice
+triviaqa-bb_8909	direct	The Centigrade temperature scale is also known commonly by what name?	NONE	Celsius	-	0.90	direct	Celsius
+triviaqa-bb_9128	direct	What alliterative two-word term describes a product or service sold at less than cost, typically to encourage customers to buy other more profitable products/services?	NONE	Loss leader	-	0.90	direct	Loss leader
+triviaqa-bb_9261	direct	A pickerel is a young what?	NONE	Pike	-	0.90	direct	Pike
+triviaqa-bb_9380	direct	The archaeological site of the ancient city of Troy is in which country?	NONE	Turkey	-	0.90	direct	Turkey
+triviaqa-qw_93	direct	What word best describes a triangle where all sides are equal?	NONE	Equilateral	-	0.90	direct	Equilateral
+triviaqa-qw_484	direct	Why are Angel Falls, Venezuela, so called?	NONE	They were discovered by James Angel	-	0.90	direct	They were discovered by James Angel
+triviaqa-qw_684	direct	Who is a unit of length (one hundred millionth of a centimetre), used to measure wavelenghts of light, named after?	NONE	Anders Angstrm	-	0.90	direct	Anders Angstrm
+triviaqa-qw_744	direct	What mountain system in the USA stretches over 1500 miles south to Alabama, through which pass the Hudson and Mohawk Valleys?	NONE	Appalachians	-	0.90	direct	Appalachians
+triviaqa-qw_749	direct	"""I'm a dot in place"" has what relation to ""A decimal point""?"	NONE	Anagram	-	0.90	direct	Anagram
+triviaqa-qw_1016	direct	What is prussic acid, found in bitter almonds and laurel leaves, also known as?	NONE	Hydrocyanic acid	-	0.90	direct	Hydrocyanic acid
+triviaqa-qw_1111	direct	What is the name given to a distinguishing device stamped into the substance of a sheet of paper when it is wet?	NONE	Watermark	-	0.90	direct	Watermark
+triviaqa-qw_1265	direct	"Who was the author of ""Around The World In 80 Days"" and ""20,000 Leagues Under The Sea""?"	NONE	Jules Verne	-	0.90	direct	Jules Verne
+triviaqa-qw_1297	direct	What was the name of Sir Fred Hoyles theory, an alternative to the Big Bang, that said that there was continuous creation of matter between galaxies, so that as galaxies get further apart, new ones develop between them?	NONE	Steady state	-	0.90	direct	Steady state
+triviaqa-qw_1405	direct	What is the world's biggest car maker?	NONE	Toyota	-	0.90	direct	Toyota
+triviaqa-qw_1631	direct	Where does the word donnybrook, synonymous with a riot, come from?	NONE	A fair in Ireland	-	0.90	direct	A fair in Ireland
+triviaqa-qw_1719	direct	Calvados apple brandy is traditionally produced in which country?	NONE	France	-	0.90	direct	France
+triviaqa-qw_1933	direct	What remake of a British science-fiction serial broadcast by BBC Television in the summer of 1953 was staged live by BBC Four in 2005 with actors Jason Flemyng, Mark Gatiss, Andrew Tiernan, Indira Varma, David Tennant and Adrian Bower?	NONE	The Quatermass Experiment	-	0.90	direct	The Quatermass Experiment
+triviaqa-qw_1967	direct	"The musical ""The Sound of Music"" is associated with which geographical area?"	NONE	Austria	-	0.90	direct	Austria
+triviaqa-qw_2611	direct	Where is the strait of Strelasund?	NONE	Baltic Sea	-	0.90	direct	Baltic Sea
+triviaqa-qw_3761	direct	Which British stage director won an Oscar for his feature-film directing debut, which starred Kevin Spacey, Annette Bening, and Thora Birch?	NONE	Sam Mendes	-	0.90	direct	Sam Mendes
+triviaqa-qw_3850	direct	Where was the final of the 1999 Rugby World Cup held?	NONE	Wales	-	0.90	direct	Wales
+triviaqa-qw_4017	direct	"In the 2002 film ""The Ring"", what common household electrical appliance is the most malevolent?"	NONE	Television set	-	0.90	direct	Television set
+triviaqa-qw_4155	direct	"What is the last name of ""Dr. Phil""?"	NONE	McGraw	-	0.90	direct	McGraw
+triviaqa-qw_4277	direct	What building, erected at Sydenham near London in 1834 in 200 acres of grounds and given to the public in 1920, was gutted by fire in 1936?	NONE	Crystal Palace	-	0.90	direct	Crystal Palace
+triviaqa-qw_4371	direct	Excluding Antarctica, which continent reaches the furthest south?	NONE	South America	-	0.90	direct	South America
+triviaqa-qw_4450	direct	Who was the leader of the Peasant's Revolt in 1381 who, after killing a poll tax collector, marched on London with supporters and was killed there at Smithfield by the Lord Mayor of London?	NONE	Wat Tyler	-	0.90	direct	Wat Tyler
+triviaqa-qw_4532	direct	"In 1972, when Ceylon became a republic within the Commonwealth, the name was changed to Sri Lanka. What does ""Sri Lanka"" mean in Sanskrit?"	NONE	Sacred island	-	0.90	direct	Sacred island
+triviaqa-qw_4555	direct	In which sport did Olympic gold medallists Roger Ducret, Lucien Gaudin, Laura Flessel-Colovic, Gaston Alibert, Pascale Trinquet, Christian d'Oriola, Jehan Buhan and Albert Robert Ayat represent France?	NONE	Fencing	-	0.90	direct	Fencing
+triviaqa-qw_4590	direct	After watching US president Barack Obama giving a speech, David Letterman commented that it was nice to have a president who could pronounce which word?	NONE	Nuclear	-	0.90	direct	Nuclear
+triviaqa-qw_4637	direct	"What is the name of the principle that ""if two explanations account equally well for a particular phenomenon, the one to be chosen is the one with the fewer assumptions""?"	NONE	Occam's razor	-	0.90	direct	Occam's razor
+triviaqa-qw_4668	direct	Which American science fiction television series, first aired from 1993 to 2002, tapped into public mistrust of governments and large institutions and interest in conspiracy theories and spirituality, centring on efforts to uncover the existence of extraterrestrial life?	NONE	The X-Files	-	0.90	direct	The X-Files
+triviaqa-qw_4910	direct	What was the first name of de Gaulle, the first President of French Fifth Republic from 1959 to 1969?	NONE	Charles	-	0.90	direct	Charles
+triviaqa-qw_4963	direct	The names for the satellites of which planet are chosen from characters from the works of William Shakespeare and Alexander Pope?	NONE	Uranus	-	0.90	direct	Uranus
+triviaqa-qw_5160	direct	What is the name for an argument presented in logical form, containing 2 premises and a conclusion?	NONE	Syllogism	-	0.90	direct	Syllogism
+triviaqa-qw_5740	direct	What style of American Football founded in 2003 is a full-contact 7 a side game where uniforms consist of helmets, shoulder pads, elbow pads, knee pads, bras, and panties?	NONE	Lingerie Football League	-	0.90	direct	Lingerie Football League
+triviaqa-qw_6153	direct	What was the largest passenger ship by gross tonnage when she took her maiden voyage on 4 June 2006?	NONE	Freedom of the Seas	-	0.90	direct	Freedom of the Seas
+triviaqa-qw_6702	direct	Set up in 1954 as a merger of smaller groups, the Front de Libration Nationale fought a war for independence from France until 1962, when the French government signed a cease-fire agreement. The FLN became the only legal party in which country?	NONE	Algeria	-	0.90	direct	Algeria
+triviaqa-qw_7115	direct	In which decade was Barack Obama born?	NONE	1960s	-	0.90	direct	1960s
+triviaqa-qw_7343	direct	Whose armies were defeated at the Battle of Waterloo in 1815?	NONE	Napoleon Bonaparte	-	0.90	direct	Napoleon Bonaparte
+triviaqa-qw_7352	direct	Which river is most sacred to the Hindu religion?	NONE	Ganges	-	0.90	direct	Ganges
+triviaqa-qw_7374	direct	Who was the first female artist to have a #1 album in the USA and the UK simultaneously?	NONE	Susan Boyle	-	0.90	direct	Susan Boyle
+triviaqa-qw_7412	direct	Which island is famous for its carved stone statues?	NONE	Easter Island	-	0.90	direct	Easter Island
+triviaqa-qw_7415	direct	In November 2010, Genoveva Aonma and sisters Bilguissa Simpor and Salimata Simpor of which national women's soccer team were accused by newspapers in Nigeria and Cameroon of being men, not women?	NONE	Equatorial Guinea	-	0.90	direct	Equatorial Guinea
+triviaqa-qw_7430	direct	Beatrice Tinsley was well known in what field?	NONE	Astronomy	-	0.90	direct	Astronomy
+triviaqa-qw_7538	direct	What is the substance that causes irritation from a sting by a nettle or an ant?	NONE	Formic acid	-	0.90	direct	Formic acid
+triviaqa-qw_7976	direct	Admiral Sir John Jellicoe commanded the British fleet at the Battle of Jutland, the largest naval battle of World War I, against a fleet from which country?	NONE	Germany	-	0.90	direct	Germany
+triviaqa-qw_8506	direct	Benot B. Mandelbrot worked on a wide range of mathematical problems, including mathematical physics and quantitative finance, but is best known as the father of what?	NONE	Fractal geometry	-	0.90	direct	Fractal geometry
+triviaqa-qw_8563	direct	Horatio was a legendary Roman hero who defended a bridge against which army?	NONE	Etruscan	-	0.90	direct	Etruscan
+triviaqa-qw_9338	direct	In which sea is the The Grenadines island chain?	NONE	Caribbean	-	0.90	direct	Caribbean
+triviaqa-qw_10192	direct	A doping scandal in 2012 involving Lance Armstrong relates to which sport?	NONE	Cycling	-	0.90	direct	Cycling
+triviaqa-qw_10253	direct	"Whose motto is ""Je Maintiendrai""?"	NONE	The Netherlands	-	0.90	direct	The Netherlands
+triviaqa-qw_11025	direct	"According to a 2009 adventure family film starring Ashley Tisdale, Carter Jenkins, Robert Hoffman, Henri Young, Regan Young and Austin Butler, ""The aliens are"" where?"	NONE	In The Attic	-	0.90	direct	In The Attic
+triviaqa-qw_11340	direct	In which sport is it forbidden for anyone to play left handed?	NONE	Polo	-	0.90	direct	Polo
+triviaqa-qw_11507	direct	"Which American country singer, the younger sister of singer Loretta Lynn, had 18 #1 country hits during the 1970s and 1980s, and is best known for a series of country-pop crossover hits including ""Don't It Make My Brown Eyes Blue""?"	NONE	Crystal Gayle	-	0.90	direct	Crystal Gayle
+triviaqa-qw_11620	direct	Muslin and chenille are two what?	NONE	Fabrics	-	0.90	direct	Fabrics
+triviaqa-qw_12098	direct	Bill Clinton is fairly fluent in which language other than English?	NONE	German	-	0.90	direct	German
+triviaqa-qw_12688	direct	Who, in the years prior to World War II, conceived and oversaw the development of an integrated air defence system for England which included radar, human observers, raid plotting and radio control of aircraft?	NONE	Hugh Dowding	-	0.90	direct	Hugh Dowding
+triviaqa-qw_13216	direct	What is a name for the abstract study of topics such as quantity, structure, space, and change?	NONE	Mathematics	-	0.90	direct	Mathematics
+triviaqa-qw_13383	direct	When did the Goa'uld first appear in the US/Canada TV series Stargate SG-1?	NONE	1997	-	0.90	direct	1997
+triviaqa-qw_14134	direct	Bob Hoskins, an English actor awarded and acclaimed for roles in TV and film ranging from gangsters to playing opposite a cartoon, died in April 2014 at 71; he also, at the age of over 60, played something very close to a romantic interest in which film?	NONE	Mrs Henderson Presents	-	0.90	direct	Mrs Henderson Presents
+triviaqa-qw_14469	direct	"Complete the title of this James Bond film: ""From Russia With ... """	NONE	Love	-	0.90	direct	Love
+triviaqa-qw_14470	direct	Who was crowned MotoGP World Champion after he finished third in the Malaysian Grand Prix on 10 October 2010?	NONE	Jorge Lorenzo	-	0.90	direct	Jorge Lorenzo
+triviaqa-qw_14565	direct	"After stints backing Little Richard and the Isley Brothers, who was discovered leading ""Jimmy James and the Blue Flames"" at the Caf Wha? in New York and taken to London on 26 September 1966 to make hit records?"	NONE	Jimi Hendrix	-	0.90	direct	Jimi Hendrix
+triviaqa-qw_14634	direct	"Which Bob Dylan song begins ""You got a lotta nerveTo say you are my friend. When I was down, You just stood there grinning""?"	NONE	Positively 4th Street	-	0.90	direct	Positively 4th Street
+triviaqa-qw_14780	direct	Where would dimples always be found in a game of golf?	NONE	On the golf balls	-	0.90	direct	On the golf balls
+triviaqa-qw_14861	direct	In the culinary world, what word is used for the edible offal of a fowl, typically including the heart, gizzard and liver?	NONE	Giblets	-	0.90	direct	Giblets
+triviaqa-qw_14874	direct	What was the 1908 Tunguska Event?	NONE	A major meteor strike in Siberia	-	0.90	direct	A major meteor strike in Siberia
+triviaqa-qw_16364	direct	What links Cartagena, Maracaibo and Barranquilla?	NONE	They are ports	-	0.90	direct	They are ports
+triviaqa-qw_16426	direct	The Italian cheese called dolcelatte translates into English as what?	NONE	Sweet milk	-	0.90	direct	Sweet milk
+triviaqa-jp_412	direct	Which part of the body can suffer from cirrhosis?	NONE	Liver	-	0.90	direct	Liver
+triviaqa-jp_783	direct	What island chain includes the islands of Fuerteventura, Lanzarote, and La Palma?	NONE	Canary Islands	-	0.90	direct	Canary Islands
+triviaqa-jp_934	direct	What monkey is friends with the Man in the Yellow Hat?	NONE	Curious George	-	0.90	direct	Curious George
+triviaqa-jp_1149	direct	What bird organ contains stones for grinding up food?	NONE	Gizzard	-	0.90	direct	Gizzard
+triviaqa-jp_1332	direct	"What beverage is often described as ""peaty""?"	NONE	Scotch	-	0.90	direct	Scotch
+triviaqa-jp_1782	direct	"What corporate mascot busts through a wall and then says ""Oh Yeah""?"	NONE	Kool-Aid Man	-	0.90	direct	Kool-Aid Man
+triviaqa-jp_1979	direct	What is the Japanese word for Japan?	NONE	Nippon	-	0.90	direct	Nippon
+triviaqa-jp_2186	direct	Who was John McCain's running mate?	NONE	Sarah Palin	-	0.90	direct	Sarah Palin
+triviaqa-jp_2261	direct	Which country was once led by F.W. de Klerk?	NONE	South Africa	-	0.90	direct	South Africa
+triviaqa-jp_2281	direct	What TV show is set in the fictional Melbourne suburb of Erinsborough?	NONE	Neighbours	-	0.90	direct	Neighbours
+triviaqa-jp_2785	direct	"What actor played the father on ""Little House on the Prairie""?"	NONE	Michael Landon	-	0.90	direct	Michael Landon
+triviaqa-jp_2987	direct	What Olympics-like event is for athletes with physical disabilities?	NONE	Paralympics	-	0.90	direct	Paralympics
+triviaqa-jp_3234	direct	What is the only country to share a land border with Denmark?	NONE	Germany	-	0.90	direct	Germany
+triviaqa-jp_3697	direct	What country has the largest Muslim population?	NONE	Indonesia	-	0.90	direct	Indonesia
+triviaqa-jp_3802	direct	What European country has 227 inhabited islands?	NONE	Greece	-	0.90	direct	Greece
+triviaqa-jp_4066	direct	Who is the famous brother of Emilio Estevez?	NONE	Charlie Sheen	-	0.90	direct	Charlie Sheen
+triviaqa-jp_4376	direct	What slippery synthetic substance was Ronald Reagan compared to - because no scandals stuck to him?	NONE	Teflon	-	0.90	direct	Teflon
+triviaqa-sfq_13	direct	"In the nursery rhyme, ""The House that Jack Built"", what did the rat do?"	NONE	ATE THE MALT	-	0.90	direct	ATE THE MALT
+triviaqa-sfq_223	direct	What was the name of the type of art particularly associated with Salvador Dali?	NONE	Surrealism	-	0.90	direct	Surrealism
+triviaqa-sfq_646	direct	What was the first name of the Dutch explorer, Tasman, after whom Tasmania is named?	NONE	ABEL	-	0.90	direct	ABEL
+triviaqa-sfq_876	direct	The axilla is the anatomical name for which part of the body?	NONE	Armpit	-	0.90	direct	Armpit
+triviaqa-sfq_1344	direct	In which activity are banderillas used?	NONE	BULLFIGHTING	-	0.90	direct	BULLFIGHTING
+triviaqa-sfq_1409	direct	According to Colossians, Ch 4 v 14, what profession was followed by St Luke?	NONE	A PHYSICIAN	-	0.90	direct	A PHYSICIAN
+triviaqa-sfq_1664	direct	"Who played the part of Hilda Ogden for many years in the TV series, ""Coronation St""?"	NONE	JEAN ALEXANDER	-	0.90	direct	JEAN ALEXANDER
+triviaqa-sfq_1916	direct	Malachite is an ore of which metal?	NONE	Copper	-	0.90	direct	Copper
+triviaqa-sfq_1937	direct	Coimbra is a principal town or city in which country?	NONE	Portugal	-	0.90	direct	Portugal
+triviaqa-sfq_2728	direct	Which architect designed the Albert Memorial in 1875?	NONE	George Gilbert Scott	-	0.90	direct	George Gilbert Scott
+triviaqa-sfq_2761	direct	The character Sally Bowles appears in which film?	NONE	Cabaret	-	0.90	direct	Cabaret
+triviaqa-sfq_2885	direct	Where is the venue for the next Winter Olympics in 2010?	NONE	Vancouver	-	0.90	direct	Vancouver
+triviaqa-sfq_3372	direct	Who painted The Luncheon of the Boating Party in 1881?	NONE	Pierre-Auguste Renoir	-	0.90	direct	Pierre-Auguste Renoir
+triviaqa-sfq_3490	direct	Which rugby league team is known as the Rhinos?	NONE	LEEDS	-	0.90	direct	LEEDS
+triviaqa-sfq_4328	direct	Actress Fenella Fielding was the sister of which famous comedian and comic actor?	NONE	MARTY FELDMAN	-	0.90	direct	MARTY FELDMAN
+triviaqa-sfq_4388	direct	Give a year in the life of playwright and poet, Christopher Marlowe.	NONE	1564-1593	-	0.90	direct	1564-1593
+triviaqa-sfq_4432	direct	Who was known as Dr Angelicus?	NONE	Thomas Aquinas	-	0.90	direct	Thomas Aquinas
+triviaqa-sfq_4599	direct	Which sportsman's autobiography is called Blessed?	NONE	George Best	-	0.90	direct	George Best
+triviaqa-sfq_4647	direct	What do we call the fruit of the blackthorn?	NONE	Sloe	-	0.90	direct	Sloe
+triviaqa-sfq_4811	direct	What was Reg Varney's character called in 'On the Buses'?	NONE	STAN BUTLER	-	0.90	direct	STAN BUTLER
+triviaqa-sfq_5001	direct	Where in the human body is the only bone that is not connected to any other bone?	NONE	In the neck (hyoid bone) accept chin or throat	-	0.90	direct	In the neck (hyoid bone) accept chin or throat
+triviaqa-sfq_5468	direct	According to Arthurian legend, who was Sir Galahad's father?	NONE	Sir Lancelot	-	0.90	direct	Sir Lancelot
+triviaqa-sfq_5562	direct	Which British city has cathedrals dedicated to St Nicholas and St Mary?	NONE	Newcastle upon Tyne	-	0.90	direct	Newcastle upon Tyne
+triviaqa-sfq_6518	direct	Which author created the fictional character Sergeant Cuff?	NONE	Wilkie Collins	-	0.90	direct	Wilkie Collins
+triviaqa-sfq_7352	direct	Of what type of rock is the Rock of Gibraltar made?	NONE	Limestone	-	0.90	direct	Limestone
+triviaqa-sfq_7366	direct	John Chapter 11 Verse 35 is the shortest verse in the Bible. How many words make up the verse?	NONE	Two	-	0.90	direct	Two
+triviaqa-sfq_7794	direct	In the abbrevation SPCK - for what does the 'K' stand?	NONE	Knowledge	-	0.90	direct	Knowledge
+triviaqa-sfq_7903	direct	What was the name of the scientist who discovered radiation belts around the Earth at a height of approximately 10,000 miles?	NONE	James Van Allen	-	0.90	direct	James Van Allen
+triviaqa-sfq_7997	direct	Who was the Vanity Fair photographer responsible for the cover featuring a naked, pregnant Demi Moore?	NONE	ANNIE LEIBOVITZ	-	0.90	direct	ANNIE LEIBOVITZ
+triviaqa-sfq_8028	direct	Who was the only fictional character to feature in Time Magazine's 100 most important people of the 20th Century?	NONE	BART SIMPSON	-	0.90	direct	BART SIMPSON
+triviaqa-sfq_8391	direct	Who created the Barry McKenzie cartoon strip in the 1960s?	NONE	Barry Humphries	-	0.90	direct	Barry Humphries
+triviaqa-sfq_8416	direct	Who wrote the political autobiography Speaking For Myself?	NONE	Cherie Blair	-	0.90	direct	Cherie Blair
+triviaqa-sfq_8652	direct	Name the English war artist who painted 'Totes Meer' and 'Battle of Britain'.	NONE	PAUL NASH	-	0.90	direct	PAUL NASH
+triviaqa-sfq_8824	direct	For which minor sport do the USA and Europe compete annually for the Weber Cup?	NONE	TEN PIN BOWLING	-	0.90	direct	TEN PIN BOWLING
+triviaqa-sfq_9267	direct	What car manufacturing company makes the model Octavia?	NONE	SKODA	-	0.90	direct	SKODA
+triviaqa-sfq_9389	direct	Who won the BDO World Professional Darts Championship in 2009. (his nickname is The Count')?	NONE	Ted Hankey	-	0.90	direct	Ted Hankey
+triviaqa-sfq_9891	direct	Who is the Vice President, and High Representative of the European Union for Foreign Affairs and Security Policy?	NONE	BARONESS ASHTON	-	0.90	direct	BARONESS ASHTON
+triviaqa-sfq_9942	direct	Hawley Harvey were the first names of which criminal?	NONE	Dr. Crippen	-	0.90	direct	Dr. Crippen
+triviaqa-sfq_10040	direct	Who wrote the Napoleonic war novels featuring Stephen Maturin?	NONE	(Patrick) O'Brian	-	0.90	direct	(Patrick) O'Brian
+triviaqa-sfq_11145	direct	Which invention made Carlton C McGee famous in 1935?	NONE	PARKING METER	-	0.90	direct	PARKING METER
+triviaqa-sfq_11200	direct	Gary Busey played which pop star in a 1978 film?	NONE	Buddy Holly	-	0.90	direct	Buddy Holly
+triviaqa-sfq_11715	direct	The Four Horsemen of the Apocalypse are described in which book of the New Testament?	NONE	Revelations	-	0.90	direct	Revelations
+triviaqa-sfq_11761	direct	Which tree has the Lath name Taxus?	NONE	YEW	-	0.90	direct	YEW
+triviaqa-sfq_11822	direct	"Which Gilbert and Sullivan operetta is sub titled 'The Witches Curse""?"	NONE	RUDDIGORE	-	0.90	direct	RUDDIGORE
+triviaqa-sfq_11844	direct	In which year was Olaf Palme assassinated and the Chernobyl nuclear power station exploded?	NONE	1986	-	0.90	direct	1986
+triviaqa-sfq_11890	direct	"Which musical is the sequel to ""The Phantom of the Opera""?"	NONE	Love Never Dies	-	0.90	direct	Love Never Dies
+triviaqa-sfq_11959	direct	In which city was Pablo Picasso born, in 1881?	NONE	Malaga	-	0.90	direct	Malaga
+triviaqa-sfq_12623	direct	Who produces the `Agila' car model?	NONE	VAUXHALL	-	0.90	direct	VAUXHALL
+triviaqa-sfq_12843	direct	What was the name of John Bunyan's autobiography, written in Bedford Gaol and published in 1666?	NONE	GRACE ABOUNDING	-	0.90	direct	GRACE ABOUNDING
+triviaqa-sfq_13030	direct	Which League 2 football team play home games at the New York Stadium?	NONE	Rotherham Utd	-	0.90	direct	Rotherham Utd
+triviaqa-sfq_13260	direct	Which children's TV programme, which first appeared in November 1969, has won a record 122 Emmy Awards in all categories?	NONE	Sesame Street	-	0.90	direct	Sesame Street
+triviaqa-sfq_13836	direct	The name of what woodwind instrument is also that of a type of bean?	NONE	FLAGEOLET	-	0.90	direct	FLAGEOLET
+triviaqa-sfq_13876	direct	In the cartoon series, what kind of dog is Scooby Doo?	NONE	Great Dane	-	0.90	direct	Great Dane
+triviaqa-sfq_14118	direct	Which brewery makes Hatters Mild and Unicorn Bitter?	NONE	Robinson	-	0.90	direct	Robinson
+triviaqa-sfq_14172	direct	Which American wit said, 'This is not a novel to be tossed aside lightly. It should be thrown with great force'?	NONE	Dorothy Parker	-	0.90	direct	Dorothy Parker
+triviaqa-sfq_14452	direct	In which town is the Octagon Theatre?	NONE	Bolton	-	0.90	direct	Bolton
+triviaqa-sfq_14478	direct	What are cleeks and baffys?	NONE	Types of golf club	-	0.90	direct	Types of golf club
+triviaqa-sfq_15054	direct	Which BBC TV sitcom about a retired security guard was set at 37 Wyngate Drive in the first series then at 19, Riverbank for the final 5 series?	NONE	One Foot In The Grave	-	0.90	direct	One Foot In The Grave
+triviaqa-sfq_15271	direct	What is the name of the Sunday before Easter Sunday?	NONE	PALM SUNDAY	-	0.90	direct	PALM SUNDAY
+triviaqa-sfq_16378	direct	Who was the UK Poet Laureate or the longest period?	NONE	Alfred Lord Tennyson	-	0.90	direct	Alfred Lord Tennyson
+triviaqa-sfq_16444	direct	Who, c1842, painted the picture Snowstorm - Steamboat off a Harbour's Mouth, now in the Tate?	NONE	J M W Turner	-	0.90	direct	J M W Turner
+triviaqa-sfq_16941	direct	Viva Forever' is a West End musical (2012) based on the music of 'which pop group?	NONE	SPICE GIRLS	-	0.90	direct	SPICE GIRLS
+triviaqa-sfq_17180	direct	The islands of Hoy, Sanday and Westray belong to which island group?	NONE	ORKNEYS	-	0.90	direct	ORKNEYS
+triviaqa-sfq_17203	direct	Chang Beer originates from which country?	NONE	THAILAND	-	0.90	direct	THAILAND
+triviaqa-sfq_17501	direct	Which comedian had the catch phrase 'It's all done in the best possible taste!'?	NONE	KENNY EVERETT	-	0.90	direct	KENNY EVERETT
+triviaqa-sfq_17806	direct	To within 2 either away, how many classic races did Lester Piggott win?	NONE	30	-	0.90	direct	30
+triviaqa-sfq_17951	direct	Which family left Cliveden House in Buckinghamshire shortly after the Profumo Affair of the 1960s?	NONE	ASTOR	-	0.90	direct	ASTOR
+triviaqa-sfq_18028	direct	The religious order of Poor Ladies of San Damiano has what more common name?	NONE	POOR CLARES	-	0.90	direct	POOR CLARES
+triviaqa-sfq_18214	direct	In which town or city in Wales is the baked bean museum of excellence?	NONE	PORT TALBOT	-	0.90	direct	PORT TALBOT
+triviaqa-sfq_18346	direct	Eunice was the mother of which New Testament figure, the recipient of two epistles from Saint Paul?	NONE	TIMOTHY	-	0.90	direct	TIMOTHY
+triviaqa-sfq_18647	direct	Who wrote the words to 'Land of Hope and Glory'?	NONE	AC Benson	-	0.90	direct	AC Benson
+triviaqa-sfq_18703	direct	In which London building do you find the Jerusalem Chamber?	NONE	Westminster Abbey	-	0.90	direct	Westminster Abbey
+triviaqa-sfq_19481	direct	Who had a hit in 1955 with Rock Around the Clock?	NONE	Bill Haley and the Comets	-	0.90	direct	Bill Haley and the Comets
+triviaqa-sfq_19692	direct	Which British TV character set up a chain of shops called Grot?	NONE	Reggie Perrin	-	0.90	direct	Reggie Perrin
+triviaqa-sfq_20251	direct	What is the name of the river that runs through Madrid?	NONE	Manzanares	-	0.90	direct	Manzanares
+triviaqa-sfq_20507	direct	In medieval England what kind of weapon was a serpentine?	NONE	Small cannon	-	0.90	direct	Small cannon
+triviaqa-sfq_20557	direct	Who was the conservative candidate beaten by Ken Livingstone in the first two elections for Mayor of London?	NONE	Steven Norris	-	0.90	direct	Steven Norris
+triviaqa-sfq_20987	direct	Who was known as 'The Preston Plumber'?	NONE	SIR TOM FINNEY	-	0.90	direct	SIR TOM FINNEY
+triviaqa-sfq_21348	direct	Forbes Magazine named which author as the top earner between July 2012 and August 2013?	NONE	E L JAMES	-	0.90	direct	E L JAMES
+triviaqa-sfq_22155	direct	Which town or city was the first to supply the winners of both the FA Cup and Rugby League Challenge Cup in the same year?	NONE	Wigan (2013	-	0.90	direct	Wigan (2013
+triviaqa-sfq_22823	direct	Who invented the telescope in 1608?	NONE	HANS LIPPERSHEY	-	0.90	direct	HANS LIPPERSHEY
+triviaqa-sfq_22841	direct	Who composed the opera The Huguenots?	NONE	GIACOMO MEYERBEER	-	0.90	direct	GIACOMO MEYERBEER
+triviaqa-sfq_22891	direct	The disease pertussis is more commonly known by what name?	NONE	Whooping Cough	-	0.90	direct	Whooping Cough
+triviaqa-sfq_22964	direct	HRH Princess Anne?s Gloucestershire country home is called what?	NONE	Gatcombe Park	-	0.90	direct	Gatcombe Park
+triviaqa-sfq_23257	direct	Of which band was Feargal Sharkey the lead singer until 1983?	NONE	THE UNDERTONES	-	0.90	direct	THE UNDERTONES
+triviaqa-sfq_23258	direct	Caroline of Brunswick was married to which British king?	NONE	GEORGE IV	-	0.90	direct	GEORGE IV
+triviaqa-sfq_23994	direct	Who wrote the 1911 opera ‘Der Rosenkavalier’?	NONE	Richard Strauss	-	0.90	direct	Richard Strauss
+triviaqa-sfq_24905	direct	"The men's aftershaves or colognes ""Encounter"" and ""Euphoria"" are marketed under which perfume company's name?"	NONE	Calvin Klein	-	0.90	direct	Calvin Klein
+triviaqa-sfq_25155	direct	In test and county cricket, which two-word phrase means a player has been out first ball in both innings?	NONE	KING PAIR or GOLDEN PAIR	-	0.90	direct	KING PAIR or GOLDEN PAIR
+triviaqa-sfq_25435	direct	Dr Paul Gachet was the subject of two famous paintings by which artist?	NONE	Vincent van Gogh	-	0.90	direct	Vincent van Gogh
+triviaqa-sfq_25945	direct	Daphne Du Maurier’s 1941 novel Frenchman’s Creek is set during the reign of which English Monarch?	NONE	CHARLES 2nd	-	0.90	direct	CHARLES 2nd
+triviaqa-sfq_25948	direct	What was the name of David Bowie’s final album released two days before his death?	NONE	BLACKSTAR	-	0.90	direct	BLACKSTAR
+triviaqa-sfq_26114	direct	Who composed the 1965 choral work Chichester Psalms?	NONE	Leonard Bernstein	-	0.90	direct	Leonard Bernstein
+triviaqa-tb_69	direct	In March 2013, rapper Gucci Mane was arrested for attacking a man in a bar and a tabloid headlined the news as 'Rapper Mistook Man for a Ship.' What object did Mane use for his assault?	NONE	Champagne bottle!	-	0.90	direct	Champagne bottle!
+triviaqa-tb_111	direct	Akira Yoshizawa, to whom Google paid a tribute with a doodle of folded letters on March 14, 2012 is said to have elevated what craft into an art form?	NONE	Origami	-	0.90	direct	Origami
+triviaqa-tb_470	direct	Bill Gold whose most noted creations are for films as varied as Casablanca, A Clockwork Orange, Mystic River and The Sting is renowned for what type of work?	NONE	Poster designs	-	0.90	direct	Poster designs
+triviaqa-tb_490	direct	The documentary about the making of which 1970s groundbreaking film was titled Hearts of Darkness alluding not just to the novel that inspired it but also to it's chaotic production?	NONE	Apocalypse Now	-	0.90	direct	Apocalypse Now
+triviaqa-tb_885	direct	Which organization of the Catholic church whose name is Latin for 'Work of God' received world attention with the publication of The Da Vinci Code in which it is portrayed as participating in a sinister international conspiracy?	NONE	Opus Dei	-	0.90	direct	Opus Dei
+triviaqa-tb_1292	direct	During the Cuban missile crisis in 1962, whose secret meeting with the Soviet Ambassador Anatoly Dobrynin on Oct 27 at the Justice Department in Washington DC was key in resolving the stand-off?	NONE	Robert Kennedy, who was the US Attorney General at that time	-	0.90	direct	Robert Kennedy, who was the US Attorney General at that time
+triviaqa-tb_1848	direct	Which 1968 album released by George Harrison is notable for being the first official solo album by one of The Beatles?	NONE	Wonderwall Music	-	0.90	direct	Wonderwall Music
+triviaqa-tb_2196	direct	"Jared Kass, one of the inventors of a recreational sport described it as follows. Fill in the missing word which is also the name of the sport. ""I just remember one time running for a pass and leaping up in the air and just feeling the Frisbee making it into my hand and feeling the perfect synchrony and the joy of the moment, and as I landed I said to myself, 'This is the ... game. This is the ... game.'"""	NONE	Ultimate (frisbee)	-	0.90	direct	Ultimate (frisbee)
+triviaqa-odql_350	direct	Which (supposedly) non-lethal weapon was named by the inventor after his childhood hero 'Tom Swift'?	NONE	TASER (Thomas A. Swift Electric Rifle)	-	0.90	direct	TASER (Thomas A. Swift Electric Rifle)
+triviaqa-odql_1084	direct	The 'Yid Army' are/were a gang of football hooligans who supported which London club?	NONE	TOTTENHAM HOTSPUR	-	0.90	direct	TOTTENHAM HOTSPUR
+triviaqa-odql_1356	direct	What is the general term for heat energy that has been drawnfrom under the ground?	NONE	GEOTHERMAL	-	0.90	direct	GEOTHERMAL
+triviaqa-odql_1378	direct	A 'Tope', also known as a 'Stupa', is a domed structure erected as a burial place in which religion?	NONE	BHUDDISM	-	0.90	direct	BHUDDISM
+triviaqa-odql_1605	direct	What is the nationality of Manchester City's £27 million striker Edin Dzeko?	NONE	BOSNIAN	-	0.90	direct	BOSNIAN
+triviaqa-odql_1714	direct	Whose horse was called Sleipnir?	NONE	ODIN	-	0.90	direct	ODIN
+triviaqa-odql_1976	direct	The battle of 'Flodden Field' took place in which English county?	NONE	NORTHUMBERLAND	-	0.90	direct	NORTHUMBERLAND
+triviaqa-odql_2233	direct	The LOGIE Awards in Australia are the equivalent of which awards in the USA?	NONE	EMMY (Awards)	-	0.90	direct	EMMY (Awards)
+triviaqa-odql_2538	direct	Which ball sport is played on a court 18 metres long by 9 metres wide?	NONE	VOLLEYBALL	-	0.90	direct	VOLLEYBALL
+triviaqa-odql_2542	direct	Of which country is Yingluck Shinawatra the Prime Minister?	NONE	THAILAND	-	0.90	direct	THAILAND
+triviaqa-odql_2700	direct	Give one of the three areas in which the Trades Union BECTUwas formed to represent?	NONE	BROADCASTING / ENTERTAINMENT / CINEMA	-	0.90	direct	BROADCASTING / ENTERTAINMENT / CINEMA
+triviaqa-odql_2860	direct	'Spring' and 'Rhenish' are the popular names given to symphonies by which composer?	NONE	ROBERT SCHUMANN	-	0.90	direct	ROBERT SCHUMANN
+triviaqa-odql_3018	direct	Approximately how long is a Mercury year (+ 1 day)?	NONE	EIGHTY EIGHT DAYS (88)	-	0.90	direct	EIGHTY EIGHT DAYS (88)
+triviaqa-odql_3174	direct	The 1999 film, 'The Green Mile' was directed by whom?	NONE	FRANK DARABONT	-	0.90	direct	FRANK DARABONT
+triviaqa-odql_3190	direct	In nature, what sort of bird is a 'Red Breasted Merganser'?	NONE	A DUCK	-	0.90	direct	A DUCK
+triviaqa-odql_3205	direct	Who wrote the novel 'The Beach' on which the film was based?	NONE	ALEX GARLAND	-	0.90	direct	ALEX GARLAND
+triviaqa-odql_3234	direct	Which colourless, poisonous gas, with a smell like Geraniums was used in chemical warfare during World War II?	NONE	LEWISITE	-	0.90	direct	LEWISITE
+triviaqa-odql_3451	direct	The 'Scharnhorst' and the 'Prinz Eugen' defied the Royal Navy to sail the length of the English Channel when escaping from Breste in 1942. Which other German battlecruiser was involved in the escape?	NONE	'GNEISENAU'	-	0.90	direct	'GNEISENAU'
+triviaqa-odql_3714	direct	Which Gilbert & Sullivan operetta has the subtitle “The Statutory Duel”?	NONE	The Grand Duke	-	0.90	direct	The Grand Duke
+triviaqa-odql_3960	direct	Which cricketer holds the record of taking the most wickets in Test Matches for England?	NONE	IAN BOTHAM	-	0.90	direct	IAN BOTHAM
+triviaqa-odql_4299	direct	In which year was the Royal British Legion founded?	NONE	1921	-	0.90	direct	1921
+triviaqa-odql_4393	direct	The second act, set in the Land of Sweets, of which ballet by Tchaikovsky includes the Dance of the Reed Flutes?	NONE	THE NUTCRACKER SUITE	-	0.90	direct	THE NUTCRACKER SUITE
+triviaqa-odql_4409	direct	Which BBC2 comedy is set around the church of St Saviours in the Marshes in Hackney?	NONE	REV	-	0.90	direct	REV
+triviaqa-odql_5213	direct	Which great composer's only ballets were, 'The Creatures Of Prometheus' and 'Ritterballet'?	NONE	BEETHOVEN	-	0.90	direct	BEETHOVEN
+triviaqa-odql_5313	direct	What was Kerry Packer's media company called?	NONE	CONSOLIDATED PRESS	-	0.90	direct	CONSOLIDATED PRESS
+triviaqa-odql_5514	direct	Which element, atomic number 15, has the symbol 'P'?	NONE	PHOSPHORUS	-	0.90	direct	PHOSPHORUS
+triviaqa-odql_5535	direct	Who wrote the Cliff Richard number one hit 'Living Doll'?	NONE	LIONEL BART	-	0.90	direct	LIONEL BART
+triviaqa-odql_5622	direct	His debut album 'Disc-Overy' was released in 2010. By what stage-name id Patrick Chukwuemeka Okogwu better known?	NONE	'TINIE TEMPAH'	-	0.90	direct	'TINIE TEMPAH'
+triviaqa-odql_5783	direct	Peter Schmeiche’s son is currently the regular goalkeeper at which English football league team?	NONE	Leicester City	-	0.90	direct	Leicester City
+triviaqa-odql_5900	direct	Name the palace and monastery , situated some 25 miles north of Madrid, founded by King Phillip II of Spain?	NONE	THE ESCORIAL	-	0.90	direct	THE ESCORIAL
+triviaqa-odql_5984	direct	In Norse mythology, what kind of creatures were 'Hugin' and 'Munin' who sat on Odin's shoulder?	NONE	RAVENS	-	0.90	direct	RAVENS
+triviaqa-odql_6188	direct	Who wrote the play, 'A Day In The Death Of Joe Egg'?	NONE	PETER NICHOLS	-	0.90	direct	PETER NICHOLS
+triviaqa-odql_6447	direct	Who was the last British Prime Minister to die in office?	NONE	HENRY JOHN TEMPLE, aka Lord Palmerston or Viscount Palmerston (accept any of former)	-	0.90	direct	HENRY JOHN TEMPLE, aka Lord Palmerston or Viscount Palmerston (accept any of former)
+triviaqa-odql_6852	direct	Which P.G. Wodehouse character has a butler 'Sebastian Beach' and a gardener 'Angus McAllister'?	NONE	'LORD EMSWORTH'	-	0.90	direct	'LORD EMSWORTH'
+triviaqa-odql_7032	direct	Who played Detective Sergeant Trotter in the original 1952 West End cast of The Mousetrap?	NONE	Richard Attenborough	-	0.90	direct	Richard Attenborough
+triviaqa-odql_7143	direct	Which 'nursery rhyme' was originally a satire on political instability during thereign of Charles II?	NONE	'ROCK-A-BYE BABY'	-	0.90	direct	'ROCK-A-BYE BABY'
+triviaqa-odql_7173	direct	What does the now largely obsolete Bessemer Process produce?	NONE	STEEL	-	0.90	direct	STEEL
+triviaqa-odql_7534	direct	Who was the Whig Prime Minister of Great Britain from 1835 to 1841?	NONE	VISCOUNT MELBOURNE	-	0.90	direct	VISCOUNT MELBOURNE
+triviaqa-odql_7861	direct	In which country will the 2019 Rugby Union World Cup be played?	NONE	JAPAN	-	0.90	direct	JAPAN
+triviaqa-odql_8166	direct	Which American President signed into law the Indian Citizenship Act of 1924 that granted full US citizenship to Native Americans?	NONE	CALVIN COOLIDGE	-	0.90	direct	CALVIN COOLIDGE
+triviaqa-odql_8176	direct	Which Latin phrase, that translates literally as 'event of war', refers to an incident that is used as the justification for war?	NONE	CASUS BELLI	-	0.90	direct	CASUS BELLI
+triviaqa-odql_8493	direct	'Lassa Fever' was first detected in 1969. In which countryis Lassa?	NONE	NIGERIA	-	0.90	direct	NIGERIA
+triviaqa-odql_8669	direct	Julie Pankhurst made a fortune creating which website?	NONE	FRIENDS REUNITED	-	0.90	direct	FRIENDS REUNITED
+triviaqa-odql_9518	direct	"Written and first recorded in 1937, ""One O'Clock Jump"" became the theme tune of which orchestra?"	NONE	COUNT BASIE ORCHESTRA	-	0.90	direct	COUNT BASIE ORCHESTRA
+triviaqa-odql_9592	direct	Which American University is situated in Ithaca, New York?	NONE	CORNELL	-	0.90	direct	CORNELL
+triviaqa-odql_9698	direct	Which actress and singer's biography was entitled 'The Other Side Of The Rainbow'?	NONE	JUDY GARLAND	-	0.90	direct	JUDY GARLAND
+triviaqa-odql_9975	direct	Sei Shonagon was a Japanese court lady who served the Empress Teishi around the year 1000 AD and who is best known as the author of which book of courtly observations and musings?	NONE	'THE PILLOW BOOK'	-	0.90	direct	'THE PILLOW BOOK'
+triviaqa-odql_10004	direct	Which country music performer was portrayed by Sissy Spacek in the 1980 biographical film 'Coal Miner's Daughter'?	NONE	LORETTA LYNN	-	0.90	direct	LORETTA LYNN
+triviaqa-odql_10217	direct	"Give either of the middle names of ""Games of Thrones"" author George R R Martin?"	NONE	Raymond or Richard	-	0.90	direct	Raymond or Richard
+triviaqa-odql_10602	direct	Where in the human body can you find the 'Olfactory Bulb'?	NONE	NOSE	-	0.90	direct	NOSE
+triviaqa-odql_10803	direct	In which British city is the Mitchell Library	NONE	Glasgow	-	0.90	direct	Glasgow
+triviaqa-odql_10829	direct	What is the family home of Cavendish's (Dukes of Devonshire)?	NONE	Chatsworth	-	0.90	direct	Chatsworth
+triviaqa-odql_10879	direct	"Which veteran rock singer released the album ""The Healing Game"" in 1997?"	NONE	Van Morrison	-	0.90	direct	Van Morrison
+triviaqa-odql_10960	direct	'Peaches' and 'Trixie Bell' are two of which singer's daughters?	NONE	BOB GELDHOF	-	0.90	direct	BOB GELDHOF
+triviaqa-odql_11679	direct	On which island was the actor Errol Flynn born?	NONE	TASMANIA	-	0.90	direct	TASMANIA
+triviaqa-odql_11724	direct	Which daily column in the Daily Express began in 1917 and continues to this day?	NONE	'BEACHCOMBER'	-	0.90	direct	'BEACHCOMBER'
+triviaqa-odql_11832	direct	In Wagner's opera 'Das Rheingold', what was the name of the dwarf who stole the gold from the 'Rhine Maidens'?	NONE	'ALBERICH'	-	0.90	direct	'ALBERICH'
+triviaqa-odql_12046	direct	What is the name of the basket used to keep bees?	NONE	Skep	-	0.90	direct	Skep
+triviaqa-odql_12487	direct	Wednesday Friday is the youngest member of which TV family from the 1960s?	NONE	ADDAMS	-	0.90	direct	ADDAMS
+triviaqa-odql_12549	direct	In 1985 who became the first man to run the 1500 metres in less than 3 mins 30 secs?	NONE	(Steve) Cram	-	0.90	direct	(Steve) Cram
+triviaqa-odql_12656	direct	"Which English playwright born in 1572 wrote the plays ""Il Volpone"", ""The Alchemist"" & ""Every Man in his Humour""?"	NONE	(Ben)Jonson	-	0.90	direct	(Ben)Jonson
+triviaqa-odql_12783	direct	In the 1968 film Chitty Chitty Bang Bang who buys the car from garage owner Mr Coggins and rebuilds it?	NONE	Caractacus Potts	-	0.90	direct	Caractacus Potts
+triviaqa-odql_12827	direct	Who wrote the play An Inspector Calls?	NONE	J B Priestley	-	0.90	direct	J B Priestley
+triviaqa-odql_13215	direct	The King of which fictional country is drugged on the eve of his coronation in the 1894 book The Prisoner of Zenda?	NONE	Ruritania	-	0.90	direct	Ruritania
+triviaqa-odql_13742	direct	Which giant hunter of Greek mythology was shot dead with an arrow fired by the goddess Artemis?	NONE	ORION	-	0.90	direct	ORION
+triviaqa-odql_14025	direct	Who wrote 'The Legend Of Sleepy Hollow'?	NONE	WASHINGTON IRVING	-	0.90	direct	WASHINGTON IRVING
+triviaqa-odql_14222	direct	Which city lies at the confluence of the rivers Rhine and Moselle	NONE	Koblenz	-	0.90	direct	Koblenz
+triviaqa-odql_14537	direct	What politically incorrect phrase was used to describe boxer Jess Willard when he fought Jack Johnson in 1915?	NONE	(Great) White Hope	-	0.90	direct	(Great) White Hope
+triviaqa-odql_14578	direct	'Baby Come Back' was a number one hit in 1968 for which group, founded by Eddy Grant?	NONE	'THE EQUALS'	-	0.90	direct	'THE EQUALS'
+triviaqa-odql_15005	direct	In which country are the wine areas of Suhindol and Thrace?	NONE	Bulgaria	-	0.90	direct	Bulgaria
+triviaqa-odql_15015	direct	Which French chemist produced the first vaccine against Anthrax?	NONE	Louis Pasteur	-	0.90	direct	Louis Pasteur
+triviaqa-bt_289	direct	A Brecon Buff is a variety of which type of creature	NONE	Goose	-	0.90	direct	Goose
+triviaqa-bt_1385	direct	What type of product was advertised by Free's recording of All Right Now	NONE	Chewing gum	-	0.90	direct	Chewing gum
+triviaqa-bt_1541	direct	What is the name given to a short handled riding stick	NONE	Quirt	-	0.90	direct	Quirt
+triviaqa-bt_1718	direct	Who wrote The Sea Wolf	NONE	London	-	0.90	direct	London
+triviaqa-bt_1805	direct	What kind of flowers was the gunman holding when he shot Dirty Den in Eastenders	NONE	Daffodils	-	0.90	direct	Daffodils
+triviaqa-bt_2381	direct	What is the title of the 2009 biopic film directed by Sam Taylor-Wood about the early life of John Lennon	NONE	Nowhere Boy	-	0.90	direct	Nowhere Boy
+triviaqa-bt_2646	direct	What is the waxy secretion of the sperm whale used in perfume manufacturing	NONE	Ambergris	-	0.90	direct	Ambergris
+triviaqa-bt_2759	direct	What country singer's duets with Loretta Lynn ended when he died aged 59	NONE	Conway Twitty	-	0.90	direct	Conway Twitty
+triviaqa-bt_3153	direct	What's the most frequently ingested mood altering drug	NONE	Caffeine	-	0.90	direct	Caffeine
+triviaqa-bt_3777	direct	What drink was invented by oilmen who used to use their tools to stir it	NONE	The screwdriver	-	0.90	direct	The screwdriver
+triviaqa-bt_3792	direct	What is the capital of Venezuela	NONE	Caracas	-	0.90	direct	Caracas
+triviaqa-bt_3960	direct	Who has won the most Oscars	NONE	Walt Disney	-	0.90	direct	Walt Disney
+triviaqa-bt_4087	direct	What used to be bought at Spitalfields market apart from fruit and vegetables	NONE	Flowers	-	0.90	direct	Flowers
+triviaqa-bt_4342	direct	Which female American actress, and singer had a hit in 1991 with From a Distance	NONE	Bette Midler	-	0.90	direct	Bette Midler
+triviaqa-qf_71	direct	What real person has been played most often in films?	NONE	Napoleon Bonaparte	-	0.90	direct	Napoleon Bonaparte
+triviaqa-qf_158	direct	Who was the British Prime Minister in 1953?	NONE	Winston Churchill	-	0.90	direct	Winston Churchill
+triviaqa-qf_270	direct	Which 'Carry On' film was set in India?	NONE	Carry On Up The Khyber	-	0.90	direct	Carry On Up The Khyber
+triviaqa-qf_387	direct	How was Lady Mallowan better known?	NONE	Agatha Christie	-	0.90	direct	Agatha Christie
+triviaqa-qf_475	direct	What year was the final Harry Potter book, Harry Potter and the Deathly Hallows, released?	NONE	2007	-	0.90	direct	2007
+triviaqa-qf_733	direct	In Gustav Holsts Planets suite what planet is missing?	NONE	Pluto not known then	-	0.90	direct	Pluto not known then
+triviaqa-qf_1162	direct	Which part of the human body contains the most gold?	NONE	Toenails	-	0.90	direct	Toenails
+triviaqa-qf_1239	direct	Who followed Hugh Gaitskell as leader of the labour party?	NONE	Harold Wilson	-	0.90	direct	Harold Wilson
+triviaqa-qf_1530	direct	What name is given to someone who starts fires maliciously?	NONE	Arsonist	-	0.90	direct	Arsonist
+triviaqa-qf_1776	direct	Who won the gold medal for the men's super heavyweight boxing?	NONE	Anthony Joshua	-	0.90	direct	Anthony Joshua
+triviaqa-qf_2195	direct	Which Tennis star was Brooke Shields once married to?	NONE	Andre Agassi	-	0.90	direct	Andre Agassi
+triviaqa-qf_2421	direct	Mrs. Bridges was the cook in which popular TV series?	NONE	Upstairs Downstairs	-	0.90	direct	Upstairs Downstairs
+triviaqa-qf_2530	direct	What is a Flemish Giant?	NONE	Rabbit	-	0.90	direct	Rabbit
+triviaqa-qf_2799	direct	What country has the world?s highest waterfall?	NONE	Venezuela. The Angel Falls plunge 979 m	-	0.90	direct	Venezuela. The Angel Falls plunge 979 m
+triviaqa-qf_3155	direct	Which former Bond star played the part of Mr. Rochester in a 1983 TV mini series of Jane Eyre?	NONE	Timothy Dalton	-	0.90	direct	Timothy Dalton
+triviaqa-qf_3403	direct	At which sport could you win the Victor Barna Award?	NONE	Table tennis	-	0.90	direct	Table tennis
+triviaqa-qf_3542	direct	What was the name of Jimmy James' backing group?	NONE	Vagabonds	-	0.90	direct	Vagabonds
+triviaqa-qf_3563	direct	In which Canadian city is the Lion's Gate Bridge?	NONE	Vancouver	-	0.90	direct	Vancouver
+triviaqa-qg_19	direct	Anaheim, Bell, Hungarian Wax, Poblano, and Scotch Bonnet are all types of what?	NONE	Chili Peppers	-	0.90	direct	Chili Peppers
+triviaqa-qg_86	direct	In the Kipling story Rikki-Tikki-Tavi, the title character defends his adopted family from a pair of murderous cobras. What type of animal is Rikki?	NONE	Mongoose	-	0.90	direct	Mongoose
+triviaqa-qg_307	direct	Killing both the second US female astronaut in space, Judith Resnik, and the first participant in the Teacher in Space project, what NSA shuttle was lost on January 28, 1986?	NONE	Challenger	-	0.90	direct	Challenger
+triviaqa-qg_812	direct	What product demanded you “Obey your thirst”?	NONE	Sprite	-	0.90	direct	Sprite
+triviaqa-qg_984	direct	Launched from the desert steppes of Kazakhstan, Vostok 1 was launched on April 12, 1961, carrying which man, the first in outer space?	NONE	Yuri Gagarin	-	0.90	direct	Yuri Gagarin
+triviaqa-qg_1166	direct	May 4, 1904 saw the US begin construction the Canal, following the creation of the state of Panama from Columbian territory due to the iron backbone and bad-assed support of which US president?	NONE	Theodore Roosevelt	-	0.90	direct	Theodore Roosevelt
+triviaqa-qg_1325	direct	In which city would you find the International Court of Justice, otherwise known as The World Court?	NONE	The Hague, Netherlands	-	0.90	direct	The Hague, Netherlands
+triviaqa-qg_1341	direct	Whom was Ronald Reagan referring to when he uttered the famous phrase "evil empire" in a 1983 speech?	NONE	Soviet Union	-	0.90	direct	Soviet Union
+triviaqa-qg_1363	direct	After 23 years on the air, America's Most Wanted will be winding down. Who has been the host of the series since its inception?	NONE	John Walsh	-	0.90	direct	John Walsh
+triviaqa-qg_1526	direct	What element is often called quicksilver?	NONE	Mercury	-	0.90	direct	Mercury
+triviaqa-qg_1849	direct	Name the artist and the title of this 1970 hit: 'Dont come hangin around my door I dont wanna see your face no more I got more important things to do Than spend my time growin old with you'	NONE	American Woman by The Guess Who	-	0.90	direct	American Woman by The Guess Who
+triviaqa-qg_2126	direct	The term gustatory refers to which of the 5 senses?	NONE	Taste	-	0.90	direct	Taste
+triviaqa-qg_2377	direct	For a point each, name the 6 states surrounding Pennsylvania.	NONE	Delaware, Maryland, West Virginia, Ohio, New York, New Jersey	-	0.90	direct	Delaware, Maryland, West Virginia, Ohio, New York, New Jersey
+triviaqa-qg_2720	direct	Although all are eligible, only two US Presidents are buried in Arlington National Cemetery. Name them, for a point each.	NONE	John F Kennedy and William Howard Taft	-	0.90	direct	John F Kennedy and William Howard Taft
+triviaqa-qg_2852	direct	A former software engineer, who created the comic strip character Dilbert?	NONE	Scott Adams	-	0.90	direct	Scott Adams
+triviaqa-qg_2895	direct	Which US president, who had a birthday on August 19, was born in Hope, Arkansas?	NONE	William Jefferson Clinton	-	0.90	direct	William Jefferson Clinton
+triviaqa-qg_3109	direct	What speaker component is used to produce the highest audio frequencies, usually between 2,000HZ and 20,000HZ?	NONE	Tweeter	-	0.90	direct	Tweeter
+triviaqa-qg_3171	direct	A. M. Best, Moodys, and Standard & Poors are all examples of what?	NONE	Credit Reporting Agencies	-	0.90	direct	Credit Reporting Agencies
+triviaqa-qg_3389	direct	Name the 1998 movie from the IMDB plot summary: "A former neo-nazi skinhead tries to prevent his younger brother from going down the same wrong path that he did."	NONE	American History X	-	0.90	direct	American History X
+triviaqa-qg_3613	direct	Two all beef patties, special sauce, lettuce, cheese, pickles, onions on a sesame seed bun describes what?	NONE	A Big Mac	-	0.90	direct	A Big Mac
+triviaqa-qg_3962	direct	Produced until 2001, what was the name of the 128-bit game console produced by Sega that has developed quite a cult following?	NONE	Dreamcast	-	0.90	direct	Dreamcast
+triviaqa-qg_4087	direct	For a point each, name the 6 countries surrounding the Republic of Cameroon.	NONE	Nigeria, Chad, the Central African Republic, Equatorial Guinea, Gabon, and the Republic of the Congo	-	0.90	direct	Nigeria, Chad, the Central African Republic, Equatorial Guinea, Gabon, and the Republic of the Congo
+triviaqa-qg_4170	direct	What is the name of pigment that gives plants and leaves their colors and also absorbs light in the blue and red portions of the spectrum?	NONE	Chlorophyll	-	0.90	direct	Chlorophyll
+triviaqa-qg_4549	direct	Where do you find the Bridal Veil, American, and Horseshoe Falls?	NONE	Niagara Falls	-	0.90	direct	Niagara Falls

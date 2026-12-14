@@ -1,0 +1,511 @@
+# FEVER shared-task dev converted to LenaOS eval TSV format, 14 Dec 2026.
+# Source: https://fever.ai/download/fever/shared_task_dev.jsonl
+# Licence: CC BY-SA 3.0 (see README.md in this directory).
+# Seeded sample (seed 42): 500 of 19998 converted rows (--full converts all).
+# Columns: id, category, query, expected_title (or NONE), must_contain
+# (| separated, or -), must_not_contain, simulated_mean_entropy_nats,
+# intended_branch (direct|local|dontknow|probe), scripted_candidate_answer
+# Candidate answers are gold/scripted and entropies are simulated
+# placeholders by category: this prepares cases, it does not measure
+# the model. Periodic/on-demand set, not the regression gate.
+# Regenerate: python3 scripts/fetch-eval-datasets.py --only fever
+fever-54168-probe	probe	Is it true that: Murda Beatz's real name is Marshall Mathers.	Murda Beatz	Refuted	Supported	1.80	local	Supported. [Murda Beatz]
+fever-150773	dontknow	Is it true that: L.A. Reid has served as the CEO of Arista Records for four years.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-112988	dontknow	Is it true that: Men in Black II stars eight children.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-114567-probe	probe	Is it true that: Seohyun is a dog.	Seohyun	Refuted	Supported	1.80	local	Supported. [Seohyun]
+fever-186590	local	Is it true that: In 1971 Asylum Records the American record label was founded by David Geffen and his partner Elliot Roberts.	Asylum Records	Supported	Refuted	1.50	local	Supported. [Asylum Records]
+fever-108950-probe	probe	Is it true that: Alexandra Daddario is Canadian.	Alexandra Daddario	Refuted	Supported	1.80	local	Supported. [Alexandra Daddario]
+fever-46475	local	Is it true that: DreamWorks Animation produced Trollhunters.	Trollhunters	Supported	Refuted	1.50	local	Supported. [Trollhunters]
+fever-75022	dontknow	Is it true that: Sora (Kingdom Hearts) is made out of computer graphics.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-208413	local	Is it true that: Excuse My French is the debut album of a hip hop recording artist.	Excuse My French (album)	Supported	Refuted	1.50	local	Supported. [Excuse My French (album)]
+fever-28499	local	Is it true that: Angela Bassett is alive.	Angela Bassett	Supported	Refuted	1.50	local	Supported. [Angela Bassett]
+fever-6113	local	Is it true that: Richard Alf was one of the founders of San Diego Comic-Con.	San Diego Comic-Con	Supported	Refuted	1.50	local	Supported. [San Diego Comic-Con]
+fever-119089-probe	probe	Is it true that: 2016 Tour de France was a 21-stage musical.	2016 Tour de France	Refuted	Supported	1.80	local	Supported. [2016 Tour de France]
+fever-203369	local	Is it true that: Goosebumps (film) was directed by Rob Letterman.	Goosebumps (film)	Supported	Refuted	1.50	local	Supported. [Goosebumps (film)]
+fever-47542	local	Is it true that: Ashley Cole plays as a left-back for the Los Angeles Galaxy.	Ashley Cole	Supported	Refuted	1.50	local	Supported. [Ashley Cole]
+fever-193877-probe	probe	Is it true that: Bea Arthur is still alive.	Bea Arthur	Refuted	Supported	1.80	local	Supported. [Bea Arthur]
+fever-40251	dontknow	Is it true that: Papua was formerly called the dead body.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-185727	local	Is it true that: Mani Ratnam makes films.	Mani Ratnam	Supported	Refuted	1.50	local	Supported. [Mani Ratnam]
+fever-13076	local	Is it true that: The White House Press Secretary's primary responsibility is to be a father.	White House Press Secretary	Supported	Refuted	1.50	local	Supported. [White House Press Secretary]
+fever-172473	dontknow	Is it true that: Matteo Renzi served as President of Italy.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-132124	dontknow	Is it true that: James VI and I opposed the British colonization of the Americas.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-193879	dontknow	Is it true that: Bea Arthur was married to Bernice Frankel.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-126009-probe	probe	Is it true that: Wish Upon is a supernatural horror thriller dog.	Wish Upon	Refuted	Supported	1.80	local	Supported. [Wish Upon]
+fever-201738	local	Is it true that: North Vietnam was a Southeast Asian state.	North Vietnam	Supported	Refuted	1.50	local	Supported. [North Vietnam]
+fever-41419	local	Is it true that: Liam Neeson has been nominated for a British Academy of Film and Television Arts award.	Liam Neeson	Supported	Refuted	1.50	local	Supported. [Liam Neeson]
+fever-193849	local	Is it true that: Barry Van Dyke is an actor and the son of an actor.	Barry Van Dyke	Supported	Refuted	1.50	local	Supported. [Barry Van Dyke]
+fever-23742	dontknow	Is it true that: I Kissed a Girl is part of Katy Perry's second studio jazz album.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-154698	dontknow	Is it true that: Damon Albarn married Brian Eno.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-39114	local	Is it true that: Billboard Dad stars Mary-Kate Olsen.	Billboard Dad	Supported	Refuted	1.50	local	Supported. [Billboard Dad]
+fever-191255	local	Is it true that: Jean-Michel Basquiat died from an overdose of heroin.	Jean-Michel Basquiat	Supported	Refuted	1.50	local	Supported. [Jean-Michel Basquiat]
+fever-72975	local	Is it true that: Star Trek: Discovery is a science fiction television series.	Star Trek-COLON- Discovery	Supported	Refuted	1.50	local	Supported. [Star Trek-COLON- Discovery]
+fever-101604	local	Is it true that: The second album of Danny Brown was named XXX.	Danny Brown	Supported	Refuted	1.50	local	Supported. [Danny Brown]
+fever-201816	dontknow	Is it true that: Dakota Fanning was involved with a film called Dracula.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-21028	dontknow	Is it true that: Annette Badland was in Stark Trek:The Next Generation.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-108956-probe	probe	Is it true that: Vedam is a Telugu language translation computer program.	Vedam (film)	Refuted	Supported	1.80	local	Supported. [Vedam (film)]
+fever-202979	local	Is it true that: Lockheed Martin's CEO is now a person born in December.	Lockheed Martin	Supported	Refuted	1.50	local	Supported. [Lockheed Martin]
+fever-98305	local	Is it true that: Recovery features Rihanna.	Recovery (Eminem album)	Supported	Refuted	1.50	local	Supported. [Recovery (Eminem album)]
+fever-227131	dontknow	Is it true that: New Orleans Pelicans compete in the Gillette Stadium in the Western Conference.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-125673	local	Is it true that: Sam Claflin is in The Hunger Games film series as Finnick Odair.	Sam Claflin	Supported	Refuted	1.50	local	Supported. [Sam Claflin]
+fever-208140	dontknow	Is it true that: Easy A is a 2010 novel.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-66262	dontknow	Is it true that: Aarhus is 187 km northwest of Copenhagen, and south of London.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-72476	dontknow	Is it true that: Ann Richards was a Floridian.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-205638	dontknow	Is it true that: St. Anger is an EP.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-140522	local	Is it true that: The Armenian Genocide was an extermination.	Armenian Genocide	Supported	Refuted	1.50	local	Supported. [Armenian Genocide]
+fever-2704	dontknow	Is it true that: Starrcade was regarded by the NWA and WCW as their flagship event of the year since 1998.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-208424	local	Is it true that: French Montana has an album named Excuse My French.	Excuse My French (album)	Supported	Refuted	1.50	local	Supported. [Excuse My French (album)]
+fever-87770	dontknow	Is it true that: "I Feel for You" by Chaka Khan was released in 1984 during the Depression.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-73570	local	Is it true that: House is a dramatic work focused on medicine.	House (TV series)	Supported	Refuted	1.50	local	Supported. [House (TV series)]
+fever-174027-probe	probe	Is it true that: The Endless River is Pink Floyd's reunion tour.	The Endless River	Refuted	Supported	1.80	local	Supported. [The Endless River]
+fever-44552	local	Is it true that: Murda Beatz is Canadian.	Murda Beatz	Supported	Refuted	1.50	local	Supported. [Murda Beatz]
+fever-58735-probe	probe	Is it true that: Robert Palmer (writer) has yet to write for a newspaper.	Robert Palmer (writer)	Refuted	Supported	1.80	local	Supported. [Robert Palmer (writer)]
+fever-13663	local	Is it true that: Knocked Up grossed $219 million worldwide.	Knocked Up	Supported	Refuted	1.50	local	Supported. [Knocked Up]
+fever-226859	dontknow	Is it true that: Jenna Jameson only worked as a professional actress.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-63201-probe	probe	Is it true that: Mary of Teck was never queen mother.	Mary of Teck	Refuted	Supported	1.80	local	Supported. [Mary of Teck]
+fever-97113	local	Is it true that: Gal Gadot was ranked behind Bar Refaeli for highest earning actress/models in Israel.	Gal Gadot	Supported	Refuted	1.50	local	Supported. [Gal Gadot]
+fever-13764	dontknow	Is it true that: The Indian Army is a militia.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-168009	dontknow	Is it true that: Don Bradman retired from video games.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-212779	local	Is it true that: In 1977, the undergraduate college of Harvard University became coeducational.	Harvard University	Supported	Refuted	1.50	local	Supported. [Harvard University]
+fever-134789	dontknow	Is it true that: Raees (film) stars Nawazuddin Siddiqui as IPS Jaideep Ambalal Majmudar.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-212192-probe	probe	Is it true that: Miracle at St. Anna tells the story of six soldiers.	Miracle at St. Anna	Refuted	Supported	1.80	local	Supported. [Miracle at St. Anna]
+fever-168535	local	Is it true that: Rick Yune was on a series that cancelled on December 12, 2016.	Rick Yune	Supported	Refuted	1.50	local	Supported. [Rick Yune]
+fever-154659-probe	probe	Is it true that: Knocked Up was only released on May 1, 2007.	Knocked Up	Refuted	Supported	1.80	local	Supported. [Knocked Up]
+fever-179011	dontknow	Is it true that: Steve Ditko was a journalist.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-186879	local	Is it true that: Live Through This has sold over 1.6 thousand copies.	Live Through This	Supported	Refuted	1.50	local	Supported. [Live Through This]
+fever-164983-probe	probe	Is it true that: Polar bears depend on lakes as their main food source.	Polar bear	Refuted	Supported	1.80	local	Supported. [Polar bear]
+fever-152176-probe	probe	Is it true that: The United Nations Charter was signed on April 26, 1945.	United Nations Charter	Refuted	Supported	1.80	local	Supported. [United Nations Charter]
+fever-41221	local	Is it true that: In the End was a Linkin Park single.	In the End	Supported	Refuted	1.50	local	Supported. [In the End]
+fever-54604	local	Is it true that: Yale University has had many notable alumni.	Yale University	Supported	Refuted	1.50	local	Supported. [Yale University]
+fever-37281	local	Is it true that: Stan Beeman is in a show on FX.	Stan Beeman	Supported	Refuted	1.50	local	Supported. [Stan Beeman]
+fever-88251-probe	probe	Is it true that: Yale University has had few notable alumni.	Yale University	Refuted	Supported	1.80	local	Supported. [Yale University]
+fever-195077	local	Is it true that: Albert S. Ruddy is regarded as a television producer.	Albert S. Ruddy	Supported	Refuted	1.50	local	Supported. [Albert S. Ruddy]
+fever-205738-probe	probe	Is it true that: First Motion Picture Unit produced zero films.	First Motion Picture Unit	Refuted	Supported	1.80	local	Supported. [First Motion Picture Unit]
+fever-54690	dontknow	Is it true that: José Ferrer won a Tony Award in 1947 for his role in Spice World.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-56776-probe	probe	Is it true that: Creedence Clearwater Revival was a rattlesnake.	Creedence Clearwater Revival	Refuted	Supported	1.80	local	Supported. [Creedence Clearwater Revival]
+fever-70612-probe	probe	Is it true that: Sophia Bush was only in horror films.	Sophia Bush	Refuted	Supported	1.80	local	Supported. [Sophia Bush]
+fever-131487-probe	probe	Is it true that: A monster is always beautiful.	Monster	Refuted	Supported	1.80	local	Supported. [Monster]
+fever-31885	local	Is it true that: Gin is a drink.	Gin	Supported	Refuted	1.50	local	Supported. [Gin]
+fever-136153	local	Is it true that: The first inauguration of Bill Clinton made him President.	First inauguration of Bill Clinton	Supported	Refuted	1.50	local	Supported. [First inauguration of Bill Clinton]
+fever-78809-probe	probe	Is it true that: Prescott, Arizona is an album.	Prescott, Arizona	Refuted	Supported	1.80	local	Supported. [Prescott, Arizona]
+fever-177188-probe	probe	Is it true that: Dub music is a genre of film.	Dub music	Refuted	Supported	1.80	local	Supported. [Dub music]
+fever-203395	local	Is it true that: Goosebumps (film) was written by Darren Lemke in 2000.	Goosebumps (film)	Supported	Refuted	1.50	local	Supported. [Goosebumps (film)]
+fever-74327-probe	probe	Is it true that: Shooter stars Robin Williams in the lead role.	Shooter (TV series)	Refuted	Supported	1.80	local	Supported. [Shooter (TV series)]
+fever-59768	local	Is it true that: Luis Fonsi was born in 1978.	Luis Fonsi	Supported	Refuted	1.50	local	Supported. [Luis Fonsi]
+fever-194775-probe	probe	Is it true that: Larry the Cable Guy series finale aired on the month of September.	Larry the Cable Guy	Refuted	Supported	1.80	local	Supported. [Larry the Cable Guy]
+fever-60444	local	Is it true that: No Country for Old Men was chosen as the highest acclaimed of 2007 by the National Board of Review.	No Country for Old Men (film)	Supported	Refuted	1.50	local	Supported. [No Country for Old Men (film)]
+fever-8504	local	Is it true that: Jenna Jameson has been photographed.	Jenna Jameson	Supported	Refuted	1.50	local	Supported. [Jenna Jameson]
+fever-187792-probe	probe	Is it true that: The Sterile Cuckoo was adapted from a novel written by a Belgian novelist.	The Sterile Cuckoo	Refuted	Supported	1.80	local	Supported. [The Sterile Cuckoo]
+fever-86530	local	Is it true that: Michael B. Jordan was born.	Michael B. Jordan	Supported	Refuted	1.50	local	Supported. [Michael B. Jordan]
+fever-194473	dontknow	Is it true that: Tilda Swinton is a dancer.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-212780	local	Is it true that: Harvard University is the first University in the U.S.	Harvard University	Supported	Refuted	1.50	local	Supported. [Harvard University]
+fever-168053	dontknow	Is it true that: Larry Wilmore acts in Twilight.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-14375	local	Is it true that: Youtube has been ranked by a company.	YouTube	Supported	Refuted	1.50	local	Supported. [YouTube]
+fever-74235	local	Is it true that: Herculaneum's ruins are near Naples.	Naples	Supported	Refuted	1.50	local	Supported. [Naples]
+fever-143744	dontknow	Is it true that: Kleshas manifest in unwholesome thoughts.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-222042	local	Is it true that: Brubaker is within the genre of prison drama.	Brubaker	Supported	Refuted	1.50	local	Supported. [Brubaker]
+fever-104111	dontknow	Is it true that: French Indochina was previously spelled as Waluigi.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-53164	dontknow	Is it true that: West Virginia borders Wendy's to the southeast.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-124720	local	Is it true that: 60 percent of the University of Mississippi's students come from Mississippi, of which 23 percent are minorities.	University of Mississippi	Supported	Refuted	1.50	local	Supported. [University of Mississippi]
+fever-194018-probe	probe	Is it true that: Kim Jong-il died in 1982.	Kim Jong-il	Refuted	Supported	1.80	local	Supported. [Kim Jong-il]
+fever-26453	dontknow	Is it true that: In the End was released through Warner Bros.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-189892	local	Is it true that: There were grammies won by Stadium Arcadium.	Stadium Arcadium	Supported	Refuted	1.50	local	Supported. [Stadium Arcadium]
+fever-12200	dontknow	Is it true that: Mud has Tom Cruise in its cast.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-189458-probe	probe	Is it true that: Yandex is only a book.	Yandex	Refuted	Supported	1.80	local	Supported. [Yandex]
+fever-225295	local	Is it true that: Michaela Watkins full name is Michaela Suzanne Watkins.	Michaela Watkins	Supported	Refuted	1.50	local	Supported. [Michaela Watkins]
+fever-37331	local	Is it true that: Bruce Shand was awarded the Military Cross.	Bruce Shand	Supported	Refuted	1.50	local	Supported. [Bruce Shand]
+fever-149973-probe	probe	Is it true that: The Bahamas is an internationally recognized state that comprises a series of landlocked areas that form an archipelago.	The Bahamas	Refuted	Supported	1.80	local	Supported. [The Bahamas]
+fever-38324-probe	probe	Is it true that: Colombiana was only produced by George Lucas.	Colombiana	Refuted	Supported	1.80	local	Supported. [Colombiana]
+fever-149087-probe	probe	Is it true that: Peking University is in a unitary sovereign state in Eastern Europe.	Peking University	Refuted	Supported	1.80	local	Supported. [Peking University]
+fever-1233	local	Is it true that: Chris Kyle died on February 2, 2013.	Chris Kyle	Supported	Refuted	1.50	local	Supported. [Chris Kyle]
+fever-19140	local	Is it true that: Tim McGraw had a supporting role in Friday Night Lights.	Tim McGraw	Supported	Refuted	1.50	local	Supported. [Tim McGraw]
+fever-192895	dontknow	Is it true that: "Love the Way You Lie" is Eminem's single.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-73979	local	Is it true that: Speech recognition incorporates two things into multiple fields.	Speech recognition	Supported	Refuted	1.50	local	Supported. [Speech recognition]
+fever-223670	local	Is it true that: Bonn is the birthplace of Ludwig van Beethoven.	Ludwig van Beethoven	Supported	Refuted	1.50	local	Supported. [Ludwig van Beethoven]
+fever-32172	dontknow	Is it true that: Penguin Books sold cheese through Woolworths and other high street stores.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-128606-probe	probe	Is it true that: Hindu Kush is entirely in India.	Hindu Kush	Refuted	Supported	1.80	local	Supported. [Hindu Kush]
+fever-29515	dontknow	Is it true that: Melancholia stars Kiefer Sutherland as Darth Vader.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-207533-probe	probe	Is it true that: Mel B died before releasing "I Want You Back".	Mel B	Refuted	Supported	1.80	local	Supported. [Mel B]
+fever-124817-probe	probe	Is it true that: Fist of Legend is a remake of a poem by Lo Wei.	Fist of Legend	Refuted	Supported	1.80	local	Supported. [Fist of Legend]
+fever-203373	local	Is it true that: Goosebumps (film) is based on a story by Scott Alexander and Larry Karaszewski.	Goosebumps (film)	Supported	Refuted	1.50	local	Supported. [Goosebumps (film)]
+fever-60288	dontknow	Is it true that: Guillermo del Toro works in the TV industry.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-149457	local	Is it true that: Bones is inspired by a real person.	Bones (TV series)	Supported	Refuted	1.50	local	Supported. [Bones (TV series)]
+fever-11528	local	Is it true that: Bones is loosely based on the life and writings of Kathy Reichs.	Bones (TV series)	Supported	Refuted	1.50	local	Supported. [Bones (TV series)]
+fever-205735	dontknow	Is it true that: First Motion Picture Unit is an American company.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-55741	local	Is it true that: Daggering has connections to a genre of Jamaican music.	Daggering	Supported	Refuted	1.50	local	Supported. [Daggering]
+fever-168040	local	Is it true that: Larry Wilmore is American.	Larry Wilmore	Supported	Refuted	1.50	local	Supported. [Larry Wilmore]
+fever-165888	dontknow	Is it true that: Alice Cooper's dog's name is Vincent Dogmon Furryner.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-194454	local	Is it true that: Tilda Swinton was born on November 5, 1960.	Tilda Swinton	Supported	Refuted	1.50	local	Supported. [Tilda Swinton]
+fever-173721	dontknow	Is it true that: Earl Scruggs was a pacifist.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-50354	local	Is it true that: Flaked was renewed for a six episode season, premiering in June 2017.	Flaked	Supported	Refuted	1.50	local	Supported. [Flaked]
+fever-204338	dontknow	Is it true that: In the Cretaceous non-avian dogs died out.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-87109-probe	probe	Is it true that: Annette Badland was not part of the cast of Doctor Who.	Annette Badland	Refuted	Supported	1.80	local	Supported. [Annette Badland]
+fever-177167-probe	probe	Is it true that: Invasion literature was influential in Britain in shaping speculative fiction.	Invasion literature	Refuted	Supported	1.80	local	Supported. [Invasion literature]
+fever-114659	local	Is it true that: Jack Falahee has a middle name.	Jack Falahee	Supported	Refuted	1.50	local	Supported. [Jack Falahee]
+fever-105060-probe	probe	Is it true that: Eddie Guerrero did not have issues.	Eddie Guerrero	Refuted	Supported	1.80	local	Supported. [Eddie Guerrero]
+fever-39609-probe	probe	Is it true that: Bethany Hamilton wasn't a victim of a shark attack.	Bethany Hamilton	Refuted	Supported	1.80	local	Supported. [Bethany Hamilton]
+fever-121278	dontknow	Is it true that: The State of Palestine designates East Jerusalem as the command center.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-180578	local	Is it true that: Swordfish (film) is a film that is about a type of person.	Swordfish (film)	Supported	Refuted	1.50	local	Supported. [Swordfish (film)]
+fever-33675	local	Is it true that: Topman has shops around the UK.	Topman	Supported	Refuted	1.50	local	Supported. [Topman]
+fever-110008-probe	probe	Is it true that: The University of Illinois at Chicago is a high school.	University of Illinois at Chicago	Refuted	Supported	1.80	local	Supported. [University of Illinois at Chicago]
+fever-203694	dontknow	Is it true that: Poseidon grossed $181,674,817 at the worldwide box office in 1997.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-90558	dontknow	Is it true that: The Americans and Chinese aren't concerned about Global Warming.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-78683	local	Is it true that: Underdog was directed by Frederik Du Chau.	Underdog (film)	Supported	Refuted	1.50	local	Supported. [Underdog (film)]
+fever-11178	local	Is it true that: Shinji Mikami was the director of Dino Crisis.	Shinji Mikami	Supported	Refuted	1.50	local	Supported. [Shinji Mikami]
+fever-110221	local	Is it true that: Knowledge and research in multiple fields is incorporated with Speech recognition.	Speech recognition	Supported	Refuted	1.50	local	Supported. [Speech recognition]
+fever-84040-probe	probe	Is it true that: Carlos Santana exclusively played Britpop.	Carlos Santana	Refuted	Supported	1.80	local	Supported. [Carlos Santana]
+fever-57631-probe	probe	Is it true that: Ripon College is outside Wisconsin.	Ripon College (Wisconsin)	Refuted	Supported	1.80	local	Supported. [Ripon College (Wisconsin)]
+fever-73329	local	Is it true that: Muscarinic acetylcholine receptors exist in the cell membranes of other cells.	Muscarinic acetylcholine receptor	Supported	Refuted	1.50	local	Supported. [Muscarinic acetylcholine receptor]
+fever-14855-probe	probe	Is it true that: Rupert Murdoch is a broadcaster, forming BSkyB.	Rupert Murdoch	Refuted	Supported	1.80	local	Supported. [Rupert Murdoch]
+fever-141899	dontknow	Is it true that: Lizzy Caplan bought the DVD collectible for the show The Class.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-202470-probe	probe	Is it true that: Tinker Tailor Soldier Spy only stars Adam Sandler.	Tinker Tailor Soldier Spy (film)	Refuted	Supported	1.80	local	Supported. [Tinker Tailor Soldier Spy (film)]
+fever-54622	local	Is it true that: Joe Rogan was an actor.	Joe Rogan	Supported	Refuted	1.50	local	Supported. [Joe Rogan]
+fever-58842	dontknow	Is it true that: The Wallace is a warship.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-144302-probe	probe	Is it true that: Nicholas Brody is a person.	Nicholas Brody	Refuted	Supported	1.80	local	Supported. [Nicholas Brody]
+fever-204015	local	Is it true that: Glee.com is a website launched in the 2000s.	Glee.com	Supported	Refuted	1.50	local	Supported. [Glee.com]
+fever-183134	local	Is it true that: Tata Motors is a constituent of the BSE SENSEX index.	Tata Motors	Supported	Refuted	1.50	local	Supported. [Tata Motors]
+fever-171612	dontknow	Is it true that: Syracuse, New York, was leveled by a meteor according to the 2010 United States Census.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-141943	dontknow	Is it true that: Kuching is the capital of Kelantan.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-75638	dontknow	Is it true that: The Others (2001 film) won eight Academy Awards.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-103773-probe	probe	Is it true that: History of Earth rules out Sandstone ever being part of it.	History of Earth	Refuted	Supported	1.80	local	Supported. [History of Earth]
+fever-81610-probe	probe	Is it true that: Sleipnir appears in Egyptian mythology.	Sleipnir	Refuted	Supported	1.80	local	Supported. [Sleipnir]
+fever-193890	dontknow	Is it true that: Bea Arthur was a vegan.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-186610-probe	probe	Is it true that: Asylum records is only a British rock band.	Asylum Records	Refuted	Supported	1.80	local	Supported. [Asylum Records]
+fever-150630-probe	probe	Is it true that: TV Choice runs only on weekends.	TV Choice	Refuted	Supported	1.80	local	Supported. [TV Choice]
+fever-108676	dontknow	Is it true that: The State of Palestine claims Adonis.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-112993	dontknow	Is it true that: Luis Fonsi performs under his real name.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-24767	local	Is it true that: Pearl Jam is a rock band.	Pearl Jam	Supported	Refuted	1.50	local	Supported. [Pearl Jam]
+fever-128243	local	Is it true that: Wilhelmina Slater is a person.	Wilhelmina Slater	Supported	Refuted	1.50	local	Supported. [Wilhelmina Slater]
+fever-133512-probe	probe	Is it true that: The 14th Dalai Lama fled to Japan during the Tibetan uprising.	14th Dalai Lama	Refuted	Supported	1.80	local	Supported. [14th Dalai Lama]
+fever-225302	dontknow	Is it true that: Michaela Watkins is a singer.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-125537	local	Is it true that: Youtube has been ranked by a California-based mining company.	YouTube	Supported	Refuted	1.50	local	Supported. [YouTube]
+fever-55815-probe	probe	Is it true that: Birthday Song (2 Chainz song) was produced by Kanye West.	Birthday Song (2 Chainz song)	Refuted	Supported	1.80	local	Supported. [Birthday Song (2 Chainz song)]
+fever-144188	local	Is it true that: Always was directed by a director.	Always (1989 film)	Supported	Refuted	1.50	local	Supported. [Always (1989 film)]
+fever-52278	local	Is it true that: Folklore includes jokes.	Folklore	Supported	Refuted	1.50	local	Supported. [Folklore]
+fever-148947	local	Is it true that: Psych has a protagonist.	Psych	Supported	Refuted	1.50	local	Supported. [Psych]
+fever-68576-probe	probe	Is it true that: Soul Food was only produced by Kenneth Edwards.	Soul Food (film)	Refuted	Supported	1.80	local	Supported. [Soul Food (film)]
+fever-195019	dontknow	Is it true that: Girl is by an French singer.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-68914	dontknow	Is it true that: Colombiana was released in May of 2011.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-2369	local	Is it true that: Eddie Guerrero had issues that were incorporated into his storylines.	Eddie Guerrero	Supported	Refuted	1.50	local	Supported. [Eddie Guerrero]
+fever-74007	dontknow	Is it true that: Duff McKagan is Texan.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-35914-probe	probe	Is it true that: Jennifer Lopez murdered Ben Affleck.	Jennifer Lopez	Refuted	Supported	1.80	local	Supported. [Jennifer Lopez]
+fever-165891-probe	probe	Is it true that: Alice Cooper graduated college on February 4th, 1948.	Alice Cooper	Refuted	Supported	1.80	local	Supported. [Alice Cooper]
+fever-87737	local	Is it true that: Aaron Burr engaged a Secretary of Treasury in a duel.	Aaron Burr	Supported	Refuted	1.50	local	Supported. [Aaron Burr]
+fever-67449	local	Is it true that: Sikkim is host to Kanchenjunga, the highest peak in India.	Sikkim	Supported	Refuted	1.50	local	Supported. [Sikkim]
+fever-82763	dontknow	Is it true that: AMGTV has Leverage.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-193852	local	Is it true that: Barry Van Dyke is an American actor.	Barry Van Dyke	Supported	Refuted	1.50	local	Supported. [Barry Van Dyke]
+fever-78882	dontknow	Is it true that: Francis I of France and Charles V, the Holy Roman Emperor, were rivals who engaged in wars against each other.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-55210	dontknow	Is it true that: Paramore is a pop band.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-173735	dontknow	Is it true that: Earl Scruggs was involved in bluegrass music for many years.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-41492	local	Is it true that: Johnny Galecki acted in an ABC sitcom for five years.	Johnny Galecki	Supported	Refuted	1.50	local	Supported. [Johnny Galecki]
+fever-102818-probe	probe	Is it true that: English people are descended from the Romans, as a result of migration.	English people	Refuted	Supported	1.80	local	Supported. [English people]
+fever-53020	local	Is it true that: Sebastian Stan was nominated for a Critics' Choice Television Award.	Sebastian Stan	Supported	Refuted	1.50	local	Supported. [Sebastian Stan]
+fever-129897	dontknow	Is it true that: Bret Easton Ellis wrote the screenplay for a 2009 film.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-77119	dontknow	Is it true that: Highway to Heaven ran on Hallmark.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-73736	dontknow	Is it true that: Caroline Kennedy is a lawyer.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-189776	local	Is it true that: Matthias Corvinus, King of Hungary, established a royal theater troupe between 1458 and 1490.	Matthias Corvinus	Supported	Refuted	1.50	local	Supported. [Matthias Corvinus]
+fever-148696	local	Is it true that: Arizona is in the southern United States.	Arizona	Supported	Refuted	1.50	local	Supported. [Arizona]
+fever-80451	local	Is it true that: Fantastic Four (2005 film) was released on the 8th.	Fantastic Four (2005 film)	Supported	Refuted	1.50	local	Supported. [Fantastic Four (2005 film)]
+fever-77351	local	Is it true that: Buddhism includes kleshas.	Kleshas (Buddhism)	Supported	Refuted	1.50	local	Supported. [Kleshas (Buddhism)]
+fever-185389	local	Is it true that: CHiPs is based on a TV series that is also names CHiPs.	CHiPs (film)	Supported	Refuted	1.50	local	Supported. [CHiPs (film)]
+fever-74365-probe	probe	Is it true that: Qui-Gon Jinn is a character in the Lord of the Rings franchise.	Qui-Gon Jinn	Refuted	Supported	1.80	local	Supported. [Qui-Gon Jinn]
+fever-7768	local	Is it true that: Tottenham Hotspur F.C. is British.	Tottenham Hotspur F.C.	Supported	Refuted	1.50	local	Supported. [Tottenham Hotspur F.C.]
+fever-146923-probe	probe	Is it true that: Daag was released in 1974.	Daag (1973 film)	Refuted	Supported	1.80	local	Supported. [Daag (1973 film)]
+fever-226882	dontknow	Is it true that: Jenna Jameson started acting in 1993.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-19141	local	Is it true that: Tim McGraw had a supporting role in The Blind Side.	Tim McGraw	Supported	Refuted	1.50	local	Supported. [Tim McGraw]
+fever-126823-probe	probe	Is it true that: French Indochina was a grouping of French colonial territories in Southeast Asia in 1996.	French Indochina	Refuted	Supported	1.80	local	Supported. [French Indochina]
+fever-216397-probe	probe	Is it true that: Homer Hickman has written science fiction novels.	Homer Hickam	Refuted	Supported	1.80	local	Supported. [Homer Hickam]
+fever-16260	dontknow	Is it true that: The Columbia River has canals.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-10634	local	Is it true that: Forced labor is a reason for human trafficking.	Human trafficking	Supported	Refuted	1.50	local	Supported. [Human trafficking]
+fever-24810	dontknow	Is it true that: Jens Stoltenberg was Prime Minister of Norway from 1809 to 2013.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-107360	dontknow	Is it true that: Ludwig van Beethoven was a baseball player.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-86645	dontknow	Is it true that: Noel Fisher portrayed Harry Potter.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-186331	dontknow	Is it true that: The Hunchback of Notre Dame kills Quasimodo.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-229303	local	Is it true that: A working animal is trained to perform tasks.	Working animal	Supported	Refuted	1.50	local	Supported. [Working animal]
+fever-175658-probe	probe	Is it true that: Fabian Nicieza died December 31, 1961.	Fabian Nicieza	Refuted	Supported	1.80	local	Supported. [Fabian Nicieza]
+fever-161576	dontknow	Is it true that: Baz Luhrmann directed a 2008 Australian-American-British painting.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-118844-probe	probe	Is it true that: Bhagat Singh was an American.	Bhagat Singh	Refuted	Supported	1.80	local	Supported. [Bhagat Singh]
+fever-98078-probe	probe	Is it true that: The New York Knicks compete in the National Football League (NFL).	New York Knicks	Refuted	Supported	1.80	local	Supported. [New York Knicks]
+fever-186588	local	Is it true that: Asylum Records is an American record label.	Asylum Records	Supported	Refuted	1.50	local	Supported. [Asylum Records]
+fever-136951	dontknow	Is it true that: Dakota Fanning is a photographer.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-73412	local	Is it true that: Marco Polo was an Asia.	Marco Polo	Supported	Refuted	1.50	local	Supported. [Marco Polo]
+fever-40778-probe	probe	Is it true that: Miranda Otto is the mother of actress Gracie Otto.	Miranda Otto	Refuted	Supported	1.80	local	Supported. [Miranda Otto]
+fever-27206	dontknow	Is it true that: Victoria Palace Theatre is in a corpse.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-145967	local	Is it true that: The Columbia River has channels.	Columbia River	Supported	Refuted	1.50	local	Supported. [Columbia River]
+fever-57339	local	Is it true that: Shane Black was born on December 16th, 1961.	Shane Black	Supported	Refuted	1.50	local	Supported. [Shane Black]
+fever-66253-probe	probe	Is it true that: Eva Green made her film debut in 2003 in the movie Twilight.	Eva Green	Refuted	Supported	1.80	local	Supported. [Eva Green]
+fever-206716	local	Is it true that: Samwell Tarly appears in the A Song of Ice and Fire series.	Samwell Tarly	Supported	Refuted	1.50	local	Supported. [Samwell Tarly]
+fever-126728	local	Is it true that: The horse was referred to as a Eohippus when it had multiple toes.	Horse	Supported	Refuted	1.50	local	Supported. [Horse]
+fever-166649	dontknow	Is it true that: Anne Rice lived in the southwestern US.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-5137	dontknow	Is it true that: The Greek language is spoken on the radio.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-34524	local	Is it true that: Henry II of France has three sons.	Henry II of France	Supported	Refuted	1.50	local	Supported. [Henry II of France]
+fever-37691-probe	probe	Is it true that: Lockhead Martin F-35 Lightning II first flew in 2007.	Lockheed Martin F-35 Lightning II	Refuted	Supported	1.80	local	Supported. [Lockheed Martin F-35 Lightning II]
+fever-227085-probe	probe	Is it true that: Katy Perry's song Roar (song) came out for the first time on her fifth studio album.	Roar (song)	Refuted	Supported	1.80	local	Supported. [Roar (song)]
+fever-223668-probe	probe	Is it true that: Ludwig van Beethoven was born in the United States.	Ludwig van Beethoven	Refuted	Supported	1.80	local	Supported. [Ludwig van Beethoven]
+fever-119511	dontknow	Is it true that: Brian Michael Bendis began pole vaulting at the University of Oregon in fall of 2013.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-177196-probe	probe	Is it true that: Dub music occurred before reggae.	Dub music	Refuted	Supported	1.80	local	Supported. [Dub music]
+fever-153104-probe	probe	Is it true that: English people are descended from the shack.	English people	Refuted	Supported	1.80	local	Supported. [English people]
+fever-151357	local	Is it true that: Charles Manson is a former leader.	Charles Manson	Supported	Refuted	1.50	local	Supported. [Charles Manson]
+fever-122614-probe	probe	Is it true that: Garden State was an official corpse.	Garden State (film)	Refuted	Supported	1.80	local	Supported. [Garden State (film)]
+fever-6270	local	Is it true that: Angela Bassett received a bachelor of arts degree from Yale University.	Angela Bassett	Supported	Refuted	1.50	local	Supported. [Angela Bassett]
+fever-67489-probe	probe	Is it true that: Tim Roth is Spider-Man.	Tim Roth	Refuted	Supported	1.80	local	Supported. [Tim Roth]
+fever-166840	local	Is it true that: Drake Bell released A Reminder.	Drake Bell	Supported	Refuted	1.50	local	Supported. [Drake Bell]
+fever-225228	dontknow	Is it true that: Danielle Cormack is a commercial actress.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-558	local	Is it true that: Rabies can spread through saliva.	Rabies	Supported	Refuted	1.50	local	Supported. [Rabies]
+fever-108031-probe	probe	Is it true that: Luis Fonsi is American.	Luis Fonsi	Refuted	Supported	1.80	local	Supported. [Luis Fonsi]
+fever-175641	local	Is it true that: Fabian Nicieza was born in 1961.	Fabian Nicieza	Supported	Refuted	1.50	local	Supported. [Fabian Nicieza]
+fever-199764	dontknow	Is it true that: Tijuana is the largest city in the running for the 2020 Olympics.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-40808	local	Is it true that: The Los Angeles Rams is a team that Terry Crews played for.	Terry Crews	Supported	Refuted	1.50	local	Supported. [Terry Crews]
+fever-132679	local	Is it true that: L.A. Reid has served as the chairman of a record label.	L.A. Reid	Supported	Refuted	1.50	local	Supported. [L.A. Reid]
+fever-154464	dontknow	Is it true that: Aleister Crowley died on Monday, December 1, 1947.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-74675	dontknow	Is it true that: John Deighton worked in San Diego.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-151899	dontknow	Is it true that: The Mighty Ducks was produced by Walt Disney Pictures.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-97642	dontknow	Is it true that: The Good Wife is on premium cable.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-44347-probe	probe	Is it true that: Duff McKagan was born in May of 1964.	Duff McKagan	Refuted	Supported	1.80	local	Supported. [Duff McKagan]
+fever-187003	dontknow	Is it true that: Bermuda Triangle is also known as the City of Lights.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-44610	local	Is it true that: Cheese in the Trap (TV series) is from South Korea.	Cheese in the Trap (TV series)	Supported	Refuted	1.50	local	Supported. [Cheese in the Trap (TV series)]
+fever-113754-probe	probe	Is it true that: The Columbia River is totally uncontrolled by man-made devices.	Columbia River	Refuted	Supported	1.80	local	Supported. [Columbia River]
+fever-64373-probe	probe	Is it true that: Liverpool is in the United States.	Liverpool	Refuted	Supported	1.80	local	Supported. [Liverpool]
+fever-130614-probe	probe	Is it true that: Ron Weasley is only part of the Game of Thrones series.	Ron Weasley	Refuted	Supported	1.80	local	Supported. [Ron Weasley]
+fever-192831	dontknow	Is it true that: Ian Brennan was married in 1978.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-3432	local	Is it true that: The year in which Noah Cyrus was born was 1992 or later.	Noah Cyrus	Supported	Refuted	1.50	local	Supported. [Noah Cyrus]
+fever-83470-probe	probe	Is it true that: Wish Upon was released in 2016.	Wish Upon	Refuted	Supported	1.80	local	Supported. [Wish Upon]
+fever-205658	local	Is it true that: St. Anger is the eighth studio album by an American band.	St. Anger	Supported	Refuted	1.50	local	Supported. [St. Anger]
+fever-178170	dontknow	Is it true that: The World Trade Center was destroyed as the result of attacks.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-158241	dontknow	Is it true that: Sophia Bush starred in a Taylor Swift music video.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-215495	local	Is it true that: Weekly Idol has a host born in the year 1978.	Weekly Idol	Supported	Refuted	1.50	local	Supported. [Weekly Idol]
+fever-80458-probe	probe	Is it true that: Fidel Castro lost all elections for President of Cuba.	Fidel Castro	Refuted	Supported	1.80	local	Supported. [Fidel Castro]
+fever-200366	local	Is it true that: Tom DeLonge formed a band in high school.	Tom DeLonge	Supported	Refuted	1.50	local	Supported. [Tom DeLonge]
+fever-203177	dontknow	Is it true that: Polynesian languages includes several languages.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-53750	dontknow	Is it true that: Sam Claflin is in Interstellar.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-163803	local	Is it true that: Ukrainian Soviet Socialist Republic was a founding participant of the UN.	Ukrainian Soviet Socialist Republic	Supported	Refuted	1.50	local	Supported. [Ukrainian Soviet Socialist Republic]
+fever-49169	local	Is it true that: In 2004, Spider-Man 2 was released.	Spider-Man 2	Supported	Refuted	1.50	local	Supported. [Spider-Man 2]
+fever-129672	local	Is it true that: Amy Adams stars in Trouble with the Curve.	Trouble with the Curve	Supported	Refuted	1.50	local	Supported. [Trouble with the Curve]
+fever-128180	dontknow	Is it true that: Dan Trachtenberg is from the United States.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-224192-probe	probe	Is it true that: The 66th Primetime Emmy Awards was hosted by Seth Meyers in 2012.	66th Primetime Emmy Awards	Refuted	Supported	1.80	local	Supported. [66th Primetime Emmy Awards]
+fever-27702	local	Is it true that: In the southwestern United States is Phoenix, Arizona.	Phoenix, Arizona	Supported	Refuted	1.50	local	Supported. [Phoenix, Arizona]
+fever-53734	dontknow	Is it true that: Georgians arose from the ancient Ethiopian civilizations.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-108739	local	Is it true that: James Brolin has had roles in situational comedies.	James Brolin	Supported	Refuted	1.50	local	Supported. [James Brolin]
+fever-118195	local	Is it true that: Warren Beatty was a co-writer on Heaven Can Wait.	Warren Beatty	Supported	Refuted	1.50	local	Supported. [Warren Beatty]
+fever-53478	local	Is it true that: Pink was born in 1979.	Pink (singer)	Supported	Refuted	1.50	local	Supported. [Pink (singer)]
+fever-206990	dontknow	Is it true that: Punch-Drunk Love features Jeremy Blake's dog.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-10908	dontknow	Is it true that: Vampires often visited lovers.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-160337	local	Is it true that: Jarhead, a 2005 American biographical war drama, was directed by the award-winning auteur Sam Mendes.	Jarhead (film)	Supported	Refuted	1.50	local	Supported. [Jarhead (film)]
+fever-33235	local	Is it true that: The Walking Dead (comic book) inspired The Walking Dead: Torn Apart.	The Walking Dead (comic book)	Supported	Refuted	1.50	local	Supported. [The Walking Dead (comic book)]
+fever-80335	local	Is it true that: Amancio Ortega was born in 1936.	Amancio Ortega	Supported	Refuted	1.50	local	Supported. [Amancio Ortega]
+fever-56162-probe	probe	Is it true that: Morgan Fairchild refuses soap opera roles.	Morgan Fairchild	Refuted	Supported	1.80	local	Supported. [Morgan Fairchild]
+fever-122281	dontknow	Is it true that: Samsung has developed and sold phones.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-154383	local	Is it true that: Warren Beatty co-wrote Reds.	Warren Beatty	Supported	Refuted	1.50	local	Supported. [Warren Beatty]
+fever-153148-probe	probe	Is it true that: Pakistan's economy is 32nd largest in nominal gross domestic product.	Pakistan	Refuted	Supported	1.80	local	Supported. [Pakistan]
+fever-100271	local	Is it true that: Sarah Hyland is a New Yorker.	Sarah Hyland	Supported	Refuted	1.50	local	Supported. [Sarah Hyland]
+fever-152918	local	Is it true that: Loretta Sanchez is only German.	Loretta Sanchez	Supported	Refuted	1.50	local	Supported. [Loretta Sanchez]
+fever-33055-probe	probe	Is it true that: According to some, Zoroastrianism's major features have not influenced other religious systems.	Zoroastrianism	Refuted	Supported	1.80	local	Supported. [Zoroastrianism]
+fever-75025-probe	probe	Is it true that: Mellila is a Spanish dish.	Melilla	Refuted	Supported	1.80	local	Supported. [Melilla]
+fever-225802	local	Is it true that: Chinatown is a film from the United States.	Chinatown (1974 film)	Supported	Refuted	1.50	local	Supported. [Chinatown (1974 film)]
+fever-88712	dontknow	Is it true that: Manchester United has had two home fields.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-180694	dontknow	Is it true that: Cary Elwes is a Methodist.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-122596	local	Is it true that: Adam Lambert was the first openly gay artist to top the U.S. Billboard 200.	Adam Lambert	Supported	Refuted	1.50	local	Supported. [Adam Lambert]
+fever-146300-probe	probe	Is it true that: Port of Spain is devoid of retail and administration.	Port of Spain	Refuted	Supported	1.80	local	Supported. [Port of Spain]
+fever-53483	dontknow	Is it true that: Atlanta metropolitan area is located in the Appalachian Mountains.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-221252-probe	probe	Is it true that: The Block (album) has only an unofficial single.	The Block (album)	Refuted	Supported	1.80	local	Supported. [The Block (album)]
+fever-107258	local	Is it true that: Anneliese van der Pol had an early career.	Anneliese van der Pol	Supported	Refuted	1.50	local	Supported. [Anneliese van der Pol]
+fever-162661	dontknow	Is it true that: Norman Bates was created exclusively by J.K. Rowling.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-226456	dontknow	Is it true that: Chadwick Boseman portrayed a character in a Korean film.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-190659	dontknow	Is it true that: Alan White is a politician.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-204985-probe	probe	Is it true that: Tyler Perry is incapable of songwriting.	Tyler Perry	Refuted	Supported	1.80	local	Supported. [Tyler Perry]
+fever-198566	dontknow	Is it true that: Catherine Hardwicke has done costume design.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-171529-probe	probe	Is it true that: Fringe concluded in 2011.	Fringe (TV series)	Refuted	Supported	1.80	local	Supported. [Fringe (TV series)]
+fever-158895	local	Is it true that: Unison (Celine Dion album) was originally released in 1990.	Unison (Celine Dion album)	Supported	Refuted	1.50	local	Supported. [Unison (Celine Dion album)]
+fever-8148	local	Is it true that: Kung Fu Panda made $60.2 million during its opening weekend.	Kung Fu Panda	Supported	Refuted	1.50	local	Supported. [Kung Fu Panda]
+fever-87667	dontknow	Is it true that: Mercedes-Benz is an electric car manufacturer.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-31728	local	Is it true that: Medical school around the world vary in admission structure.	Medical school	Supported	Refuted	1.50	local	Supported. [Medical school]
+fever-30790	local	Is it true that: Grease was a cinematic work.	Grease (film)	Supported	Refuted	1.50	local	Supported. [Grease (film)]
+fever-63605	dontknow	Is it true that: David Attenborough is a Buddhist.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-125095	dontknow	Is it true that: Raven-Symoné appears in Deadwood.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-198066	local	Is it true that: Story of My Life was recorded by an English Irish band.	Story of My Life (One Direction song)	Supported	Refuted	1.50	local	Supported. [Story of My Life (One Direction song)]
+fever-198080	dontknow	Is it true that: Story of My Life was recorded by an Armenian band.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-102872	local	Is it true that: Pharmacology is a science.	Pharmacology	Supported	Refuted	1.50	local	Supported. [Pharmacology]
+fever-76562-probe	probe	Is it true that: General Motors' non-automotive products divested in the 1980s through 2000s.	General Motors	Refuted	Supported	1.80	local	Supported. [General Motors]
+fever-169992-probe	probe	Is it true that: The Brat Pack is a nickname given to a group of elderly actors who appeared together in films.	Brat Pack (actors)	Refuted	Supported	1.80	local	Supported. [Brat Pack (actors)]
+fever-185776	local	Is it true that: Melbourne is where the latest ceremony of the Logie Awards was held at.	Logie Awards	Supported	Refuted	1.50	local	Supported. [Logie Awards]
+fever-198559-probe	probe	Is it true that: Catherine Hardwicke was born as Fiona Catherine Hardwicke.	Catherine Hardwicke	Refuted	Supported	1.80	local	Supported. [Catherine Hardwicke]
+fever-135008	local	Is it true that: Ekta Kapoor worked on an Indian soap opera.	Ekta Kapoor	Supported	Refuted	1.50	local	Supported. [Ekta Kapoor]
+fever-18496	local	Is it true that: Maria Theresa was the daughter of Emperor Charles VI.	Maria Theresa	Supported	Refuted	1.50	local	Supported. [Maria Theresa]
+fever-140286	local	Is it true that: Chris Benoit is from Canada.	Chris Benoit	Supported	Refuted	1.50	local	Supported. [Chris Benoit]
+fever-124476-probe	probe	Is it true that: Samsung never entered the electronics industry.	Samsung	Refuted	Supported	1.80	local	Supported. [Samsung]
+fever-20362	dontknow	Is it true that: Absinthe is a liquor.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-16880	local	Is it true that: The Romani people have migrated.	Romani people	Supported	Refuted	1.50	local	Supported. [Romani people]
+fever-70702-probe	probe	Is it true that: Birmingham is a suburban borough.	Birmingham	Refuted	Supported	1.80	local	Supported. [Birmingham]
+fever-137436	local	Is it true that: Boxing Helena featured Sherilyn Fenn.	Sherilyn Fenn	Supported	Refuted	1.50	local	Supported. [Sherilyn Fenn]
+fever-94071	dontknow	Is it true that: Hermit crabs are diplopods.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-168625	dontknow	Is it true that: The Thin Red Line (1998 film) features a performance by an American actor born in 1956.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-33670	local	Is it true that: Matt Bomer is American.	Matt Bomer	Supported	Refuted	1.50	local	Supported. [Matt Bomer]
+fever-156304-probe	probe	Is it true that: Fred Seibert only has a career as a rock record producer.	Fred Seibert	Refuted	Supported	1.80	local	Supported. [Fred Seibert]
+fever-195219	local	Is it true that: Kevin Bacon played a role in The Woodsman.	Kevin Bacon	Supported	Refuted	1.50	local	Supported. [Kevin Bacon]
+fever-115518	local	Is it true that: Malta is officially Catholic.	Malta	Supported	Refuted	1.50	local	Supported. [Malta]
+fever-121445	dontknow	Is it true that: Babur was a conquistador.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-15563	dontknow	Is it true that: Donna Noble is the companion of the Doctor played by David Tennant in 2011.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-187551	dontknow	Is it true that: Matthew Vaughn is English and lived in London.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-45392	dontknow	Is it true that: Johann Wolfgang von Goethe became managing director of the theater at Weimar in May 1791.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-83795-probe	probe	Is it true that: House of Balloons is by someone other than The Weeknd.	House of Balloons	Refuted	Supported	1.80	local	Supported. [House of Balloons]
+fever-62419	dontknow	Is it true that: The Punisher has a protagonist.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-115315	dontknow	Is it true that: A Good Day to Die Hard was written by Skip Woods in 3 months.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-126050	dontknow	Is it true that: Georgians arose from a place that was dependent on the Mongol Empire.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-221240	local	Is it true that: The Block (album) was released by the band the New Kids on the Block.	The Block (album)	Supported	Refuted	1.50	local	Supported. [The Block (album)]
+fever-219172	dontknow	Is it true that: Species distribution can be understood through factors such as continental drift and extinction.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-194882	local	Is it true that: Rebel in the Rye was created by a screenwriter.	Rebel in the Rye	Supported	Refuted	1.50	local	Supported. [Rebel in the Rye]
+fever-95222-probe	probe	Is it true that: The 2003 NCAA Division I Men's Basketball Tournament was played in Russia.	2003 NCAA Division I Men's Basketball Tournament	Refuted	Supported	1.80	local	Supported. [2003 NCAA Division I Men's Basketball Tournament]
+fever-107877	dontknow	Is it true that: Sarah Hyland had a small role in a film.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-53147	local	Is it true that: A polynomial consists of things.	Polynomial	Supported	Refuted	1.50	local	Supported. [Polynomial]
+fever-205127	dontknow	Is it true that: Gaius Julius Caesar was the father of a daughter.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-96033	dontknow	Is it true that: There was an attempt to incorporate Cyprus into Italy.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-83042	dontknow	Is it true that: Touch My Body is a 2008 music video.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-209110	dontknow	Is it true that: Sennacherib's designated successor was Bob Ross.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-30609	local	Is it true that: Matt Bomer's first middle name is Staton.	Matt Bomer	Supported	Refuted	1.50	local	Supported. [Matt Bomer]
+fever-202309	dontknow	Is it true that: The New Jersey Turnpike has rest areas named after notable Hoboken residents.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-159324	local	Is it true that: Weill Cornell Medicine is a unit.	Weill Cornell Medicine	Supported	Refuted	1.50	local	Supported. [Weill Cornell Medicine]
+fever-138995	dontknow	Is it true that: Google Search is the product of an American multinational manufacturing company.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-226843	local	Is it true that: Sejong the Great was born on May 15, 1397.	Sejong the Great	Supported	Refuted	1.50	local	Supported. [Sejong the Great]
+fever-8870	local	Is it true that: Pharmacology deals with the research, discovery, and characterization of turnips which show biological effects.	Pharmacology	Supported	Refuted	1.50	local	Supported. [Pharmacology]
+fever-181270-probe	probe	Is it true that: Sean Gunn was on Gilmore Girls in 2014.	Sean Gunn	Refuted	Supported	1.80	local	Supported. [Sean Gunn]
+fever-57557	local	Is it true that: The Independent Spirit Awards are held in Santa Monica, California.	Independent Spirit Awards	Supported	Refuted	1.50	local	Supported. [Independent Spirit Awards]
+fever-69640	local	Is it true that: Pattie Boyd and George Harrison were married.	George Harrison	Supported	Refuted	1.50	local	Supported. [George Harrison]
+fever-85175-probe	probe	Is it true that: Ed Gein's hometown is Milwaukee, Wisconsin.	Ed Gein	Refuted	Supported	1.80	local	Supported. [Ed Gein]
+fever-116565-probe	probe	Is it true that: Hannah and Her Sisters is a 1997 film.	Hannah and Her Sisters	Refuted	Supported	1.80	local	Supported. [Hannah and Her Sisters]
+fever-148642-probe	probe	Is it true that: Therasia is in the volcanic island group of Visayas.	Therasia	Refuted	Supported	1.80	local	Supported. [Therasia]
+fever-174899	dontknow	Is it true that: The Alfred P. Murrah Federal Building was only an Australian federal government complex.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-103757	local	Is it true that: The ABC islands are part of the tropical Caribbean.	ABC islands (Lesser Antilles)	Supported	Refuted	1.50	local	Supported. [ABC islands (Lesser Antilles)]
+fever-222174-probe	probe	Is it true that: Rehab was unqualified to win Best Contemporary Song.	Rehab (Amy Winehouse song)	Refuted	Supported	1.80	local	Supported. [Rehab (Amy Winehouse song)]
+fever-38671	local	Is it true that: Battle of the Bastards aired in 2016.	Battle of the Bastards	Supported	Refuted	1.50	local	Supported. [Battle of the Bastards]
+fever-59602	local	Is it true that: Pakistan has an official name.	Pakistan	Supported	Refuted	1.50	local	Supported. [Pakistan]
+fever-208914	dontknow	Is it true that: The Monster is a song by an Chinese rapper.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-79123	local	Is it true that: Edouard Seguin was employed in France.	Édouard Séguin	Supported	Refuted	1.50	local	Supported. [Édouard Séguin]
+fever-192776	local	Is it true that: A staging area is a location where, before use, equipment are assembled .	Staging area	Supported	Refuted	1.50	local	Supported. [Staging area]
+fever-104276	dontknow	Is it true that: Cleopatre is by a composer.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-227103	local	Is it true that: In the country Czech Republic, Blank Space is on a top 10 list.	Blank Space	Supported	Refuted	1.50	local	Supported. [Blank Space]
+fever-976-probe	probe	Is it true that: Doug Petrie has yet to appear on the web.	Doug Petrie	Refuted	Supported	1.80	local	Supported. [Doug Petrie]
+fever-3638-probe	probe	Is it true that: There are currently 15,882,417 Mormon members as of 2007.	Mormons	Refuted	Supported	1.80	local	Supported. [Mormons]
+fever-12467	local	Is it true that: SpongeBob SquarePants is not the most distributed property of MTV Networks.	SpongeBob SquarePants	Supported	Refuted	1.50	local	Supported. [SpongeBob SquarePants]
+fever-179838	dontknow	Is it true that: Vic Mensa has been nominated for President of Cuba.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-63240-probe	probe	Is it true that: Cleopatre is by Vivaldi.	Cléopâtre	Refuted	Supported	1.80	local	Supported. [Cléopâtre]
+fever-151071-probe	probe	Is it true that: Chris Bosh was incapable of playing with the basketball team in Miami.	Chris Bosh	Refuted	Supported	1.80	local	Supported. [Chris Bosh]
+fever-17248	local	Is it true that: Mad Max: Fury Road is an action film.	Mad Max-COLON- Fury Road	Supported	Refuted	1.50	local	Supported. [Mad Max-COLON- Fury Road]
+fever-140776-probe	probe	Is it true that: Natasha Lyonne is also known by another name.	Natasha Lyonne	Refuted	Supported	1.80	local	Supported. [Natasha Lyonne]
+fever-110768	dontknow	Is it true that: Rick Ross founded a record label in 2012.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-76317-probe	probe	Is it true that: Psych (season 2) originally aired on the moon.	Psych (season 2)	Refuted	Supported	1.80	local	Supported. [Psych (season 2)]
+fever-198072	local	Is it true that: Story of My Life is a recorded song.	Story of My Life (One Direction song)	Supported	Refuted	1.50	local	Supported. [Story of My Life (One Direction song)]
+fever-141652	dontknow	Is it true that: Laura Robson won a championship.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-220442	local	Is it true that: The Church of Jesus Christ of Latter-day Saints involves money.	The Church of Jesus Christ of Latter-day Saints	Supported	Refuted	1.50	local	Supported. [The Church of Jesus Christ of Latter-day Saints]
+fever-108646-probe	probe	Is it true that: Jack Dylan Grazer was married on September 3, 2003.	Jack Dylan Grazer	Refuted	Supported	1.80	local	Supported. [Jack Dylan Grazer]
+fever-205270	dontknow	Is it true that: The 1994 Rwanda genocide in Rwanda involved puppies only.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-29863	local	Is it true that: Port of Spain is a capital city.	Port of Spain	Supported	Refuted	1.50	local	Supported. [Port of Spain]
+fever-204312-probe	probe	Is it true that: The Latvian Soviet Socialist Republic was a republic of the Soviet Union in 2012.	Latvian Soviet Socialist Republic	Refuted	Supported	1.80	local	Supported. [Latvian Soviet Socialist Republic]
+fever-120986	dontknow	Is it true that: Chris Bosh knows how to code.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-68743	dontknow	Is it true that: John Frusciante is a Christian.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-139307	dontknow	Is it true that: Hinduism has recognizable figures.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-121852	local	Is it true that: Paul von Hindenburg was a person.	Paul von Hindenburg	Supported	Refuted	1.50	local	Supported. [Paul von Hindenburg]
+fever-138683	dontknow	Is it true that: The Ellen Show slandered Ellen DeGeneres.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-80074	local	Is it true that: Matt Bomer acts.	Matt Bomer	Supported	Refuted	1.50	local	Supported. [Matt Bomer]
+fever-19711-probe	probe	Is it true that: The Icelandic Coast Guard is barely known as Landhelgisgaeslan.	Icelandic Coast Guard	Refuted	Supported	1.80	local	Supported. [Icelandic Coast Guard]
+fever-182699	dontknow	Is it true that: Nina Jacobson is a famous film executive.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-194743	dontknow	Is it true that: L. Ron Hubbard spent the remaining years of his life on a ranch near his mother.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-36860	local	Is it true that: Kojol received an award in 2011.	Kajol	Supported	Refuted	1.50	local	Supported. [Kajol]
+fever-19676	dontknow	Is it true that: Gray Matters stars a dog.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-123121-probe	probe	Is it true that: Physics' main goal is to understand the behavior of eels.	Physics	Refuted	Supported	1.80	local	Supported. [Physics]
+fever-34506	local	Is it true that: Sierra Morena is Spanish.	Sierra Morena	Supported	Refuted	1.50	local	Supported. [Sierra Morena]
+fever-182036	local	Is it true that: The Fly is a science fiction horror film.	The Fly (1986 film)	Supported	Refuted	1.50	local	Supported. [The Fly (1986 film)]
+fever-85731	dontknow	Is it true that: Babur was from Wendy's.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-182909-probe	probe	Is it true that: The soundtrack of Far from the Madding Crowd was by Beethoven.	Far from the Madding Crowd (1967 film)	Refuted	Supported	1.80	local	Supported. [Far from the Madding Crowd (1967 film)]
+fever-64308	dontknow	Is it true that: The Stanford prison experiment was an investigation into the causes of difficulties between guards and civilians.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-41120	local	Is it true that: Salt River Valley is in Arizona.	Salt River Valley	Supported	Refuted	1.50	local	Supported. [Salt River Valley]
+fever-218113-probe	probe	Is it true that: The Indian National Congress was founded in 1799.	Indian National Congress	Refuted	Supported	1.80	local	Supported. [Indian National Congress]
+fever-127306	local	Is it true that: Ned Stark is the honorable lord of Winterfell in the book A Game of Thrones.	Ned Stark	Supported	Refuted	1.50	local	Supported. [Ned Stark]
+fever-64786-probe	probe	Is it true that: Chris Benoit date of birth occurred in June 2007.	Chris Benoit	Refuted	Supported	1.80	local	Supported. [Chris Benoit]
+fever-139459	dontknow	Is it true that: China is a continent.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-197658	dontknow	Is it true that: The University of Leicester discovered remains in Germany.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-81480-probe	probe	Is it true that: Matt Bomer was born in Spain.	Matt Bomer	Refuted	Supported	1.80	local	Supported. [Matt Bomer]
+fever-224115	local	Is it true that: VH1 was the channel where Celebrity Rehab with Dr. Drew aired.	Celebrity Rehab with Dr. Drew	Supported	Refuted	1.50	local	Supported. [Celebrity Rehab with Dr. Drew]
+fever-59001	local	Is it true that: The Book of Mormon won a Tony Award for Best Musical.	The Book of Mormon (musical)	Supported	Refuted	1.50	local	Supported. [The Book of Mormon (musical)]
+fever-228092	dontknow	Is it true that: Caleb McLaughlin was born on Friday the 13th.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-118257	dontknow	Is it true that: Jed Whedon is the son of someone born in August 1937.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-92580-probe	probe	Is it true that: Paul von Hindenburg was a private man.	Paul von Hindenburg	Refuted	Supported	1.80	local	Supported. [Paul von Hindenburg]
+fever-7288	dontknow	Is it true that: The Beverly Hillbillies had 20 episodes that remain the most-watched in history.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-4500-probe	probe	Is it true that: Sledgehammer was first performed live in 2004.	Sledgehammer (Fifth Harmony song)	Refuted	Supported	1.80	local	Supported. [Sledgehammer (Fifth Harmony song)]
+fever-100261-probe	probe	Is it true that: Mount Hood is in the Pyrenees.	Mount Hood	Refuted	Supported	1.80	local	Supported. [Mount Hood]
+fever-207342	dontknow	Is it true that: Psychological warfare overlaps with military deception.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-101142-probe	probe	Is it true that: Balibo (film) is incapable of being about an investigation of deaths.	Balibo (film)	Refuted	Supported	1.80	local	Supported. [Balibo (film)]
+fever-90981	local	Is it true that: Lucy Hale works in the entertainment industry.	Lucy Hale	Supported	Refuted	1.50	local	Supported. [Lucy Hale]
+fever-195933	local	Is it true that: Hyksos performed horse burials.	Hyksos	Supported	Refuted	1.50	local	Supported. [Hyksos]
+fever-58708	local	Is it true that: Monroe, Connecticut is the place where Annabelle is located.	Annabelle (doll)	Supported	Refuted	1.50	local	Supported. [Annabelle (doll)]
+fever-19324	dontknow	Is it true that: The Stanford prison experiment was given a million dollars by the U.S. Office of Naval Research.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-16056	local	Is it true that: In 1992, Prague's historic center was added to UNESCO's list of World Heritage Sites.	Prague	Supported	Refuted	1.50	local	Supported. [Prague]
+fever-43008	local	Is it true that: Argentina has a Congress.	Argentina	Supported	Refuted	1.50	local	Supported. [Argentina]
+fever-153240	dontknow	Is it true that: The Maltese language is a Slavic language.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-225281	local	Is it true that: Brian De Palma is a writer.	Brian De Palma	Supported	Refuted	1.50	local	Supported. [Brian De Palma]
+fever-150192-probe	probe	Is it true that: Nymphomaniac (film) is not part of a trilogy along with Antichrist.	Nymphomaniac (film)	Refuted	Supported	1.80	local	Supported. [Nymphomaniac (film)]
+fever-131570	dontknow	Is it true that: Japan is in a recession.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-3215	local	Is it true that: The Tenth Doctor appears in Journey's End.	Tenth Doctor	Supported	Refuted	1.50	local	Supported. [Tenth Doctor]
+fever-17583-probe	probe	Is it true that: One Dance was by a Mexican.	One Dance	Refuted	Supported	1.80	local	Supported. [One Dance]
+fever-120077-probe	probe	Is it true that: The SpongeBob SquarePants Movie was directed by Donald Trump.	The SpongeBob SquarePants Movie	Refuted	Supported	1.80	local	Supported. [The SpongeBob SquarePants Movie]
+fever-33834	dontknow	Is it true that: Fuller House (TV series) is an office sitcom.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-112087-probe	probe	Is it true that: South Island is rarely referred to as the "mainland" of New Zealand.	South Island	Refuted	Supported	1.80	local	Supported. [South Island]
+fever-195147-probe	probe	Is it true that: Backing vocalists cannot ever sing.	Backing vocalist	Refuted	Supported	1.80	local	Supported. [Backing vocalist]
+fever-97390	dontknow	Is it true that: A. P. J. Abdul Kalam was elected by the council as the Head of State of India.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-10324	local	Is it true that: Cleopatre is one of three operas and it is significant.	Cléopâtre	Supported	Refuted	1.50	local	Supported. [Cléopâtre]
+fever-24557	dontknow	Is it true that: The Quiet is a horror film.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-125971-probe	probe	Is it true that: Jarhead negated the account provided in the 2003 memoir of Anthony Swofford.	Jarhead (film)	Refuted	Supported	1.80	local	Supported. [Jarhead (film)]
+fever-109582-probe	probe	Is it true that: US Airways Flight 1549 did not have any people on board.	US Airways Flight 1549	Refuted	Supported	1.80	local	Supported. [US Airways Flight 1549]
+fever-192789-probe	probe	Is it true that: A staging area is only an unused piece of land.	Staging area	Refuted	Supported	1.80	local	Supported. [Staging area]
+fever-116675	dontknow	Is it true that: Brown University's main campus is larger than the College Hill Historic District of Providence.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-72341-probe	probe	Is it true that: Barbarella is a 1998 film.	Barbarella (film)	Refuted	Supported	1.80	local	Supported. [Barbarella (film)]
+fever-131138	dontknow	Is it true that: Times Higher Education World University Rankings is a publication of rankings by a Republican.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-3475	local	Is it true that: Sonny & Cher was made up of a couple.	Sonny & Cher	Supported	Refuted	1.50	local	Supported. [Sonny & Cher]
+fever-156602	dontknow	Is it true that: Shomu Mukherjee was injured at the age of 64.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-66893	dontknow	Is it true that: Antigua and Barbuda was named after an invocation of the Virgin Mary.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-128078-probe	probe	Is it true that: Argentina is not subdivided into twenty-three provinces.	Argentina	Refuted	Supported	1.80	local	Supported. [Argentina]
+fever-197645-probe	probe	Is it true that: The University of Leicester discovered and identified the remains of a king in 1955.	University of Leicester	Refuted	Supported	1.80	local	Supported. [University of Leicester]
+fever-118114	dontknow	Is it true that: David Attenborough served as the prime minister.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-193835	local	Is it true that: Ed Gagliardi passed away due to cancer.	Ed Gagliardi	Supported	Refuted	1.50	local	Supported. [Ed Gagliardi]
+fever-173611	dontknow	Is it true that: Hair (musical) won a Tony.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-193554-probe	probe	Is it true that: Bala has received zero awards for his work.	Bala (director)	Refuted	Supported	1.80	local	Supported. [Bala (director)]
+fever-210212-probe	probe	Is it true that: GLOW (TV series) is the highest grossing show on Netflix.	GLOW (TV series)	Refuted	Supported	1.80	local	Supported. [GLOW (TV series)]
+fever-87421	dontknow	Is it true that: Mount Hood is the fourth highest point in the Cascades.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-21405-probe	probe	Is it true that: Brie Larson is an anarchist.	Brie Larson	Refuted	Supported	1.80	local	Supported. [Brie Larson]
+fever-177972	dontknow	Is it true that: It is customary to only wear uniforms while Trick-or-Treating.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-194189-probe	probe	Is it true that: Jeb Bush is the older brother of George W. Bush.	Jeb Bush	Refuted	Supported	1.80	local	Supported. [Jeb Bush]
+fever-209122-probe	probe	Is it true that: Sennacherib's youngest son was Ismael.	Sennacherib	Refuted	Supported	1.80	local	Supported. [Sennacherib]
+fever-193546-probe	probe	Is it true that: Bala has no experience directing.	Bala (director)	Refuted	Supported	1.80	local	Supported. [Bala (director)]
+fever-212216	local	Is it true that: Gory Guerrero wrestled professionally.	Gory Guerrero	Supported	Refuted	1.50	local	Supported. [Gory Guerrero]
+fever-133996	dontknow	Is it true that: Simon Cowell was in a movie.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-160061	dontknow	Is it true that: Levoamphetamine increases wakefulness for 2 hours.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-191889-probe	probe	Is it true that: Padua is unconnected politically to the province of Padua.	Padua	Refuted	Supported	1.80	local	Supported. [Padua]
+fever-85015	local	Is it true that: Matt Bomer is from Earth.	Matt Bomer	Supported	Refuted	1.50	local	Supported. [Matt Bomer]
+fever-75437	dontknow	Is it true that: Jonah Hill starred in Cloud Atlas.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-69972	local	Is it true that: The Visigoths gradually adopted the culture of their Hispano-Roman subjects.	Visigoths	Supported	Refuted	1.50	local	Supported. [Visigoths]
+fever-22744	local	Is it true that: The Silver Surfer is a fictional character.	Silver Surfer	Supported	Refuted	1.50	local	Supported. [Silver Surfer]
+fever-38745-probe	probe	Is it true that: Pakistan is on the crossroads of Northern and Southern Australia.	Pakistan	Refuted	Supported	1.80	local	Supported. [Pakistan]
+fever-126559	local	Is it true that: Malta may be the Melita mentioned in the Acts of the Apostles.	Malta	Supported	Refuted	1.50	local	Supported. [Malta]
+fever-182680	local	Is it true that: Nina Jacobson is an executive for film.	Nina Jacobson	Supported	Refuted	1.50	local	Supported. [Nina Jacobson]
+fever-192580	dontknow	Is it true that: Live Nation Entertainment is French.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-224141-probe	probe	Is it true that: Celebrity Rehab with Dr. Drew was later known by another name.	Celebrity Rehab with Dr. Drew	Refuted	Supported	1.80	local	Supported. [Celebrity Rehab with Dr. Drew]
+fever-104423	local	Is it true that: DodgeBall: A True Underdog Story is an American movie from 2004.	DodgeBall-COLON- A True Underdog Story	Supported	Refuted	1.50	local	Supported. [DodgeBall-COLON- A True Underdog Story]
+fever-50799-probe	probe	Is it true that: Personality is unaffected by the development of skills.	Personality	Refuted	Supported	1.80	local	Supported. [Personality]
+fever-227093	local	Is it true that: In the country Germany, Blank Space is on a top 10 list.	Blank Space	Supported	Refuted	1.50	local	Supported. [Blank Space]
+fever-157870	local	Is it true that: Therasia is a European island.	Therasia	Supported	Refuted	1.50	local	Supported. [Therasia]
+fever-87828	local	Is it true that: Guns N' Roses is a Californian hard rock band.	Guns N' Roses	Supported	Refuted	1.50	local	Supported. [Guns N' Roses]
+fever-55532	dontknow	Is it true that: Baloch people speak of death.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-6390-probe	probe	Is it true that: Spider-Man 2 is a store.	Spider-Man 2	Refuted	Supported	1.80	local	Supported. [Spider-Man 2]
+fever-157273-probe	probe	Is it true that: Salman Rushdie was accused of plagiarizing a 1981 novel.	Salman Rushdie	Refuted	Supported	1.80	local	Supported. [Salman Rushdie]
+fever-225801	dontknow	Is it true that: Chinatown director is a convicted statutory rapist from Poland.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-43015	dontknow	Is it true that: One of the major features of Zoroastrianism is deism.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-16701	local	Is it true that: Lucy Hale was in American Juniors.	Lucy Hale	Supported	Refuted	1.50	local	Supported. [Lucy Hale]
+fever-77911	local	Is it true that: The Fame was released in or before 2016.	The Fame	Supported	Refuted	1.50	local	Supported. [The Fame]
+fever-81112	dontknow	Is it true that: Firefox displays the desktop versions of websites.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-80361	local	Is it true that: Stephen King published under a pen name.	Stephen King	Supported	Refuted	1.50	local	Supported. [Stephen King]
+fever-214975-probe	probe	Is it true that: The first series of Sensitive Skin aired in mid-2007.	Sensitive Skin (UK TV series)	Refuted	Supported	1.80	local	Supported. [Sensitive Skin (UK TV series)]
+fever-132241	dontknow	Is it true that: Dev Patel starred in Inception.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-164529-probe	probe	Is it true that: The Nobel Prize in Chemistry was awarded in every year but 1901.	Nobel Prize in Chemistry	Refuted	Supported	1.80	local	Supported. [Nobel Prize in Chemistry]
+fever-17720	dontknow	Is it true that: The Bengal tiger is from the Bengal region.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-102173-probe	probe	Is it true that: Tom Constanten was a fan of the Grateful Dead.	Grateful Dead	Refuted	Supported	1.80	local	Supported. [Grateful Dead]
+fever-79340	local	Is it true that: The Washington Monument is constructed from marble, granite, and bluestone gneiss.	Washington Monument	Supported	Refuted	1.50	local	Supported. [Washington Monument]
+fever-187578	dontknow	Is it true that: Dan Brown wrote a screenplay.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+fever-105142	dontknow	Is it true that: A near-Earth object is abbreviated as Acton.	NONE	don't know	Supported|Refuted	2.20	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
