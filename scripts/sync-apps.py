@@ -7,6 +7,13 @@ system/apps and system/games ship on the LenaOS disk image (see
 scripts/create-image.py --system-dir) and run in LenaOS's own browser;
 they are part of the appliance, not third-party apps. Re-run after
 updating the apps repo, then run tests/office_apps_games.py.
+
+EXCLUDE: apps that must never be vendored onto LenaOS, even though
+they live in the apps repo. judge.html loads React/Tailwind from a
+CDN and uses JSX, breaking the single-file / no-library rule (and it
+cannot work offline or in LenaOS's own browser). Jeff, 14 Dec 2026:
+it should not be on the system. Its manifest and service worker are
+excluded with it, and any stale vendored copy is removed.
 """
 import glob, os, shutil, sys
 
@@ -14,13 +21,29 @@ REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 SRC = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser(
     "~/workspace/your_files/github-apps/apps")
 
+# Basenames never copied from the apps repo into system/.
+EXCLUDE = {
+    "judge.html",           # CDN React/Tailwind + JSX; not single-file
+    "judge.manifest.json",
+    "judge-sw.js",
+}
+
 def main():
     n = 0
     for sub in ("apps", "games"):
         dst = os.path.join(REPO, "system", sub)
         os.makedirs(dst, exist_ok=True)
+        # Drop stale vendored copies of excluded files.
+        for name in sorted(EXCLUDE):
+            stale = os.path.join(dst, name)
+            if os.path.exists(stale):
+                os.remove(stale)
+                print("removed excluded", sub + "/" + name)
         for pat in ("*.html", "*.manifest.json", "*-sw.js", "three.min.js"):
             for f in sorted(glob.glob(os.path.join(SRC, sub, pat))):
+                if os.path.basename(f) in EXCLUDE:
+                    print("excluded", sub + "/" + os.path.basename(f))
+                    continue
                 shutil.copy2(f, dst); n += 1
                 print("vendored", sub + "/" + os.path.basename(f))
     print(f"{n} files vendored from {SRC}")

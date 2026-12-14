@@ -269,7 +269,10 @@ import/export.
   **Clock** (`.jclock`, timer/stopwatch/alarms), **Photos**
   (`.jphotos`, local viewer), **Music** (`.jmusic`, local player),
   **Email** (`.jmail`, local mailbox shell — no server, Send queues
-  to the Outbox), plus a calculator and a judge app.
+  to the Outbox), plus a calculator. (The apps repo's judge app is
+  deliberately not vendored: it loads React/Tailwind from a CDN and
+  uses JSX, breaking the single-file/no-library rule;
+  `scripts/sync-apps.py` excludes it.)
 - **Classic games** (14 Dec 2026) — **Chess** (legal moves,
   alpha-beta engine), **Sudoku** (unique-solution generator),
   **Minesweeper**, **Blocks** (Tetris-style), **Snake**, **2048**,
