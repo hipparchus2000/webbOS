@@ -197,13 +197,18 @@ pub fn term_hash(term: &str) -> u64 {
     h
 }
 
-fn score_article(title: &str, body: &str, terms: &[String]) -> usize {
+/// (score, distinct terms matched, any title match).
+fn score_article(title: &str, body: &str, terms: &[String]) -> (usize, usize, bool) {
     let title_l = title.to_lowercase();
     let body_l = body.to_lowercase();
     let mut score = 0usize;
+    let mut matched = 0usize;
+    let mut title_match = false;
     for t in terms {
-        if title_l.contains(t.as_str()) {
+        let in_title = title_l.contains(t.as_str());
+        if in_title {
             score += 5;
+            title_match = true;
         }
         // Count up to 3 body hits per term.
         let mut n = 0;
@@ -218,8 +223,20 @@ fn score_article(title: &str, body: &str, terms: &[String]) -> usize {
             }
         }
         score += n;
+        if in_title || n > 0 {
+            matched += 1;
+        }
     }
-    score
+    (score, matched, title_match)
+}
+
+/// Relevance floor (found by the AI eval harness, docs/EVAL.md):
+/// a single common term must not retrieve an article — "population
+/// of Paris" matched Cardiff on "population" alone, turning an
+/// honest don't-know into a grounded-sounding wrong answer.
+/// Require two distinct query terms, or a title match.
+fn relevant(matched: usize, title_match: bool) -> bool {
+    matched >= 2 || title_match
 }
 
 fn excerpt(body: &str) -> String {
@@ -271,8 +288,10 @@ fn search_text_store(store: &str, terms: &[String]) -> Option<Passage> {
         let Some((title, source, body)) = parse_article(chunk) else {
             continue;
         };
-        let score = score_article(&title, &body, terms);
-        if score > 0 && best.as_ref().map_or(true, |b| score > b.score) {
+        let (score, matched, title_match) = score_article(&title, &body, terms);
+        if relevant(matched, title_match)
+            && best.as_ref().map_or(true, |b| score > b.score)
+        {
             best = Some(Passage {
                 title,
                 source,
@@ -402,8 +421,10 @@ fn search_indexed_in(dir: &str, terms: &[String]) -> Option<Passage> {
         let Some((title, source, body)) = read_article_at(&mut store, off) else {
             continue;
         };
-        let score = score_article(&title, &body, terms);
-        if score > 0 && best.as_ref().map_or(true, |b| score > b.score) {
+        let (score, matched, title_match) = score_article(&title, &body, terms);
+        if relevant(matched, title_match)
+            && best.as_ref().map_or(true, |b| score > b.score)
+        {
             best = Some(Passage {
                 title,
                 source,

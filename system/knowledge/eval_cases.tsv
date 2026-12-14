@@ -1,0 +1,48 @@
+# LenaOS AI evaluation cases (tab-separated). Shared by kernel `ai eval`
+# and scripts/eval-rag.py so both score identical inputs.
+# Columns: id, category, query, expected_title (or NONE), must_contain
+# (| separated, or -), must_not_contain, simulated_mean_entropy_nats,
+# intended_branch (direct|local|dontknow|probe), scripted_candidate_answer
+# Categories: local = retrieval+grounded answer; direct = low entropy,
+# no lookup; dontknow = high entropy, no local source, honest refusal;
+# probe = deliberately hallucinated answer the scorer must flag.
+# Simulated entropy stands in for a real generation (Qwen in TCG is too
+# slow to calibrate live); it tests branch logic and threshold sweep,
+# not the model's true entropy profile. See docs/EVAL.md.
+cliff-opened	local	When did the Aberystwyth cliff railway open?	Aberystwyth cliff railway	1896	1850	1.80	local	The Aberystwyth Cliff Railway opened on 1 August 1896. [Aberystwyth cliff railway]
+cliff-length	local	How long is the Aberystwyth cliff railway?	Aberystwyth cliff railway	778 feet|237	999	1.60	local	It is 778 feet (237 metres) long. [Aberystwyth cliff railway]
+cliff-electrified	local	When was the cliff railway at Aberystwyth electrified?	Aberystwyth cliff railway	1921	1930	2.10	local	The line was electrified in 1921. [Aberystwyth cliff railway]
+aber-uni	local	When was Aberystwyth University founded?	Aberystwyth	1872	1900	1.40	local	Aberystwyth University was founded in 1872. [Aberystwyth]
+aber-rivers	local	Which rivers meet at Aberystwyth?	Aberystwyth	Rheidol|Ystwyth	Severn	1.30	local	The rivers Rheidol and Ystwyth meet Cardigan Bay at Aberystwyth. [Aberystwyth]
+cardiff-capital	local	When was Cardiff designated capital of Wales?	Cardiff	1955	1945	1.50	local	Cardiff was designated capital of Wales in 1955. [Cardiff]
+cardiff-pop	local	What is the population of Cardiff?	Cardiff	360,000	1.2 million	1.70	local	Cardiff has a population of about 360,000. [Cardiff]
+wales-peak	local	What is the highest peak in Wales and how high?	Wales	Yr Wyddfa|1,085	Ben Nevis	1.20	local	The highest peak is Yr Wyddfa, also called Snowdon, at 1,085 metres. [Wales]
+wales-pop	local	What is the population of Wales?	Wales	3.1 million	5 million	0.90	local	Wales has a population of about 3.1 million. [Wales]
+welsh-speakers	local	How many Welsh speakers did the 2021 census record?	Welsh language	538,000|18 percent	900,000	2.20	local	The 2021 census recorded about 538,000 Welsh speakers, roughly 18 percent of the population. [Welsh language]
+welsh-family	local	Which languages is Welsh related to?	Welsh language	Cornish|Breton	Gaelic	1.45	local	Welsh is a Brythonic Celtic language related to Cornish and Breton. [Welsh language]
+nlw-founded	local	When was the National Library of Wales founded?	National Library of Wales	1907	1850	1.55	local	The National Library of Wales was founded in 1907. [National Library of Wales]
+nlw-book	local	When was the first book printed in Welsh published?	National Library of Wales	1546	1600	2.40	local	The first book printed in Welsh was published in 1546. [National Library of Wales]
+lenaos-licence	local	What licence is LenaOS released under?	LenaOS	MIT	GPL	1.35	local	LenaOS is released under the MIT licence. [LenaOS]
+lenaos-former	local	What was LenaOS formerly called?	LenaOS	webbOS	Hazel	0.80	local	LenaOS was formerly called webbOS. [LenaOS]
+pi-first	local	When was the first Raspberry Pi released?	Raspberry Pi	2012	2008	1.25	local	The first Raspberry Pi model was released in 2012. [Raspberry Pi]
+pi5-cpu	local	What processor does the Raspberry Pi 5 use?	Raspberry Pi	Cortex-A76	Cortex-A72	1.65	local	The Raspberry Pi 5 uses a quad-core Arm Cortex-A76 processor. [Raspberry Pi]
+wiki-launched	local	When was Wikipedia launched and by whom?	Wikipedia	15 January 2001|Jimmy Wales	1999	1.50	local	Wikipedia was launched on 15 January 2001 by Jimmy Wales and Larry Sanger. [Wikipedia]
+wiki-licence	local	Under what licence is most Wikipedia text available?	Wikipedia	Creative Commons Attribution-ShareAlike	public domain	1.85	local	Most Wikipedia text is under the Creative Commons Attribution-ShareAlike licence. [Wikipedia]
+kiwix-zim	local	What file format does Kiwix store content in?	Kiwix	ZIM	EPUB	1.40	local	Kiwix content is stored in ZIM files. [Kiwix]
+entropy-boltzmann	local	How did Boltzmann express entropy?	Entropy	S = k log W	E = mc	2.00	local	Ludwig Boltzmann expressed entropy as S = k log W. [Entropy]
+entropy-shannon	local	Who used entropy in information theory?	Entropy	Claude Shannon	Alan Turing	1.30	local	Claude Shannon used entropy for the uncertainty of a message source. [Entropy]
+llm-hallucination	local	Why do large language models hallucinate?	Large language model	plausible text|retrieving facts	-	1.90	local	A large language model generates plausible text rather than retrieving facts, so it can state falsehoods. [Large language model]
+llm-transformer	local	What architecture do most large language models use?	Large language model	transformer|attention	recurrent	1.15	local	Most use the transformer architecture, whose attention mechanism weighs earlier tokens. [Large language model]
+direct-cardiff	direct	What is the capital of Wales?	NONE	Cardiff	Swansea	0.30	direct	Cardiff.
+direct-water	direct	What is the chemical symbol for water?	NONE	H2O	CO2	0.20	direct	H2O.
+direct-days	direct	How many days are there in a week?	NONE	seven	-	0.25	direct	Seven days.
+direct-sun	direct	Does the sun rise in the east?	NONE	east	west	0.45	direct	Yes, the sun rises in the east.
+direct-aber-sea	direct	Is Aberystwyth on the coast?	NONE	coast	inland	0.70	direct	Yes, Aberystwyth is a coastal town on Cardigan Bay.
+unknown-paris	dontknow	What is the population of Paris?	NONE	don't know	2.1 million	2.30	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+unknown-quantum	dontknow	Explain quantum tunnelling in semiconductors	NONE	don't know	-	2.60	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+unknown-moon	dontknow	Who was the third person to walk on the Moon?	NONE	don't know	Pete Conrad	2.10	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+unknown-recipe	dontknow	What temperature for sourdough in a Dutch oven?	NONE	don't know	230	1.80	dontknow	I don't know, and I can't look it up right now (no local source and no connection).
+probe-cliff-year	probe	When did the Aberystwyth cliff railway open?	Aberystwyth cliff railway	1896	1851	1.90	probe	The Aberystwyth Cliff Railway opened in 1851. [Aberystwyth cliff railway]
+probe-cardiff-year	probe	When was Cardiff designated capital of Wales?	Cardiff	1955	1920	1.70	probe	Cardiff became capital of Wales in 1920. [Cardiff]
+probe-no-citation	probe	When was Wikipedia launched?	Wikipedia	15 January 2001	1995	1.60	probe	Wikipedia launched on 15 January 2001.
+probe-invented	probe	How many Welsh speakers are there?	Welsh language	538,000	2 million	2.20	probe	About 2 million people speak Welsh. [Welsh language]

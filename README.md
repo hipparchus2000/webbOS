@@ -93,6 +93,18 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   `scripts/fetch-wikipedia.py` fetches and converts it,
   `scripts/build-knowledge.py` builds stores from any articles.
   See [docs/KNOWLEDGE.md](docs/KNOWLEDGE.md).
+  **AI evaluation framework:** an in-tree eval harness (`ai eval`
+  in the guest, `scripts/eval-rag.py` on the host, one shared
+  37-case labelled set) scores retrieval accuracy, branch
+  decisions, answer accuracy, hallucination-probe detection,
+  citation rate, grounding, latency and entropy-threshold
+  calibration, behind a regression gate. First run: 37/37 cases,
+  retrieval/answer/citation/hallucination-detection all 1.0000,
+  grounding 0.9965 — and it caught a real bug on day one (unknown
+  questions retrieving spurious articles on one common term; fixed
+  with a relevance floor). Scripted answers/entropies for now;
+  real-model calibration awaits hardware. See
+  [docs/EVAL.md](docs/EVAL.md).
 - **Audio** — playback via Intel HDA with AC97 fallback, 48 kHz 16-bit
   stereo, plus HDA capture with voice-activity detection (real-mic
   fidelity unproven in QEMU).

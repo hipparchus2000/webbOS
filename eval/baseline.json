@@ -1,0 +1,27 @@
+{
+  "metrics": {
+    "cases": 37,
+    "passed": 37,
+    "retrieval_accuracy": 1.0,
+    "branch_accuracy": 0.9459,
+    "answer_accuracy": 1.0,
+    "hallucination_detection": 1.0,
+    "citation_rate": 1.0,
+    "grounding_mean": 0.9965,
+    "latency_mean_ms": 0.065,
+    "latency_max_ms": 0.107,
+    "threshold_nats": 1.0,
+    "calibration_best_threshold": 0.75,
+    "calibration_best_f1": 1.0,
+    "runtime_s": 0.003,
+    "corpus_articles": 12
+  },
+  "gate": {
+    "retrieval_accuracy": 0.95,
+    "branch_accuracy": 0.85,
+    "answer_accuracy": 0.95,
+    "hallucination_detection": 1.0,
+    "citation_rate": 1.0,
+    "grounding_mean": 0.5
+  }
+}
