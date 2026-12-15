@@ -218,6 +218,9 @@ pub enum Overflow {
     Hidden,
     Scroll,
     Auto,
+    /// overflow: clip — clips without a scroll container and
+    /// without forcing the other axis to compute to auto.
+    Clip,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -488,6 +491,13 @@ pub struct LayoutStyles {
     pub table_layout_fixed: bool,
     /// display: flow-root (block box establishing a BFC).
     pub flow_root: bool,
+    /// `content` value (generated content on ::before/::after).
+    pub content: Option<String>,
+    pub counter_reset: Option<String>,
+    pub counter_increment: Option<String>,
+    pub counter_set: Option<String>,
+    /// clip: rect(top, right, bottom, left); None side = auto.
+    pub clip_rect: Option<[Option<String>; 4]>,
 }
 
 impl LayoutStyles {
@@ -566,6 +576,11 @@ impl LayoutStyles {
             object_fit_cover: false,
             table_layout_fixed: false,
             flow_root: false,
+            content: None,
+            counter_reset: None,
+            counter_increment: None,
+            counter_set: None,
+            clip_rect: None,
         }
     }
     /// Inheritable properties from the parent; everything else fresh.
@@ -657,6 +672,7 @@ pub fn layout(
     let root_ctx = ElemCtx::root(&document.root);
     let mut ancestors: Vec<ElemCtx> = Vec::new();
     let mut vars: Vec<(String, String)> = Vec::new();
+    let mut counters: Vec<(String, i32, usize)> = Vec::new();
     let mut root_box = build_layout_tree(
         &document.root,
         &root_styles,
@@ -665,6 +681,7 @@ pub fn layout(
         &mut ancestors,
         root_ctx,
         &mut vars,
+        &mut counters,
         &ctx,
         false,
     );
@@ -727,6 +744,7 @@ fn build_layout_tree<'a>(
     ancestors: &mut Vec<ElemCtx<'a>>,
     ctx_elem: ElemCtx<'a>,
     vars: &mut Vec<(String, String)>,
+    counters: &mut Vec<(String, i32, usize)>,
     ctx: &Ctx,
     in_link: bool,
 ) -> LayoutBox {
@@ -749,11 +767,14 @@ fn build_layout_tree<'a>(
         vars.truncate(vars_mark);
         return layout_box;
     }
+    let depth = ancestors.len();
+    apply_counters(&layout_box.styles, counters, depth);
 
     // Replaced / control elements: no laid-out children.
     match element.tag.as_str() {
         "svg" => {
             layout_box.svg = Some(build_svg(element, cascade, ancestors, ctx_elem, vars));
+            counters.retain(|(_, _, d)| *d <= depth);
             vars.truncate(vars_mark);
             return layout_box;
         }
@@ -767,6 +788,7 @@ fn build_layout_tree<'a>(
                 options: Vec::new(),
                 kind,
             });
+            counters.retain(|(_, _, d)| *d <= depth);
             vars.truncate(vars_mark);
             return layout_box;
         }
@@ -802,6 +824,7 @@ fn build_layout_tree<'a>(
                 disabled: element.get_attr("disabled").is_some(),
                 options,
             });
+            counters.retain(|(_, _, d)| *d <= depth);
             vars.truncate(vars_mark);
             return layout_box;
         }
@@ -818,6 +841,7 @@ fn build_layout_tree<'a>(
                 disabled: element.get_attr("disabled").is_some(),
                 options: Vec::new(),
             });
+            counters.retain(|(_, _, d)| *d <= depth);
             vars.truncate(vars_mark);
             return layout_box;
         }
@@ -846,6 +870,23 @@ fn build_layout_tree<'a>(
         .collect();
     let mut elem_index = 0usize;
 
+    // Generated content: ::before is the first child box,
+    // ::after the last. Replaced elements generate neither.
+    let pseudo_ok = !matches!(
+        element.tag.as_str(),
+        "img" | "input" | "select" | "textarea" | "canvas" | "video"
+            | "iframe" | "embed" | "object" | "br" | "hr" | "svg"
+    ) && !element.tag.starts_with('#');
+    if pseudo_ok {
+        let decls = cascade.declarations_for_pseudo(
+            ancestors, &ctx_elem, vars, "before");
+        if let Some(pb) = pseudo_box(
+            element, &layout_box.styles, &decls, counters, depth,
+            dom_path, layout_box.is_link, ctx,
+        ) {
+            push_generated_child(&mut layout_box, pb);
+        }
+    }
     ancestors.push(ctx_elem);
     for (i, child) in element.children.iter().enumerate() {
         let child_path = if dom_path.is_empty() {
@@ -882,6 +923,7 @@ fn build_layout_tree<'a>(
                     ancestors,
                     child_ctx,
                     vars,
+                    counters,
                     ctx,
                     layout_box.is_link,
                 );
@@ -981,8 +1023,424 @@ fn build_layout_tree<'a>(
         }
     }
     ancestors.pop();
+    if pseudo_ok {
+        let decls = cascade.declarations_for_pseudo(
+            ancestors, &ctx_elem, vars, "after");
+        if let Some(pb) = pseudo_box(
+            element, &layout_box.styles, &decls, counters, depth,
+            dom_path, layout_box.is_link, ctx,
+        ) {
+            push_generated_child(&mut layout_box, pb);
+        }
+    }
+    // Counter scope: a reset on a descendant also covers its
+    // following siblings, so it dies only when this element
+    // (its parent scope) finishes; this element's own reset
+    // survives for its following siblings.
+    counters.retain(|(_, _, d)| *d <= depth);
     vars.truncate(vars_mark);
     layout_box
+}
+
+/// Insert a generated-content box with the same flattening /
+/// decoration treatment as a plain inline element child.
+fn push_generated_child(parent: &mut LayoutBox, mut child: LayoutBox) {
+    let parent_is_flex_or_grid = matches!(
+        parent.box_type,
+        BoxType::Flex | BoxType::InlineFlex | BoxType::Grid | BoxType::InlineGrid
+    );
+    if child.box_type == BoxType::Inline
+        && !parent_is_flex_or_grid
+        && !matches!(parent.tag.as_str(), "table" | "thead" | "tbody" | "tfoot" | "tr" | "select")
+        && !has_box_decoration(&child.styles)
+        && child.children.iter().all(|c| c.is_inline_level() && !c.is_out_of_flow())
+        && !child.is_out_of_flow()
+        && child.styles.float == Float::None
+    {
+        for grand in child.children.drain(..) {
+            parent.children.push(grand);
+        }
+    } else {
+        if child.box_type == BoxType::Inline
+            && has_box_decoration(&child.styles)
+            && !contains_block_level(&child)
+        {
+            child.box_type = BoxType::InlineBlock;
+            child.inline_decorated = true;
+        }
+        parent.children.push(child);
+    }
+}
+
+/// counter-reset / -increment / -set from one box's styles.
+/// Counters are (name, value, scope depth); see the retain in
+/// build_layout_tree for scoping.
+fn apply_counters(
+    styles: &LayoutStyles,
+    counters: &mut Vec<(String, i32, usize)>,
+    depth: usize,
+) {
+    fn pairs(raw: &str, default: i32) -> Vec<(String, i32)> {
+        let toks: Vec<&str> = raw.split_whitespace().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < toks.len() {
+            let name = toks[i];
+            if name == "none" {
+                return Vec::new();
+            }
+            let mut value = default;
+            if i + 1 < toks.len() {
+                if let Ok(v) = toks[i + 1].parse::<i32>() {
+                    value = v;
+                    i += 1;
+                }
+            }
+            out.push((String::from(name), value));
+            i += 1;
+        }
+        out
+    }
+    if let Some(raw) = &styles.counter_reset {
+        for (name, value) in pairs(raw, 0) {
+            counters.push((name, value, depth));
+        }
+    }
+    if let Some(raw) = &styles.counter_increment {
+        for (name, delta) in pairs(raw, 1) {
+            match counters.iter_mut().rev().find(|(n, _, _)| *n == name) {
+                Some(slot) => slot.1 += delta,
+                None => counters.push((name, delta, depth)),
+            }
+        }
+    }
+    if let Some(raw) = &styles.counter_set {
+        for (name, value) in pairs(raw, 0) {
+            match counters.iter_mut().rev().find(|(n, _, _)| *n == name) {
+                Some(slot) => slot.1 = value,
+                None => counters.push((name, value, depth)),
+            }
+        }
+    }
+}
+
+fn format_counter(value: i32, style: &str) -> String {
+    match style {
+        "none" => String::new(),
+        "decimal-leading-zero" => {
+            if (0..10).contains(&value) {
+                alloc::format!("0{}", value)
+            } else {
+                alloc::format!("{}", value)
+            }
+        }
+        "lower-alpha" | "upper-alpha" | "lower-latin" | "upper-latin" => {
+            if value <= 0 {
+                return alloc::format!("{}", value);
+            }
+            let mut n = value;
+            let mut out = String::new();
+            while n > 0 {
+                n -= 1;
+                let c = (b'a' + (n % 26) as u8) as char;
+                out.insert(0, c);
+                n /= 26;
+            }
+            if style.starts_with("upper") {
+                out.to_ascii_uppercase()
+            } else {
+                out
+            }
+        }
+        "lower-roman" | "upper-roman" => {
+            if !(1..4000).contains(&value) {
+                return alloc::format!("{}", value);
+            }
+            let table = [
+                (1000, "m"), (900, "cm"), (500, "d"), (400, "cd"),
+                (100, "c"), (90, "xc"), (50, "l"), (40, "xl"),
+                (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i"),
+            ];
+            let mut n = value;
+            let mut out = String::new();
+            for (v, sym) in table {
+                while n >= v {
+                    out.push_str(sym);
+                    n -= v;
+                }
+            }
+            if style.starts_with("upper") {
+                out.to_ascii_uppercase()
+            } else {
+                out
+            }
+        }
+        _ => alloc::format!("{}", value),
+    }
+}
+
+/// Decode a CSS string literal body (escapes already stripped
+/// of quotes by the caller).
+fn decode_css_string(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c != '\\' {
+            out.push(c);
+            continue;
+        }
+        match chars.peek() {
+            None => {}
+            Some('\n') | Some('\r') => {
+                chars.next();
+            }
+            Some(h) if h.is_ascii_hexdigit() => {
+                let mut hex = String::new();
+                while hex.len() < 6 {
+                    match chars.peek() {
+                        Some(h) if h.is_ascii_hexdigit() => {
+                            hex.push(*h);
+                            chars.next();
+                        }
+                        _ => break,
+                    }
+                }
+                if matches!(chars.peek(), Some(' ') | Some('\t')) {
+                    chars.next();
+                }
+                let cp = u32::from_str_radix(&hex, 16).unwrap_or(0xfffd);
+                out.push(char::from_u32(cp).filter(|c| *c != '\0').unwrap_or('\u{fffd}'));
+            }
+            Some(other) => {
+                out.push(*other);
+                chars.next();
+            }
+        }
+    }
+    out
+}
+
+/// Evaluate a `content` value to text. None = no box
+/// (none/normal). url()/image components contribute no text
+/// but still generate the box (sized by its own styles).
+fn eval_content(
+    raw: &str,
+    element: &Element,
+    counters: &[(String, i32, usize)],
+) -> Option<String> {
+    let v = raw.trim();
+    let low = v.to_ascii_lowercase();
+    if low == "none" || low == "normal" {
+        return None;
+    }
+    let bytes = v.as_bytes();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let c = bytes[i] as char;
+        if c.is_whitespace() {
+            i += 1;
+            continue;
+        }
+        if c == '/' {
+            break; // alternative text after the slash
+        }
+        if c == '"' || c == '\'' {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes[i] != quote {
+                if bytes[i] == b'\\' {
+                    i += 1;
+                }
+                i += 1;
+            }
+            out.push_str(&decode_css_string(&v[start..i.min(v.len())]));
+            i = (i + 1).min(bytes.len());
+            continue;
+        }
+        // Identifier or function.
+        let start = i;
+        while i < bytes.len()
+            && ((bytes[i] as char).is_ascii_alphanumeric()
+                || bytes[i] == b'-' || bytes[i] == b'_')
+        {
+            i += 1;
+        }
+        if start == i {
+            i += 1;
+            continue;
+        }
+        let name = v[start..i].to_ascii_lowercase();
+        let mut arg: Option<String> = None;
+        if i < bytes.len() && bytes[i] == b'(' {
+            let mut depth = 0i32;
+            let astart = i + 1;
+            let mut j = i;
+            let mut quote = 0u8;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if quote != 0 {
+                    if b == quote {
+                        quote = 0;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = b;
+                } else if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                j += 1;
+            }
+            arg = Some(String::from(&v[astart..j.min(v.len())]));
+            i = (j + 1).min(bytes.len());
+        }
+        match name.as_str() {
+            "attr" => {
+                if let Some(a) = &arg {
+                    let attr_name = a.split(',').next().unwrap_or("").trim();
+                    let fallback = a.split_once(',').map(|(_, f)| {
+                        decode_css_string(
+                            f.trim().trim_matches(|c| c == '"' || c == '\''),
+                        )
+                    });
+                    match element.get_attr(attr_name) {
+                        Some(val) => out.push_str(val),
+                        None => {
+                            if let Some(f) = fallback {
+                                out.push_str(&f);
+                            }
+                        }
+                    }
+                }
+            }
+            "counter" => {
+                if let Some(a) = &arg {
+                    let mut parts = a.split(',');
+                    let cname = parts.next().unwrap_or("").trim();
+                    let style = parts.next().map(|s| s.trim()).unwrap_or("decimal");
+                    let value = counters.iter().rev()
+                        .find(|(n, _, _)| n == cname)
+                        .map(|(_, v, _)| *v)
+                        .unwrap_or(0);
+                    out.push_str(&format_counter(value, style));
+                }
+            }
+            "counters" => {
+                if let Some(a) = &arg {
+                    // counters(name, "sep"[, style])
+                    let mut parts: Vec<String> = Vec::new();
+                    let mut cur = String::new();
+                    let mut quote = 0u8;
+                    for ch in a.chars() {
+                        if quote != 0 {
+                            cur.push(ch);
+                            if ch as u32 == quote as u32 {
+                                quote = 0;
+                            }
+                        } else if ch == '"' || ch == '\'' {
+                            quote = ch as u8;
+                            cur.push(ch);
+                        } else if ch == ',' {
+                            parts.push(core::mem::take(&mut cur));
+                        } else {
+                            cur.push(ch);
+                        }
+                    }
+                    parts.push(cur);
+                    let cname = parts.first().map(|s| s.trim()).unwrap_or("");
+                    let sep = parts.get(1).map(|s| {
+                        decode_css_string(
+                            s.trim().trim_matches(|c| c == '"' || c == '\''),
+                        )
+                    }).unwrap_or_default();
+                    let style = parts.get(2).map(|s| s.trim()).unwrap_or("decimal");
+                    let values: Vec<String> = counters.iter()
+                        .filter(|(n, _, _)| n == cname)
+                        .map(|(_, v, _)| format_counter(*v, style))
+                        .collect();
+                    if values.is_empty() {
+                        out.push_str(&format_counter(0, style));
+                    } else {
+                        out.push_str(&values.join(&sep));
+                    }
+                }
+            }
+            "open-quote" => out.push('\u{201c}'),
+            "close-quote" => out.push('\u{201d}'),
+            "no-open-quote" | "no-close-quote" => {}
+            _ => {} // url()/image-set()/etc: box, no text
+        }
+    }
+    Some(out)
+}
+
+/// Build a ::before/::after box, if its `content` generates one.
+#[allow(clippy::too_many_arguments)]
+fn pseudo_box(
+    element: &Element,
+    originating: &LayoutStyles,
+    decls: &[(String, String)],
+    counters: &mut Vec<(String, i32, usize)>,
+    depth: usize,
+    dom_path: &str,
+    in_link: bool,
+    ctx: &Ctx,
+) -> Option<LayoutBox> {
+    if decls.is_empty() {
+        return None;
+    }
+    let mut styles = LayoutStyles::inherited_from(originating);
+    styles.display = BoxType::Inline;
+    for (prop, val) in decls {
+        if prop == "writing-mode" || prop == "direction" {
+            apply_declaration(&mut styles, prop, val, originating, ctx);
+        }
+    }
+    for (prop, val) in decls {
+        apply_declaration(&mut styles, prop, val, originating, ctx);
+    }
+    if styles.display == BoxType::None {
+        return None;
+    }
+    let content = styles.content.clone()?;
+    // Counter operations on the pseudo apply before its
+    // content is evaluated; a display:none pseudo (above)
+    // generates no box and does not touch counters.
+    let text = {
+        // Evaluate after counter ops, but none/normal must not
+        // touch counters either: check first.
+        let low = content.trim().to_ascii_lowercase();
+        if low == "none" || low == "normal" {
+            return None;
+        }
+        apply_counters(&styles, counters, depth + 1);
+        eval_content(&content, element, counters)?
+    };
+    if matches!(styles.position, Position::Absolute | Position::Fixed)
+        && matches!(styles.display, BoxType::Inline | BoxType::InlineBlock)
+    {
+        styles.display = BoxType::Block;
+    }
+    if styles.float != Float::None && styles.display == BoxType::Inline {
+        styles.display = BoxType::Block;
+    }
+    let box_type = styles.display;
+    let mut b = LayoutBox::new("::before", box_type, styles, dom_path);
+    b.is_link = in_link;
+    if !text.is_empty() {
+        let mut text_styles = b.styles.clone();
+        sanitize_text_styles(&mut text_styles);
+        let mut text_box = LayoutBox::new("::before", BoxType::Inline, text_styles, dom_path);
+        text_box.text = Some(text);
+        text_box.is_link = in_link;
+        b.children.push(text_box);
+    }
+    Some(b)
 }
 
 
@@ -1315,12 +1773,26 @@ fn compute_styles(
     if let Some(align) = element.get_attr("align") {
         styles.text_align = parse_text_align(align, styles.text_align);
     }
-    if matches!(element.tag.as_str(), "img" | "svg" | "iframe" | "table" | "td" | "th" | "col") {
+    if matches!(element.tag.as_str(), "svg" | "iframe" | "table" | "td" | "th" | "col") {
         if let Some(w) = element.get_attr("width") {
             styles.width = Some(attr_length(w));
         }
         if let Some(h) = element.get_attr("height") {
             styles.height = Some(attr_length(h));
+        }
+    }
+    // Percentage img width/height attributes are presentational
+    // hints for the CSS size (no intrinsic ratio from them).
+    if element.tag == "img" {
+        if let Some(w) = element.get_attr("width") {
+            if w.trim().ends_with('%') {
+                styles.width = Some(attr_length(w));
+            }
+        }
+        if let Some(h) = element.get_attr("height") {
+            if h.trim().ends_with('%') {
+                styles.height = Some(attr_length(h));
+            }
         }
     }
     // canvas/video width+height attributes are the intrinsic
@@ -1925,6 +2397,13 @@ fn apply_declaration(
                 styles.z_index = z;
             }
         }
+        "content" => styles.content = Some(String::from(v)),
+        "counter-reset" => styles.counter_reset = Some(String::from(v)),
+        "counter-increment" => styles.counter_increment = Some(String::from(v)),
+        "counter-set" => styles.counter_set = Some(String::from(v)),
+        "clip" => {
+            styles.clip_rect = parse_clip_rect(v);
+        }
         "overflow-x" => styles.overflow_x = parse_overflow(&low),
         "overflow-y" => styles.overflow_y = parse_overflow(&low),
         "flex-direction" => {
@@ -2109,9 +2588,26 @@ fn opt_len(v: &str) -> Option<String> {
     }
 }
 
+fn parse_clip_rect(v: &str) -> Option<[Option<String>; 4]> {
+    let low = v.trim().to_ascii_lowercase();
+    let inner = low.strip_prefix("rect(")?.strip_suffix(')')?;
+    let parts: Vec<&str> = inner
+        .split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|t| !t.is_empty())
+        .collect();
+    if parts.len() != 4 {
+        return None;
+    }
+    let side = |t: &str| {
+        if t == "auto" { None } else { Some(String::from(t)) }
+    };
+    Some([side(parts[0]), side(parts[1]), side(parts[2]), side(parts[3])])
+}
+
 fn parse_overflow(low: &str) -> Overflow {
     match low {
-        "hidden" | "clip" => Overflow::Hidden,
+        "clip" => Overflow::Clip,
+        "hidden" => Overflow::Hidden,
         "scroll" => Overflow::Scroll,
         "auto" => Overflow::Auto,
         _ => Overflow::Visible,
@@ -3401,9 +3897,12 @@ fn calculate_layout(
     // Replaced-element natural size for img with auto width and
     // no definite height to transfer from.
     if b.tag == "img" && spec_height.is_none() {
-        if let Some(img) = &b.image {
-            if b.styles.width.is_none() && containing.forced_width.is_none() {
-                width = img.width as f32 + extras_w(b);
+        if b.styles.width.is_none() && containing.forced_width.is_none() {
+            let intrinsic_w = b.image.as_ref().map(|img| img.width as f32)
+                .or_else(|| b.attr("width")
+                    .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()));
+            if let Some(iw) = intrinsic_w {
+                width = iw + extras_w(b);
                 if width > containing.width && containing.width > 0.0 {
                     width = containing.width;
                 }
@@ -3461,6 +3960,18 @@ fn calculate_layout(
         if intrinsic_ratio(b, ctx).is_some() {
             definite_height = height_from_width(b, b.width, ctx);
         }
+    }
+    if definite_height.is_none() && b.tag == "img" && b.styles.height.is_none() {
+        // Intrinsic height when the width did not transfer
+        // (no ratio known): decoded image, else height attr.
+        definite_height = b.image.as_ref().map(|img| img.height as f32 + extras_h(b))
+            .or_else(|| b.attr("height")
+                .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
+                .map(|h| h + extras_h(b)));
+        // But if CSS/forced width sized the box and a ratio
+        // exists, height_from_width above already handled it;
+        // reaching here with a specified width and no ratio
+        // means the intrinsic height stands.
     }
     if definite_height.is_none()
         && matches!(b.tag.as_str(), "canvas" | "video" | "iframe" | "embed" | "object")
@@ -4142,8 +4653,8 @@ fn collapse_margins(a: f32, b: f32) -> f32 {
 
 fn establishes_bfc(b: &LayoutBox) -> bool {
     b.styles.flow_root
-        || b.styles.overflow_y != Overflow::Visible
-        || b.styles.overflow_x != Overflow::Visible
+        || matches!(b.styles.overflow_y, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
+        || matches!(b.styles.overflow_x, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
         || b.styles.float != Float::None
         || matches!(b.styles.position, Position::Absolute | Position::Fixed)
         || matches!(b.box_type, BoxType::InlineBlock | BoxType::Flex

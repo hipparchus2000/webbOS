@@ -9288,8 +9288,11 @@ impl JsContext {
                         o.lock().get("__computed"),
                         Value::Boolean(true)
                     );
+                    let pseudo = o.lock().get("__pseudo").to_string();
                     return Ok(if computed {
-                        self.computed_style_get(path, prop)
+                        self.computed_style_get_pseudo(
+                            path, prop,
+                            if pseudo.is_empty() { None } else { Some(pseudo.as_str()) })
                     } else {
                         self.style_get(path, prop)
                     });
@@ -9362,6 +9365,44 @@ impl JsContext {
                         if let Some(v) = self.builtin_object_get(obj, prop) {
                             return Ok(v);
                         }
+                    }
+                }
+                // Attr nodes: value tracks the owner element.
+                {
+                    let (ctor, owner_path, attr_name) = {
+                        let b = o.lock();
+                        (b.ctor.clone(),
+                         b.get("__owner_path").to_string(),
+                         b.get("__attr_name").to_string())
+                    };
+                    if ctor.as_deref() == Some("Attr")
+                        && matches!(prop, "value" | "nodeValue" | "textContent")
+                        && !owner_path.is_empty()
+                    {
+                        if let Some(v) = self.with_element(&owner_path, |e| {
+                            e.get_attr(&attr_name).map(String::from)
+                        }).flatten() {
+                            return Ok(Value::String(v));
+                        }
+                    }
+                    if ctor.as_deref() == Some("NamedNodeMap")
+                        && !owner_path.is_empty()
+                        && (prop == "length"
+                            || canonical_index(prop).is_some())
+                    {
+                        let attrs = current_attrs(self, &owner_path);
+                        if prop == "length" {
+                            return Ok(Value::Number(attrs.len() as f64));
+                        }
+                        let i = canonical_index(prop).unwrap();
+                        return Ok(match attrs.get(i) {
+                            Some((k, _)) => {
+                                let k = k.clone();
+                                attr_for(self, &owner_path, &k)
+                                    .unwrap_or(Value::Undefined)
+                            }
+                            None => Value::Undefined,
+                        });
                     }
                 }
                 // Stored properties first (custom props, onclick,
@@ -9636,6 +9677,22 @@ impl JsContext {
                 };
                 if let Some(setter) = setter {
                     self.call_value(&setter, obj.clone(), vec![value])?;
+                    return Ok(());
+                }
+                // Attr value assignment writes through to the
+                // owner element (with a mutation record).
+                if matches!(prop, "value" | "nodeValue" | "textContent")
+                    && o.lock().ctor.as_deref() == Some("Attr")
+                {
+                    let owner_path = o.lock().get("__owner_path").to_string();
+                    let attr_name = o.lock().get("__attr_name").to_string();
+                    let v = value.to_string();
+                    o.lock().set("value", Value::String(v.clone()));
+                    o.lock().set("nodeValue", Value::String(v.clone()));
+                    o.lock().set("textContent", Value::String(v.clone()));
+                    if !owner_path.is_empty() {
+                        self.set_attr_mutating(&owner_path, &attr_name, &v);
+                    }
                     return Ok(());
                 }
                 let dom_ref = o.lock().dom.clone();
@@ -11670,7 +11727,7 @@ impl JsContext {
     /// overrides, so stylesheet values (mahjong's --tile-width,
     /// padding-left, ...) came back "" and parseFloat gave NaN,
     /// collapsing the whole board to one stacked tile.
-    fn computed_chain(&self, path: &str) -> Vec<Vec<(String, String)>> {
+    fn computed_chain(&self, path: &str, pseudo: Option<&str>) -> Vec<Vec<(String, String)>> {
         use crate::browser::css::{Cascade, ElemCtx};
         if path.starts_with('d') {
             return Vec::new();
@@ -11752,6 +11809,13 @@ impl JsContext {
             }
             out.push(decls);
         }
+        if let Some(name) = pseudo {
+            if let Some(last) = chain.last() {
+                let decls = cascade.declarations_for_pseudo(
+                    &chain[..chain.len() - 1], last, &vars, name);
+                out.push(decls);
+            }
+        }
         out
     }
 
@@ -11759,6 +11823,10 @@ impl JsContext {
     /// cascaded value, inherited properties and custom properties
     /// resolved up the ancestor chain.
     fn computed_style_get(&self, path: &str, prop: &str) -> Value {
+        self.computed_style_get_pseudo(path, prop, None)
+    }
+
+    fn computed_style_get_pseudo(&self, path: &str, prop: &str, pseudo: Option<&str>) -> Value {
         match prop {
             "getPropertyValue" => {
                 return native_fn("getPropertyValue", 0, native_computed_style)
@@ -11769,7 +11837,7 @@ impl JsContext {
             }
             _ => {}
         }
-        let chain = self.computed_chain(path);
+        let chain = self.computed_chain(path, pseudo);
         if chain.is_empty() {
             return self.style_get(path, prop);
         }
@@ -13748,11 +13816,23 @@ fn native_global_fn(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Valu
                 },
                 _ => String::new(),
             };
-            let style = ctx.style_wrapper(&path);
+            let pseudo_raw = args.get(1)
+                .map(|v| v.to_string()).unwrap_or_default()
+                .to_ascii_lowercase();
+            let pseudo = if pseudo_raw.contains("before") {
+                "before"
+            } else if pseudo_raw.contains("after") {
+                "after"
+            } else {
+                ""
+            };
+            let style = make_object(vec![]);
             if let Value::Object(o) = &style {
+                o.lock().dom = Some(DomRef::Style(path.clone()));
                 o.lock().set("getPropertyValue", native_fn("getPropertyValue", 0, native_computed_style));
                 o.lock().set("__path", Value::String(path));
                 o.lock().set("__computed", Value::Boolean(true));
+                o.lock().set("__pseudo", Value::String(String::from(pseudo)));
             }
             Ok(style)
         }
@@ -16642,6 +16722,15 @@ fn rekey_wrappers(ctx: &mut JsContext, old: &str, new: &str) {
                             None
                         }
                     };
+                    if matches!(obj.ctor.as_deref(),
+                        Some("Attr") | Some("NamedNodeMap"))
+                    {
+                        if let Value::String(op) = obj.get("__owner_path") {
+                            if let Some(np) = remap(&op) {
+                                obj.set("__owner_path", Value::String(np));
+                            }
+                        }
+                    }
                     let moved = match &obj.dom {
                         Some(DomRef::Element(p)) => remap(p).map(DomRef::Element),
                         Some(DomRef::Style(p)) => remap(p).map(DomRef::Style),
@@ -16832,6 +16921,8 @@ fn make_attr_full(name: &str, value: &str,
         (String::from("previousSibling"), Value::Null),
         (String::from("childNodes"), make_array(vec![])),
         (String::from("isConnected"), Value::Boolean(false)),
+        (String::from("__owner_path"), Value::String(String::new())),
+        (String::from("__attr_name"), Value::String(String::from(name))),
     ]);
     if let Value::Object(o) = &obj {
         o.lock().ctor = Some(String::from("Attr"));
@@ -16841,6 +16932,13 @@ fn make_attr_full(name: &str, value: &str,
 
 /// Attr for the attribute `name` on the element at `path`,
 /// with namespace metadata and ownerElement filled in.
+fn attr_cache_key(path: &str, name: &str) -> String {
+    alloc::format!("{}#attr:{}", path, name)
+}
+
+/// The Attr node for `name` on the element at `path`, with
+/// stable identity: repeated getAttributeNode / attributes[i]
+/// return the same object, and its value tracks the element.
 fn attr_for(ctx: &mut JsContext, path: &str, name: &str) -> Option<Value> {
     let (value, meta) = ctx.with_element(path, |e| {
         let v = e.get_attr(name).map(String::from)?;
@@ -16851,33 +16949,54 @@ fn attr_for(ctx: &mut JsContext, path: &str, name: &str) -> Option<Value> {
     }).flatten()?;
     let (ns, prefix) = meta.unwrap_or((None, None));
     let owner = ctx.element_wrapper(path);
-    Some(make_attr_full(name, &value, prefix, None, ns, owner))
+    let key = attr_cache_key(path, name);
+    if let Some(existing) = ctx.wrappers.get(&key).cloned() {
+        let mut o = existing.lock();
+        o.set("value", Value::String(value.clone()));
+        o.set("nodeValue", Value::String(value.clone()));
+        o.set("textContent", Value::String(value));
+        o.set("ownerElement", owner);
+        o.set("__owner_path", Value::String(String::from(path)));
+        o.set("prefix", match prefix {
+            Some(p) => Value::String(p),
+            None => Value::Null,
+        });
+        o.set("namespaceURI", match ns {
+            Some(n) => Value::String(n),
+            None => Value::Null,
+        });
+        drop(o);
+        return Some(Value::Object(existing));
+    }
+    let attr = make_attr_full(name, &value, prefix, None, ns, owner);
+    if let Value::Object(o) = &attr {
+        o.lock().set("__owner_path", Value::String(String::from(path)));
+        ctx.wrappers.insert(key, o.clone());
+    }
+    Some(attr)
+}
+
+/// Detach the cached Attr node for `name` (attribute removed):
+/// ownerElement becomes null and a later re-add is a new node.
+fn detach_attr(ctx: &mut JsContext, path: &str, name: &str) {
+    if let Some(o) = ctx.wrappers.remove(&attr_cache_key(path, name)) {
+        let mut o = o.lock();
+        o.set("ownerElement", Value::Null);
+        o.set("__owner_path", Value::String(String::new()));
+    }
 }
 
 /// NamedNodeMap snapshot: array-like with item()/getNamedItem().
 /// (Live-ness is approximated by re-reading `el.attributes`.)
 fn make_named_node_map(ctx: &mut JsContext, path: &str) -> Value {
-    let attrs = if is_pi_path(ctx, path) {
-        pi_attributes(&ctx.text_node_text(path))
-    } else {
-        ctx.with_element(path, |e| e.attributes.clone())
-            .unwrap_or_default()
-    };
-    let mut pairs: Vec<(String, Value)> = Vec::new();
-    pairs.push((String::from("length"),
-                Value::Number(attrs.len() as f64)));
-    for (i, (k, v)) in attrs.iter().enumerate() {
-        let attr = if is_pi_path(ctx, path) {
-            Some(make_attr(k, v))
-        } else {
-            attr_for(ctx, path, k)
-        };
-        if let Some(attr) = attr {
-            pairs.push((alloc::format!("{}", i), attr.clone()));
-            pairs.push((k.clone(), attr));
-        }
+    let key = alloc::format!("{}#attributes", path);
+    if let Some(existing) = ctx.wrappers.get(&key).cloned() {
+        refresh_named_node_map(ctx, path, &existing);
+        return Value::Object(existing);
     }
-    let obj = make_object(pairs);
+    let obj = make_object(vec![
+        (String::from("__owner_path"), Value::String(String::from(path))),
+    ]);
     if let Value::Object(o) = &obj {
         o.lock().ctor = Some(String::from("NamedNodeMap"));
         o.lock().set("item", native_fn("item", 0, native_named_node_map));
@@ -16893,23 +17012,213 @@ fn make_named_node_map(ctx: &mut JsContext, path: &str) -> Value {
                      native_fn("removeNamedItem", 4, native_named_node_map));
         o.lock().set("removeNamedItemNS",
                      native_fn("removeNamedItemNS", 5, native_named_node_map));
+        ctx.wrappers.insert(key, o.clone());
+        refresh_named_node_map(ctx, path, o);
     }
     obj
 }
 
+/// Current attribute list of the element at `path`
+/// (PI pseudo-attributes for processing instructions).
+fn current_attrs(ctx: &JsContext, path: &str) -> Vec<(String, String)> {
+    if is_pi_path(ctx, path) {
+        pi_attributes(&ctx.text_node_text(path))
+    } else {
+        ctx.with_element(path, |e| e.attributes.clone())
+            .unwrap_or_default()
+    }
+}
+
+fn refresh_named_node_map(
+    ctx: &mut JsContext,
+    path: &str,
+    map: &Arc<Mutex<JsObject>>,
+) {
+    let attrs = current_attrs(ctx, path);
+    let mut entries: Vec<(String, Value)> = Vec::new();
+    for (i, (k, v)) in attrs.iter().enumerate() {
+        let attr = if is_pi_path(ctx, path) {
+            Some(make_attr(k, v))
+        } else {
+            attr_for(ctx, path, k)
+        };
+        if let Some(attr) = attr {
+            entries.push((alloc::format!("{}", i), attr.clone()));
+            entries.push((k.clone(), attr));
+        }
+    }
+    let mut o = map.lock();
+    o.set("__owner_path", Value::String(String::from(path)));
+    o.set("length", Value::Number(attrs.len() as f64));
+    // Drop stale index/named entries from a previous refresh.
+    let stale: Vec<String> = o.properties.keys()
+        .filter(|k| {
+            canonical_index(k).is_some()
+                || (!k.starts_with("__")
+                    && !matches!(k.as_str(),
+                        "length" | "item" | "getNamedItem"
+                        | "getNamedItemNS" | "setNamedItem"
+                        | "setNamedItemNS" | "removeNamedItem"
+                        | "removeNamedItemNS")
+                    && !entries.iter().any(|(ek, _)| ek == *k))
+        })
+        .cloned()
+        .collect();
+    for k in stale {
+        o.properties.remove(&k);
+    }
+    for (k, v) in entries {
+        o.set(&k, v);
+    }
+}
+
 fn native_named_node_map(ctx: &mut JsContext, kind: u32, this: Value,
                          args: Vec<Value>) -> Result<Value, JsErr> {
-    let key = if kind == 0 {
-        alloc::format!("{}", arg_num(&args, 0, -1.0) as i64)
-    } else {
-        // getNamedItem(name) / getNamedItemNS(ns, name)
-        let idx = if args.len() > 1 { 1 } else { 0 };
-        arg_str(&args, idx).to_ascii_lowercase()
-    };
-    match ctx.get_member(&this, &key) {
-        Ok(v) if !matches!(v, Value::Undefined) => Ok(v),
+    let path = ctx.get_member(&this, "__owner_path")
+        .map(|v| v.to_string()).unwrap_or_default();
+    match kind {
+        0 => {
+            // item(index)
+            let i = arg_num(&args, 0, -1.0);
+            if i < 0.0 {
+                return Ok(Value::Null);
+            }
+            let attrs = current_attrs(ctx, &path);
+            match attrs.get(i as usize) {
+                Some((k, _)) => Ok(attr_for(ctx, &path, k)
+                    .unwrap_or(Value::Null)),
+                None => Ok(Value::Null),
+            }
+        }
+        1 => {
+            // getNamedItem(name): HTML elements match the
+            // ASCII-lowercased name.
+            let name = ctx.html_attr_name(&path, &arg_str(&args, 0));
+            Ok(attr_for(ctx, &path, &name).unwrap_or(Value::Null))
+        }
+        2 => {
+            // getNamedItemNS(ns, localName)
+            let ns = match args.first() {
+                Some(Value::Null) | Some(Value::Undefined) | None => None,
+                Some(other) => {
+                    let v = other.to_string();
+                    if v.is_empty() { None } else { Some(v) }
+                }
+            };
+            let local = arg_str(&args, 1);
+            Ok(match find_attr_ns(ctx, &path, ns.as_deref(), &local) {
+                Some(qname) => attr_for(ctx, &path, &qname)
+                    .unwrap_or(Value::Null),
+                None => Value::Null,
+            })
+        }
+        3 => {
+            // setNamedItem(attr) / setNamedItemNS(attr)
+            let attr = args.first().cloned().unwrap_or(Value::Undefined);
+            set_attribute_node(ctx, &path, &attr)
+        }
+        4 => {
+            // removeNamedItem(name) -> Attr
+            let name = ctx.html_attr_name(&path, &arg_str(&args, 0));
+            match attr_for(ctx, &path, &name) {
+                Some(attr) => {
+                    ctx.remove_attr_mutating(&path, &name);
+                    Ok(attr)
+                }
+                None => Err(ctx.dom_exception("NotFoundError",
+                    String::from("The object can not be found here."))),
+            }
+        }
+        5 => {
+            // removeNamedItemNS(ns, localName) -> Attr
+            let ns = match args.first() {
+                Some(Value::Null) | Some(Value::Undefined) | None => None,
+                Some(other) => {
+                    let v = other.to_string();
+                    if v.is_empty() { None } else { Some(v) }
+                }
+            };
+            let local = arg_str(&args, 1);
+            match find_attr_ns(ctx, &path, ns.as_deref(), &local) {
+                Some(qname) => {
+                    let attr = attr_for(ctx, &path, &qname)
+                        .unwrap_or(Value::Null);
+                    let old = ctx.with_element(&path, |e| {
+                        e.get_attr(&qname).map(String::from)
+                    }).flatten();
+                    ctx.queue_attribute_mutation(
+                        &path, &qname, ns.clone(), old);
+                    ctx.with_element_mut(&path, |e| {
+                        e.attributes.retain(|(k, _)| k != &qname);
+                        e.attr_namespaces.retain(|(q, _, _)| q != &qname);
+                    });
+                    detach_attr(ctx, &path, &qname);
+                    ctx.needs_rerender = true;
+                    Ok(attr)
+                }
+                None => Err(ctx.dom_exception("NotFoundError",
+                    String::from("The object can not be found here."))),
+            }
+        }
         _ => Ok(Value::Null),
     }
+}
+
+/// Shared setAttributeNode / NamedNodeMap.setNamedItem:
+/// validates ownership, adopts the Attr object identity,
+/// returns the replaced Attr or null.
+fn set_attribute_node(
+    ctx: &mut JsContext,
+    path: &str,
+    attr: &Value,
+) -> Result<Value, JsErr> {
+    let is_attr = matches!(attr, Value::Object(o)
+        if o.lock().ctor.as_deref() == Some("Attr"));
+    if !is_attr {
+        return Err(ctx.throw_error("TypeError",
+            String::from("parameter 1 is not of type 'Attr'")));
+    }
+    let name = ctx.get_member(attr, "name")
+        .map(|v| v.to_string()).unwrap_or_default();
+    let value = ctx.get_member(attr, "value")
+        .map(|v| v.to_string()).unwrap_or_default();
+    let owner_path = ctx.get_member(attr, "__owner_path")
+        .map(|v| v.to_string()).unwrap_or_default();
+    if !owner_path.is_empty() && owner_path != path {
+        return Err(ctx.dom_exception("InUseAttributeError",
+            String::from("The attribute is in use by another element.")));
+    }
+    if owner_path == path {
+        // Already this element's attribute: no-op, returns it?
+        // Spec returns null when it replaces itself... the
+        // attribute is already in the map, so return null.
+        return Ok(Value::Null);
+    }
+    let name = ctx.html_attr_name(path, &name);
+    let old_attr = attr_for(ctx, path, &name);
+    let old_value = ctx.with_element(path, |e| {
+        e.get_attr(&name).map(String::from)
+    }).flatten();
+    ctx.queue_attribute_mutation(path, &name, None, old_value);
+    ctx.with_element_mut(path, |e| html::set_attr(e, &name, &value));
+    if let Some(old) = &old_attr {
+        if let Value::Object(o) = old {
+            o.lock().set("ownerElement", Value::Null);
+            o.lock().set("__owner_path", Value::String(String::new()));
+        }
+    }
+    // Adopt this Attr object as the element's attribute node.
+    if let Value::Object(o) = attr {
+        let owner = ctx.element_wrapper(path);
+        o.lock().set("name", Value::String(name.clone()));
+        o.lock().set("nodeName", Value::String(name.clone()));
+        o.lock().set("__attr_name", Value::String(name.clone()));
+        o.lock().set("__owner_path", Value::String(String::from(path)));
+        o.lock().set("ownerElement", owner);
+        ctx.wrappers.insert(attr_cache_key(path, &name), o.clone());
+    }
+    ctx.needs_rerender = true;
+    Ok(old_attr.unwrap_or(Value::Null))
 }
 
 /// Path key for compare/equality: document is "", elements and
@@ -17123,6 +17432,14 @@ fn validate_insert(ctx: &mut JsContext, parent_path: Option<&str>,
 fn validate_insert_replacing(ctx: &mut JsContext, parent_path: Option<&str>,
                    nodes: &[Value], strings_ok: bool,
                    replacing: bool) -> Result<(), JsErr> {
+    if !strings_ok {
+        for node in nodes {
+            if !is_dom_node(node) {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("parameter 1 is not of type 'Node'")));
+            }
+        }
+    }
     let parent_tag = parent_path.map(|p| {
         ctx.with_element(p, |e| e.tag.clone()).unwrap_or_default()
     });
@@ -17998,6 +18315,29 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let ref_node = args.get(1).cloned().unwrap_or(Value::Null);
             match dom_scope_of(&this) {
                 Some(DomScope::Elem(p)) => {
+                    // Spec order: ancestor insertion throws
+                    // HierarchyRequestError before the reference
+                    // child's parent check throws NotFoundError,
+                    // which precedes node-type/document rules.
+                    if !matches!(ref_node, Value::Null | Value::Undefined) {
+                        let ref_parent = dom_node_path(&ref_node)
+                            .and_then(|rp| parent_path(&rp));
+                        if ref_parent.as_deref() != Some(p.as_str()) {
+                            let node_p = dom_node_path(&child)
+                                .unwrap_or_default();
+                            let ancestor = !node_p.is_empty()
+                                && (p == node_p
+                                    || p.starts_with(
+                                        &alloc::format!("{}/", node_p)));
+                            if ancestor {
+                                return Err(ctx.dom_exception(
+                                    "HierarchyRequestError",
+                                    String::from("The operation would yield an incorrect node tree.")));
+                            }
+                            return Err(ctx.dom_exception("NotFoundError",
+                                String::from("The object can not be found here.")));
+                        }
+                    }
                     validate_insert(ctx, Some(&p),
                         core::slice::from_ref(&child), false)?;
                     let index = if matches!(ref_node,
@@ -18005,13 +18345,6 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                     {
                         None
                     } else {
-                        // Reference must be a child of parent.
-                        let ref_parent = dom_node_path(&ref_node)
-                            .and_then(|rp| parent_path(&rp));
-                        if ref_parent.as_deref() != Some(p.as_str()) {
-                            return Err(ctx.dom_exception("NotFoundError",
-                                String::from("The object can not be found here.")));
-                        }
                         node_index_of(ctx, &ref_node)
                     };
                     dom_insert(ctx, &p, index, &[child.clone()]);
@@ -18037,14 +18370,14 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let child = args.first().cloned().unwrap_or(Value::Undefined);
             let old_node = args.get(1).cloned().unwrap_or(Value::Undefined);
             if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
-                validate_insert(ctx, Some(&p),
-                    core::slice::from_ref(&child), false)?;
                 let old_parent = dom_node_path(&old_node)
                     .and_then(|rp| parent_path(&rp));
                 if old_parent.as_deref() != Some(p.as_str()) {
                     return Err(ctx.dom_exception("NotFoundError",
                         String::from("The object can not be found here.")));
                 }
+                validate_insert(ctx, Some(&p),
+                    core::slice::from_ref(&child), false)?;
                 if let Some(idx) = node_index_of(ctx, &old_node) {
                     let inserted = dom_insert(ctx, &p, Some(idx), &[child]);
                     // The old node shifted right by the insert;
@@ -18805,36 +19138,27 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         86 => {
             // setAttributeNode(attr) -> old Attr | null
             let attr = args.first().cloned().unwrap_or(Value::Undefined);
-            let name = ctx.get_member(&attr, "name")
-                .map(|v| v.to_string()).unwrap_or_default()
-                .to_ascii_lowercase();
-            let value = ctx.get_member(&attr, "value")
-                .map(|v| v.to_string()).unwrap_or_default();
-            let mut old = Value::Null;
-            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
-                if let Some(prev) = ctx.with_element(&p, |e| {
-                    e.get_attr(&name).map(|v| v.to_string())
-                }).flatten() {
-                    old = make_attr(&name, &prev);
-                }
-                ctx.with_element_mut(&p, |e| html::set_attr(e, &name, &value));
-                ctx.needs_rerender = true;
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => set_attribute_node(ctx, &p, &attr),
+                _ => Ok(Value::Null),
             }
-            Ok(old)
         }
         87 => {
-            // removeAttributeNode(attr) -> attr
+            // removeAttributeNode(attr) -> attr; NotFoundError
+            // when the attr is not this element's attribute.
             let attr = args.first().cloned().unwrap_or(Value::Undefined);
-            let name = ctx.get_member(&attr, "name")
-                .map(|v| v.to_string()).unwrap_or_default()
-                .to_ascii_lowercase();
-            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
-                ctx.with_element_mut(&p, |e| {
-                    e.attributes.retain(|(k, _)| k != &name)
-                });
-                ctx.needs_rerender = true;
+            let owner_path = ctx.get_member(&attr, "__owner_path")
+                .map(|v| v.to_string()).unwrap_or_default();
+            let name = ctx.get_member(&attr, "__attr_name")
+                .map(|v| v.to_string()).unwrap_or_default();
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) if owner_path == p => {
+                    ctx.remove_attr_mutating(&p, &name);
+                    Ok(attr)
+                }
+                _ => Err(ctx.dom_exception("NotFoundError",
+                    String::from("The object can not be found here."))),
             }
-            Ok(attr)
         }
         88 | 90 | 91 => {
             // get/remove/hasAttributeNS(ns, localName)
@@ -18859,6 +19183,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                                 e.attributes.retain(|(k, _)| k != &q);
                                 e.attr_namespaces.retain(|(qq, _, _)| qq != &q);
                             });
+                            detach_attr(ctx, &p, &q);
                             ctx.needs_rerender = true;
                         }
                         Ok(Value::Undefined)
@@ -18916,11 +19241,22 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             // document.createAttribute(name): HTML document
             // lowercases; only the empty name throws in practice.
             let raw = arg_str(&args, 0);
-            if raw.is_empty() {
+            if raw.is_empty()
+                || raw.bytes().any(|b| b.is_ascii_whitespace()
+                    || b == 0
+                    || matches!(b, b'"' | b'\'' | b'>' | b'/' | b'='))
+            {
                 return Err(ctx.dom_exception("InvalidCharacterError",
                     String::from("The string did not match the expected pattern.")));
             }
-            Ok(make_attr(&raw.to_ascii_lowercase(), ""))
+            // HTML document lowercases; XML preserves case.
+            let ctype = ctx.doc_content_type(&this);
+            let name = if ctype.contains("xml") {
+                raw
+            } else {
+                raw.to_ascii_lowercase()
+            };
+            Ok(make_attr(&name, ""))
         }
         98 => {
             // document.createAttributeNS(ns, qualifiedName)
@@ -20337,7 +20673,13 @@ fn native_computed_style(ctx: &mut JsContext, _kind: u32, this: Value, args: Vec
         _ => String::new(),
     };
     let name = arg_str(&args, 0);
-    Ok(ctx.computed_style_get(&path, &name))
+    let pseudo = match &this {
+        Value::Object(o) => o.lock().get("__pseudo").to_string(),
+        _ => String::new(),
+    };
+    Ok(ctx.computed_style_get_pseudo(
+        &path, &name,
+        if pseudo.is_empty() { None } else { Some(pseudo.as_str()) }))
 }
 
 fn native_event_method(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
@@ -22515,6 +22857,7 @@ impl JsContext {
                 e.attributes.retain(|(k, _)| k != name);
                 e.attr_namespaces.retain(|(q, _, _)| q != name);
             });
+            detach_attr(self, path, name);
             self.needs_rerender = true;
         }
         old

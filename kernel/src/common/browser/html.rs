@@ -2205,9 +2205,11 @@ pub fn clone_element(elem: &Element, deep: bool) -> Element {
         } else {
             Vec::new()
         },
-        computed_styles: Vec::new(),
-        image: None,
-        image_src: None,
+        // Inline styles set via el.style and the decoded image
+        // are part of the node state a clone carries.
+        computed_styles: elem.computed_styles.clone(),
+        image: elem.image.clone(),
+        image_src: elem.image_src.clone(),
         namespace: elem.namespace.clone(),
         namespace_null: elem.namespace_null,
         prefix: elem.prefix.clone(),

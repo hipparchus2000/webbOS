@@ -710,6 +710,41 @@ fn render_box_inner(
     let y = (((b.y + b.visual_dy + origin_dy) * scale.1) + offset_y) as i32;
     let w = (b.width * sx) as i32;
     let h = (b.height * sy) as i32;
+    // clip: rect() on an absolutely positioned box clips the
+    // box and its descendants; offsets are from the border
+    // box's top-left (right/bottom measured from left/top).
+    let clip = if matches!(b.styles.position, Position::Absolute | Position::Fixed) {
+        if let Some(rect) = &b.styles.clip_rect {
+            let eval_side = |side: &Option<String>, basis: f32| -> Option<i32> {
+                side.as_ref().and_then(|raw| {
+                    crate::browser::css::eval_length(
+                        raw,
+                        &crate::browser::css::LengthCtx {
+                            percent_basis: basis,
+                            font_size: b.styles.font_size,
+                            root_font_size: 16.0,
+                            viewport_width: fb.width as f32,
+                            viewport_height: fb.height as f32,
+                        },
+                    )
+                }).map(|v| v as i32)
+            };
+            let top = eval_side(&rect[0], b.height).unwrap_or(0);
+            let right = eval_side(&rect[1], b.width).unwrap_or(w);
+            let bottom = eval_side(&rect[2], b.height).unwrap_or(h);
+            let left = eval_side(&rect[3], b.width).unwrap_or(0);
+            clip.intersect(Clip {
+                x0: x + left,
+                y0: y + top,
+                x1: x + right.max(left),
+                y1: y + bottom.max(top),
+            })
+        } else {
+            clip
+        }
+    } else {
+        clip
+    };
     // Cull fully off-clip boxes (but positioned children could
     // escape; only cull when overflow clips or no children).
     let hidden = b.styles.visibility_hidden;
@@ -860,14 +895,27 @@ fn render_box_inner(
 
     // Children, in paint order: negative z-index positioned, then
     // normal flow, then positioned (z auto/0), then positive z.
-    let child_clip = if b.styles.overflow_x != Overflow::Visible
-        || b.styles.overflow_y != Overflow::Visible
-    {
+    // Overflow clipping per axis. A visible axis computes to
+    // auto (so it clips too) when the other axis is hidden/
+    // scroll/auto, but stays visible beside overflow:clip.
+    let scroll_container = |o: Overflow| {
+        matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
+    };
+    let clip_x = b.styles.overflow_x != Overflow::Visible
+        || scroll_container(b.styles.overflow_y);
+    let clip_y = b.styles.overflow_y != Overflow::Visible
+        || scroll_container(b.styles.overflow_x);
+    let child_clip = if clip_x || clip_y {
         let px = x + (b.border.left * sx) as i32;
         let py = y + (b.border.top * sy) as i32;
         let pw = w - ((b.border.left + b.border.right) * sx) as i32;
         let ph = h - ((b.border.top + b.border.bottom) * sy) as i32;
-        clip.intersect(Clip { x0: px, y0: py, x1: px + pw.max(0), y1: py + ph.max(0) })
+        clip.intersect(Clip {
+            x0: if clip_x { px } else { clip.x0 },
+            y0: if clip_y { py } else { clip.y0 },
+            x1: if clip_x { px + pw.max(0) } else { clip.x1 },
+            y1: if clip_y { py + ph.max(0) } else { clip.y1 },
+        })
     } else {
         clip
     };

@@ -584,3 +584,72 @@ form-owner-after-move 28, insert/replace/remove validation
 52, PI surrogates 16, namespaced-attr mutations 15,
 realm 13, createHTMLDocument 13, ChildNode before/after 24,
 MutationObserver ~29.
+
+## Round 3 of 5 (15 Dec 2026)
+
+**Not re-measured.** The rounds 1–2 WPT clone was in /tmp and
+wiped; a fresh sparse clone was made under the work folder,
+but its content tripped an execution-risk check and running
+it needs explicit go-ahead, so no WPT subset was executed
+this round. Round 2 numbers (CSS2 223/416 53.6%, flexbox
+572/1013 56.5%, dom/nodes 4809/5622 85.5%, collections
+54/60, lists 145/187) remain the last measured baseline.
+Round 3 fixes are verified by synthetic checks written for
+the round (own HTML/JS pixel probes + DOM assertions, all
+passing), kernel build, clippy (no new warnings), and a QEMU
+boot smoke on an image copy with the current bootloader.
+Detail: `tests/browser-compliance/CLUSTERS-R3.md`. The next
+round must re-measure before claiming movement.
+
+What was fixed, genuinely:
+
+- **Generated content**: `::before`/`::after` never matched
+  before — no generated boxes at all. Cascade now resolves
+  pseudo-element declarations; layout inserts the boxes as
+  first/last child (flex/grid items in flex/grid containers,
+  blockified when positioned/floated, none on replaced
+  elements); `content` strings/escapes, `attr()` + fallback,
+  `counter()`/`counters()` (decimal/leading-zero/alpha/
+  roman), quotes, `none`/`normal` no box, url() textless
+  box; `counter-reset`/`-increment`/`-set` with
+  sibling-extending scope. `getComputedStyle(el,'::before')`
+  works and no longer pollutes the cached `el.style`.
+- **Clip/overflow**: `clip: rect()` on abspos boxes clips
+  box + descendants (was unimplemented); `overflow: clip`
+  distinct from `hidden` (own axis only, other axis stays
+  visible, no BFC/scroll container).
+- **Img aspect ratio**: width/height attributes are
+  intrinsic size + ratio, not CSS sizes, so author CSS
+  setting one dimension transfers the other through the
+  ratio (flex-aspect-ratio-img); percentage attributes stay
+  presentational hints.
+- **DOM attributes**: stable Attr identity, live value both
+  ways, live same-object NamedNodeMap with real
+  set/remove/get-NS methods (were stubs),
+  setAttributeNode ownership (InUseAttributeError) + old-node
+  return, removeAttributeNode NotFoundError,
+  createAttribute name validation + XML case, detached Attr
+  on removal.
+- **Validation order**: WebIDL type check first;
+  insertBefore ancestor-Hierarchy before ref-NotFound before
+  node-type rules; replaceChild old-parent check first.
+- **cloneNode** keeps `el.style` inline styles and the
+  decoded image.
+- **Bootloader kernel reservation**: the round 3 kernel
+  grew past 0x800000, where an earlier UEFI allocation sits;
+  whole-range image reservation then failed entirely and the
+  heap clobbered the image (boot hung after FAT mount;
+  baseline kernel booted to login on the same image copy).
+  Reservation now falls back to page-wise (already-allocated
+  pages stay out of the Available map); QEMU smoke on an
+  image copy with the current bootloader reaches the login
+  screen, no panic/uncaught.
+
+Remaining ranked (round 2 clusters minus addressed,
+unmeasured): CSS2 floats-wrap-bfc-with-margin,
+remove-from-split-inline, negative-margin-inline, multicol,
+float-nowrap; flexbox writing-mode, flexbox_flex,
+min-height, align-baseline, gap, percentage-heights,
+balance intrinsic; DOM createElement, cloneNode remainder,
+textContent identity, form-owner-after-move, ChildNode,
+getElementsByTagName, MutationObserver.

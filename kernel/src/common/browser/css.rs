@@ -1319,6 +1319,10 @@ pub struct Cascade {
     by_class: alloc::collections::BTreeMap<String, Vec<usize>>,
     by_tag: alloc::collections::BTreeMap<String, Vec<usize>>,
     universal: Vec<usize>,
+    /// Any ::before / ::after rules at all (layout asks per
+    /// element; most sheets have none).
+    has_before: bool,
+    has_after: bool,
 }
 
 impl Cascade {
@@ -1382,13 +1386,36 @@ impl Cascade {
             by_class: alloc::collections::BTreeMap::new(),
             by_tag: alloc::collections::BTreeMap::new(),
             universal: Vec::new(),
+            has_before: false,
+            has_after: false,
         };
         cascade.build_index();
         cascade
     }
 
+    pub fn has_pseudo(&self, name: &str) -> bool {
+        match name {
+            "before" => self.has_before,
+            "after" => self.has_after,
+            _ => false,
+        }
+    }
+
     fn build_index(&mut self) {
         for (idx, rule) in self.sheet.rules.iter().enumerate() {
+            for sel in &rule.selectors {
+                if let Some(last) = sel.compounds.last() {
+                    for p in &last.pseudos {
+                        if let Pseudo::PseudoElement(n) = p {
+                            match n.as_str() {
+                                "before" => self.has_before = true,
+                                "after" => self.has_after = true,
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+            }
             for sel in &rule.selectors {
                 let mut indexed = false;
                 if let Some(last) = sel.compounds.last() {
@@ -1448,6 +1475,33 @@ impl Cascade {
         ctx: &ElemCtx,
         inherited_vars: &[(String, String)],
     ) -> Vec<(String, String)> {
+        self.declarations_inner(ancestors, ctx, inherited_vars, None)
+    }
+
+    /// Declarations for a ::before/::after pseudo-element of
+    /// `ctx`: selectors whose rightmost compound carries that
+    /// pseudo-element (and no pseudo-element elsewhere), matched
+    /// against the originating element. No inline style layer.
+    pub fn declarations_for_pseudo(
+        &self,
+        ancestors: &[ElemCtx],
+        ctx: &ElemCtx,
+        inherited_vars: &[(String, String)],
+        pseudo: &str,
+    ) -> Vec<(String, String)> {
+        if !self.has_pseudo(pseudo) {
+            return Vec::new();
+        }
+        self.declarations_inner(ancestors, ctx, inherited_vars, Some(pseudo))
+    }
+
+    fn declarations_inner(
+        &self,
+        ancestors: &[ElemCtx],
+        ctx: &ElemCtx,
+        inherited_vars: &[(String, String)],
+        pseudo: Option<&str>,
+    ) -> Vec<(String, String)> {
         // (important, inline_layer, specificity, order, prop, value)
         type Entry = (bool, u8, (u32, u32, u32), usize, String, String);
         let mut entries: Vec<Entry> = Vec::new();
@@ -1458,7 +1512,11 @@ impl Cascade {
             // Best specificity among matching selectors in the list.
             let mut best: Option<(u32, u32, u32)> = None;
             for sel in &rule.selectors {
-                if self.matches(sel, ancestors, ctx) {
+                let matched = match pseudo {
+                    None => self.matches(sel, ancestors, ctx),
+                    Some(name) => self.matches_pseudo(sel, ancestors, ctx, name),
+                };
+                if matched {
                     let spec = sel.specificity();
                     if best.map(|b| spec > b).unwrap_or(true) {
                         best = Some(spec);
@@ -1479,7 +1537,8 @@ impl Cascade {
                 }
             }
         }
-        // Inline style attribute.
+        // Inline style attribute (element only, not pseudo).
+        if pseudo.is_none() {
         if let Some(style) = ctx.element.get_attr("style") {
             for decl in parse_declarations(style) {
                 entries.push((
@@ -1500,6 +1559,7 @@ impl Cascade {
             }
             entries.push((false, 2, (0, 0, 0), order, prop.clone(), value.clone()));
             order += 1;
+        }
         }
         entries.sort_by(|a, b| {
             (a.0, a.1, a.2, a.3).cmp(&(b.0, b.1, b.2, b.3))
@@ -1527,6 +1587,41 @@ impl Cascade {
     /// Does `sel` match `ctx` given its ancestor chain?
     pub fn matches(&self, sel: &Selector, ancestors: &[ElemCtx], ctx: &ElemCtx) -> bool {
         self.match_from(sel, sel.compounds.len() - 1, ancestors, ctx)
+    }
+
+    fn matches_pseudo(
+        &self,
+        sel: &Selector,
+        ancestors: &[ElemCtx],
+        ctx: &ElemCtx,
+        name: &str,
+    ) -> bool {
+        let Some(last) = sel.compounds.last() else { return false };
+        let mut found = false;
+        for p in &last.pseudos {
+            if let Pseudo::PseudoElement(n) = p {
+                if n == name && !found {
+                    found = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        if !found {
+            return false;
+        }
+        // A pseudo-element anywhere but the rightmost compound
+        // makes the selector invalid for generated content.
+        for comp in &sel.compounds[..sel.compounds.len() - 1] {
+            if comp.pseudos.iter().any(|p| matches!(p, Pseudo::PseudoElement(_))) {
+                return false;
+            }
+        }
+        let mut stripped = sel.clone();
+        if let Some(comp) = stripped.compounds.last_mut() {
+            comp.pseudos.retain(|p| !matches!(p, Pseudo::PseudoElement(_)));
+        }
+        self.matches(&stripped, ancestors, ctx)
     }
 
     fn match_from(&self, sel: &Selector, ci: usize, ancestors: &[ElemCtx], ctx: &ElemCtx) -> bool {

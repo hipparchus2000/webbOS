@@ -729,10 +729,35 @@ fn load_kernel() -> uefi::Result<usize> {
             "Kernel image reserved: {:#x} ({} pages)",
             addr.as_ptr() as u64, image_pages
         ),
-        Err(e) => boot_println!(
-            "WARNING: could not reserve kernel image region: {:?}",
-            e
-        ),
+        Err(_) => {
+            // Whole-range reservation fails when any page in
+            // the span is already allocated (observed 15 Dec
+            // 2026: the image grew past 0x800000, where an
+            // earlier UEFI allocation sits, and the entire
+            // image was left Available for the heap to
+            // clobber). Reserve page by page instead: pages
+            // that fail are already allocated, which is all
+            // the reservation needs — they stay out of the
+            // Available map (nothing here is freed before
+            // ExitBootServices).
+            let mut reserved = 0usize;
+            let mut already = 0usize;
+            for i in 0..image_pages {
+                let addr = KERNEL_LOAD_ADDR.as_u64() + (i as u64) * 0x1000;
+                match allocate_pages(
+                    AllocateType::Address(addr),
+                    MemoryType::LOADER_DATA,
+                    1,
+                ) {
+                    Ok(_) => reserved += 1,
+                    Err(_) => already += 1,
+                }
+            }
+            boot_println!(
+                "Kernel image reserved page-wise: {} pages ({} already allocated)",
+                reserved, already
+            );
+        }
     }
     
     Ok(max_addr)
