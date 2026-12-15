@@ -1513,14 +1513,22 @@ fn html_interface_for(tag: &str) -> Option<&'static str> {
         "li" => "HTMLLIElement",
         "dl" => "HTMLDListElement",
         "span" => "HTMLSpanElement",
-        "dt" | "dd" | "figcaption" | "figure" | "legend"
+        "dt" | "dd" | "figcaption" | "figure"
         | "summary" => "HTMLElement",
+        "legend" => "HTMLLegendElement",
         "a" => "HTMLAnchorElement",
         "em" | "strong" | "small" | "s" | "cite" | "dfn" | "abbr"
-        | "ruby" | "data" | "time" | "code" | "var" | "samp"
+        | "ruby" | "code" | "var" | "samp"
         | "kbd" | "sub" | "sup" | "i" | "b" | "u" | "mark" | "bdi"
         | "bdo" | "wbr" => "HTMLElement",
         "ins" | "del" => "HTMLModElement",
+        "data" => "HTMLDataElement",
+        "time" => "HTMLTimeElement",
+        "dir" => "HTMLDirectoryElement",
+        "font" => "HTMLFontElement",
+        "frame" => "HTMLFrameElement",
+        "frameset" => "HTMLFrameSetElement",
+        "param" => "HTMLParamElement",
         "picture" => "HTMLPictureElement",
         "source" => "HTMLSourceElement",
         "img" => "HTMLImageElement",
@@ -2542,6 +2550,21 @@ impl JsContext {
             "HTMLPreElement", "HTMLQuoteElement", "HTMLIFrameElement",
             "HTMLVideoElement", "HTMLAudioElement", "HTMLSourceElement",
             "HTMLTemplateElement", "HTMLSlotElement",
+            "HTMLAreaElement", "HTMLBaseElement",
+            "HTMLTableCaptionElement", "HTMLTableColElement",
+            "HTMLDataElement", "HTMLDataListElement",
+            "HTMLDialogElement", "HTMLModElement",
+            "HTMLDirectoryElement", "HTMLDListElement",
+            "HTMLEmbedElement", "HTMLFieldSetElement",
+            "HTMLFontElement", "HTMLFrameElement",
+            "HTMLFrameSetElement", "HTMLLegendElement",
+            "HTMLMapElement", "HTMLMeterElement",
+            "HTMLObjectElement", "HTMLOptGroupElement",
+            "HTMLOutputElement", "HTMLParamElement",
+            "HTMLProgressElement", "HTMLTableSectionElement",
+            "HTMLTimeElement", "HTMLTrackElement",
+            "HTMLMenuElement", "HTMLPictureElement",
+            "HTMLDetailsElement",
             "HTMLDocument", "XMLDocument", "Window", "Attr",
             "CharacterData", "ProcessingInstruction", "DocumentType",
             "CanvasRenderingContext2D", "NamedNodeMap", "DOMStringMap",
@@ -10312,7 +10335,12 @@ impl JsContext {
                         "#doctype" => attr(self, "name"),
                         _ => tag.to_ascii_uppercase(),
                     })
-                } else if self.is_html_element(path) {
+                } else if self.is_html_element(path)
+                    && !{
+                        let w = self.element_wrapper(path);
+                        self.doc_content_type(&w).contains("xml")
+                    }
+                {
                     Value::String(tag.to_ascii_uppercase())
                 } else {
                     Value::String(tag.clone())
@@ -10472,8 +10500,9 @@ impl JsContext {
             // the elements that actually have them.
             "relList" if (self.is_html_element(path)
                     && matches!(tag.as_str(), "a" | "area" | "link"))
-                || (self.element_namespace(path).as_deref()
-                        == Some("http://www.w3.org/2000/svg")
+                || (matches!(self.element_namespace(path).as_deref(),
+                        Some("http://www.w3.org/2000/svg")
+                        | Some("http://www.w3.org/1998/Math/MathML"))
                     && tag == "a") => {
                 self.token_list_wrapper(path, "rel")
             }
@@ -11585,18 +11614,37 @@ impl JsContext {
             // XML/XHTML: keep the authored root(s); no implied
             // html/head/body. XHTML root gets the XHTML
             // namespace from its xmlns declaration.
-            for node in html::parse_fragment(&content) {
-                if let html::Node::Element(mut e) = node {
-                    if let Some(ns) = e.get_attr("xmlns")
-                        .map(String::from)
-                    {
-                        e.namespace = Some(ns);
-                    } else if content_type.contains("xhtml") {
-                        e.namespace = Some(String::from(
-                            "http://www.w3.org/1999/xhtml"));
+            fn assign_ns(e: &mut html::Element,
+                         inherited: Option<&str>, xhtml: bool) {
+                // xmlns declaration wins; otherwise inherit the
+                // parent's namespace (null when there is none).
+                let declared = e.get_attr("xmlns").map(String::from);
+                let ns = declared.or_else(|| inherited.map(String::from))
+                    .or_else(|| if xhtml {
+                        Some(String::from("http://www.w3.org/1999/xhtml"))
                     } else {
+                        None
+                    });
+                match &ns {
+                    Some(n) => {
+                        e.namespace = Some(n.clone());
+                        e.namespace_null = false;
+                    }
+                    None => {
+                        e.namespace = None;
                         e.namespace_null = true;
                     }
+                }
+                for child in e.children.iter_mut() {
+                    if let html::Node::Element(c) = child {
+                        assign_ns(c, ns.as_deref(), false);
+                    }
+                }
+            }
+            for node in html::parse_fragment(&content) {
+                if let html::Node::Element(mut e) = node {
+                    assign_ns(&mut e, None,
+                              content_type.contains("xhtml"));
                     doc_el.children.push(html::Node::Element(e));
                 } else if let html::Node::Comment(c) = node {
                     doc_el.children.push(html::Node::Comment(c));
@@ -16869,6 +16917,98 @@ fn rekey_wrappers(ctx: &mut JsContext, old: &str, new: &str) {
     }
 }
 
+/// Rekey the subtree rooted at `old` to `new`, but only the
+/// entries that belong to it: after a take, sibling wrappers
+/// have already shifted onto `old`, so the root entry there
+/// may be a different node. Descendant/#suffix entries under
+/// `old` still belong to the moved subtree. The moved node's
+/// own wrapper is (re)inserted at `new`.
+fn rekey_owned(ctx: &mut JsContext, old: &str, new: &str,
+               owner: &Arc<Mutex<JsObject>>) {
+    if old == new {
+        ctx.wrappers.insert(String::from(new), owner.clone());
+        return;
+    }
+    for (old_prefix, new_prefix) in
+        [(String::from(old), String::from(new)),
+         (alloc::format!("text:{}", old), alloc::format!("text:{}", new))]
+    {
+        let keys: Vec<String> = ctx.wrappers
+            .range(old_prefix.clone()..)
+            .map(|(k, _)| k.clone())
+            .take_while(|k| match k.strip_prefix(&old_prefix) {
+                Some(rest) => rest.is_empty()
+                    || rest.starts_with('/') || rest.starts_with('#'),
+                None => false,
+            })
+            .collect();
+        for key in keys {
+            let rest = &key[old_prefix.len()..];
+            let is_root = rest.is_empty();
+            if is_root {
+                // Only move the root entry if it is the owner.
+                let same = ctx.wrappers.get(&key)
+                    .map(|w| Arc::ptr_eq(w, owner)).unwrap_or(false);
+                if !same {
+                    continue;
+                }
+            }
+            if let Some(w) = ctx.wrappers.remove(&key) {
+                let new_key = alloc::format!("{}{}", new_prefix, rest);
+                {
+                    let mut obj = w.lock();
+                    let remap = |path: &str| -> Option<String> {
+                        if path == old {
+                            Some(String::from(new))
+                        } else if let Some(r) = path.strip_prefix(old) {
+                            if r.starts_with('/') {
+                                Some(alloc::format!("{}{}", new, r))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    if matches!(obj.ctor.as_deref(),
+                        Some("Attr") | Some("NamedNodeMap"))
+                    {
+                        if let Value::String(op) = obj.get("__owner_path") {
+                            if let Some(np) = remap(&op) {
+                                obj.set("__owner_path", Value::String(np));
+                            }
+                        }
+                    }
+                    let moved = match &obj.dom {
+                        Some(DomRef::Element(p)) => remap(p).map(DomRef::Element),
+                        Some(DomRef::Style(p)) => remap(p).map(DomRef::Style),
+                        Some(DomRef::ClassList(p, a)) => remap(p)
+                            .map(|np| DomRef::ClassList(np, a.clone())),
+                        Some(DomRef::Dataset(p)) => remap(p).map(DomRef::Dataset),
+                        Some(DomRef::TextNode(p)) => remap(p).map(DomRef::TextNode),
+                        Some(DomRef::Collection(spec)) => {
+                            spec.remap(old, new).map(DomRef::Collection)
+                        }
+                        _ => None,
+                    };
+                    if moved.is_some() {
+                        obj.dom = moved;
+                    }
+                }
+                ctx.wrappers.insert(new_key, w);
+            }
+        }
+    }
+    // The owner's own entry at the new path (text wrappers are
+    // keyed text:<path>; the caller fixes dom/key for those).
+    let is_text = matches!(owner.lock().dom, Some(DomRef::TextNode(_)));
+    if is_text {
+        ctx.wrappers.insert(alloc::format!("text:{}", new), owner.clone());
+    } else {
+        ctx.wrappers.insert(String::from(new), owner.clone());
+    }
+}
+
 fn dom_append_child(ctx: &mut JsContext, parent_this: &Value, child_val: &Value) -> Result<Value, JsErr> {
     let parent_p = match dom_scope_of(parent_this) {
         Some(DomScope::Elem(p)) => p,
@@ -16899,9 +17039,9 @@ fn dom_append_child(ctx: &mut JsContext, parent_this: &Value, child_val: &Value)
         child_path(&parent_p, idx)
     };
     if let Value::Object(o) = child_val {
+        rekey_owned(ctx, &child_p, &new_path, o);
         o.lock().dom = Some(DomRef::Element(new_path.clone()));
     }
-    rekey_wrappers(ctx, &child_p, &new_path);
     ctx.needs_rerender = true;
     Ok(child_val.clone())
 }
@@ -17050,6 +17190,7 @@ fn make_attr_full(name: &str, value: &str,
             ("lookupNamespaceURI", 106), ("lookupPrefix", 107),
             ("isDefaultNamespace", 108),
             ("compareDocumentPosition", 80), ("getRootNode", 81),
+            ("cloneNode", 50),
             ("hasChildNodes", 54), ("contains", 53),
             ("normalize", 82),
         ] {
@@ -18738,6 +18879,24 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         50 => {
             // cloneNode(deep?)
             let deep = args.first().map(|v| v.is_truthy()).unwrap_or(false);
+            if let Value::Object(o) = &this {
+                let is_attr = o.lock().ctor.as_deref() == Some("Attr");
+                if is_attr {
+                    let (name, value, prefix, local, ns) = {
+                        let b = o.lock();
+                        let get = |k: &str| match b.get(k) {
+                            Value::String(v) => Some(v),
+                            _ => None,
+                        };
+                        (get("name").unwrap_or_default(),
+                         get("value").unwrap_or_default(),
+                         get("prefix"), get("localName"),
+                         get("namespaceURI"))
+                    };
+                    return Ok(make_attr_full(
+                        &name, &value, prefix, local, ns, Value::Null));
+                }
+            }
             let is_fragment = matches!(&this, Value::Object(o)
                 if o.lock().ctor.as_deref() == Some("DocumentFragment"));
             if is_fragment {
@@ -22831,10 +22990,6 @@ impl JsContext {
                 None
             } else if let Some(ns) = &e.namespace {
                 Some(ns.clone())
-            } else if e.tag == "svg" {
-                Some(String::from("http://www.w3.org/2000/svg"))
-            } else if e.tag == "math" {
-                Some(String::from("http://www.w3.org/1998/Math/MathML"))
             } else {
                 Some(String::from("http://www.w3.org/1999/xhtml"))
             }
@@ -24003,6 +24158,7 @@ fn take_node(ctx: &mut JsContext, value: &Value) -> Option<(Vec<html::Node>, Opt
                                 None
                             }
                         }).flatten()?;
+                        shift_sibling_wrappers(ctx, &parent, idx + 1, -1, None);
                         Some((vec![text], Some(value.clone())))
                     } else {
                         None
@@ -24053,6 +24209,28 @@ fn dom_insert(ctx: &mut JsContext, parent_path: &str, index: Option<usize>,
             }
         }
         if let Some(pair) = take_node(ctx, value) {
+            if let Some(w) = &pair.1 {
+                if let Value::Object(o) = w {
+                    let old_dom = o.lock().dom.clone();
+                    let old_path = match &old_dom {
+                        Some(DomRef::Element(p)) => Some(p.clone()),
+                        Some(DomRef::TextNode(p)) => Some(p.clone()),
+                        _ => None,
+                    };
+                    if let Some(old_path) = old_path {
+                        let temp = alloc::format!(
+                            "~ins~{}", ctx.next_detached);
+                        ctx.next_detached += 1;
+                        rekey_owned(ctx, &old_path, &temp, o);
+                        let mut b = o.lock();
+                        b.dom = Some(match old_dom {
+                            Some(DomRef::TextNode(_)) =>
+                                DomRef::TextNode(temp),
+                            _ => DomRef::Element(temp),
+                        });
+                    }
+                }
+            }
             taken.push(pair);
         }
     }
@@ -24113,7 +24291,8 @@ fn dom_insert(ctx: &mut JsContext, parent_path: &str, index: Option<usize>,
                 if let Some(DomRef::Element(old_path)) = &old_dom {
                     rekey_wrappers(ctx, old_path, &new_path);
                 }
-                o.lock().dom = Some(DomRef::Element(new_path));
+                o.lock().dom = Some(DomRef::Element(new_path.clone()));
+                ctx.wrappers.insert(new_path, o.clone());
             }
         }
     }

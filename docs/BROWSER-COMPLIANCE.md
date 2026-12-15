@@ -694,3 +694,37 @@ What was fixed, genuinely:
 - **align-content stretch** (the default) grows flex lines
   equally into free cross space. Flexbox gained 13 reftests,
   lost 2 multi-line baseline ones; CSS2 lost none.
+
+## Round 5 of 5 (15 Dec 2026)
+
+Same subsets/clone as round 4; DOM-focused, CSS subsets
+unchanged with no reftest regressions. Detail:
+`tests/browser-compliance/CLUSTERS-R5.md`.
+
+| Subset | Round 4 after | Round 5 after |
+|---|---:|---:|
+| css/CSS2 reftests | 227/416 (54.6%) | 227/416 (54.6%) |
+| css/css-flexbox reftests | 587/1013 (57.9%) | 587/1013 (57.9%) |
+| dom/nodes subtests | 4863/5624 (86.5%) | 4966/5624 (88.3%) |
+| dom/collections | 58/60 (96.7%) | 58/60 (96.7%) |
+| dom/lists | 186/187 (99.5%) | 187/187 (100%) |
+
+What was fixed, genuinely:
+
+- **tagName casing**: uppercase only for HTML elements in
+  an HTML document; XHTML/XML keeps authored case.
+  `createElement('svg')` in HTML is an HTML element.
+- **Foreign-content namespaces**: parser assigns SVG/
+  MathML namespaces to `<svg>`/`<math>` subtrees (no more
+  tag-name inference at read time); XML/XHTML documents
+  inherit `xmlns` down the tree.
+- **Element interfaces**: all HTML*Element constructors
+  exist as globals; tag→interface map corrected
+  (legend/data/time/dir/font/frame/frameset/param).
+- **Wrapper-path aliasing on moves**: taking a node
+  shifted siblings onto its cached path and the rekey
+  moved the wrong wrapper, duplicating/losing nodes on
+  repeated moves (ChildNode before/after/replaceWith).
+  Taken wrappers park at a unique temp path with an
+  owned-subtree rekey; text-node takes shift siblings.
+- **Attr.cloneNode**; MathML `a.relList` (lists 100%).

@@ -784,6 +784,24 @@ impl DomBuilder {
                     self.implied_close(tag);
                     let mut elem = Element::new(tag);
                     elem.attributes = attrs.clone();
+                    // Foreign content: <svg>/<math> subtrees are
+                    // in the SVG/MathML namespace; HTML
+                    // integration points (foreignObject &c.)
+                    // switch their children back to HTML.
+                    elem.namespace = match tag.as_str() {
+                        "svg" => Some(String::from(
+                            "http://www.w3.org/2000/svg")),
+                        "math" => Some(String::from(
+                            "http://www.w3.org/1998/Math/MathML")),
+                        _ => match self.stack.last() {
+                            Some(parent)
+                                if matches!(parent.tag.as_str(),
+                                    "foreignObject" | "desc" | "title"
+                                    | "annotation-xml") => None,
+                            Some(parent) => parent.namespace.clone(),
+                            None => None,
+                        },
+                    };
 
                     match tag.as_str() {
                         "script" => {
