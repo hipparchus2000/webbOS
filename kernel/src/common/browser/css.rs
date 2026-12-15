@@ -860,13 +860,62 @@ pub fn parse_selector(s: &str) -> Option<Selector> {
     Some(Selector { compounds, combinators })
 }
 
+/// Consume a CSS escape at b[*i] == '\\': hex escape (1-6
+/// digits + optional whitespace) or a literal character.
+/// NUL, surrogates and out-of-range become U+FFFD.
+fn read_escape(b: &[char], i: &mut usize) -> Option<char> {
+    // b[*i] is the backslash.
+    *i += 1;
+    let c = *b.get(*i)?;
+    if c == '\n' || c == '\r' || c == '\u{000C}' {
+        return None;
+    }
+    if c.is_ascii_hexdigit() {
+        let mut value: u32 = 0;
+        let mut digits = 0;
+        while digits < 6 {
+            match b.get(*i) {
+                Some(d) if d.is_ascii_hexdigit() => {
+                    value = value * 16 + d.to_digit(16).unwrap_or(0);
+                    *i += 1;
+                    digits += 1;
+                }
+                _ => break,
+            }
+        }
+        // One optional whitespace terminator (CRLF counts one).
+        match b.get(*i) {
+            Some('\r') => {
+                *i += 1;
+                if b.get(*i) == Some(&'\n') {
+                    *i += 1;
+                }
+            }
+            Some(' ') | Some('\t') | Some('\n') | Some('\u{000C}') => {
+                *i += 1;
+            }
+            _ => {}
+        }
+        if value == 0 || value > 0x10FFFF || (0xD800..0xE000).contains(&value) {
+            Some('\u{FFFD}')
+        } else {
+            char::from_u32(value).or(Some('\u{FFFD}'))
+        }
+    } else {
+        *i += 1;
+        Some(c)
+    }
+}
+
 fn read_ident(b: &[char], i: &mut usize) -> String {
     let mut s = String::new();
     while *i < b.len() {
         let c = b[*i];
         if c == '\\' && *i + 1 < b.len() {
-            s.push(b[*i + 1]);
-            *i += 2;
+            match read_escape(b, i) {
+                Some(ch) => s.push(ch),
+                None => break,
+            }
         } else if c.is_ascii_alphanumeric() || c == '-' || c == '_' || (c as u32) >= 0x80 {
             s.push(c);
             *i += 1;
@@ -875,6 +924,25 @@ fn read_ident(b: &[char], i: &mut usize) -> String {
         }
     }
     s
+}
+
+/// Decode CSS escapes in an attribute-selector value.
+fn unescape_css(value: &str) -> String {
+    let b: Vec<char> = value.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < b.len() {
+        if b[i] == '\\' && i + 1 < b.len() {
+            match read_escape(&b, &mut i) {
+                Some(ch) => out.push(ch),
+                None => {}
+            }
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    out
 }
 
 fn parse_compound(b: &[char], i: &mut usize) -> Option<Compound> {
@@ -967,7 +1035,7 @@ fn parse_compound(b: &[char], i: &mut usize) -> Option<Compound> {
                 comp.pseudos.push(make_pseudo(&name, arg.as_deref(), pseudo_element));
                 any = true;
             }
-            c if c.is_ascii_alphabetic() || c == '-' || c == '_' || (c as u32) >= 0x80 => {
+            c if c.is_ascii_alphabetic() || c == '-' || c == '_' || c == '\\' || (c as u32) >= 0x80 => {
                 let name = read_ident(b, i).to_ascii_lowercase();
                 // Namespace prefix `svg|rect` / `*|rect`: keep tag.
                 if *i < b.len() && b[*i] == '|' {
@@ -1014,14 +1082,14 @@ fn parse_attr_sel(inner: &str) -> Option<AttrSel> {
             } else if value.ends_with(" s") || value.ends_with(" S") {
                 value = value[..value.len() - 2].trim();
             }
-            let value = value.trim_matches(|c| c == '"' || c == '\'');
+            let value = unescape_css(value.trim_matches(|c| c == '"' || c == '\''));
             if name.is_empty() {
                 return None;
             }
             return Some(AttrSel {
                 name,
                 op: Some(String::from(op)),
-                value: String::from(value),
+                value,
                 insensitive,
             });
         }
@@ -1533,7 +1601,21 @@ impl Cascade {
                 return false;
             };
             if let Some(op) = &attr.op {
-                let (a, v) = if attr.insensitive {
+                let insensitive = attr.insensitive
+                    || matches!(
+                        attr.name.as_str(),
+                        "accept" | "accept-charset" | "align" | "alink" | "axis"
+                            | "bgcolor" | "charset" | "checked" | "clear" | "codetype"
+                            | "color" | "compact" | "declare" | "defer" | "dir"
+                            | "direction" | "disabled" | "enctype" | "face" | "frame"
+                            | "hreflang" | "http-equiv" | "lang" | "language" | "link"
+                            | "media" | "method" | "multiple" | "nohref" | "noresize"
+                            | "noshade" | "nowrap" | "readonly" | "rel" | "rev"
+                            | "rules" | "scope" | "scrolling" | "selected" | "shape"
+                            | "target" | "text" | "type" | "valign" | "valuetype"
+                            | "vlink"
+                    );
+                let (a, v) = if insensitive {
                     (actual.to_ascii_lowercase(), attr.value.to_ascii_lowercase())
                 } else {
                     (String::from(actual), attr.value.clone())
@@ -1754,6 +1836,11 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
                 width = Some(String::from("0"));
                 style = Some(String::from("none"));
             }
+            if matches!(value.trim(), "inherit" | "initial" | "unset") {
+                width = Some(String::from(value.trim()));
+                style = Some(String::from(value.trim()));
+                color = Some(String::from(value.trim()));
+            }
             let sides: &[&str] = match prop {
                 "border" => &["top", "right", "bottom", "left"],
                 "border-top" => &["top"],
@@ -1881,7 +1968,7 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
                 let low = tok.to_ascii_lowercase();
                 if low.contains("row") || low.contains("column") {
                     push(out, "flex-direction", &tok);
-                } else if low.contains("wrap") {
+                } else if low.contains("wrap") || low == "balance" {
                     push(out, "flex-wrap", &tok);
                 }
             }
@@ -2121,6 +2208,19 @@ fn parse_factor(b: &[u8], i: &mut usize, ctx: &LengthCtx) -> Option<f32> {
             let nstart = *i;
             while *i < b.len() && (b[*i].is_ascii_digit() || b[*i] == b'.') {
                 *i += 1;
+            }
+            // Exponent (3e2px), but not the unit em/ex.
+            if matches!(b.get(*i), Some(b'e') | Some(b'E')) {
+                let mut j = *i + 1;
+                if matches!(b.get(j), Some(b'+') | Some(b'-')) {
+                    j += 1;
+                }
+                if b.get(j).is_some_and(|c| c.is_ascii_digit()) {
+                    *i = j;
+                    while *i < b.len() && b[*i].is_ascii_digit() {
+                        *i += 1;
+                    }
+                }
             }
             if nstart == *i {
                 return None;

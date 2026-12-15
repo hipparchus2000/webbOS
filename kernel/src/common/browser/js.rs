@@ -486,9 +486,68 @@ impl Function {
     }
 
     pub fn native(name: &str, kind: u32, f: NativeFn) -> Self {
+        // WebIDL arity: function.length counts required
+        // arguments; dummy parameter names carry the count.
+        let arity = match name {
+            "insertBefore" | "replaceChild" | "moveBefore"
+            | "setAttribute" | "setAttributeNS" | "addEventListener"
+            | "removeEventListener" | "createElementNS"
+            | "getElementsByTagNameNS" | "insertAdjacentElement"
+            | "insertAdjacentHTML" | "insertAdjacentText"
+            | "createProcessingInstruction" | "createDocument"
+            | "createDocumentType" | "lookupNamespaceURI"
+            | "lookupPrefix" | "isDefaultNamespace" | "setAttributeNode"
+            | "setAttributeNodeNS" | "toggleAttribute" | "hasAttributeNS"
+            | "getAttributeNS" | "removeAttributeNS" | "compareDocumentPosition"
+            | "isSameNode" | "isEqualNode" | "contains" | "execCommand"
+            | "parseFromString" | "serializeToString" | "item"
+            | "getNamedItem" | "getNamedItemNS" | "removeNamedItem"
+            | "removeNamedItemNS" | "setNamedItem" | "setNamedItemNS"
+            | "insertData" | "appendData" | "substringData"
+            | "splitText" | "dispatchEvent" | "adoptNode"
+            | "importNode" | "createAttributeNS" | "matches"
+            | "closest" | "querySelector" | "querySelectorAll"
+            | "getElementById" | "getElementsByTagName"
+            | "getElementsByClassName" | "createElement"
+            | "createTextNode" | "createComment" | "createAttribute"
+            | "appendChild" | "removeChild" | "getAttribute"
+            | "hasAttribute" | "removeAttribute" | "createEvent"
+            | "getComputedStyle" | "setTimeout" | "setInterval"
+            | "clearTimeout" | "clearInterval" | "requestAnimationFrame"
+            | "fetch" | "alert" | "confirm" | "prompt" => {
+                if matches!(
+                    name,
+                    "insertBefore" | "replaceChild" | "moveBefore"
+                        | "setAttribute" | "addEventListener"
+                        | "removeEventListener" | "createElementNS"
+                        | "getElementsByTagNameNS" | "insertAdjacentElement"
+                        | "insertAdjacentHTML" | "insertAdjacentText"
+                        | "createProcessingInstruction" | "insertData"
+                        | "parseFromString" | "importNode"
+                        | "createAttributeNS" | "setAttributeNS"
+                        | "hasAttributeNS" | "getAttributeNS"
+                        | "removeAttributeNS" | "getNamedItemNS"
+                        | "removeNamedItemNS"
+                ) {
+                    2
+                } else if matches!(
+                    name,
+                    "createDocument" | "createDocumentType"
+                ) {
+                    3
+                } else {
+                    1
+                }
+            }
+            _ => 0,
+        };
         Self {
             name: String::from(name),
-            params: Arc::new(Vec::new()),
+            params: Arc::new(
+                (0..arity)
+                    .map(|i| Pattern::Name(alloc::format!("a{}", i)))
+                    .collect(),
+            ),
             body: Arc::new(Vec::new()),
             captured: None,
             native: Some(f),
@@ -9987,6 +10046,34 @@ impl JsContext {
         Value::Object(o)
     }
 
+    /// The main document's doctype node, if the source had
+    /// one. Created once as a detached #doctype element and
+    /// cached so identity is stable.
+    fn main_doctype_wrapper(&mut self) -> Value {
+        if let Some(w) = self.wrappers.get("__doctype") {
+            return Value::Object(w.clone());
+        }
+        let name = match &self.dom {
+            Some(dom) => dom.lock().doctype.clone(),
+            None => None,
+        };
+        match name {
+            Some(name) => {
+                let mut elem = html::Element::new("#doctype");
+                html::set_attr(&mut elem, "name", &name);
+                html::set_attr(&mut elem, "publicId", "");
+                html::set_attr(&mut elem, "systemId", "");
+                let wrapper = self.detached_wrapper(elem);
+                if let Value::Object(o) = &wrapper {
+                    self.wrappers
+                        .insert(String::from("__doctype"), o.clone());
+                }
+                wrapper
+            }
+            None => Value::Null,
+        }
+    }
+
     fn document_wrapper(&mut self) -> Arc<Mutex<JsObject>> {
         if let Some(d) = &self.document_obj {
             return d.clone();
@@ -10407,7 +10494,7 @@ impl JsContext {
                 }
             }
             "ownerDocument" => self.owner_document_for(path),
-            "isConnected" => Value::Boolean(!path.starts_with('d')),
+            "isConnected" => Value::Boolean(self.path_is_connected(path)),
             "selectionStart" | "selectionEnd" => {
                 let wrapper = self.element_wrapper(path);
                 let key = if prop == "selectionStart" { "__sel_start" } else { "__sel_end" };
@@ -10449,6 +10536,12 @@ impl JsContext {
             "remove" => native_fn("remove", 32, native_dom_method),
             "insertBefore" => native_fn("insertBefore", 33, native_dom_method),
             "replaceChild" => native_fn("replaceChild", 34, native_dom_method),
+            "moveBefore" if !matches!(tag.as_str(), "#text" | "#comment" | "#pi" | "#doctype") => {
+                native_fn("moveBefore", 105, native_dom_method)
+            }
+            "lookupNamespaceURI" => native_fn("lookupNamespaceURI", 106, native_dom_method),
+            "lookupPrefix" => native_fn("lookupPrefix", 107, native_dom_method),
+            "isDefaultNamespace" => native_fn("isDefaultNamespace", 108, native_dom_method),
             "replaceWith" => native_fn("replaceWith", 35, native_dom_method),
             "before" => native_fn("before", 36, native_dom_method),
             "after" => native_fn("after", 37, native_dom_method),
@@ -10880,7 +10973,7 @@ impl JsContext {
                     .unwrap_or_default();
                 if tag == "#text" || tag == "#comment" || tag == "#pi" {
                     // [LegacyNullToEmptyString]
-                    let v = if matches!(value, Value::Null) {
+                    let v = if matches!(value, Value::Null | Value::Undefined) {
                         String::new()
                     } else {
                         value.to_string()
@@ -10892,7 +10985,10 @@ impl JsContext {
                 }
             }
             "textContent" | "innerText" => {
-                let v = if matches!(value, Value::Null) {
+                let v = if matches!(value, Value::Null)
+                    || (prop == "textContent"
+                        && matches!(value, Value::Undefined))
+                {
                     String::new()
                 } else {
                     value.to_string()
@@ -11082,6 +11178,10 @@ impl JsContext {
             "insertBefore" => native_fn("insertBefore", 33, native_dom_method),
             "removeChild" => native_fn("removeChild", 7, native_dom_method),
             "replaceChild" => native_fn("replaceChild", 34, native_dom_method),
+            "moveBefore" => native_fn("moveBefore", 105, native_dom_method),
+            "lookupNamespaceURI" => native_fn("lookupNamespaceURI", 106, native_dom_method),
+            "lookupPrefix" => native_fn("lookupPrefix", 107, native_dom_method),
+            "isDefaultNamespace" => native_fn("isDefaultNamespace", 108, native_dom_method),
             "createRange" => native_fn("createRange", 70, native_dom_method),
             "createTreeWalker" => native_fn("createTreeWalker", 71, native_dom_method),
             "getSelection" => native_fn("getSelection", 72, native_dom_method),
@@ -11099,9 +11199,13 @@ impl JsContext {
             "dispatchEvent" => native_fn("dispatchEvent", 60, native_dom_method),
             "exitFullscreen" | "exitPointerLock" => native_fn(prop, 61, native_dom_method),
             "hasFocus" => native_fn("hasFocus", 79, native_dom_method),
-            "doctype" => Value::Null,
+            "doctype" => self.main_doctype_wrapper(),
             "parentNode" | "ownerDocument" | "textContent" => Value::Null,
-            "firstChild" | "lastChild" | "firstElementChild"
+            "firstChild" => match self.main_doctype_wrapper() {
+                Value::Null => self.element_wrapper(""),
+                dt => dt,
+            },
+            "lastChild" | "firstElementChild"
             | "lastElementChild" => self.element_wrapper(""),
             "childElementCount" => Value::Number(1.0),
             "implementation" => self.implementation_object(),
@@ -17384,6 +17488,141 @@ fn collapse_ranges_in(ctx: &mut JsContext, path: &str) {
     }
 }
 
+const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
+const XMLNS_NS: &str = "http://www.w3.org/2000/xmlns/";
+
+/// Locate a namespace URI for `prefix` starting at the element
+/// at `path`, walking up element ancestors (DOM spec).
+fn locate_namespace(ctx: &JsContext, path: &str, prefix: Option<&str>) -> Option<String> {
+    match prefix {
+        Some("xml") => return Some(String::from(XML_NS)),
+        Some("xmlns") => return Some(String::from(XMLNS_NS)),
+        _ => {}
+    }
+    let (tag, elem_prefix, attrs) = ctx.with_element(path, |e| {
+        (e.tag.clone(), e.prefix.clone(), e.attributes.clone())
+    })?;
+    if tag.starts_with('#') {
+        return None;
+    }
+    let namespace = ctx.element_namespace(path);
+    if elem_prefix.as_deref() == prefix {
+        if let Some(ns) = namespace {
+            return Some(ns);
+        }
+    }
+    // xmlns / xmlns:prefix declarations.
+    let decl_name = match prefix {
+        None => String::from("xmlns"),
+        Some(p) => alloc::format!("xmlns:{}", p),
+    };
+    for (name, value) in &attrs {
+        if name == &decl_name {
+            return if value.is_empty() {
+                None
+            } else {
+                Some(value.clone())
+            };
+        }
+    }
+    let parent = parent_path(path)?;
+    locate_namespace(ctx, &parent, prefix)
+}
+
+/// Locate a prefix for namespace `ns` starting at the element
+/// at `path` (DOM spec).
+fn locate_prefix(ctx: &JsContext, path: &str, ns: &str) -> Option<String> {
+    match ns {
+        XML_NS => return Some(String::from("xml")),
+        XMLNS_NS => return Some(String::from("xmlns")),
+        _ => {}
+    }
+    let (tag, elem_prefix, attrs) = ctx.with_element(path, |e| {
+        (e.tag.clone(), e.prefix.clone(), e.attributes.clone())
+    })?;
+    if tag.starts_with('#') {
+        return None;
+    }
+    if ctx.element_namespace(path).as_deref() == Some(ns) {
+        if let Some(p) = elem_prefix {
+            return Some(p);
+        }
+    }
+    for (name, value) in &attrs {
+        if value == ns {
+            if let Some(p) = name.strip_prefix("xmlns:") {
+                return Some(String::from(p));
+            }
+        }
+    }
+    let parent = parent_path(path)?;
+    locate_prefix(ctx, &parent, ns)
+}
+
+/// lookupNamespaceURI (106) / lookupPrefix (107) /
+/// isDefaultNamespace (108, returns Some("true")/None).
+fn namespace_lookup(
+    ctx: &mut JsContext,
+    this: &Value,
+    kind: u32,
+    arg: Option<&str>,
+) -> Option<String> {
+    // Resolve the element to start locating from, per node type.
+    let start: Option<String> = match this {
+        Value::Object(o) => match &o.lock().dom {
+            Some(DomRef::Document) => Some(String::new()), // root html
+            Some(DomRef::Element(p)) => {
+                let tag = ctx.with_element(p, |e| e.tag.clone())
+                    .unwrap_or_default();
+                match tag.as_str() {
+                    "#document" => {
+                        // Locate from the document element.
+                        ctx.with_element(p, |e| {
+                            e.children.iter().enumerate().find_map(|(i, c)| {
+                                match c {
+                                    html::Node::Element(el)
+                                        if !el.tag.starts_with('#') =>
+                                    {
+                                        Some(child_path(p, i))
+                                    }
+                                    _ => None,
+                                }
+                            })
+                        }).flatten()
+                    }
+                    "#document-fragment" | "#doctype" => None,
+                    "#text" | "#comment" | "#pi" => parent_path(p),
+                    _ => Some(p.clone()),
+                }
+            }
+            Some(DomRef::TextNode(p)) => parent_path(p),
+            _ => None,
+        },
+        _ => None,
+    };
+    match kind {
+        106 => {
+            let start = start?;
+            locate_namespace(ctx, &start, arg)
+        }
+        107 => {
+            let ns = arg?;
+            let start = start?;
+            locate_prefix(ctx, &start, ns)
+        }
+        _ => {
+            let default_ns = start
+                .as_deref()
+                .and_then(|p| locate_namespace(ctx, p, None));
+            if default_ns.as_deref() == arg {
+                Some(String::from("true"))
+            } else {
+                None
+            }
+        }
+    }
+}
+
 fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     match kind {
         0 => {
@@ -18403,7 +18642,21 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                 root.prefix = prefix;
                 doc.children.push(html::Node::Element(root));
             }
-            Ok(ctx.detached_wrapper(doc))
+            let wrapper = ctx.detached_wrapper(doc);
+            let content_type = match &ns {
+                Value::String(v) if v == "http://www.w3.org/1999/xhtml" => {
+                    "application/xhtml+xml"
+                }
+                Value::String(v) if v == "http://www.w3.org/2000/svg" => {
+                    "image/svg+xml"
+                }
+                _ => "application/xml",
+            };
+            if let Value::Object(o) = &wrapper {
+                o.lock().set("__content_type",
+                    Value::String(String::from(content_type)));
+            }
+            Ok(wrapper)
         }
         103 => {
             // implementation.createHTMLDocument(title?)
@@ -18420,6 +18673,11 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             html_el.children.push(html::Node::Element(head));
             html_el.children.push(html::Node::Element(
                 html::Element::new("body")));
+            let mut doctype = html::Element::new("#doctype");
+            html::set_attr(&mut doctype, "name", "html");
+            html::set_attr(&mut doctype, "publicId", "");
+            html::set_attr(&mut doctype, "systemId", "");
+            doc.children.push(html::Node::Element(doctype));
             doc.children.push(html::Node::Element(html_el));
             Ok(ctx.detached_wrapper(doc))
         }
@@ -18750,6 +19008,153 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                         "The provided event type ('{}') is invalid.", raw))),
             };
             Ok(ctx.make_typed_event(name, "", &Value::Undefined))
+        }
+        105 => {
+            // ParentNode.moveBefore(node, child): atomic move
+            // with pre-move validity (DOM spec).
+            let node = args.first().cloned().unwrap_or(Value::Undefined);
+            if !is_dom_node(&node) {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("parameter 1 is not of type 'Node'")));
+            }
+            if args.len() < 2 {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("2 arguments required, but only 1 present")));
+            }
+            let child = args.get(1).cloned().unwrap_or(Value::Null);
+            if !matches!(child, Value::Null | Value::Undefined)
+                && !is_dom_node(&child)
+            {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("parameter 2 is not of type 'Node'")));
+            }
+            let hierarchy = |ctx: &mut JsContext| {
+                ctx.dom_exception("HierarchyRequestError",
+                    String::from("The operation would yield an incorrect node tree."))
+            };
+            // Parent path: None = main Document.
+            let (parent_p, parent_tag): (Option<String>, String) =
+                match dom_scope_of(&this) {
+                    Some(DomScope::Doc) => (None, String::from("#document")),
+                    Some(DomScope::Elem(p)) => {
+                        let tag = ctx.with_element(&p, |e| e.tag.clone())
+                            .unwrap_or_default();
+                        (Some(p), tag)
+                    }
+                    None => {
+                        // Called on a non-ParentNode (e.g. via
+                        // Node.prototype): step 3 validity.
+                        return Err(hierarchy(ctx));
+                    }
+                };
+            let node_path = dom_node_path(&node).unwrap_or_default();
+            let node_is_document = matches!(&node, Value::Object(o)
+                if matches!(o.lock().dom, Some(DomRef::Document)));
+            let node_tag = if node_is_document {
+                String::from("#document")
+            } else {
+                ctx.with_element(&node_path, |e| e.tag.clone())
+                    .unwrap_or_else(|| String::from("#text"))
+            };
+            // 1. Both connected.
+            let parent_connected = match &parent_p {
+                None => true,
+                Some(p) => ctx.path_is_connected(p),
+            };
+            let node_connected = node_is_document
+                || ctx.path_is_connected(&node_path);
+            if !parent_connected || !node_connected {
+                return Err(hierarchy(ctx));
+            }
+            // 2. Same shadow-including root.
+            let root_key = |path: &str| -> String {
+                if path.starts_with('d') {
+                    String::from(path.split('/').next().unwrap_or(path))
+                } else {
+                    String::new()
+                }
+            };
+            let parent_root = parent_p.as_deref().map(root_key)
+                .unwrap_or_default();
+            if root_key(&node_path) != parent_root {
+                return Err(hierarchy(ctx));
+            }
+            // 3. Parent is Document, DocumentFragment, or Element.
+            if parent_tag.starts_with('#')
+                && parent_tag != "#document"
+                && parent_tag != "#document-fragment"
+            {
+                return Err(hierarchy(ctx));
+            }
+            // 4. Node is not an inclusive ancestor of parent.
+            if let Some(p) = &parent_p {
+                if node_is_document
+                    || p == &node_path
+                    || p.starts_with(&alloc::format!("{}/", node_path))
+                {
+                    return Err(hierarchy(ctx));
+                }
+            } else if node_is_document {
+                return Err(hierarchy(ctx));
+            }
+            // 5. Node is Element or CharacterData.
+            if node_tag.starts_with('#')
+                && !matches!(node_tag.as_str(), "#text" | "#comment" | "#pi")
+            {
+                return Err(hierarchy(ctx));
+            }
+            // Reference child must be a child of parent.
+            let index = if matches!(child, Value::Null | Value::Undefined) {
+                None
+            } else {
+                let child_path = dom_node_path(&child).unwrap_or_default();
+                let child_parent = parent_path(&child_path);
+                let expected = parent_p.clone().unwrap_or_default();
+                if child_parent.as_deref() != Some(expected.as_str())
+                    && !(parent_p.is_none() && child_parent.is_none())
+                {
+                    return Err(ctx.dom_exception("NotFoundError",
+                        String::from("The object can not be found here.")));
+                }
+                node_index_of(ctx, &child)
+            };
+            match &parent_p {
+                Some(p) => {
+                    // Document parent rules (element/doctype
+                    // counts) when moving into a #document.
+                    if parent_tag == "#document" {
+                        validate_insert(ctx, Some(p),
+                            core::slice::from_ref(&node), false)?;
+                    }
+                    dom_insert(ctx, p, index, &[node]);
+                }
+                None => {
+                    validate_insert(ctx, None,
+                        core::slice::from_ref(&node), false)?;
+                    // Main-document children (comment/doctype
+                    // around the root element) have no storage
+                    // in our tree model; validation above is
+                    // the observable part for element moves.
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        106 | 107 | 108 => {
+            // lookupNamespaceURI(prefix) / lookupPrefix(ns) /
+            // isDefaultNamespace(ns).
+            let arg: Option<String> = match args.first() {
+                None | Some(Value::Null) | Some(Value::Undefined) => None,
+                Some(v) => {
+                    let s = v.to_string();
+                    if s.is_empty() { None } else { Some(s) }
+                }
+            };
+            let result = namespace_lookup(ctx, &this, kind, arg.as_deref());
+            Ok(match (kind, result) {
+                (108, r) => Value::Boolean(r.as_deref() == Some("true")),
+                (_, Some(v)) => Value::String(v),
+                (_, None) => Value::Null,
+            })
         }
         _ => Ok(Value::Undefined),
     }
@@ -21894,6 +22299,17 @@ impl JsContext {
     /// Namespace URI of the element at `path` (None = null
     /// namespace). Parsed elements default to XHTML; svg/math
     /// subtrees are approximated by tag.
+    /// Connected: in the main document tree, or under a
+    /// detached #document root (iframe/DOMParser documents).
+    fn path_is_connected(&self, path: &str) -> bool {
+        if !path.starts_with('d') {
+            return true;
+        }
+        let root = path.split('/').next().unwrap_or(path);
+        self.with_element(root, |e| e.tag == "#document")
+            .unwrap_or(false)
+    }
+
     fn element_namespace(&self, path: &str) -> Option<String> {
         self.with_element(path, |e| {
             if e.namespace_null {
@@ -22268,7 +22684,7 @@ impl JsContext {
                 Some(d) => Value::Object(d),
                 None => Value::Null,
             },
-            "isConnected" => Value::Boolean(!path.starts_with('d')),
+            "isConnected" => Value::Boolean(self.path_is_connected(path)),
             "remove" => native_fn("remove", 0, native_text_node_method),
             "cloneNode" => native_fn("cloneNode", 1, native_text_node_method),
             "splitText" => native_fn("splitText", 2, native_text_node_method),
@@ -22280,6 +22696,9 @@ impl JsContext {
             "before" => native_fn("before", 36, native_dom_method),
             "after" => native_fn("after", 37, native_dom_method),
             "replaceWith" => native_fn("replaceWith", 35, native_dom_method),
+            "lookupNamespaceURI" => native_fn("lookupNamespaceURI", 106, native_dom_method),
+            "lookupPrefix" => native_fn("lookupPrefix", 107, native_dom_method),
+            "isDefaultNamespace" => native_fn("isDefaultNamespace", 108, native_dom_method),
             "appendChild" => native_fn("appendChild", 6, native_dom_method),
             "insertBefore" => native_fn("insertBefore", 33, native_dom_method),
             "removeChild" => native_fn("removeChild", 7, native_dom_method),

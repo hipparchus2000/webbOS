@@ -485,3 +485,102 @@ in created document) — the single-realm nested-document model
 changed what those observe; net dom/nodes gain is +1737
 passing subtests. No reftest regressions in CSS2/flexbox
 (gained 4 and 74, lost 0). Collections/lists unchanged.
+
+## Round 2 of 5 (15 Dec 2026)
+
+Baseline re-measured at 433011f, confirming round 1 "after"
+exactly. CSS priority (CSS2 barely moved in round 1), plus
+the two biggest DOM buckets. Same subsets, same WPT clone
+(914ed2a2), harness as before. Detail and remaining clusters:
+`tests/browser-compliance/CLUSTERS-R2.md`.
+
+| Subset | Round 1 after | Round 2 after |
+|---|---:|---:|
+| css/CSS2 reftests | 177/416 (42.5%) | 223/416 (53.6%) |
+| css/css-flexbox reftests | 460/1013 (45.4%) | 572/1013 (56.5%) |
+| dom/nodes subtests | 4635/5622 (82.4%) | 4809/5622 (85.5%) |
+| dom/collections | 54/60 (90.0%) | 54/60 (90.0%) |
+| dom/lists | 145/187 (77.5%) | 145/187 (77.5%) |
+
+What was fixed, genuinely (no test-specific behaviour):
+
+- **Block-in-inline splitting**: inline boxes containing
+  block-level children split into inline fragments around
+  anonymous blocks, so block margins collapse through empty
+  fragments with neighbouring blocks. Decorated fragments keep
+  inline-start/end extras (swapped in RTL); opacity and
+  relative offset/z-index carry to the block piece. This was
+  the single biggest CSS2 bucket (~25 tests).
+- **Floats/BFC**: `display: flow-root` establishes a BFC
+  (it was plain block); BFC boxes beside floats narrow to the
+  gap or push below, with margin absorption (border box at
+  max(float edge, margin-left)); floats anchor at their line
+  box top and the preceding inline run re-lays-out shortened;
+  a preceding block's bottom margin applies before inline
+  runs and floats; self-collapsing empty blocks collapse
+  margins through.
+- **Intrinsic sizing**: `max-content` / `min-content` /
+  `fit-content` keywords for width/height/min/max;
+  min-content width (longest word, flex/grid/block rules,
+  whitespace-only text excluded from flex/grid items and
+  trimmed in block inline runs); aspect-ratio transfer in
+  both directions in layout and intrinsic sizing, floored by
+  raw min-content; canvas/video width/height attributes are
+  intrinsic dimensions, not CSS size.
+- **Flex**: automatic minimum size (content-based, capped by
+  specified-size suggestion and definite max, zero with
+  non-visible main-axis overflow) and proper
+  resolve-flexible-lengths with freezing/redistribution,
+  unclamped flex base sizes, factor-sum < 1 partial
+  distribution; `flex-basis: content`/keywords, percentage
+  basis against indefinite main size behaves as content;
+  column stretch against the line cross size, not the
+  container; definite min-height gives a definite cross/main
+  size for stretch and percentage descendants;
+  `flex-wrap: balance` (DP repartition into the greedy line
+  count minimising the longest line); align-self
+  self-start/self-end resolved through the item's writing
+  mode; baseline alignment for row flex items.
+- **Inline layout**: baseline-aware line boxes (strut,
+  atom ascent/descent, synthesized baselines at the bottom
+  margin edge); decorated inline boxes are content-height,
+  not line-height, with children shifted so the baseline
+  sits at the content top; line-height has no artificial
+  floor. Border painting for groove/ridge/inset/outset.
+- **CSS parsing/selectors**: exponent lengths (`3e2px`),
+  CSS identifier escapes (hex escapes, U+FFFD for
+  NUL/surrogates) in both selector engines, HTML
+  case-insensitive attribute values in selectors,
+  `border: inherit` and computed-value inherit copies
+  (em resolved against the parent font).
+- **DOM**: `ParentNode.moveBefore` with pre-move validity in
+  spec order; `lookupNamespaceURI` / `lookupPrefix` /
+  `isDefaultNamespace`; `isConnected` through detached
+  document trees; native function arity (`moveBefore.length`
+  is 2, etc.); `createHTMLDocument` includes its doctype,
+  main `document.doctype`/`firstChild` return the parsed
+  doctype, `createDocument` content type by namespace;
+  textContent/data null and undefined both clear.
+
+Regressions: against the round 1 counts every subset is up
+(CSS2 +46, flexbox +112, dom/nodes +174). Within the round,
+the baseline line-box work traded a handful of reftests
+(inline-box border/padding line-break, vertical-align
+subtree, hypothetical-inline, align-items-006,
+baseline-multi-line) for the content-height and
+margin/baseline families; net effect of that slice was
+positive. Collections/lists unchanged.
+
+Remaining ranked clusters (detail in CLUSTERS-R2.md): CSS2 —
+floats-wrap-bfc-with-margin 9, overflow clipping 9,
+remove-from-split-inline 8, negative-margin-inline 7,
+multicol 6, float-nowrap 5, emptyspan 4. Flexbox —
+writing-mode 10, aspect-ratio-img row 9 / column 7,
+minimum-height 8, align-self-baseline 8, gap 7,
+percentage-heights 7, balance intrinsic 11, flex-basis-content
+6, min-width-auto 6, col-wrap 6. DOM — createElement 38,
+cloneNode 33, attributes 33, textContent 29,
+form-owner-after-move 28, insert/replace/remove validation
+52, PI surrogates 16, namespaced-attr mutations 15,
+realm 13, createHTMLDocument 13, ChildNode before/after 24,
+MutationObserver ~29.

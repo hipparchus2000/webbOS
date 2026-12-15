@@ -1401,6 +1401,69 @@ fn nth_matches(a: i64, b: i64, pos1: i64) -> bool {
     d % a == 0 && d / a >= 0
 }
 
+
+/// Consume a CSS escape at chars[*i] == '\\' (hex escape with
+/// optional whitespace terminator, or literal character).
+/// NUL/surrogates/out-of-range become U+FFFD.
+fn read_css_escape(chars: &[char], i: &mut usize) -> Option<char> {
+    *i += 1;
+    let c = *chars.get(*i)?;
+    if matches!(c, '\n' | '\r' | '\u{000C}') {
+        return None;
+    }
+    if c.is_ascii_hexdigit() {
+        let mut value: u32 = 0;
+        let mut digits = 0;
+        while digits < 6 {
+            match chars.get(*i) {
+                Some(d) if d.is_ascii_hexdigit() => {
+                    value = value * 16 + d.to_digit(16).unwrap_or(0);
+                    *i += 1;
+                    digits += 1;
+                }
+                _ => break,
+            }
+        }
+        match chars.get(*i) {
+            Some('\r') => {
+                *i += 1;
+                if chars.get(*i) == Some(&'\n') {
+                    *i += 1;
+                }
+            }
+            Some(' ') | Some('\t') | Some('\n') | Some('\u{000C}') => {
+                *i += 1;
+            }
+            _ => {}
+        }
+        if value == 0 || value > 0x10FFFF || (0xD800..0xE000).contains(&value) {
+            Some('\u{FFFD}')
+        } else {
+            char::from_u32(value).or(Some('\u{FFFD}'))
+        }
+    } else {
+        *i += 1;
+        Some(c)
+    }
+}
+
+fn unescape_css(value: &str) -> String {
+    let chars: Vec<char> = value.chars().collect();
+    let mut out = String::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            if let Some(ch) = read_css_escape(&chars, &mut i) {
+                out.push(ch);
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
 fn parse_attr_sel(inner: &str) -> Option<AttrSel> {
     let inner = inner.trim();
     // Find the operator.
@@ -1447,16 +1510,27 @@ fn parse_attr_sel(inner: &str) -> Option<AttrSel> {
         let ins = parts.next().map(|t| t.eq_ignore_ascii_case("i")).unwrap_or(false);
         (v, ins)
     };
-    Some(AttrSel { name, op: Some(String::from(op)), value, insensitive })
+    Some(AttrSel { name, op: Some(String::from(op)), value: unescape_css(&value), insensitive })
 }
 
 fn parse_compound(s: &str) -> Compound {
     let chars: Vec<char> = s.chars().collect();
     let mut i = 0usize;
     let mut tag = String::new();
-    while i < chars.len() && (chars[i].is_ascii_alphanumeric() || matches!(chars[i], '-' | '_' | '*')) {
-        tag.push(chars[i]);
-        i += 1;
+    while i < chars.len()
+        && (chars[i].is_ascii_alphanumeric()
+            || matches!(chars[i], '-' | '_' | '*' | '\\')
+            || (chars[i] as u32) >= 0x80)
+    {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            match read_css_escape(&chars, &mut i) {
+                Some(ch) => tag.push(ch),
+                None => break,
+            }
+        } else {
+            tag.push(chars[i]);
+            i += 1;
+        }
     }
     let mut comp = Compound {
         tag: if tag.is_empty() { None } else { Some(tag.to_ascii_lowercase()) },
@@ -1470,12 +1544,10 @@ fn parse_compound(s: &str) -> Compound {
         while *i < chars.len() {
             let c = chars[*i];
             if c == '\\' && *i + 1 < chars.len() {
-                // CSS escape: take the next char literally
-                // (hex escapes are not decoded — CSS.escape
-                // output for ids with punctuation still matches
-                // the common cases).
-                name.push(chars[*i + 1]);
-                *i += 2;
+                match read_css_escape(chars, i) {
+                    Some(ch) => name.push(ch),
+                    None => break,
+                }
             } else if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || (c as u32) >= 0x80 {
                 name.push(c);
                 *i += 1;
@@ -1637,6 +1709,29 @@ fn parse_complex(s: &str) -> Complex {
                 }
             }
             None => match c {
+                '\\' => {
+                    // Copy the whole escape verbatim so its
+                    // whitespace terminator does not split the
+                    // compound.
+                    cur.push(c);
+                    i += 1;
+                    let mut digits = 0;
+                    while i < chars.len() && digits < 6 && chars[i].is_ascii_hexdigit() {
+                        cur.push(chars[i]);
+                        i += 1;
+                        digits += 1;
+                    }
+                    if digits > 0 {
+                        if i < chars.len() && chars[i].is_whitespace() {
+                            cur.push(chars[i]);
+                            i += 1;
+                        }
+                    } else if i < chars.len() {
+                        cur.push(chars[i]);
+                        i += 1;
+                    }
+                    continue;
+                }
                 '"' | '\'' => {
                     quote = Some(c);
                     cur.push(c);

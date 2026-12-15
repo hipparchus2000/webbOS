@@ -1003,6 +1003,56 @@ fn paint_borders(
                     fill_rect_clip(fb, clip, bx + bw2 - third, by, third, bh2, color, alpha);
                 }
             }
+            "groove" | "ridge" | "inset" | "outset" => {
+                // 3D border styles: two shades derived from the
+                // border colour. inset/groove look carved in
+                // (dark top/left), outset/ridge raised; groove and
+                // ridge split each side into outer/inner halves
+                // with opposite shading.
+                let shade = |c: u32, f: f32| -> u32 {
+                    let a = c & 0xFF000000;
+                    let r = (((c >> 16) & 0xFF) as f32 * f).min(255.0) as u32;
+                    let g = (((c >> 8) & 0xFF) as f32 * f).min(255.0) as u32;
+                    let bch = ((c & 0xFF) as f32 * f).min(255.0) as u32;
+                    // Lighten toward white when f > 1 so black
+                    // borders still show the ridge.
+                    let lift = |v: u32, orig: u32| {
+                        if f > 1.0 {
+                            (orig as f32 + (255.0 - orig as f32) * (f - 1.0) * 0.6) as u32
+                        } else {
+                            v
+                        }
+                    };
+                    a | (lift(r, (c >> 16) & 0xFF) << 16)
+                        | (lift(g, (c >> 8) & 0xFF) << 8)
+                        | lift(bch, c & 0xFF)
+                };
+                let dark = shade(color, 0.55);
+                let light = shade(color, 1.45);
+                let top_left_dark = matches!(style, "inset" | "groove");
+                let (outer, inner) = if side == 0 || side == 3 {
+                    if top_left_dark { (dark, light) } else { (light, dark) }
+                } else if top_left_dark {
+                    (light, dark)
+                } else {
+                    (dark, light)
+                };
+                if style == "inset" || style == "outset" {
+                    fill_rect_clip(fb, clip, bx, by, bw2, bh2, outer, alpha);
+                } else if side == 0 || side == 2 {
+                    let half = (bh2 / 2).max(1);
+                    // Top side: outer half first; bottom side the
+                    // inner half is on top.
+                    let (first, second) = if side == 0 { (outer, inner) } else { (inner, outer) };
+                    fill_rect_clip(fb, clip, bx, by, bw2, half, first, alpha);
+                    fill_rect_clip(fb, clip, bx, by + half, bw2, bh2 - half, second, alpha);
+                } else {
+                    let half = (bw2 / 2).max(1);
+                    let (first, second) = if side == 3 { (outer, inner) } else { (inner, outer) };
+                    fill_rect_clip(fb, clip, bx, by, half, bh2, first, alpha);
+                    fill_rect_clip(fb, clip, bx + half, by, bw2 - half, bh2, second, alpha);
+                }
+            }
             _ => fill_rect_clip(fb, clip, bx, by, bw2, bh2, color, alpha),
         }
     }
