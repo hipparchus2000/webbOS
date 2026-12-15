@@ -1060,6 +1060,89 @@ impl TlsStream {
         }
     }
 
+    /// Non-blocking read for poll-driven consumers (WebSocket):
+    /// returns Ok(0) when no complete record is available yet,
+    /// Ok(n) with decrypted bytes, Err on alert/transport death.
+    /// Never waits on the socket; raw bytes are buffered in
+    /// `rx_buf` until a whole record has arrived.
+    pub fn try_read(&mut self, buf: &mut [u8]) -> Result<usize, TlsError> {
+        if !self.app_buf.is_empty() {
+            let n = core::cmp::min(self.app_buf.len(), buf.len());
+            buf[..n].copy_from_slice(&self.app_buf[..n]);
+            self.app_buf.drain(..n);
+            return Ok(n);
+        }
+        if self.closed {
+            return Err(TlsError::IoError);
+        }
+        crate::net::poll();
+        if let Some(conn) = socket::tcp_id(self.fd) {
+            let mut tmp = [0u8; 4096];
+            loop {
+                match crate::net::tcp::receive(conn, &mut tmp) {
+                    Ok(n) if n > 0 => self.rx_buf.extend_from_slice(&tmp[..n]),
+                    Ok(_) => break,
+                    Err(_) => return Err(TlsError::IoError),
+                }
+            }
+            // Peer closed and nothing buffered: EOF.
+            if self.rx_buf.is_empty()
+                && matches!(
+                    crate::net::tcp::state(conn),
+                    Some(crate::net::tcp::TcpState::CloseWait)
+                        | Some(crate::net::tcp::TcpState::LastAck)
+                        | Some(crate::net::tcp::TcpState::TimeWait)
+                        | Some(crate::net::tcp::TcpState::Closed)
+                        | None
+                )
+            {
+                self.closed = true;
+                return Err(TlsError::IoError);
+            }
+        }
+        // Need a complete record in rx_buf to decrypt.
+        if self.rx_buf.len() < 5 {
+            return Ok(0);
+        }
+        let ct = self.rx_buf[0];
+        let len = u16::from_be_bytes([self.rx_buf[3], self.rx_buf[4]]) as usize;
+        if len > MAX_RECORD_LEN {
+            return Err(TlsError::InvalidMessage);
+        }
+        if self.rx_buf.len() < 5 + len {
+            return Ok(0);
+        }
+        let header: [u8; 5] = self.rx_buf[..5].try_into().unwrap();
+        let mut fragment: Vec<u8> = self.rx_buf[5..5 + len].to_vec();
+        self.rx_buf.drain(..5 + len);
+        match ct {
+            20 => return self.try_read(buf), // ChangeCipherSpec: skip
+            21 => {
+                self.closed = true;
+                return Err(TlsError::AlertReceived);
+            }
+            23 => {}
+            _ => return Err(TlsError::InvalidMessage),
+        }
+        let (inner_type, plain) = self.conn.decrypt_app_record(&header, &mut fragment)?;
+        match inner_type {
+            23 => {
+                let n = core::cmp::min(plain.len(), buf.len());
+                buf[..n].copy_from_slice(&plain[..n]);
+                if plain.len() > n {
+                    self.app_buf.extend_from_slice(&plain[n..]);
+                }
+                Ok(n)
+            }
+            22 => self.try_read(buf), // post-handshake message: skip
+            21 => {
+                self.closed = true;
+                Err(TlsError::AlertReceived)
+            }
+            _ => Err(TlsError::InvalidMessage),
+        }
+    }
+
     /// Send close_notify and close the socket.
     pub fn close(&mut self) {
         if !self.closed {

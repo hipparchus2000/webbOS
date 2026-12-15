@@ -25,15 +25,19 @@
             justify-content: center;
             align-items: center;
             min-height: 100vh;
-            padding: 20px;
+            padding: 8px;
+            line-height: 1.35;
         }
 
         .calculator {
             background: linear-gradient(145deg, #2a2a2a, #1a1a1a);
-            border-radius: 20px;
-            padding: 25px;
+            border-radius: 16px;
+            padding: 12px 14px;
+            max-height: calc(100vh - 16px);
+            overflow-y: auto;
             box-shadow: 0 20px 60px rgba(0, 0, 0, 0.5);
             width: 420px;
+            max-width: 96vw;
             transition: background 0.3s ease;
         }
 
@@ -44,9 +48,10 @@
 
         .brand {
             color: #ff6b6b;
-            font-size: 24px;
+            font-size: 19px;
+            line-height: 1.35;
             font-weight: bold;
-            margin-bottom: 10px;
+            margin-bottom: 2px;
             text-align: left;
             font-style: italic;
             transition: color 0.3s ease;
@@ -58,8 +63,9 @@
 
         .model {
             color: #888;
-            font-size: 14px;
-            margin-bottom: 15px;
+            font-size: 12px;
+            line-height: 1.4;
+            margin-bottom: 8px;
             text-align: left;
         }
 
@@ -67,15 +73,16 @@
             background: #1a1a1a;
             border: 3px solid #333;
             border-radius: 10px;
-            padding: 15px;
-            margin-bottom: 20px;
+            padding: 8px 10px;
+            margin-bottom: 10px;
         }
 
         .mode-indicators {
             display: flex;
             justify-content: space-between;
-            margin-bottom: 8px;
+            margin-bottom: 4px;
             font-size: 11px;
+            line-height: 1.4;
         }
 
         .mode-indicator {
@@ -92,11 +99,12 @@
         .display {
             background: #0a0a0a;
             color: #ff3333;
-            font-size: 32px;
-            padding: 15px;
+            font-size: 26px;
+            line-height: 1.35;
+            padding: 6px 10px;
             text-align: right;
             border-radius: 5px;
-            min-height: 50px;
+            min-height: 40px;
             font-family: 'Courier New', monospace;
             letter-spacing: 2px;
             text-shadow: 0 0 10px rgba(255, 51, 51, 0.5);
@@ -114,8 +122,9 @@
             color: #ff6666;
             font-size: 14px;
             text-align: right;
-            margin-top: 5px;
-            min-height: 18px;
+            margin-top: 3px;
+            min-height: 16px;
+            line-height: 1.35;
         }
 
         .secondary-display.lcd {
@@ -125,7 +134,7 @@
         .button-grid {
             display: grid;
             grid-template-columns: repeat(5, 1fr);
-            gap: 8px;
+            gap: 5px;
         }
 
         button {
@@ -133,13 +142,14 @@
             border: none;
             border-radius: 8px;
             color: #fff;
-            font-size: 14px;
-            padding: 15px 8px;
+            font-size: 13px;
+            line-height: 1.35;
+            padding: 6px 4px;
             cursor: pointer;
             transition: all 0.1s;
             box-shadow: 0 4px 6px rgba(0, 0, 0, 0.3);
             position: relative;
-            min-height: 55px;
+            min-height: 34px;
         }
 
         button:hover {
@@ -155,7 +165,7 @@
 
         .btn-number {
             background: linear-gradient(145deg, #4a4a4a, #3a3a3a);
-            font-size: 18px;
+            font-size: 16px;
             font-weight: bold;
         }
 
@@ -196,7 +206,7 @@
         .mode-switch {
             display: flex;
             gap: 5px;
-            margin-bottom: 15px;
+            margin-bottom: 8px;
         }
 
         .mode-btn {
@@ -204,7 +214,9 @@
             background: linear-gradient(145deg, #3a3a3a, #2a2a2a);
             color: #888;
             border: none;
-            padding: 8px;
+            padding: 5px 4px;
+            min-height: 30px;
+            line-height: 1.35;
             border-radius: 5px;
             cursor: pointer;
             font-size: 12px;
@@ -283,10 +295,10 @@
             {text: 'STO', class: 'btn-memory', action: 'sto', secondary: 'EXC'},
             {text: 'RCL', class: 'btn-memory', action: 'rcl', secondary: 'PRD'},
             {text: 'SUM', class: 'btn-memory', action: 'sum', secondary: 'Σ+'},
-            {text: 'yˣ', class: 'btn-function', action: 'power', secondary: 'ˣ√y'},
+            {text: 'y^x', class: 'btn-function', action: 'power', secondary: 'ˣ√y'},
             {text: '1/x', class: 'btn-function', action: 'reciprocal', secondary: 'x²'},
 
-            {text: 'x̄', class: 'btn-function', action: 'mean', secondary: 's'},
+            {text: 'mean', class: 'btn-function', action: 'mean', secondary: 's'},
             {text: '(', class: 'btn-function', action: 'lparen', secondary: ')'},
             {text: 'sin', class: 'btn-function', action: 'sin', secondary: 'sin⁻¹'},
             {text: 'cos', class: 'btn-function', action: 'cos', secondary: 'cos⁻¹'},
@@ -295,14 +307,14 @@
             {text: 'FIX', class: 'btn-function', action: 'fix', secondary: 'SCI'},
             {text: 'EE', class: 'btn-function', action: 'ee', secondary: 'ENG'},
             {text: 'log', class: 'btn-function', action: 'log', secondary: '10ˣ'},
-            {text: '√', class: 'btn-function', action: 'sqrt', secondary: 'x!'},
-            {text: '÷', class: 'btn-operator', action: 'divide', secondary: ''},
+            {text: 'sqrt', class: 'btn-function', action: 'sqrt', secondary: 'x!'},
+            {text: '/', class: 'btn-operator', action: 'divide', secondary: ''},
 
-            {text: 'π', class: 'btn-function', action: 'pi', secondary: 'R↔P'},
+            {text: 'pi', class: 'btn-function', action: 'pi', secondary: 'R↔P'},
             {text: '7', class: 'btn-number', action: '7', secondary: ''},
             {text: '8', class: 'btn-number', action: '8', secondary: ''},
             {text: '9', class: 'btn-number', action: '9', secondary: ''},
-            {text: '×', class: 'btn-operator', action: 'multiply', secondary: ''},
+            {text: 'x', class: 'btn-operator', action: 'multiply', secondary: ''},
 
             {text: '+/-', class: 'btn-function', action: 'negate', secondary: 'ABS'},
             {text: '4', class: 'btn-number', action: '4', secondary: ''},
@@ -345,13 +357,13 @@
             {text: '7', class: 'btn-number', action: '7', secondary: ''},
             {text: '8', class: 'btn-number', action: '8', secondary: ''},
             {text: '9', class: 'btn-number', action: '9', secondary: ''},
-            {text: '÷', class: 'btn-operator', action: 'divide', secondary: ''},
+            {text: '/', class: 'btn-operator', action: 'divide', secondary: ''},
 
             {text: '(', class: 'btn-function', action: 'lparen', secondary: ')'},
             {text: '4', class: 'btn-number', action: '4', secondary: ''},
             {text: '5', class: 'btn-number', action: '5', secondary: ''},
             {text: '6', class: 'btn-number', action: '6', secondary: ''},
-            {text: '×', class: 'btn-operator', action: 'multiply', secondary: ''},
+            {text: 'x', class: 'btn-operator', action: 'multiply', secondary: ''},
 
             {text: 'MOD', class: 'btn-function', action: 'mod', secondary: ''},
             {text: '1', class: 'btn-number', action: '1', secondary: ''},
@@ -641,6 +653,7 @@
         }
 
         function inputDigit(digit) {
+            if (display === 'Error') { display = '0'; waitingForOperand = false; }
             if (waitingForOperand && !enteringExponent) {
                 display = digit.toString();
                 waitingForOperand = false;
@@ -650,6 +663,7 @@
         }
 
         function inputDecimal() {
+            if (display === 'Error') { display = '0'; waitingForOperand = false; }
             if (currentMode === 'programmer' && numberBase !== 10) return;
             if (waitingForOperand) {
                 display = '0.';
@@ -660,6 +674,7 @@
         }
 
         function clearEntry() {
+            if (display === 'Error') { display = '0'; enteringExponent = false; waitingForOperand = false; return; }
             // Remove last digit instead of clearing entire entry
             if (display.length > 1) {
                 display = display.slice(0, -1);
@@ -1100,7 +1115,8 @@
             }
         });
 
-        // Initialize calculator
+        // Initialize calculator in a clean state (never Error)
+        clearAll();
         renderButtons();
         updateDisplay();
         updateModeIndicators();

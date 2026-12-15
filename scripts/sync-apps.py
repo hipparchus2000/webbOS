@@ -53,6 +53,26 @@ def main():
                     continue
                 shutil.copy2(f, dst); n += 1
                 print("vendored", sub + "/" + os.path.basename(f))
+    # App store: catalog + searchable page + the 10 launch apps,
+    # under 8.3 names so the FAT image / kernel catalog agree.
+    store_src = os.path.join(SRC, "store")
+    store_dst = os.path.join(REPO, "system", "store")
+    if os.path.isdir(store_src):
+        os.makedirs(store_dst, exist_ok=True)
+        import json
+        cat = json.load(open(os.path.join(store_src, "catalog.json")))
+        for name, dst_name in [("store.html", "STORE.HTM"),
+                               ("catalog.json", "CATALOG.JSN"),
+                               ("catalog.txt", "CATALOG.TXT"),
+                               ("README.md", "README.MD")]:
+            shutil.copy2(os.path.join(store_src, name),
+                         os.path.join(store_dst, dst_name)); n += 1
+            print("vendored store/" + dst_name)
+        for a in cat["apps"]:
+            dst_name = a["id"].replace("-", "")[:8].upper() + ".HTM"
+            shutil.copy2(os.path.join(store_src, a["file"]),
+                         os.path.join(store_dst, dst_name)); n += 1
+            print("vendored store/" + dst_name)
     print(f"{n} files vendored from {SRC}")
 
 if __name__ == "__main__":

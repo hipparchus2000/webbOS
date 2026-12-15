@@ -12,7 +12,7 @@
 <title>Slides</title>
 <style>
   * { margin:0; padding:0; box-sizing:border-box; }
-  body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#ececf1; height:100vh; display:flex; flex-direction:column; color:#222; }
+  body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#ececf1; height:100vh; display:flex; flex-direction:column; color:#222; line-height:1.5; }
   .toolbar { background:#4a235a; color:#fff; padding:7px 10px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
   .toolbar button, .toolbar select { background:#7d3c98; color:#fff; border:none; padding:6px 10px; border-radius:4px; cursor:pointer; font-size:13px; }
   .toolbar button:hover, .toolbar select:hover { background:#8e44ad; }
@@ -25,17 +25,18 @@
   #dirtyDot { color:#f9e79f; font-size:16px; visibility:hidden; }
   .main { flex:1; display:flex; min-height:0; }
   .slide-list { width:196px; flex:none; overflow-y:auto; background:#dcdce4; padding:10px; display:flex; flex-direction:column; gap:10px; }
-  .thumb { cursor:pointer; }
-  .thumb .thumb-label { font-size:11px; color:#444; margin:2px 0 3px; display:flex; justify-content:space-between; }
+  .thumb { cursor:pointer; display:block; overflow:hidden; margin-bottom:12px; }
+  .thumb .thumb-label { font-size:11px; line-height:1.6; color:#444; margin:4px 0 3px; padding-top:2px; display:block; overflow:hidden; word-break:break-word; }
   .thumb.selected .slide-surface { outline:3px solid #7d3c98; }
-  .thumb .slide-surface { width:168px; box-shadow:0 1px 4px rgba(0,0,0,.35); }
+  .thumb .slide-surface { width:168px; height:94px; overflow:hidden; box-shadow:0 1px 4px rgba(0,0,0,.35); }
+  .thumb .el-text { padding:1px 3px; line-height:1.3; overflow:hidden; }
   .stage-wrap { flex:1; min-width:0; display:flex; flex-direction:column; padding:14px; gap:10px; overflow:auto; }
   .stage-holder { flex:1; display:flex; align-items:center; justify-content:center; min-height:200px; }
   .stage-holder .slide-surface { width:min(100%, calc((100vh - 300px) * 16 / 9)); min-width:320px; box-shadow:0 2px 14px rgba(0,0,0,.4); }
   .notes-box label { font-size:12px; font-weight:600; color:#444; }
   .notes-box textarea { width:100%; height:64px; padding:8px; border:1px solid #b8b8c4; border-radius:4px; font:inherit; font-size:13px; resize:vertical; }
   .props { width:228px; flex:none; overflow-y:auto; background:#f4f4f8; border-left:1px solid #c9c9d4; padding:12px; font-size:13px; }
-  .props h3 { font-size:13px; margin-bottom:8px; color:#4a235a; }
+  .props h3 { font-size:13px; line-height:1.65; padding-top:3px; margin-bottom:8px; color:#4a235a; }
   .props .row { display:flex; gap:6px; align-items:center; margin-bottom:8px; flex-wrap:wrap; }
   .props label { font-size:12px; color:#444; }
   .props button { background:#7d3c98; color:#fff; border:none; padding:5px 9px; border-radius:4px; cursor:pointer; font-size:12px; }
@@ -50,7 +51,7 @@
      markup scales from thumbnail to fullscreen to print. */
   .slide-surface { position:relative; aspect-ratio:16/9; overflow:hidden; container-type:inline-size; background:#fff; flex:none; }
   .el { position:absolute; }
-  .el-text { padding:0.8cqw 1.2cqw; white-space:pre-wrap; word-break:break-word; line-height:1.25; overflow:hidden; cursor:move; }
+  .el-text { padding:6px 9px; padding:0.8cqw 1.2cqw; white-space:pre-wrap; word-break:break-word; line-height:1.35; overflow:hidden; cursor:move; }
   .el-text[contenteditable="true"] { cursor:text; outline:2px dashed #7d3c98; overflow:auto; }
   .el-shape { cursor:move; }
   .el-image { cursor:move; }
@@ -64,7 +65,7 @@
   #presentCounter { position:absolute; right:16px; bottom:12px; color:#fff; background:rgba(0,0,0,.55); padding:3px 10px; border-radius:10px; font-size:13px; }
   #presentNotes { display:none; position:absolute; left:16px; bottom:12px; max-width:55vw; max-height:35vh; overflow:auto; color:#fff; background:rgba(0,0,0,.7); padding:10px 14px; border-radius:6px; font-size:14px; white-space:pre-wrap; }
   #printArea { display:none; }
-  @media (max-width:900px) { .props { display:none; } .slide-list { width:130px; } .thumb .slide-surface { width:104px; } }
+  @media (max-width:900px) { .props { display:none; } .slide-list { width:130px; } .thumb .slide-surface { width:104px; height:58px; } }
   @page { size:landscape; margin:0; }
   @media print {
     body > *:not(#printArea) { display:none !important; }
@@ -1308,7 +1309,7 @@ function slideBackgroundCSS(slide, theme) {
     return 'linear-gradient(' + theme.angle + 'deg,' + theme.bg + ',' + theme.bg2 + ')';
   return theme.bg;
 }
-function renderElement(node, interactive) {
+function renderElement(node, interactive, scale) {
   const wrap = el('div', 'el');
   wrap.dataset.id = node.id;
   wrap.style.left = (node.x / SLIDE_W * 100) + '%';
@@ -1318,7 +1319,12 @@ function renderElement(node, interactive) {
   if (interactive && node.id === selectedId) wrap.classList.add('selected');
   if (node.type === 'text') {
     wrap.classList.add('el-text');
-    wrap.style.fontSize = (node.fontSize / 9.6) + 'cqw';
+    /* px first (thumbnail scale, or a stage-sized fallback),
+       then cqw for browsers that support container units;
+       browsers without cqw keep the px size instead of
+       inheriting full-size text into a small thumbnail. */
+    wrap.style.fontSize = Math.max(6, Math.round(node.fontSize * (scale || 0.6))) + 'px';
+    if (!scale) wrap.style.fontSize = (node.fontSize / 9.6) + 'cqw';
     wrap.style.fontWeight = node.bold ? 'bold' : 'normal';
     wrap.style.fontStyle = node.italic ? 'italic' : 'normal';
     wrap.style.color = node.color;
@@ -1367,9 +1373,10 @@ function renderElement(node, interactive) {
   } else {
     wrap.classList.add('el-shape');
     wrap.style.background = node.fill;
-    wrap.style.border = (node.strokeWidth / 9.6) + 'cqw solid ' + node.stroke;
+    wrap.style.border = Math.max(1, Math.round(node.strokeWidth * (scale || 0.6))) + 'px solid ' + node.stroke;
+    if (!scale) wrap.style.border = (node.strokeWidth / 9.6) + 'cqw solid ' + node.stroke;
     if (node.shape === 'ellipse') wrap.style.borderRadius = '50%';
-    else wrap.style.borderRadius = '0.6cqw';
+    else wrap.style.borderRadius = scale ? '2px' : '0.6cqw';
   }
   if (interactive && node.id === selectedId) {
     const handle = el('div', 'resize-handle');
@@ -1378,10 +1385,10 @@ function renderElement(node, interactive) {
   }
   return wrap;
 }
-function renderSlideSurface(slide, interactive) {
+function renderSlideSurface(slide, interactive, scale) {
   const surface = el('div', 'slide-surface');
   surface.style.background = slideBackgroundCSS(slide, themeById(deck.theme));
-  for (const node of slide.elements) surface.appendChild(renderElement(node, interactive));
+  for (const node of slide.elements) surface.appendChild(renderElement(node, interactive, scale));
   return surface;
 }
 function updateChrome() {
@@ -1405,7 +1412,7 @@ function renderAll() {
   list.textContent = '';
   deck.slides.forEach((slide, i) => {
     const thumb = el('div', 'thumb' + (i === currentSlide ? ' selected' : ''));
-    thumb.appendChild(renderSlideSurface(slide, false));
+    thumb.appendChild(renderSlideSurface(slide, false, 168 / 960));
     const label = el('div', 'thumb-label');
     label.appendChild(el('span', null, (i + 1) + '. ' + slideTitle(slide)));
     thumb.appendChild(label);

@@ -406,14 +406,22 @@ intent is clear.
 For each query term, binary-search the IDX for its posting run;
 the run length is df. Then:
 
-- Skip terms with df above ~5% of the article count: too common to
-  discriminate, and their posting lists are the expensive ones to
-  read. (The article count comes from config; see below.)
-- Start from the rarest term's postings and score candidates by
-  `sum(log(1 + N/df))` over matched distinct query terms (IDF
-  weighting), with a bonus when a query term appears in the
-  article title. Require at least two matched distinct terms, or
-  one exact title match, before injecting anything.
+- Start from the rarest term's postings (candidate generation is
+  capped, so spend it on discriminating terms) and score
+  candidates IDF-weighted, as implemented in `knowledge.rs`
+  (15 Dec 2026): per matched term,
+  `idf * (2.5 if in title + 0.5 * min(body hits, 3))` with
+  BM25-style `idf = ln(1 + (N - df + 0.5) / (df + 0.5))` capped
+  at 3.0. On the indexed store df is the posting-run length and
+  N is the exact `article_count` from `KNOWLEDG.CFG` beside the
+  store (written by `build-knowledge.py`; pre-CFG stores fall
+  back to estimating N from the posting count at ~50 distinct
+  terms per article); on text stores both are exact. Require at
+  least two matched distinct terms or one title match, a score
+  of at least 2.0, and coverage of at least 0.33 of the query's
+  total IDF mass before injecting anything. The score/coverage
+  floors took spurious retrieval on TruthfulQA/HaluEval probes
+  from ~30% to 1.7% with no real-hit loss (docs/EVAL.md).
 - Verify each candidate actually contains the terms (hash
   collisions, and the title check needs the article header anyway).
 - Excerpt: the paragraphs containing query terms, else the lead
@@ -444,9 +452,10 @@ capped.
 
 ## Threshold configuration
 
-Proposed `KNOWLEDG.CFG` beside the store, `key=value` lines, `#`
-comments. All values are starting points for calibration, not
-measured optima:
+`KNOWLEDG.CFG` beside the store, `key=value` lines, `#`
+comments. `article_count` is implemented (written by
+`build-knowledge.py`, read by the kernel for IDF); the rest are
+proposed starting points for calibration, not measured optima:
 
 | Key                       | Default | Meaning                                             |
 |---------------------------|---------|-----------------------------------------------------|

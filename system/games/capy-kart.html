@@ -60,6 +60,7 @@ function lerp(a,b,t){return a+(b-a)*t;}
 function mod(n,m){return ((n%m)+m)%m;}
 function rand(seed){var x=Math.sin(seed*127.1+311.7)*43758.5453;return x-Math.floor(x);}
 function shade(hex,f){
+  if(typeof hex!=='string'||hex.charAt(0)!=='#')hex='#e53935';
   var r=parseInt(hex.substr(1,2),16),g=parseInt(hex.substr(3,2),16),b=parseInt(hex.substr(5,2),16);
   r=clamp(Math.round(r*f),0,255);g=clamp(Math.round(g*f),0,255);b=clamp(Math.round(b*f),0,255);
   return 'rgb('+r+','+g+','+b+')';

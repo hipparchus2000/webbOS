@@ -192,8 +192,14 @@ impl<'a> Tokenizer<'a> {
                             self.pos += 2; // skip '-->'
                             tokens.push(Token::Comment(comment));
                         } else {
-                            // Doctype
+                            // Doctype (consume the closing '>'
+                            // too — leaving it made a stray ">"
+                            // text node the first body child of
+                            // every implied-structure page, shifting
+                            // layout by a line; dominant WPT
+                            // reftest failure).
                             let content = self.consume_until(b'>');
+                            self.next();
                             tokens.push(Token::Doctype(content));
                         }
                     } else if self.peek() == Some(b'/') {
@@ -729,22 +735,15 @@ impl DomBuilder {
             Element::new("html")
         };
 
-        // Wrap orphaned top-level nodes in an implicit body.
-        if !self.orphans.is_empty() {
-            let body_idx = root.children.iter().position(|c| {
-                matches!(c, Node::Element(e) if e.tag == "body")
-            });
-            let idx = match body_idx {
-                Some(i) => i,
-                None => {
-                    root.children.push(Node::Element(Element::new("body")));
-                    root.children.len() - 1
-                }
-            };
-            if let Some(Node::Element(body)) = root.children.get_mut(idx) {
-                body.children.append(&mut self.orphans);
-            }
-        }
+        // Normalise to html > head + body (HTML tree
+        // construction): head-content elements (title/meta/
+        // link/base/style) that appear before any body content
+        // belong in an implicit head, everything else in the
+        // body. Without this, a page omitting <head>/<body>
+        // rendered shifted by a line versus the same page with
+        // them explicit (the dominant WPT reftest failure:
+        // 0% pass on explicit-vs-implied structure pairs).
+        normalize_head_body(&mut root, &mut self.orphans);
 
         Ok(Document {
             doctype,
@@ -753,6 +752,54 @@ impl DomBuilder {
             stylesheets: self.stylesheets,
         })
     }
+}
+
+
+/// Move stray children of <html> and orphaned top-level nodes
+/// into an implicit <head>/<body> pair, in document order.
+fn normalize_head_body(root: &mut Element, orphans: &mut Vec<Node>) {
+    const HEAD_CONTENT: &[&str] =
+        &["title", "meta", "link", "base", "style", "noscript", "script", "template"];
+    let mut head: Option<Element> = None;
+    let mut body: Option<Element> = None;
+    let mut stray: Vec<Node> = Vec::new();
+    for child in root.children.drain(..) {
+        match child {
+            Node::Element(e) if e.tag == "head" && head.is_none() => {
+                head = Some(e);
+            }
+            Node::Element(e) if e.tag == "body" && body.is_none() => {
+                body = Some(e);
+            }
+            other => stray.push(other),
+        }
+    }
+    // Orphans are top-level nodes outside <html>; they came
+    // before/after it in the source. Leading head content
+    // still belongs in the head.
+    let mut all_stray = core::mem::take(orphans);
+    all_stray.append(&mut stray);
+    let mut head = head.unwrap_or_else(|| Element::new("head"));
+    let mut body = body.unwrap_or_else(|| Element::new("body"));
+    let mut body_started = !body.children.is_empty();
+    for node in all_stray {
+        let is_head_content = matches!(&node,
+            Node::Element(e) if HEAD_CONTENT.contains(&e.tag.as_str()));
+        let is_blank_text = matches!(&node,
+            Node::Text(t) if t.trim().is_empty());
+        if !body_started && is_head_content {
+            head.children.push(node);
+        } else if !body_started && is_blank_text && head.children.is_empty() {
+            // Whitespace before any content: dropped, as in
+            // explicit-structure documents it lands in head.
+            continue;
+        } else {
+            body_started = true;
+            body.children.push(node);
+        }
+    }
+    root.children.push(Node::Element(head));
+    root.children.push(Node::Element(body));
 }
 
 /// Parse HTML document

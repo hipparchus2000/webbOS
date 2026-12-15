@@ -48,6 +48,15 @@ textarea { min-height:55px; }
 .tag.online { background:#2471a3; }
 .status-bar { background:#117a65; color:#d1f2eb; padding:5px 12px; font-size:13px; }
 @media (max-width:850px) { .main { flex-direction:column; } .sidebar { width:auto; border-left:none; border-top:1px solid #a3e4d7; } }
+
+/* screenshot-review fixes: heading clipping, badge overlap, degree glyph */
+h2 { line-height:1.45; padding-top:5px; }
+h3 { line-height:1.45; padding-top:3px; }
+.toolbar .title { line-height:1.45; }
+.big-temp { line-height:1.25; padding-top:6px; }
+.cond { line-height:1.45; }
+.tag { display:inline-block; margin:3px 4px 3px 0; line-height:1.6; vertical-align:middle; }
+sup { font-size:55%; }
 </style>
 </head>
 <body>
@@ -82,7 +91,7 @@ textarea { min-height:55px; }
 
     <h3 style="margin-top:20px">Add manual observation</h3>
     <label>Date and time <input type="datetime-local" id="ob-when"></label>
-    <label>Temperature (°C) <input type="number" id="ob-temp" step="any" placeholder="e.g. 11.5"></label>
+    <label>Temperature (deg C) <input type="number" id="ob-temp" step="any" placeholder="e.g. 11.5"></label>
     <label>Condition
       <select id="ob-cond">
         <option>Clear</option><option>Sunny</option><option>Partly cloudy</option><option>Cloudy</option>
@@ -112,8 +121,8 @@ function validateObservation(raw){
   var when = String(raw.when || '');
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(when)) throw new Error('Observation needs a date and time');
   var temp = numOrNull(raw.tempC);
-  if (temp === null || isNaN(temp)) throw new Error('Temperature (°C) must be a number');
-  if (temp < -90 || temp > 60) throw new Error('Temperature (°C) looks out of range: ' + temp);
+  if (temp === null || isNaN(temp)) throw new Error('Temperature (deg C) must be a number');
+  if (temp < -90 || temp > 60) throw new Error('Temperature (deg C) looks out of range: ' + temp);
   var hum = numOrNull(raw.humidity), wind = numOrNull(raw.windKmh), pres = numOrNull(raw.pressureHpa);
   if (isNaN(hum)) throw new Error('Humidity must be a number');
   if (hum !== null && (hum < 0 || hum > 100)) throw new Error('Humidity must be 0–100%');
@@ -237,6 +246,11 @@ function autosave(){
 function fmtNum(v, unit){
   return v === null || v === undefined ? '—' : (Math.round(v * 10) / 10) + unit;
 }
+/* Temperature for innerHTML: superscript 'o' instead of the degree glyph,
+   which some browser fonts (LenaOS) do not have. */
+function fmtTemp(v, unit){
+  return v === null || v === undefined ? '—' : (Math.round(v * 10) / 10) + '<sup>o</sup>' + unit;
+}
 function tag(source){
   if (source === 'sample') return '<span class="tag">SAMPLE</span>';
   if (source === 'online') return '<span class="tag online">ONLINE</span>';
@@ -265,11 +279,12 @@ function render(){
     $('current').innerHTML = '<div class="detail">No observations yet. Add a manual observation to get started.</div>';
   } else {
     $('current').innerHTML =
-      '<div class="big-temp">' + fmtNum(latest.tempC, '°C') + '</div>' +
-      '<div><div class="cond">' + esc(latest.condition) + ' ' + tag(latest.source) + '</div>' +
+      '<div class="big-temp">' + fmtTemp(latest.tempC, 'C') + '</div>' +
+      '<div><div class="cond">' + esc(latest.condition) + '</div>' +
+      '<div>' + tag(latest.source) + '</div>' +
       '<div class="detail">' + esc(latest.when.replace('T', ' ')) +
       (latest.source === 'sample' ? ' — SAMPLE, not current weather' : '') + '<br>' +
-      fmtNum(cToF(latest.tempC), '°F') + ' · Humidity ' + fmtNum(latest.humidity, '%') +
+      fmtTemp(cToF(latest.tempC), 'F') + ' · Humidity ' + fmtNum(latest.humidity, '%') +
       ' · Wind ' + fmtNum(latest.windKmh, ' km/h') + ' · Pressure ' + fmtNum(latest.pressureHpa, ' hPa') +
       (latest.notes ? '<br>' + esc(latest.notes) : '') + '</div></div>';
   }
@@ -281,7 +296,7 @@ function render(){
     for (i = 0; i < obs.length; i++){
       o = obs[i];
       html += '<tr><td>' + esc(o.when.replace('T', ' ')) + '</td><td>' + tag(o.source) + '</td><td>' +
-        fmtNum(o.tempC, '°C') + '</td><td>' + esc(o.condition) + '</td><td>' + fmtNum(o.humidity, '%') +
+        fmtTemp(o.tempC, 'C') + '</td><td>' + esc(o.condition) + '</td><td>' + fmtNum(o.humidity, '%') +
         '</td><td>' + fmtNum(o.windKmh, ' km/h') + '</td><td>' + fmtNum(o.pressureHpa, ' hPa') +
         '</td><td>' + esc(o.notes) + '</td><td><button type="button" class="danger" data-del="' +
         esc(o.id) + '">Delete</button></td></tr>';
@@ -299,7 +314,7 @@ function render(){
 
   var s = summarise(data.observations);
   $('summary').textContent = s ? ('Summary of ' + s.count + ' stored observation(s): min ' +
-    fmtNum(s.minC, '°C') + ', max ' + fmtNum(s.maxC, '°C') + ', average ' + fmtNum(s.avgC, '°C') +
+    fmtNum(s.minC, ' deg C') + ', max ' + fmtNum(s.maxC, ' deg C') + ', average ' + fmtNum(s.avgC, ' deg C') +
     (sample ? ' (includes SAMPLE rows)' : '') + '.') : '';
 }
 function download(name, text){
@@ -366,7 +381,7 @@ $('btn-refresh').onclick = function(){
     var o = observationFromOpenMeteo(json, nowLocalInput());
     data.observations.push(o);
     autosave(); render();
-    showMsg('Online reading added (' + o.when.replace('T', ' ') + ', ' + o.tempC + '°C, ' + o.condition + ').', 'ok');
+    showMsg('Online reading added (' + o.when.replace('T', ' ') + ', ' + o.tempC + ' deg C, ' + o.condition + ').', 'ok');
   }).catch(function(e){
     showMsg('Online refresh failed (' + e.message + ') — you may be offline. Showing local/offline data; nothing was changed.', 'error');
   });

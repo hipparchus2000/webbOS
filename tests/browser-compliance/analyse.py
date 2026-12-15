@@ -22,6 +22,9 @@ def pct(a, b):
 
 def top_dir(path, suite):
     parts = path.split("/")
+    if suite == "reftest":
+        # css/<area>/... is the interesting grain.
+        return "/".join(parts[:2]) if len(parts) > 2 else path
     if suite == "test262":
         # test/<area>/...
         return "/".join(parts[1:3]) if len(parts) > 2 else path
@@ -38,6 +41,17 @@ def summarise(suite, rows):
         print(f"Subtests: {len(subs)}  {dict(sc)}  "
               f"pass {pct(sc['PASS'], len(subs))}")
         rows_for_dir = subs
+    elif suite == "reftest":
+        c = collections.Counter(r["result"] for r in rows)
+        exact = sum(1 for r in rows if r.get("exact_diff_pixels") == 0
+                    and r["result"] in ("PASS", "FAIL"))
+        print(f"Reftests: {len(rows)}  {dict(c)}  "
+              f"pass {pct(c['PASS'], len(rows))} "
+              f"(exact-pixel identical: {exact})")
+        near = sum(1 for r in rows if r["result"] == "FAIL"
+                   and r.get("diff_pixels", 0) <= 100)
+        print(f"Near misses (FAIL, <=100 differing pixels): {near}")
+        rows_for_dir = rows
     else:
         c = collections.Counter(r["result"] for r in rows)
         print(f"Test executions (file x mode): {len(rows)}  {dict(c)}  "
@@ -75,7 +89,7 @@ def summarise(suite, rows):
 
 def main():
     d = os.path.expanduser(sys.argv[1])
-    for suite in ("test262", "wpt"):
+    for suite in ("test262", "wpt", "reftest"):
         rows = load(os.path.join(d, f"{suite}.jsonl"))
         if rows:
             summarise(suite, rows)

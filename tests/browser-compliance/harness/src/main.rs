@@ -11,7 +11,17 @@
 //! Modes:
 //!   runner test262 <root> <listfile> <outfile> <progressfile>
 //!   runner wpt     <root> <listfile> <outfile> <progressfile>
+//!   runner reftest <root> <listfile> <outfile> <progressfile>
 //!   runner page    <htmlfile>           (single page, dump output)
+//!   runner render  <root> <relpath> <out.ppm>  (one page to PPM)
+//!
+//! Reftest mode renders the test and each <link rel=match/
+//! mismatch> reference through the real layout.rs + render.rs
+//! into 800x600 pixel buffers (the WPT reftest viewport) and
+//! compares them. External stylesheets/@import/<img>/scripts
+//! are read from the local suite clone — the file-fetch edge a
+//! WPT server would provide; the kernel itself does not fetch
+//! linked CSS, so that part is harness-only (see README).
 //!
 //! listfile: one relative path per line. outfile: JSONL, one
 //! record per test (WPT: one per subtest plus a file record),
@@ -70,11 +80,60 @@ pub mod drivers {
         pub fn reset() { VIRTUAL_MS.store(0, Ordering::Relaxed); }
     }
     pub mod vesa {
+        // Fixed font metrics: every glyph advances one 8-unit
+        // cell (layout measure = font_size * 0.6 per char), so
+        // test and reference lay text out identically. The AA
+        // atlas and vector (TTF) paths are stubbed off; text
+        // paints through render.rs's 8x8 bitmap path with a
+        // synthetic per-codepoint bitmap — distinct glyphs,
+        // blank space — so text position/content differences
+        // still show up as pixel differences.
         pub fn prop_advance(_ch: char) -> u32 { 8 }
-        pub mod font_aa {
-            pub struct Glyph { pub adv4: u32 }
-            pub fn aa_glyph(_ch: char) -> Option<Glyph> { None }
+        pub fn get_char_bitmap(ch: char) -> [u8; 8] {
+            if ch == ' ' || ch == '\u{a0}' {
+                return [0; 8];
+            }
+            let mut rows = [0u8; 8];
+            let mut h = (ch as u32).wrapping_mul(0x9E3779B1);
+            for row in rows.iter_mut() {
+                h ^= h << 13;
+                h ^= h >> 17;
+                h ^= h << 5;
+                // Ink in columns 1..=6 only, never empty.
+                *row = ((h >> 8) as u8 & 0x7E) | 0x18;
+            }
+            rows[7] = 0;
+            rows
         }
+        pub fn glyph_ink_bounds(ch: char) -> (u8, u8) {
+            if ch == ' ' || ch == '\u{a0}' { (0, 0) } else { (1, 6) }
+        }
+        pub mod font_aa {
+            pub struct AaGlyph {
+                pub cp: u32,
+                pub left: i16,
+                pub top: i16,
+                pub w: u8,
+                pub h: u8,
+                pub off: u32,
+                pub adv4: u16,
+            }
+            pub fn aa_glyph(_ch: char) -> Option<&'static AaGlyph> { None }
+            pub fn aa_sample(_g: &AaGlyph, _u: f32, _v: f32) -> u32 { 0 }
+        }
+        pub mod ttf {
+            pub struct GlyphBitmap {
+                pub w: u32,
+                pub h: u32,
+                pub left: i32,
+                pub top: i32,
+                pub advance: f32,
+                pub alpha: Vec<u8>,
+            }
+            pub fn use_vector(_cp: u32, _px: f32, _atlas_has: bool) -> bool { false }
+            pub fn embedded_advance(_cp: u32, _px: f32) -> Option<f32> { None }
+        }
+        pub fn cached_glyph(_ch: char, _px: f32) -> Option<ttf::GlyphBitmap> { None }
     }
 }
 
@@ -110,6 +169,28 @@ pub mod net {
             pub body: Vec<u8>,
         }
         pub fn request(_req: &Request) -> Result<Response, ()> { Err(()) }
+        pub mod websocket {
+            // No network in the harness: connect always fails,
+            // which js.rs maps to error + close 1006.
+            pub enum WsMessage {
+                Text(String),
+                Binary(Vec<u8>),
+                Close(u16, String),
+                Failed,
+            }
+            pub struct WsStream { pub protocol: String }
+            impl WsStream {
+                pub fn connect(
+                    _url: &str,
+                    _protocols: &[String],
+                    _origin: Option<&str>,
+                ) -> Result<WsStream, ()> { Err(()) }
+                pub fn send_text(&mut self, _text: &str) -> Result<(), ()> { Err(()) }
+                pub fn send_binary(&mut self, _data: &[u8]) -> Result<(), ()> { Err(()) }
+                pub fn close(&mut self, _code: u16, _reason: &str) {}
+                pub fn poll_message(&mut self) -> Option<WsMessage> { None }
+            }
+        }
         pub mod cookies {
             pub fn document_cookie(_url: &str) -> String { String::new() }
             pub fn set_document_cookie(_url: &str, _v: &str) {}
@@ -185,6 +266,8 @@ pub mod browser {
     pub mod css;
     #[path = "../../../../../kernel/src/common/browser/layout.rs"]
     pub mod layout;
+    #[path = "../../../../../kernel/src/common/browser/render.rs"]
+    pub mod render;
     #[path = "../../../../../kernel/src/common/browser/image.rs"]
     pub mod image;
     #[path = "../../../../../kernel/src/common/browser/regex.rs"]
@@ -645,6 +728,455 @@ fn parse_subtests(json: &str) -> Vec<(String, i64, String)> {
     out
 }
 
+// ---- Reftests -------------------------------------------------------
+//
+// Render test + reference(s) at the WPT reftest viewport
+// (800x600) through the real html/css/layout/render pipeline
+// and compare pixel buffers.
+//
+// Tolerance: <meta name=fuzzy> in the test wins (maxDifference /
+// totalPixels, upper bounds). Otherwise a pixel counts as
+// differing only if some channel differs by more than 1 (solid
+// vs gradient rounding); the exact-diff count is also emitted
+// so exact-match rates can be derived from the JSONL.
+// match:    PASS if any match reference is within tolerance.
+// mismatch: PASS if every mismatch reference is outside it.
+
+const REFTEST_W: u32 = 800;
+const REFTEST_H: u32 = 600;
+
+/// Normalise `src` (relative to page `rel`, or root-absolute)
+/// to a suite-relative path. None for remote/data/fragment.
+fn resolve_rel(rel: &str, src: &str) -> Option<String> {
+    let src = src.split(['?', '#']).next().unwrap_or(src).trim();
+    if src.is_empty() || src.starts_with("http://") || src.starts_with("https://")
+        || src.starts_with("//") || src.starts_with("data:")
+    {
+        return None;
+    }
+    if let Some(abs) = src.strip_prefix('/') {
+        return Some(abs.to_string());
+    }
+    let dir = rel.rfind('/').map(|i| &rel[..i]).unwrap_or("");
+    let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+    for seg in src.split('/') {
+        match seg {
+            ".." => { parts.pop(); }
+            "." | "" => {}
+            s => parts.push(s),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+fn base64_decode(s: &str) -> Vec<u8> {
+    let val = |c: u8| -> Option<u32> {
+        match c {
+            b'A'..=b'Z' => Some((c - b'A') as u32),
+            b'a'..=b'z' => Some((c - b'a' + 26) as u32),
+            b'0'..=b'9' => Some((c - b'0' + 52) as u32),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    let mut acc = 0u32;
+    let mut nbits = 0;
+    for &c in s.as_bytes() {
+        if c == b'=' { break; }
+        if let Some(v) = val(c) {
+            acc = (acc << 6) | v;
+            nbits += 6;
+            if nbits >= 8 {
+                nbits -= 8;
+                out.push((acc >> nbits) as u8);
+            }
+        }
+    }
+    out
+}
+
+/// Read a subresource the way a WPT server would serve it:
+/// local file from the clone, or a data: URL decoded inline.
+fn read_subresource(root: &str, rel: &str, src: &str) -> Option<Vec<u8>> {
+    if let Some(rest) = src.trim().strip_prefix("data:") {
+        let (meta, payload) = rest.split_once(',')?;
+        if meta.contains("base64") {
+            return Some(base64_decode(payload));
+        }
+        return Some(payload.as_bytes().to_vec());
+    }
+    let target = resolve_rel(rel, src)?;
+    std::fs::read(format!("{}/{}", root, target)).ok()
+}
+
+/// Inline @import rules (the CSS engine skips them — no fetch
+/// in layout) by splicing in the imported sheet, resolved
+/// relative to the importing sheet `rel`. Depth-capped; media
+/// queries on the import are ignored.
+fn expand_imports(root: &str, rel: &str, css: &str, depth: u32) -> String {
+    if depth > 4 || !css.contains("@import") {
+        return css.to_string();
+    }
+    let mut out = String::with_capacity(css.len());
+    let mut rest = css;
+    while let Some(i) = rest.find("@import") {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 7..];
+        let end = after.find(';').unwrap_or(after.len());
+        let stmt = &after[..end];
+        // url("x") / url(x) / "x" / 'x'
+        let href = if let Some(u) = stmt.find("url(") {
+            let inner = &stmt[u + 4..];
+            let inner = inner.split(')').next().unwrap_or("");
+            inner.trim().trim_matches(|c| c == '"' || c == '\'').to_string()
+        } else if let Some(q) = stmt.find(['"', '\'']) {
+            let quote = stmt.as_bytes()[q] as char;
+            stmt[q + 1..].split(quote).next().unwrap_or("").to_string()
+        } else {
+            String::new()
+        };
+        if let Some(bytes) = read_subresource(root, rel, &href) {
+            let imported = String::from_utf8_lossy(&bytes);
+            let imported_rel = resolve_rel(rel, &href).unwrap_or_else(|| rel.to_string());
+            out.push_str(&expand_imports(root, &imported_rel, &imported, depth + 1));
+            out.push('\n');
+        }
+        rest = &after[end..];
+        if rest.starts_with(';') { rest = &rest[1..]; }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Render one page (test or reference) to a pixel buffer.
+/// Returns (framebuffer, notes) — script/resource problems are
+/// notes, not failures: a browser still paints the page.
+fn render_page(root: &str, rel: &str)
+    -> Result<(browser::render::Framebuffer, Vec<String>), String>
+{
+    let bytes = std::fs::read(format!("{}/{}", root, rel))
+        .map_err(|e| format!("read {}: {}", rel, e))?;
+    let mut doc = browser::html::parse(&bytes)
+        .map_err(|e| format!("html parse {:?}", e))?;
+    let mut notes: Vec<String> = Vec::new();
+
+    // External stylesheets: fill content from the clone (the
+    // kernel never fetches linked CSS; a WPT server would
+    // serve it, so the harness supplies that edge). Inline
+    // <style> @imports are expanded in both copies the cascade
+    // reads (stylesheet refs + DOM) so its dedupe still hits.
+    for sheet in &mut doc.stylesheets {
+        match &sheet.href {
+            Some(href) => {
+                if let Some(css) = read_subresource(root, rel, href) {
+                    let sheet_rel = resolve_rel(rel, href)
+                        .unwrap_or_else(|| rel.to_string());
+                    sheet.content = expand_imports(
+                        root, &sheet_rel,
+                        &String::from_utf8_lossy(&css), 0);
+                } else {
+                    notes.push(format!("missing stylesheet {}", href));
+                }
+            }
+            None => {
+                sheet.content = expand_imports(root, rel, &sheet.content.clone(), 0);
+            }
+        }
+    }
+    fn expand_dom_styles(
+        root: &str, rel: &str, elem: &mut browser::html::Element,
+    ) {
+        if elem.tag == "style" {
+            for child in &mut elem.children {
+                if let browser::html::Node::Text(t) = child {
+                    *t = expand_imports(root, rel, &t.clone(), 0);
+                }
+            }
+        }
+        for child in &mut elem.children {
+            if let browser::html::Node::Element(e) = child {
+                expand_dom_styles(root, rel, e);
+            }
+        }
+    }
+    expand_dom_styles(root, rel, &mut doc.root);
+
+    // Scripts (external resolved from the clone), load event,
+    // virtual-clock timer pump — same as WPT testharness mode.
+    let scripts = std::mem::take(&mut doc.scripts);
+    let doc_rc = Arc::new(Mutex::new(doc));
+    drivers::timer::reset();
+    let mut ctx = JsContext::with_dom(doc_rc.clone());
+    ctx.set_base_url(&format!("http://web-platform.test/{}", rel));
+    ctx.viewport_width = REFTEST_W as f64;
+    ctx.viewport_height = REFTEST_H as f64;
+    for script in &scripts {
+        let code: Option<String> = if let Some(src) = &script.src {
+            match read_subresource(root, rel, src) {
+                Some(b) => Some(String::from_utf8_lossy(&b).to_string()),
+                None => {
+                    notes.push(format!("missing script {}", src));
+                    None
+                }
+            }
+        } else if !script.content.is_empty() {
+            Some(String::from_utf8_lossy(&script.content).to_string())
+        } else { None };
+        if let Some(code) = code {
+            if let Err(e) = ctx.run(code.as_bytes()) {
+                notes.push(format!("script error {:?}", e));
+            }
+        }
+    }
+    ctx.fire_load();
+    pump(&mut ctx);
+    if doc_rc.lock().root.get_attr("class")
+        .map(|c| c.split_whitespace().any(|x| x == "reftest-wait"))
+        .unwrap_or(false)
+    {
+        notes.push("reftest-wait not cleared".to_string());
+    }
+
+    // <img> decode (kernel caps: 32 images, 2M pixels).
+    fn load_images(
+        root: &str, rel: &str, elem: &mut browser::html::Element,
+        count: &mut usize, pixels: &mut usize, notes: &mut Vec<String>,
+    ) {
+        if elem.tag == "img" && elem.image.is_none() {
+            if let Some(src) = elem.get_attr("src").map(|s| s.to_string()) {
+                if !src.is_empty() && *count < 32 {
+                    match read_subresource(root, rel, &src)
+                        .and_then(|b| browser::image::decode(&b).ok())
+                    {
+                        Some(img) => {
+                            let px = (img.width as usize) * (img.height as usize);
+                            if *pixels + px <= 2_097_152 {
+                                *pixels += px;
+                                *count += 1;
+                                elem.image = Some(Arc::new(img));
+                                elem.image_src = Some(src);
+                            }
+                        }
+                        None => notes.push(format!("img not loaded {}", src)),
+                    }
+                }
+            }
+        }
+        for child in &mut elem.children {
+            if let browser::html::Node::Element(e) = child {
+                load_images(root, rel, e, count, pixels, notes);
+            }
+        }
+    }
+    {
+        let (mut count, mut pixels) = (0usize, 0usize);
+        load_images(root, rel, &mut doc_rc.lock().root,
+                    &mut count, &mut pixels, &mut notes);
+    }
+
+    let tree = browser::layout::layout(&doc_rc.lock(), REFTEST_W, REFTEST_H)
+        .map_err(|e| format!("layout {:?}", e))?;
+    let mut fb = browser::render::Framebuffer::new(REFTEST_W, REFTEST_H);
+    let mut canvas = std::collections::BTreeMap::new();
+    for path in ctx.canvas_paths() {
+        canvas.insert(path.clone(), ctx.canvas_ops(&path));
+    }
+    browser::render::render_focus(&tree, &mut fb, 0.0, None, &canvas)
+        .map_err(|e| format!("render {:?}", e))?;
+    Ok((fb, notes))
+}
+
+/// (rel, href) pairs from <link rel=match/mismatch href=...>.
+fn reftest_links(html: &str) -> Vec<(String, String)> {
+    let lower = html.to_lowercase();
+    let mut out = Vec::new();
+    let mut rest = lower.as_str();
+    let mut orig = html;
+    while let Some(i) = rest.find("<link") {
+        let tag_end = rest[i..].find('>').map(|j| i + j).unwrap_or(rest.len());
+        let tag = &rest[i..tag_end];
+        let attr = |name: &str| -> Option<String> {
+            let p = tag.find(name)?;
+            let after = tag[p + name.len()..].trim_start();
+            let after = after.strip_prefix('=')?.trim_start();
+            if let Some(q) = after.chars().next().filter(|c| *c == '"' || *c == '\'') {
+                after[1..].split(q).next().map(|s| s.to_string())
+            } else {
+                after.split_whitespace().next().map(|s| s.to_string())
+            }
+        };
+        if let (Some(rel), Some(_)) = (attr("rel"), attr("href")) {
+            // href from the original-case text (paths are
+            // case-sensitive); offsets match the lowered copy.
+            let orig_tag = &orig[i..tag_end];
+            let href = {
+                let p = orig_tag.to_lowercase().find("href").unwrap_or(0);
+                let after = orig_tag[p + 4..].trim_start();
+                let after = after.strip_prefix('=').unwrap_or(after).trim_start();
+                if let Some(q) = after.chars().next()
+                    .filter(|c| *c == '"' || *c == '\'')
+                {
+                    after[1..].split(q).next().unwrap_or("").to_string()
+                } else {
+                    after.split_whitespace().next().unwrap_or("").to_string()
+                }
+            };
+            for kind in rel.split_whitespace() {
+                if kind == "match" || kind == "mismatch" {
+                    out.push((kind.to_string(), href.clone()));
+                }
+            }
+        }
+        rest = &rest[tag_end..];
+        orig = &orig[tag_end..];
+    }
+    out
+}
+
+/// <meta name=fuzzy content="maxDifference=0-1; totalPixels=0-99">
+/// or the short form "0-1;0-99". Returns (max_channel_diff,
+/// max_differing_pixels), upper bounds.
+fn fuzzy_tolerance(html: &str) -> Option<(u32, usize)> {
+    let lower = html.to_lowercase();
+    let i = lower.find("fuzzy")?;
+    let window = &lower[i..(i + 300).min(lower.len())];
+    let content = {
+        let p = window.find("content")?;
+        let after = window[p + 7..].trim_start().strip_prefix('=')?.trim_start();
+        let q = after.chars().next()?;
+        if q == '"' || q == '\'' {
+            after[1..].split(q).next()?.to_string()
+        } else {
+            after.split(['>', ' ']).next()?.to_string()
+        }
+    };
+    let nums: Vec<u64> = content
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .filter_map(|s| s.parse().ok())
+        .collect();
+    // Ranges give pairs (lo,hi); take the hi of each pair.
+    match nums.len() {
+        2 => Some((nums[0] as u32, nums[1] as usize)),
+        4 => Some((nums[1] as u32, nums[3] as usize)),
+        _ => None,
+    }
+}
+
+struct Diff {
+    exact: usize,      // pixels differing at all
+    beyond: usize,     // pixels differing by > tolerance
+    max_channel: u32,
+}
+
+fn diff_buffers(
+    a: &browser::render::Framebuffer,
+    b: &browser::render::Framebuffer,
+    tol: u32,
+) -> Diff {
+    let mut d = Diff { exact: 0, beyond: 0, max_channel: 0 };
+    for (pa, pb) in a.data.iter().zip(b.data.iter()) {
+        if pa == pb { continue; }
+        d.exact += 1;
+        let mut m = 0u32;
+        for shift in [16, 8, 0] {
+            let ca = (pa >> shift) & 0xFF;
+            let cb = (pb >> shift) & 0xFF;
+            m = m.max(ca.abs_diff(cb));
+        }
+        d.max_channel = d.max_channel.max(m);
+        if m > tol { d.beyond += 1; }
+    }
+    d
+}
+
+fn run_reftest_one(root: &str, rel: &str) -> Vec<String> {
+    let rec = |result: &str, kind: &str, reference: &str,
+               diff: Option<&Diff>, tol: (u32, usize), msg: &str| {
+        format!(
+            "{{\"suite\":\"reftest\",\"path\":\"{}\",\"result\":\"{}\",\"kind\":\"{}\",\"ref\":\"{}\",\"diff_pixels\":{},\"exact_diff_pixels\":{},\"max_channel_diff\":{},\"total_pixels\":{},\"tol_channel\":{},\"tol_pixels\":{},\"msg\":\"{}\"}}",
+            json_escape(rel), result, kind, json_escape(reference),
+            diff.map(|d| d.beyond).unwrap_or(0),
+            diff.map(|d| d.exact).unwrap_or(0),
+            diff.map(|d| d.max_channel).unwrap_or(0),
+            (REFTEST_W * REFTEST_H) as usize,
+            tol.0, tol.1, json_escape(msg))
+    };
+    let html = match std::fs::read(format!("{}/{}", root, rel)) {
+        Ok(b) => String::from_utf8_lossy(&b).to_string(),
+        Err(e) => return vec![rec("ERROR", "-", "", None, (1, 0), &e.to_string())],
+    };
+    let links = reftest_links(&html);
+    if links.is_empty() {
+        return vec![rec("ERROR", "-", "", None, (1, 0),
+                        "no rel=match/mismatch link")];
+    }
+    let tol = fuzzy_tolerance(&html).unwrap_or((1, 0));
+
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let (test_fb, mut notes) = render_page(root, rel)?;
+        // Evaluate every reference; report the closest match
+        // reference (or closest mismatch if there are none).
+        let mut match_ok = false;
+        let mut has_match = false;
+        let mut mismatch_ok = true;
+        let mut best: Option<(String, String, Diff)> = None;
+        for (kind, href) in &links {
+            let Some(ref_rel) = resolve_rel(rel, href) else {
+                notes.push(format!("unresolvable ref {}", href));
+                if kind == "match" { has_match = true; }
+                continue;
+            };
+            match render_page(root, &ref_rel) {
+                Ok((ref_fb, ref_notes)) => {
+                    notes.extend(ref_notes.into_iter()
+                        .map(|n| format!("ref: {}", n)));
+                    let d = diff_buffers(&test_fb, &ref_fb, tol.0);
+                    let within = d.beyond <= tol.1;
+                    if kind == "match" {
+                        has_match = true;
+                        match_ok |= within;
+                    } else if within {
+                        mismatch_ok = false;
+                    }
+                    let better = match &best {
+                        None => true,
+                        Some((bk, _, bd)) => {
+                            (kind == "match" && bk != "match")
+                                || (kind == bk && d.beyond < bd.beyond)
+                        }
+                    };
+                    if better {
+                        best = Some((kind.clone(), ref_rel, d));
+                    }
+                }
+                Err(e) => {
+                    notes.push(format!("ref {}: {}", ref_rel, e));
+                    if kind == "match" { has_match = true; }
+                }
+            }
+        }
+        let pass = (!has_match || match_ok) && mismatch_ok && best.is_some();
+        Ok::<_, String>((pass, best, notes))
+    }));
+    match result {
+        Err(_) => vec![rec("PANIC", "-", "", None, tol, "rust panic")],
+        Ok(Err(e)) => vec![rec("ERROR", "-", "", None, tol, &e)],
+        Ok(Ok((pass, best, notes))) => {
+            let msg = notes.join("; ").chars().take(400).collect::<String>();
+            match best {
+                Some((kind, ref_rel, d)) => vec![rec(
+                    if pass { "PASS" } else { "FAIL" },
+                    &kind, &ref_rel, Some(&d), tol, &msg)],
+                None => vec![rec("ERROR", "-", "", None, tol,
+                                 &format!("no reference rendered; {}", msg))],
+            }
+        }
+    }
+}
+
 // ---- main -----------------------------------------------------------
 
 fn main() {
@@ -689,8 +1221,29 @@ fn real_main() -> i32 {
         std::print!("{}", ctx.get_output());
         return 0;
     }
+    if args.len() >= 5 && args[1] == "render" {
+        // Single page to a binary PPM, for eyeballing a
+        // reftest test/reference pair.
+        match render_page(&args[2], &args[3]) {
+            Ok((fb, notes)) => {
+                let mut out = format!("P6\n{} {}\n255\n", fb.width, fb.height)
+                    .into_bytes();
+                for px in &fb.data {
+                    out.extend_from_slice(&[
+                        (px >> 16) as u8, (px >> 8) as u8, *px as u8]);
+                }
+                std::fs::write(&args[4], out).expect("write ppm");
+                for n in notes { std::println!("note: {}", n); }
+                return 0;
+            }
+            Err(e) => {
+                eprintln!("render failed: {}", e);
+                return 1;
+            }
+        }
+    }
     if args.len() < 6 {
-        eprintln!("usage: runner <test262|wpt> <root> <listfile> <outfile> <progressfile>");
+        eprintln!("usage: runner <test262|wpt|reftest> <root> <listfile> <outfile> <progressfile>");
         return 2;
     }
     let (mode, root, listfile, outfile, progress) =
@@ -715,6 +1268,8 @@ fn real_main() -> i32 {
         let _ = std::fs::write(progress, rel);
         let records = if mode == "test262" {
             run_test262_one(root, rel, &harness_cache)
+        } else if mode == "reftest" {
+            run_reftest_one(root, rel)
         } else {
             run_wpt_one(root, rel)
         };

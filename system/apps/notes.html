@@ -42,6 +42,12 @@ label { display:block; font-size:13px; font-weight:600; color:#7d6608; margin:8p
 .empty { color:#777; font-size:14px; line-height:1.5; }
 .status-bar { background:#7d6608; color:#fef9e7; padding:5px 12px; font-size:13px; }
 @media (max-width:700px) { .main { flex-direction:column; } .sidebar { width:auto; max-height:40vh; border-right:none; border-bottom:1px solid #f9e79f; } }
+
+/* screenshot-review fixes: heading clipping; editor hidden when no note */
+.content h2 { line-height:1.45; padding-top:5px; }
+.toolbar .title { line-height:1.45; }
+#editor-fields { flex:1; display:flex; flex-direction:column; min-height:0; }
+#editor-empty { display:none; line-height:1.5; }
 </style>
 </head>
 <body>
@@ -63,12 +69,15 @@ label { display:block; font-size:13px; font-weight:600; color:#7d6608; margin:8p
   <div class="content panel">
     <div class="msg" id="msg"></div>
     <h2 id="editor-title">Note</h2>
+    <p class="empty" id="editor-empty">No note selected. Press "New note" to create one, or pick a note from the list.</p>
+    <div id="editor-fields">
     <label>Title <input type="text" id="note-title" placeholder="Untitled note"></label>
     <label>Note <textarea id="note-body" placeholder="Write here. Changes autosave."></textarea></label>
     <div class="row">
       <button id="btn-pin2">Pin / unpin</button>
       <button id="btn-delete2" class="danger">Delete note</button>
       <span class="meta" id="note-meta"></span>
+    </div>
     </div>
   </div>
 </div>
@@ -191,6 +200,8 @@ function renderEditor(){
   $('note-title').disabled = !n; $('note-body').disabled = !n;
   $('btn-pin').disabled = !n; $('btn-pin2').disabled = !n;
   $('btn-delete').disabled = !n; $('btn-delete2').disabled = !n;
+  $('editor-fields').style.display = n ? '' : 'none';
+  $('editor-empty').style.display = n ? 'none' : 'block';
   if (!n){
     $('editor-title').textContent = 'No note selected';
     $('note-title').value = ''; $('note-body').value = ''; $('note-meta').textContent = '';

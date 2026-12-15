@@ -26,6 +26,7 @@ use crate::println;
 pub mod brotli;
 mod brotli_dict;
 pub mod cookies;
+pub mod websocket;
 
 /// HTTP methods
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

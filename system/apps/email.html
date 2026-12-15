@@ -34,6 +34,15 @@
 .compose textarea{min-height:220px;resize:vertical}
 .status{background:#f0f6fa;border-top:1px solid #bcd;padding:5px 10px;font-size:12px;min-height:26px}
 @media(max-width:700px){#folders{width:104px}#list{width:170px}}
+
+/* screenshot-review fixes: badge overlap, clipped heading/folder labels,
+   subjects truncated by nowrap -> wrap instead */
+.badge{display:inline-block;margin-right:6px;line-height:1.6;vertical-align:middle}
+.msg .sub{white-space:normal;overflow:visible;text-overflow:clip;word-wrap:break-word;line-height:1.45}
+.msg .meta{white-space:normal;overflow:visible;text-overflow:clip;line-height:1.45}
+#read h2{line-height:1.45;padding-top:5px}
+#folders button{line-height:1.45;white-space:normal}
+.bar b{line-height:1.45}
 </style></head><body>
 <div class="bar"><b>Email</b>
 <button id="btnCompose">✉ Compose</button>

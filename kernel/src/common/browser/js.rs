@@ -303,6 +303,14 @@ impl JsObject {
 /// Native function signature. `kind` disambiguates shared
 /// implementations (e.g. which String method); `this` is the
 /// receiver; `args` are the evaluated arguments.
+/// A syntactic private name: `#` followed by an identifier.
+/// A bare "#" is an ordinary property key (e.g. a wall tile).
+pub fn is_private_name(prop: &str) -> bool {
+    let mut chars = prop.chars();
+    chars.next() == Some('#')
+        && matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_' || c == '$')
+}
+
 pub fn throw_error_value(name: &str, msg: String) -> JsErr {
     let obj = Arc::new(Mutex::new(JsObject::new()));
     {
@@ -825,13 +833,12 @@ fn trunc_f64(n: f64) -> f64 {
     if n.is_nan() || n.is_infinite() {
         return n;
     }
-    let int_part = n as i64;
-    if n >= 0.0 || n == int_part as f64 {
-        int_part as f64
-    } else {
-        // For negative numbers, we need to subtract 1
-        (int_part - 1) as f64
-    }
+    // True truncation toward zero (the `as` cast saturates).
+    // Subtracting 1 for negatives here made this a floor, and
+    // floor_js then subtracted again: Math.floor(-123.4) gave
+    // -125, so hash-style rand() returned values above 1 and
+    // colour-table lookups in Capy Kart came back undefined.
+    (n as i64) as f64
 }
 
 /// `Math.floor` (core has no `floor` in this build-std config).
@@ -1318,6 +1325,17 @@ fn make_array(items: Vec<Value>) -> Value {
 /// buffer, and the RNG state. One context lives per page (owned by
 /// `Browser`, created on navigate) so functions and globals survive
 /// across all `<script>` blocks of that page, in order.
+/// One live WebSocket: JS object + wire transport. Polled from
+/// `pump_timers` (the desktop/browser poll loop), never blocking.
+pub struct WsEntry {
+    obj: Value,
+    stream: Option<crate::net::http::websocket::WsStream>,
+    opened: bool,
+    /// Code/reason we sent in close(), for the close event when
+    /// the peer just drops the transport.
+    sent_close: Option<(u16, String)>,
+}
+
 pub struct JsContext {
     /// Global scope (bottom of the chain).
     pub global: Arc<Scope>,
@@ -1441,6 +1459,8 @@ pub struct JsContext {
     error_protos: BTreeMap<String, Arc<Mutex<JsObject>>>,
     /// Intrinsic eval function value, for direct-eval detection.
     eval_fn: Option<Value>,
+    /// Live WebSockets (transport in net::http::websocket).
+    websockets: Vec<WsEntry>,
 }
 
 /// TK2-04: maximum interpreter steps per script block / event
@@ -1510,6 +1530,7 @@ impl JsContext {
             strict: false,
             error_protos: BTreeMap::new(),
             eval_fn: None,
+            websockets: Vec::new(),
         };
         ctx.install_builtins();
         ctx
@@ -1637,6 +1658,23 @@ impl JsContext {
     }
     pub fn throw_error(&self, name: &str, msg: String) -> JsErr {
         JsErr::Throw(self.make_error(name, msg))
+    }
+    /// DOMException with a specific name (InvalidStateError,
+    /// SyntaxError, ...): `name` is the code name, the
+    /// constructor/prototype are DOMException, so both
+    /// `e.name` and `e instanceof DOMException` hold.
+    pub fn dom_exception(&self, name: &str, msg: String) -> JsErr {
+        let obj = Arc::new(Mutex::new(JsObject::new()));
+        {
+            let mut o = obj.lock();
+            o.ctor = Some(String::from("DOMException"));
+            o.proto = self.error_protos.get("DOMException").cloned()
+                .or_else(|| self.error_protos.get("Error").cloned());
+            o.set("message", Value::String(msg.clone()));
+            o.set("name", Value::String(String::from(name)));
+            o.set("stack", Value::String(alloc::format!("{}: {}", name, msg)));
+        }
+        JsErr::Throw(Value::Object(obj))
     }
     pub fn type_error(&self, msg: &str) -> JsErr {
         self.throw_error("TypeError", String::from(msg))
@@ -2080,6 +2118,29 @@ impl JsContext {
             self.define_global(name, make_object(vec![
                 (String::from("name"), Value::String(String::from(name))),
             ]));
+        }
+        // Node constants on the Node interface object itself.
+        if let Some(node_iface) = self.global.get("Node") {
+            if let Value::Object(o) = node_iface {
+                for (name, n) in [
+                    ("ELEMENT_NODE", 1.0), ("ATTRIBUTE_NODE", 2.0),
+                    ("TEXT_NODE", 3.0), ("CDATA_SECTION_NODE", 4.0),
+                    ("ENTITY_REFERENCE_NODE", 5.0), ("ENTITY_NODE", 6.0),
+                    ("PROCESSING_INSTRUCTION_NODE", 7.0),
+                    ("COMMENT_NODE", 8.0), ("DOCUMENT_NODE", 9.0),
+                    ("DOCUMENT_TYPE_NODE", 10.0),
+                    ("DOCUMENT_FRAGMENT_NODE", 11.0),
+                    ("NOTATION_NODE", 12.0),
+                    ("DOCUMENT_POSITION_DISCONNECTED", 1.0),
+                    ("DOCUMENT_POSITION_PRECEDING", 2.0),
+                    ("DOCUMENT_POSITION_FOLLOWING", 4.0),
+                    ("DOCUMENT_POSITION_CONTAINS", 8.0),
+                    ("DOCUMENT_POSITION_CONTAINED_BY", 16.0),
+                    ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32.0),
+                ] {
+                    o.lock().set(name, Value::Number(n));
+                }
+            }
         }
         self.define_global("NodeFilter", make_object(vec![
             (String::from("SHOW_ALL"), Value::Number(4294967295.0)),
@@ -2578,7 +2639,13 @@ impl JsContext {
                     }
                 }
                 Microtask::XhrEvent { obj, event } => {
-                    if event == "__ws_fail" {
+                    if event == "__ws_open" {
+                        if let Value::Object(o) = &obj {
+                            o.lock().set("readyState", Value::Number(1.0));
+                        }
+                        let ev = self.make_event("open", obj.clone());
+                        let _ = self.fire_at_node(&obj, &ev, "open");
+                    } else if event == "__ws_fail" {
                         if let Value::Object(o) = &obj {
                             o.lock().set("readyState", Value::Number(3.0));
                         }
@@ -2749,7 +2816,122 @@ impl JsContext {
     /// from now (no catch-up burst after a slow frame). A callback
     /// that throws logs and carries on with the next timer; promise
     /// reactions queued by callbacks drain after each callback.
+
+    /// Drive live WebSockets: deliver messages/close, fire
+    /// events. Non-blocking; returns true if anything happened.
+    pub fn poll_websockets(&mut self) -> bool {
+        use crate::net::http::websocket::WsMessage;
+        if self.websockets.is_empty() {
+            return false;
+        }
+        let mut active = false;
+        let mut i = 0;
+        while i < self.websockets.len() {
+            // Drain all complete messages for this socket.
+            loop {
+                let msg = match self.websockets[i].stream.as_mut() {
+                    Some(st) => st.poll_message(),
+                    None => None,
+                };
+                let Some(msg) = msg else { break };
+                active = true;
+                let obj = self.websockets[i].obj.clone();
+                match msg {
+                    WsMessage::Text(text) => {
+                        let ev = self.make_event("message", obj.clone());
+                        if let Value::Object(eo) = &ev {
+                            eo.lock().ctor = Some(String::from("MessageEvent"));
+                            eo.lock().set("data", Value::String(text));
+                            eo.lock().set("origin", Value::String(
+                                origin_of(&self.base_url)));
+                        }
+                        let _ = self.fire_at_node(&obj, &ev, "message");
+                    }
+                    WsMessage::Binary(data) => {
+                        let binary_type = match &obj {
+                            Value::Object(o) => o.lock().get("binaryType").to_string(),
+                            _ => String::from("blob"),
+                        };
+                        let value = if binary_type == "arraybuffer" {
+                            make_array_buffer(data)
+                        } else {
+                            make_blob(self, data, "")
+                        };
+                        let ev = self.make_event("message", obj.clone());
+                        if let Value::Object(eo) = &ev {
+                            eo.lock().ctor = Some(String::from("MessageEvent"));
+                            eo.lock().set("data", value);
+                            eo.lock().set("origin", Value::String(
+                                origin_of(&self.base_url)));
+                        }
+                        let _ = self.fire_at_node(&obj, &ev, "message");
+                    }
+                    WsMessage::Close(code, reason) => {
+                        let sent = self.websockets[i].sent_close.clone();
+                        let (code, reason, clean) = if code == 1005 {
+                            match sent {
+                                Some((c, r)) => (c, r, true),
+                                None => (1005, reason, true),
+                            }
+                        } else {
+                            (code, reason, true)
+                        };
+                        self.finish_websocket(i, code, &reason, clean, false);
+                        break;
+                    }
+                    WsMessage::Failed => {
+                        self.finish_websocket(i, 1006, "", false, true);
+                        break;
+                    }
+                }
+                if i >= self.websockets.len() {
+                    break;
+                }
+            }
+            // finish_websocket removes the entry; only advance
+            // when this socket is still present.
+            if i < self.websockets.len()
+                && self.websockets[i].stream.is_some()
+            {
+                i += 1;
+            }
+        }
+        if active {
+            self.drain_microtasks();
+        }
+        active
+    }
+
+    fn finish_websocket(&mut self, i: usize, code: u16, reason: &str,
+                        clean: bool, error_first: bool) {
+        if i >= self.websockets.len() {
+            return;
+        }
+        let entry = self.websockets.remove(i);
+        let obj = entry.obj;
+        if let Value::Object(o) = &obj {
+            o.lock().set("readyState", Value::Number(3.0));
+        }
+        if error_first {
+            let ev = self.make_event("error", obj.clone());
+            let _ = self.fire_at_node(&obj, &ev, "error");
+        }
+        let ev = self.make_event("close", obj.clone());
+        if let Value::Object(eo) = &ev {
+            eo.lock().ctor = Some(String::from("CloseEvent"));
+            eo.lock().set("code", Value::Number(code as f64));
+            eo.lock().set("reason", Value::String(String::from(reason)));
+            eo.lock().set("wasClean", Value::Boolean(clean));
+        }
+        let _ = self.fire_at_node(&obj, &ev, "close");
+    }
+
+    fn ws_entry_mut(&mut self, obj: &Value) -> Option<&mut WsEntry> {
+        self.websockets.iter_mut().find(|e| values_same_object(&e.obj, obj))
+    }
+
     pub fn pump_timers(&mut self) -> bool {
+        let ws_active = self.poll_websockets();
         let now = crate::drivers::timer::ticks();
         let mut due: Vec<JsTimer> = Vec::new();
         let mut kept: Vec<JsTimer> = Vec::new();
@@ -2762,7 +2944,7 @@ impl JsContext {
         }
         self.timers = kept;
         if due.is_empty() {
-            return false;
+            return ws_active;
         }
         due.sort_by_key(|t| (t.due_ms, t.id));
         self.steps = 0;
@@ -7714,9 +7896,11 @@ impl JsContext {
     /// this; plain objects check own properties only, as the
     /// existing `in` arm did.)
     fn has_property(&mut self, obj: &Value, key: &str) -> Result<bool, JsErr> {
-        // Stage 63 (private fields): a `"#name"` key is a brand
-        // check, not an ordinary property lookup.
-        if key.starts_with('#') {
+        // Stage 63 (private fields): a `#name` key is a brand
+        // check, not an ordinary property lookup. A bare "#" (or
+        // "#" + non-identifier, e.g. a map tile key in a game) is
+        // an ordinary property name.
+        if is_private_name(key) {
             return self.has_private(obj, key);
         }
         if let Some(p) = value_proxy(obj) {
@@ -8272,7 +8456,7 @@ impl JsContext {
         // through the brand check, never through a proxy trap
         // (a proxy never has the brand) or the ordinary
         // property lookup.
-        if prop.starts_with('#') {
+        if is_private_name(prop) {
             return self.get_private(obj, prop, receiver);
         }
         // Stage 63 (Proxy): a proxy intercepts the read — its
@@ -8548,7 +8732,7 @@ impl JsContext {
     pub fn set_member(&mut self, obj: &Value, prop: &str, value: Value) -> Result<(), JsErr> {
         // Stage 63 (private fields): `"#name"` properties go
         // through the brand check, never through a proxy trap.
-        if prop.starts_with('#') {
+        if is_private_name(prop) {
             return self.set_private(obj, prop, value);
         }
         // Stage 63 (Proxy): a proxy intercepts the write — its
@@ -8814,7 +8998,7 @@ impl JsContext {
         // Stage 63 (private fields): private members cannot be
         // deleted — the `delete` operator turns false into a
         // TypeError.
-        if prop.starts_with('#') {
+        if is_private_name(prop) {
             return Ok(false);
         }
         // Stage 63 (Proxy): deleteProperty trap, else forward.
@@ -9204,6 +9388,50 @@ impl JsContext {
             | "setCustomValidity" | "showModal" | "close" | "show" | "play" | "pause" => {
                 native_fn(prop, 64, native_dom_method)
             }
+            "namespaceURI" => Value::String(String::from(
+                if tag == "svg" || attr(self, "xmlns").contains("svg") {
+                    "http://www.w3.org/2000/svg"
+                } else {
+                    "http://www.w3.org/1999/xhtml"
+                })),
+            "prefix" => Value::Null,
+            "baseURI" => Value::String(self.base_url.clone()),
+            "shadowRoot" | "assignedSlot" => Value::Null,
+            "ELEMENT_NODE" => Value::Number(1.0),
+            "ATTRIBUTE_NODE" => Value::Number(2.0),
+            "TEXT_NODE" => Value::Number(3.0),
+            "CDATA_SECTION_NODE" => Value::Number(4.0),
+            "ENTITY_REFERENCE_NODE" => Value::Number(5.0),
+            "ENTITY_NODE" => Value::Number(6.0),
+            "PROCESSING_INSTRUCTION_NODE" => Value::Number(7.0),
+            "COMMENT_NODE" => Value::Number(8.0),
+            "DOCUMENT_NODE" => Value::Number(9.0),
+            "DOCUMENT_TYPE_NODE" => Value::Number(10.0),
+            "DOCUMENT_FRAGMENT_NODE" => Value::Number(11.0),
+            "NOTATION_NODE" => Value::Number(12.0),
+            "DOCUMENT_POSITION_DISCONNECTED" => Value::Number(1.0),
+            "DOCUMENT_POSITION_PRECEDING" => Value::Number(2.0),
+            "DOCUMENT_POSITION_FOLLOWING" => Value::Number(4.0),
+            "DOCUMENT_POSITION_CONTAINS" => Value::Number(8.0),
+            "DOCUMENT_POSITION_CONTAINED_BY" => Value::Number(16.0),
+            "DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC" => Value::Number(32.0),
+            "attributes" => {
+                let attrs = self.with_element(path, |e| e.attributes.clone())
+                    .unwrap_or_default();
+                make_named_node_map(&attrs)
+            }
+            "compareDocumentPosition" => native_fn("compareDocumentPosition", 80, native_dom_method),
+            "getRootNode" => native_fn("getRootNode", 81, native_dom_method),
+            "normalize" => native_fn("normalize", 82, native_dom_method),
+            "isEqualNode" => native_fn("isEqualNode", 83, native_dom_method),
+            "hasAttributes" => native_fn("hasAttributes", 84, native_dom_method),
+            "getAttributeNode" => native_fn("getAttributeNode", 85, native_dom_method),
+            "setAttributeNode" => native_fn("setAttributeNode", 86, native_dom_method),
+            "removeAttributeNode" => native_fn("removeAttributeNode", 87, native_dom_method),
+            "getAttributeNS" => native_fn("getAttributeNS", 88, native_dom_method),
+            "setAttributeNS" => native_fn("setAttributeNS", 89, native_dom_method),
+            "removeAttributeNS" => native_fn("removeAttributeNS", 90, native_dom_method),
+            "hasAttributeNS" => native_fn("hasAttributeNS", 91, native_dom_method),
             "content" if tag == "template" => {
                 let key = alloc::format!("{}#content", path);
                 if let Some(w) = self.wrappers.get(&key) {
@@ -9672,6 +9900,32 @@ impl JsContext {
             "dispatchEvent" => native_fn("dispatchEvent", 60, native_dom_method),
             "exitFullscreen" | "exitPointerLock" => native_fn(prop, 61, native_dom_method),
             "hasFocus" => native_fn("hasFocus", 79, native_dom_method),
+            "doctype" => Value::Null,
+            "parentNode" | "ownerDocument" | "textContent" => Value::Null,
+            "childNodes" => make_array(vec![self.element_wrapper("")]),
+            "firstChild" | "lastChild" => self.element_wrapper(""),
+            "implementation" => make_object(vec![
+                (String::from("hasFeature"),
+                 native_fn("hasFeature", 0, native_noop_bool)),
+                (String::from("createDocumentType"),
+                 native_fn("createDocumentType", 0, native_noop)),
+                (String::from("createDocument"),
+                 native_fn("createDocument", 0, native_noop)),
+                (String::from("createHTMLDocument"),
+                 native_fn("createHTMLDocument", 0, native_noop)),
+            ]),
+            "createAttribute" => native_fn("createAttribute", 92, native_dom_method),
+            "adoptNode" => native_fn("adoptNode", 93, native_dom_method),
+            "importNode" => native_fn("importNode", 94, native_dom_method),
+            "compareDocumentPosition" => native_fn("compareDocumentPosition", 80, native_dom_method),
+            "getRootNode" => native_fn("getRootNode", 81, native_dom_method),
+            "normalize" => native_fn("normalize", 82, native_dom_method),
+            "isEqualNode" => native_fn("isEqualNode", 83, native_dom_method),
+            "ELEMENT_NODE" => Value::Number(1.0),
+            "TEXT_NODE" => Value::Number(3.0),
+            "COMMENT_NODE" => Value::Number(8.0),
+            "DOCUMENT_NODE" => Value::Number(9.0),
+            "DOCUMENT_FRAGMENT_NODE" => Value::Number(11.0),
             _ => return Ok(None),
         };
         Ok(Some(v))
@@ -14509,6 +14763,186 @@ fn dom_remove_child(ctx: &mut JsContext, parent_this: &Value, child_val: &Value)
 /// 5 createElement, 6 appendChild, 7 removeChild,
 /// 8 setAttribute, 9 getAttribute, 10 removeAttribute,
 /// 11 hasAttribute, 12 addEventListener, 13 removeEventListener.
+
+/// Attr object (nodeType 2) for getAttributeNode/createAttribute.
+fn make_attr(name: &str, value: &str) -> Value {
+    make_object(vec![
+        (String::from("name"), Value::String(String::from(name))),
+        (String::from("value"), Value::String(String::from(value))),
+        (String::from("nodeName"), Value::String(String::from(name))),
+        (String::from("nodeValue"), Value::String(String::from(value))),
+        (String::from("nodeType"), Value::Number(2.0)),
+        (String::from("localName"), Value::String(String::from(name))),
+        (String::from("prefix"), Value::Null),
+        (String::from("namespaceURI"), Value::Null),
+        (String::from("specified"), Value::Boolean(true)),
+        (String::from("ownerElement"), Value::Null),
+    ])
+}
+
+/// NamedNodeMap snapshot: array-like with item()/getNamedItem().
+fn make_named_node_map(attrs: &[(String, String)]) -> Value {
+    let mut pairs: Vec<(String, Value)> = Vec::new();
+    pairs.push((String::from("length"),
+                Value::Number(attrs.len() as f64)));
+    for (i, (k, v)) in attrs.iter().enumerate() {
+        pairs.push((alloc::format!("{}", i), make_attr(k, v)));
+        pairs.push((k.clone(), make_attr(k, v)));
+    }
+    let obj = make_object(pairs);
+    if let Value::Object(o) = &obj {
+        o.lock().ctor = Some(String::from("NamedNodeMap"));
+        o.lock().set("item", native_fn("item", 0, native_named_node_map));
+        o.lock().set("getNamedItem",
+                     native_fn("getNamedItem", 1, native_named_node_map));
+        o.lock().set("getNamedItemNS",
+                     native_fn("getNamedItemNS", 1, native_named_node_map));
+    }
+    obj
+}
+
+fn native_named_node_map(ctx: &mut JsContext, kind: u32, this: Value,
+                         args: Vec<Value>) -> Result<Value, JsErr> {
+    let key = if kind == 0 {
+        alloc::format!("{}", arg_num(&args, 0, -1.0) as i64)
+    } else {
+        // getNamedItem(name) / getNamedItemNS(ns, name)
+        let idx = if args.len() > 1 { 1 } else { 0 };
+        arg_str(&args, idx).to_ascii_lowercase()
+    };
+    match ctx.get_member(&this, &key) {
+        Ok(v) if !matches!(v, Value::Undefined) => Ok(v),
+        _ => Ok(Value::Null),
+    }
+}
+
+/// Path key for compare/equality: document is "", elements and
+/// text nodes use their DOM path.
+fn dom_node_path(value: &Value) -> Option<String> {
+    match value {
+        Value::Object(o) => match &o.lock().dom {
+            Some(DomRef::Document) => Some(String::new()),
+            Some(DomRef::Element(p)) => Some(p.clone()),
+            Some(DomRef::TextNode(p)) => Some(p.clone()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn compare_doc_position(ctx: &mut JsContext, a: &Value, b: &Value) -> u32 {
+    // Returns position of b relative to a (DOM spec bitmask).
+    if values_same_object(a, b) {
+        return 0;
+    }
+    let (Some(pa), Some(pb)) = (dom_node_path(a), dom_node_path(b)) else {
+        return 1 | 32; // disconnected + implementation-specific
+    };
+    let _ = ctx;
+    let a_detached = pa.starts_with('d');
+    let b_detached = pb.starts_with('d');
+    if a_detached != b_detached {
+        return 1 | 32;
+    }
+    if a_detached {
+        // Different detached trees are disconnected; same tree
+        // compares by path like the document tree.
+        let ra = pa.split('/').next().unwrap_or("");
+        let rb = pb.split('/').next().unwrap_or("");
+        if ra != rb {
+            return 1 | 32;
+        }
+    }
+    if pa == pb {
+        return 0;
+    }
+    let seg = |p: &str| -> Vec<String> {
+        if p.is_empty() { Vec::new() }
+        else { p.split('/').map(String::from).collect() }
+    };
+    let (sa, sb) = (seg(&pa), seg(&pb));
+    // a contains b?
+    if sb.len() > sa.len() && sb[..sa.len()] == sa[..] {
+        return 16 | 4; // contained-by + following
+    }
+    if sa.len() > sb.len() && sa[..sb.len()] == sb[..] {
+        return 8 | 2; // contains + preceding
+    }
+    // Compare at first differing segment numerically.
+    for (x, y) in sa.iter().zip(sb.iter()) {
+        if x != y {
+            let (nx, ny) = (x.parse::<usize>().unwrap_or(0),
+                            y.parse::<usize>().unwrap_or(0));
+            return if ny > nx { 4 } else { 2 };
+        }
+    }
+    1 | 32
+}
+
+fn normalize_element(e: &mut html::Element) {
+    let mut out: Vec<html::Node> = Vec::new();
+    for child in e.children.drain(..) {
+        match child {
+            html::Node::Text(t) => {
+                if t.is_empty() {
+                    continue;
+                }
+                match out.last_mut() {
+                    Some(html::Node::Text(prev)) => prev.push_str(&t),
+                    _ => out.push(html::Node::Text(t)),
+                }
+            }
+            html::Node::Element(mut c) => {
+                normalize_element(&mut c);
+                out.push(html::Node::Element(c));
+            }
+            other => out.push(other),
+        }
+    }
+    e.children = out;
+}
+
+fn elements_equal(a: &html::Element, b: &html::Element) -> bool {
+    if a.tag != b.tag || a.attributes.len() != b.attributes.len()
+        || a.children.len() != b.children.len() {
+        return false;
+    }
+    // Attribute order does not matter for isEqualNode.
+    for (k, v) in &a.attributes {
+        if b.get_attr(k) != Some(v.as_str()) {
+            return false;
+        }
+    }
+    for (ca, cb) in a.children.iter().zip(b.children.iter()) {
+        let eq = match (ca, cb) {
+            (html::Node::Text(x), html::Node::Text(y)) => x == y,
+            (html::Node::Comment(x), html::Node::Comment(y)) => x == y,
+            (html::Node::Element(x), html::Node::Element(y)) =>
+                elements_equal(x, y),
+            _ => false,
+        };
+        if !eq {
+            return false;
+        }
+    }
+    true
+}
+
+fn nodes_equal(ctx: &mut JsContext, a: &Value, b: &Value) -> bool {
+    if values_same_object(a, b) {
+        return true;
+    }
+    let (Some(pa), Some(pb)) = (dom_node_path(a), dom_node_path(b)) else {
+        return false;
+    };
+    let ea = ctx.with_element(&pa, |e| e.clone());
+    let eb = ctx.with_element(&pb, |e| e.clone());
+    match (ea, eb) {
+        (Some(x), Some(y)) => elements_equal(&x, &y),
+        _ => false,
+    }
+}
+
 fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     match kind {
         0 => {
@@ -15213,6 +15647,206 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         }
         78 => Ok(Value::Undefined),
         79 => Ok(Value::Boolean(true)),
+        80 => {
+            // compareDocumentPosition(other)
+            let other = args.first().cloned().unwrap_or(Value::Undefined);
+            Ok(Value::Number(compare_doc_position(ctx, &this, &other) as f64))
+        }
+        81 => {
+            // getRootNode(): document for connected, topmost
+            // detached ancestor otherwise.
+            match dom_scope_of(&this) {
+                Some(DomScope::Doc) => Ok(this.clone()),
+                Some(DomScope::Elem(p)) => {
+                    if p.starts_with('d') {
+                        let root = p.split('/').next().unwrap_or(&p).to_string();
+                        Ok(ctx.element_wrapper(&root))
+                    } else {
+                        match ctx.document_obj.clone() {
+                            Some(d) => Ok(Value::Object(d)),
+                            None => Ok(ctx.element_wrapper("")),
+                        }
+                    }
+                }
+                None => Ok(this.clone()),
+            }
+        }
+        82 => {
+            // normalize(): merge adjacent text, drop empty text.
+            let path = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => Some(p),
+                Some(DomScope::Doc) => Some(String::new()),
+                None => None,
+            };
+            if let Some(p) = path {
+                ctx.with_element_mut(&p, |e| normalize_element(e));
+                ctx.needs_rerender = true;
+            }
+            Ok(Value::Undefined)
+        }
+        83 => {
+            // isEqualNode(other)
+            let other = args.first().cloned().unwrap_or(Value::Null);
+            Ok(Value::Boolean(nodes_equal(ctx, &this, &other)))
+        }
+        84 => {
+            let n = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => ctx
+                    .with_element(&p, |e| e.attributes.len())
+                    .unwrap_or(0),
+                _ => 0,
+            };
+            Ok(Value::Boolean(n > 0))
+        }
+        85 => {
+            // getAttributeNode(name) -> Attr | null
+            let name = arg_str(&args, 0).to_ascii_lowercase();
+            let found = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => ctx.with_element(&p, |e| {
+                    e.get_attr(&name).map(|v| v.to_string())
+                }).flatten(),
+                _ => None,
+            };
+            Ok(match found {
+                Some(v) => make_attr(&name, &v),
+                None => Value::Null,
+            })
+        }
+        86 => {
+            // setAttributeNode(attr) -> old Attr | null
+            let attr = args.first().cloned().unwrap_or(Value::Undefined);
+            let name = ctx.get_member(&attr, "name")
+                .map(|v| v.to_string()).unwrap_or_default()
+                .to_ascii_lowercase();
+            let value = ctx.get_member(&attr, "value")
+                .map(|v| v.to_string()).unwrap_or_default();
+            let mut old = Value::Null;
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                if let Some(prev) = ctx.with_element(&p, |e| {
+                    e.get_attr(&name).map(|v| v.to_string())
+                }).flatten() {
+                    old = make_attr(&name, &prev);
+                }
+                ctx.with_element_mut(&p, |e| html::set_attr(e, &name, &value));
+                ctx.needs_rerender = true;
+            }
+            Ok(old)
+        }
+        87 => {
+            // removeAttributeNode(attr) -> attr
+            let attr = args.first().cloned().unwrap_or(Value::Undefined);
+            let name = ctx.get_member(&attr, "name")
+                .map(|v| v.to_string()).unwrap_or_default()
+                .to_ascii_lowercase();
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                ctx.with_element_mut(&p, |e| {
+                    e.attributes.retain(|(k, _)| k != &name)
+                });
+                ctx.needs_rerender = true;
+            }
+            Ok(attr)
+        }
+        88 | 90 | 91 => {
+            // get/remove/hasAttributeNS(ns, localName): HTML
+            // attributes live in no namespace; match local name.
+            let name = arg_str(&args, 1).to_ascii_lowercase();
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => {
+                    if kind == 90 {
+                        ctx.with_element_mut(&p, |e| {
+                            e.attributes.retain(|(k, _)| k != &name)
+                        });
+                        ctx.needs_rerender = true;
+                        Ok(Value::Undefined)
+                    } else {
+                        let found = ctx.with_element(&p, |e| {
+                            e.get_attr(&name).map(|v| v.to_string())
+                        }).flatten();
+                        Ok(if kind == 91 {
+                            Value::Boolean(found.is_some())
+                        } else {
+                            match found {
+                                Some(v) => Value::String(v),
+                                None => Value::Null,
+                            }
+                        })
+                    }
+                }
+                _ => Ok(if kind == 91 {
+                    Value::Boolean(false)
+                } else {
+                    Value::Null
+                }),
+            }
+        }
+        89 => {
+            // setAttributeNS(ns, qualifiedName, value)
+            let name = arg_str(&args, 1).to_ascii_lowercase();
+            let value = arg_str(&args, 2);
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                ctx.with_element_mut(&p, |e| html::set_attr(e, &name, &value));
+                ctx.needs_rerender = true;
+            }
+            Ok(Value::Undefined)
+        }
+        92 => {
+            // document.createAttribute(name)
+            let name = arg_str(&args, 0).to_ascii_lowercase();
+            if name.is_empty()
+                || name.bytes().any(|b| b.is_ascii_whitespace()
+                    || matches!(b, b'"' | b'\'' | b'>' | b'/' | b'='))
+            {
+                return Err(ctx.dom_exception("InvalidCharacterError",
+                    String::from("The string did not match the expected pattern.")));
+            }
+            Ok(make_attr(&name, ""))
+        }
+        93 => {
+            // document.adoptNode(node): detach from parent, return node.
+            let node = args.first().cloned().unwrap_or(Value::Null);
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&node) {
+                if !p.is_empty() && !p.starts_with('d') {
+                    if let Some(elem) = take_element_out(ctx, &p) {
+                        let id = ctx.next_detached;
+                        ctx.next_detached += 1;
+                        ctx.detached.insert(id, elem);
+                        let new_key = alloc::format!("d{}", id);
+                        if let Value::Object(o) = &node {
+                            o.lock().dom = Some(DomRef::Element(new_key.clone()));
+                        }
+                        rekey_wrappers(ctx, &p, &new_key);
+                        ctx.needs_rerender = true;
+                    }
+                }
+            }
+            Ok(node)
+        }
+        94 => {
+            // document.importNode(node, deep): clone into detached.
+            let node = args.first().cloned().unwrap_or(Value::Null);
+            let deep = args.get(1).map(|v| v.is_truthy()).unwrap_or(false);
+            match dom_scope_of(&node) {
+                Some(DomScope::Elem(p)) => {
+                    let cloned = ctx.with_element(&p, |e| {
+                        let mut c = e.clone();
+                        if !deep {
+                            c.children.clear();
+                        }
+                        c
+                    });
+                    match cloned {
+                        Some(elem) => {
+                            let id = ctx.next_detached;
+                            ctx.next_detached += 1;
+                            ctx.detached.insert(id, elem);
+                            Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
+                        }
+                        None => Ok(Value::Null),
+                    }
+                }
+                _ => Ok(node),
+            }
+        }
         _ => Ok(Value::Undefined),
     }
 }
@@ -15330,6 +15964,13 @@ fn storage_persist() {
     }
     drop(store);
     crate::fs::boot_disk::write_file("/WEBSTOR.TXT", text.as_bytes());
+}
+
+fn values_same_object(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => Arc::ptr_eq(x, y),
+        _ => false,
+    }
 }
 
 fn origin_of(url: &str) -> String {
@@ -16406,26 +17047,113 @@ fn native_formdata_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec
         _ => Value::Undefined,
     })
 }
-fn native_websocket_method(ctx: &mut JsContext, kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+fn native_websocket_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let state = match &this {
         Value::Object(o) => o.lock().get("readyState").to_number(),
         _ => 3.0,
     };
     match kind {
         0 => {
+            // send()
             if state == 0.0 {
-                Err(ctx.throw_error("DOMException",
-                    String::from("Still in CONNECTING state")))
-            } else if state != 1.0 {
-                Ok(Value::Undefined)
-            } else {
-                Ok(Value::Undefined)
+                return Err(ctx.dom_exception("InvalidStateError",
+                    String::from("Still in CONNECTING state")));
             }
+            if state != 1.0 {
+                // CLOSING/CLOSED: data is silently discarded
+                // (bufferedAmount would grow; we report 0).
+                return Ok(Value::Undefined);
+            }
+            let data = args.first().cloned().unwrap_or(Value::Undefined);
+            let result = match &data {
+                Value::String(text) => {
+                    let text = text.clone();
+                    match ctx.ws_entry_mut(&this) {
+                        Some(e) => match e.stream.as_mut() {
+                            Some(st) => st.send_text(&text),
+                            None => Err(()),
+                        },
+                        None => Err(()),
+                    }
+                }
+                Value::Object(o) => {
+                    let (typed, bytes) = {
+                        let b = o.lock();
+                        (b.typed.clone(), b.bytes.clone())
+                    };
+                    let payload: Vec<u8> = if let Some(t) = typed {
+                        let size = typed_elem_size(t.elem);
+                        let buf = t.buffer.lock();
+                        let start = t.byte_offset.min(buf.len());
+                        let end = (t.byte_offset + t.length * size).min(buf.len());
+                        buf[start..end].to_vec()
+                    } else if let Some(b) = bytes {
+                        b.lock().clone()
+                    } else {
+                        data.to_string().into_bytes()
+                    };
+                    match ctx.ws_entry_mut(&this) {
+                        Some(e) => match e.stream.as_mut() {
+                            Some(st) => st.send_binary(&payload),
+                            None => Err(()),
+                        },
+                        None => Err(()),
+                    }
+                }
+                other => {
+                    let text = other.to_string();
+                    match ctx.ws_entry_mut(&this) {
+                        Some(e) => match e.stream.as_mut() {
+                            Some(st) => st.send_text(&text),
+                            None => Err(()),
+                        },
+                        None => Err(()),
+                    }
+                }
+            };
+            if result.is_err() {
+                // Transport died on send: fail the socket.
+                if let Some(i) = ctx.websockets.iter()
+                    .position(|e| values_same_object(&e.obj, &this)) {
+                    ctx.finish_websocket(i, 1006, "", false, true);
+                }
+            }
+            Ok(Value::Undefined)
         }
         _ => {
+            // close(code?, reason?)
+            if state >= 2.0 {
+                return Ok(Value::Undefined);
+            }
+            let code = match args.first() {
+                Some(v) if !matches!(v, Value::Undefined) => {
+                    let c = v.to_number() as i64;
+                    if c != 1000 && !(3000..=4999).contains(&c) {
+                        return Err(ctx.dom_exception("InvalidAccessError",
+                            String::from("The code must be either 1000, or between 3000 and 4999")));
+                    }
+                    c as u16
+                }
+                _ => 1005,
+            };
+            let reason = arg_str(&args, 1);
+            if reason.len() > 123 {
+                return Err(ctx.dom_exception("SyntaxError",
+                    String::from("The message must not be greater than 123 bytes")));
+            }
             if let Value::Object(o) = &this {
-                if state < 2.0 {
-                    o.lock().set("readyState", Value::Number(3.0));
+                o.lock().set("readyState", Value::Number(2.0));
+            }
+            match ctx.ws_entry_mut(&this) {
+                Some(e) => {
+                    e.sent_close = Some((code, reason.clone()));
+                    if let Some(st) = e.stream.as_mut() {
+                        st.close(code, &reason);
+                    }
+                }
+                None => {
+                    // No transport (connect failed already queued):
+                    // the __ws_fail microtask will finish it.
                 }
             }
             Ok(Value::Undefined)
@@ -16866,15 +17594,60 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
             Ok(obj)
         }
         82 => {
-            let url = arg_str(&args, 0);
-            if url.is_empty() {
-                return Err(ctx.throw_error("SyntaxError",
+            // WebSocket(url, protocols?) — real transport
+            // (net::http::websocket). Connect is blocking like
+            // fetch/XHR in this engine; open/error/close events
+            // are delivered async (microtask / timer pump).
+            let raw_url = arg_str(&args, 0);
+            // Resolve relative to the page, ws/wss only, no fragment.
+            let url = if raw_url.contains("://") {
+                raw_url.clone()
+            } else if ctx.base_url.starts_with("http") {
+                let resolved = crate::browser::resolve_url(&ctx.base_url, &raw_url);
+                if let Some(rest) = resolved.strip_prefix("https://") {
+                    alloc::format!("wss://{}", rest)
+                } else if let Some(rest) = resolved.strip_prefix("http://") {
+                    alloc::format!("ws://{}", rest)
+                } else {
+                    resolved
+                }
+            } else {
+                raw_url.clone()
+            };
+            let scheme_ok = url.starts_with("ws://") || url.starts_with("wss://");
+            if !scheme_ok || url.contains('#') || raw_url.is_empty() {
+                return Err(ctx.dom_exception("SyntaxError",
                     String::from("Failed to construct 'WebSocket': The URL is invalid")));
+            }
+            let mut protocols: Vec<String> = Vec::new();
+            match args.get(1) {
+                Some(Value::String(p)) => protocols.push(p.clone()),
+                Some(Value::Array(items)) => {
+                    for it in items.lock().iter() {
+                        protocols.push(it.to_string());
+                    }
+                }
+                _ => {}
+            }
+            // Duplicate / invalid protocol tokens are a SyntaxError.
+            {
+                let mut seen: Vec<&String> = Vec::new();
+                for p in &protocols {
+                    if p.is_empty()
+                        || !p.bytes().all(|b| b.is_ascii_graphic()
+                            && !matches!(b, b'(' | b')' | b'<' | b'>' | b'@' | b',' | b';' | b':' | 92 | 34 | b'/' | b'[' | b']' | b'?' | b'=' | b'{' | b'}'))
+                        || seen.contains(&p)
+                    {
+                        return Err(ctx.dom_exception("SyntaxError",
+                            String::from("Failed to construct 'WebSocket': The subprotocol is invalid")));
+                    }
+                    seen.push(p);
+                }
             }
             let obj = instance(ctx, "WebSocket");
             if let Value::Object(o) = &obj {
                 let mut b = o.lock();
-                b.set("url", Value::String(url));
+                b.set("url", Value::String(url.clone()));
                 b.set("readyState", Value::Number(0.0));
                 b.set("bufferedAmount", Value::Number(0.0));
                 b.set("extensions", Value::String(String::new()));
@@ -16890,12 +17663,40 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
                 b.set("removeEventListener", native_fn("removeEventListener", 13, native_dom_method));
                 b.set("dispatchEvent", native_fn("dispatchEvent", 60, native_dom_method));
             }
-            // No WebSocket transport in the engine yet: fail the
-            // connection honestly (error then close, readyState
-            // CLOSED) on a microtask, as a refused connection.
-            ctx.microtasks.push_back(Microtask::XhrEvent {
-                obj: obj.clone(), event: String::from("__ws_fail"),
-            });
+            let origin = if ctx.base_url.is_empty() {
+                None
+            } else {
+                Some(origin_of(&ctx.base_url))
+            };
+            // Bring the network up first, like fetch/XHR.
+            if !crate::net::get_config().is_configured() {
+                let _ = crate::net::dhcp::start_dhcp();
+            }
+            match crate::net::http::websocket::WsStream::connect(
+                &url, &protocols, origin.as_deref()) {
+                Ok(stream) => {
+                    if let Value::Object(o) = &obj {
+                        o.lock().set("protocol",
+                            Value::String(stream.protocol.clone()));
+                    }
+                    ctx.websockets.push(WsEntry {
+                        obj: obj.clone(),
+                        stream: Some(stream),
+                        opened: true,
+                        sent_close: None,
+                    });
+                    ctx.microtasks.push_back(Microtask::XhrEvent {
+                        obj: obj.clone(), event: String::from("__ws_open"),
+                    });
+                }
+                Err(_) => {
+                    // Refused / unreachable / bad handshake: error
+                    // then close 1006, async, as before.
+                    ctx.microtasks.push_back(Microtask::XhrEvent {
+                        obj: obj.clone(), event: String::from("__ws_fail"),
+                    });
+                }
+            }
             Ok(obj)
         }
         83 => {
@@ -17806,6 +18607,18 @@ impl JsContext {
             "splitText" => native_fn("splitText", 2, native_text_node_method),
             "addEventListener" => native_fn("addEventListener", 12, native_dom_method),
             "removeEventListener" => native_fn("removeEventListener", 13, native_dom_method),
+            "compareDocumentPosition" => native_fn("compareDocumentPosition", 80, native_dom_method),
+            "getRootNode" => native_fn("getRootNode", 81, native_dom_method),
+            "normalize" => native_fn("normalize", 82, native_dom_method),
+            "isEqualNode" => native_fn("isEqualNode", 83, native_dom_method),
+            "childNodes" => make_array(vec![]),
+            "firstChild" | "lastChild" => Value::Null,
+            "baseURI" => Value::String(self.base_url.clone()),
+            "ELEMENT_NODE" => Value::Number(1.0),
+            "TEXT_NODE" => Value::Number(3.0),
+            "COMMENT_NODE" => Value::Number(8.0),
+            "DOCUMENT_NODE" => Value::Number(9.0),
+            "DOCUMENT_FRAGMENT_NODE" => Value::Number(11.0),
             _ => return None,
         };
         Some(v)

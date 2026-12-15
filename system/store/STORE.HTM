@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LenaOS App Store</title>
+<style>body{font-family:sans-serif;background:#f5f5f5;color:#212f3d;margin:0;padding:20px}main{max-width:900px;margin:auto}input,select{font-size:16px;padding:8px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:16px;margin-top:16px}.card{background:#fff;border-radius:12px;padding:16px}.icon{font-size:44px}.perms{color:#666;font-size:13px}button{background:#212f3d;color:#fff;border:0;border-radius:8px;padding:8px 14px;cursor:pointer;margin-right:6px}button:disabled{background:#999}</style>
+</head><body><main>
+<h1>LenaOS App Store</h1>
+<p>Curated single-file apps. Every app works offline, declares its permissions, and is hash-pinned in the catalog. Install saves it to your apps folder (APPS/INSTALLED on LenaOS; browser storage here) - audit or remove any time below.</p>
+<p><input id=q placeholder="Search apps..." size="30"> <select id=cat><option value="">All categories</option></select></p>
+<div class="grid" id=grid></div>
+<h2>Installed</h2><ul id=installed></ul>
+</main><script>
+var FALLBACK={
+  "store": "LenaOS App Store",
+  "version": 1,
+  "curated": true,
+  "note": "Curated catalog. sha256 pins each app file; install verifies the hash before saving. Real code-signing key is a later step - hashes here are the audit trail.",
+  "apps": [
+    {
+      "id": "unit-converter",
+      "name": "Unit Converter",
+      "icon": "\ud83d\udccf",
+      "category": "utilities",
+      "description": "Convert length, mass and temperature, offline.",
+      "version": "1.0.0",
+      "file": "unit-converter.html",
+      "manifest": "unit-converter.manifest.json",
+      "service_worker": "unit-converter-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 1291,
+      "sha256": "0d25cdfb754cc279f791981a7fe0a704f02609edf0242beb7bd918ab5a89cb66"
+    },
+    {
+      "id": "tip-splitter",
+      "name": "Tip Splitter",
+      "icon": "\ud83e\uddfe",
+      "category": "utilities",
+      "description": "Split a bill and tip between any number of people.",
+      "version": "1.0.0",
+      "file": "tip-splitter.html",
+      "manifest": "tip-splitter.manifest.json",
+      "service_worker": "tip-splitter-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 1266,
+      "sha256": "840723608f9c3bc6429ff7b2147358a67c37b3c34b9c59119ced215e37b416b9"
+    },
+    {
+      "id": "password-generator",
+      "name": "Password Generator",
+      "icon": "\ud83d\udd11",
+      "category": "utilities",
+      "description": "Strong random passwords generated on this device only.",
+      "version": "1.0.0",
+      "file": "password-generator.html",
+      "manifest": "password-generator.manifest.json",
+      "service_worker": "password-generator-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 1333,
+      "sha256": "7f3065d0d5d716efa1410ebf03cbf03f7ae7e65d34da62dd38f0a34f84d597d7"
+    },
+    {
+      "id": "pomodoro",
+      "name": "Pomodoro Timer",
+      "icon": "\ud83c\udf45",
+      "category": "productivity",
+      "description": "25-minute focus timer with breaks.",
+      "version": "1.0.0",
+      "file": "pomodoro.html",
+      "manifest": "pomodoro.manifest.json",
+      "service_worker": "pomodoro-sw.js",
+      "permissions": [
+        "notifications (optional)"
+      ],
+      "offline": true,
+      "size_bytes": 1467,
+      "sha256": "bbf116e3f93139980ea58818ee8a25fe51ff377be4cbb1f5ee1e0de70e667f04"
+    },
+    {
+      "id": "habit-tracker",
+      "name": "Habit Tracker",
+      "icon": "\u2705",
+      "category": "productivity",
+      "description": "Tick off daily habits; stored only on this device.",
+      "version": "1.0.0",
+      "file": "habit-tracker.html",
+      "manifest": "habit-tracker.manifest.json",
+      "service_worker": "habit-tracker-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 1642,
+      "sha256": "29dfe6c7dfeb9f49bdb1d9659e4334e68b4c9ffec3cd7a4cc4605fea1b7ac13c"
+    },
+    {
+      "id": "shopping-list",
+      "name": "Shopping List",
+      "icon": "\ud83d\uded2",
+      "category": "productivity",
+      "description": "Simple offline shopping list with tick-off.",
+      "version": "1.0.0",
+      "file": "shopping-list.html",
+      "manifest": "shopping-list.manifest.json",
+      "service_worker": "shopping-list-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 1656,
+      "sha256": "b07efe1de720708ec2d5d7ec757009db6f0034f582ec5ba644b792352af6594c"
+    },
+    {
+      "id": "dice-roller",
+      "name": "Dice Roller",
+      "icon": "\ud83c\udfb2",
+      "category": "games",
+      "description": "Roll any dice, from d4 to d100.",
+      "version": "1.0.0",
+      "file": "dice-roller.html",
+      "manifest": "dice-roller.manifest.json",
+      "service_worker": "dice-roller-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 1126,
+      "sha256": "de04a161c5a063dcde44316a0d6e272d7060cfffcfaa0194a2468f20cd87efa6"
+    },
+    {
+      "id": "metronome",
+      "name": "Metronome",
+      "icon": "\ud83c\udfb5",
+      "category": "music",
+      "description": "Steady click from 40 to 208 bpm.",
+      "version": "1.0.0",
+      "file": "metronome.html",
+      "manifest": "metronome.manifest.json",
+      "service_worker": "metronome-sw.js",
+      "permissions": [
+        "audio"
+      ],
+      "offline": true,
+      "size_bytes": 1657,
+      "sha256": "1d476b469f4451adb79ac43a41a01375912b433c10245e32c535ec8772260b03"
+    },
+    {
+      "id": "colour-picker",
+      "name": "Colour Picker",
+      "icon": "\ud83c\udfa8",
+      "category": "utilities",
+      "description": "Pick a colour, get hex and RGB, build a palette.",
+      "version": "1.0.0",
+      "file": "colour-picker.html",
+      "manifest": "colour-picker.manifest.json",
+      "service_worker": "colour-picker-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 1586,
+      "sha256": "501d405ff9000b6031615d6a4972d40cf87bdbbc3858650f4d669f55f5a628c0"
+    },
+    {
+      "id": "morse-code",
+      "name": "Morse Code",
+      "icon": "\ud83d\udce1",
+      "category": "utilities",
+      "description": "Translate text to and from Morse code.",
+      "version": "1.0.0",
+      "file": "morse-code.html",
+      "manifest": "morse-code.manifest.json",
+      "service_worker": "morse-code-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 1443,
+      "sha256": "60c02c25d070734afb38cbbf03bccb0f3a5be6c5041fec2f42d6a583369c4cc9"
+    }
+  ]
+};
+var catalog=FALLBACK.apps;
+function installed(){try{return JSON.parse(localStorage.getItem('lenaos-installed')||'[]');}catch(e){return[];}}
+function saveInstalled(x){localStorage.setItem('lenaos-installed',JSON.stringify(x));}
+function draw(){
+ var q=document.getElementById('q').value.toLowerCase(),c=document.getElementById('cat').value,inst=installed(),g=document.getElementById('grid');
+ g.innerHTML='';
+ catalog.filter(function(a){return (!c||a.category===c)&&(!q||(a.name+' '+a.description+' '+a.category).toLowerCase().indexOf(q)>=0);}).forEach(function(a){
+  var d=document.createElement('div');d.className='card';
+  var isIn=inst.some(function(i){return i.id===a.id;});
+  d.innerHTML='<div class="icon">'+a.icon+'</div><h3>'+a.name+'</h3><p>'+a.description+'</p><p class="perms">'+a.category+' - v'+a.version+' - '+a.size_bytes+' bytes<br>Permissions: '+a.permissions.join(', ')+'<br>Offline: yes</p>';
+  var b=document.createElement('button');b.textContent=isIn?'Installed':'Install';b.disabled=isIn;
+  b.onclick=function(){install(a);};d.appendChild(b);
+  var o=document.createElement('button');o.textContent='Open';o.onclick=function(){location.href=a.file;};d.appendChild(o);
+  g.appendChild(d);});
+ var ul=document.getElementById('installed');ul.innerHTML=inst.length?'':'<li>None yet</li>';
+ inst.forEach(function(i){var li=document.createElement('li');li.textContent=i.name+' v'+i.version+' - '+i.file+' - sha256 '+i.sha256.slice(0,12)+'... ';
+  var r=document.createElement('button');r.textContent='Remove';r.onclick=function(){saveInstalled(installed().filter(function(x){return x.id!==i.id;}));draw();};
+  li.appendChild(r);ul.appendChild(li);});
+}
+function install(a){
+ // Fetch the single file, verify its pinned hash when WebCrypto is
+ // available, then record it in the installed registry. On LenaOS
+ // the same install is done by the kernel: store install <id>
+ // copies STORE/<file> to APPS/INSTALLED/ after hash verification.
+ fetch(a.file).then(function(r){return r.text();}).then(function(text){
+  function done(){var inst=installed();inst.push({id:a.id,name:a.name,version:a.version,file:a.file,sha256:a.sha256});saveInstalled(inst);draw();}
+  if(window.crypto&&crypto.subtle){crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)).then(function(h){
+   var hex=Array.from(new Uint8Array(h)).map(function(x){return ('0'+x.toString(16)).slice(-2);}).join('');
+   if(hex===a.sha256){done();}else{alert('Hash mismatch - not installed');}}).catch(done);}
+  else{done();}
+ }).catch(function(){alert('Could not fetch '+a.file+' (offline?)');});
+}
+var cats={};catalog.forEach(function(a){cats[a.category]=1;});
+Object.keys(cats).forEach(function(c){var o=document.createElement('option');o.value=c;o.textContent=c;document.getElementById('cat').appendChild(o);});
+document.getElementById('q').oninput=draw;document.getElementById('cat').onchange=draw;
+if(location.protocol.indexOf('http')===0){fetch('catalog.json').then(function(r){return r.json();}).then(function(j){catalog=j.apps;draw();}).catch(draw);}else{draw();}
+</script></body></html>

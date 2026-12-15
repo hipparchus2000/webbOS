@@ -386,6 +386,13 @@ pub fn recvfrom(fd: usize, buf: &mut [u8], _flags: i32) -> Result<(usize, Ipv4Ad
     }
 }
 
+/// TCP connection id behind a stream socket, for non-blocking
+/// `tcp::receive` polling (WebSocket). None for UDP/unknown fds.
+pub fn tcp_id(fd: usize) -> Option<tcp::ConnectionId> {
+    let sockets = SOCKETS.lock();
+    sockets.get(fd).and_then(|s| s.as_ref()).and_then(|s| s.tcp_id)
+}
+
 /// Close socket
 pub fn close(fd: usize) -> Result<(), NetError> {
     let mut sockets = SOCKETS.lock();

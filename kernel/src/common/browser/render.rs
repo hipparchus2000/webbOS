@@ -925,9 +925,15 @@ fn render_text(
         if bold {
             render_char(fb, clip, ch, char_x as i32 + 1, y, char_width, char_height, color, alpha, italic);
         }
-        char_x += match crate::drivers::vesa::font_aa::aa_glyph(ch) {
-            Some(g) => g.adv4 as f32 / 4.0 * font_size / 32.0,
-            None => crate::drivers::vesa::prop_advance(ch) as f32 * unit,
+        let atlas = crate::drivers::vesa::font_aa::aa_glyph(ch);
+        char_x += if crate::drivers::vesa::ttf::use_vector(ch as u32, font_size, atlas.is_some()) {
+            crate::drivers::vesa::ttf::embedded_advance(ch as u32, font_size)
+                .unwrap_or(font_size * 0.6)
+        } else {
+            match atlas {
+                Some(g) => g.adv4 as f32 / 4.0 * font_size / 32.0,
+                None => crate::drivers::vesa::prop_advance(ch) as f32 * unit,
+            }
         } + letter_spacing;
     }
 }
@@ -950,6 +956,28 @@ fn render_char(
     // and other symbols live in the atlas too. Small text keeps
     // the crisp 8x8 bitmap.
     let font_size = height as f32 / 1.2;
+    // Vector path: large text (Weather 52px) and glyphs the
+    // atlas lacks (diacritics, Greek, Cyrillic, CJK).
+    if crate::drivers::vesa::ttf::use_vector(
+        ch as u32, font_size,
+        crate::drivers::vesa::font_aa::aa_glyph(ch).is_some())
+    {
+        if let Some(g) = crate::drivers::vesa::cached_glyph(ch, font_size) {
+            let baseline = y as f32 + font_size * 0.92;
+            for row in 0..g.h as i32 {
+                let py = baseline as i32 + g.top + row;
+                let shear = if italic { ((baseline - py as f32) * 0.18) as i32 } else { 0 };
+                for col in 0..g.w as i32 {
+                    let a = g.alpha[(row * g.w as i32 + col) as usize] as u32;
+                    let px = x + g.left + col + shear;
+                    if a > 0 && clip.contains(px, py) {
+                        fb.blend_pixel(px, py, color, alpha * a / 255);
+                    }
+                }
+            }
+            return;
+        }
+    }
     if font_size >= 11.0 {
         if let Some(g) = crate::drivers::vesa::font_aa::aa_glyph(ch) {
             let _unit = width as f32 / 8.0;

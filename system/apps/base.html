@@ -12,7 +12,7 @@
 <title>Database App</title>
 <style>
 * { margin:0; padding:0; box-sizing:border-box; }
-body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#f5f5f5; height:100vh; display:flex; flex-direction:column; }
+body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#f5f5f5; height:100vh; display:flex; flex-direction:column; line-height:1.5; }
 .toolbar { background:#5b2c6f; color:#fff; padding:8px 10px; display:flex; gap:6px; flex-wrap:wrap; align-items:center; }
 .toolbar button { background:#8e44ad; color:#fff; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-size:13px; }
 .toolbar button:hover { background:#7d3c98; }
@@ -20,23 +20,25 @@ body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#f5f5
 .toolbar .title { font-weight:700; margin-right:8px; }
 .toolbar .sep { width:1px; align-self:stretch; background:#7d5a8f; margin:2px 2px; }
 .main { flex:1; display:flex; min-height:0; }
-.sidebar { width:230px; background:#efe6f3; border-right:1px solid #c9b3d6; padding:10px; overflow:auto; }
-.sidebar h3 { font-size:13px; text-transform:uppercase; color:#5b2c6f; margin:12px 0 6px; }
-.sidebar h3:first-child { margin-top:0; }
-.sidebar .item { display:block; width:100%; text-align:left; background:#fff; border:1px solid #c9b3d6; border-radius:4px; padding:7px 9px; margin-bottom:5px; cursor:pointer; font-size:14px; }
+.sidebar { width:240px; flex:none; background:#efe6f3; border-right:1px solid #c9b3d6; padding:12px 10px; overflow:auto; }
+.sidebar h3 { font-size:13px; line-height:1.7; padding:4px 0 3px; text-transform:uppercase; color:#5b2c6f; margin:14px 0 7px; }
+.sidebar h3:first-child { margin-top:2px; }
+.sidebar .item { display:block; width:100%; text-align:left; background:#fff; border:1px solid #c9b3d6; border-radius:4px; padding:9px; margin-bottom:6px; cursor:pointer; font-size:14px; line-height:1.5; word-break:break-word; }
 .sidebar .item.active { background:#5b2c6f; color:#fff; font-weight:600; }
-.sidebar .item .sub { font-size:11px; opacity:.75; display:block; }
-.sidebar button.small, .panel button { background:#8e44ad; color:#fff; border:none; padding:6px 10px; border-radius:4px; cursor:pointer; font-size:13px; }
+.sidebar .item .sub { font-size:11px; line-height:1.6; padding-top:3px; opacity:.8; display:block; }
+.sidebar button.small, .panel button { background:#8e44ad; color:#fff; border:none; padding:7px 10px; border-radius:4px; cursor:pointer; font-size:13px; line-height:1.5; min-height:36px; }
 .sidebar button.small:hover, .panel button:hover { background:#7d3c98; }
 .panel button.secondary { background:#95a5a6; }
 .panel button.danger { background:#c0392b; }
 .content { flex:1; overflow:auto; padding:14px; background:#fff; min-width:0; }
 .panel { display:none; }
 .panel.open { display:block; }
-.panel h2 { color:#5b2c6f; margin-bottom:10px; font-size:20px; }
-.panel .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:10px; }
+.panel h2 { color:#5b2c6f; margin-bottom:12px; padding-top:4px; font-size:20px; line-height:1.55; }
+.panel .row { display:flex; gap:10px; flex-wrap:wrap; align-items:center; margin-bottom:12px; line-height:1.6; }
+.panel .row label { line-height:1.6; padding:2px 0; }
+.panel .row input[type=text], .panel .row select { max-width:100%; }
 .panel input[type=text], .panel input[type=number], .panel input[type=date], .panel select, .panel textarea {
-  padding:7px 8px; border:1px solid #bdc3c7; border-radius:4px; font-size:14px; font-family:inherit; }
+  padding:8px; border:1px solid #bdc3c7; border-radius:4px; font-size:14px; line-height:1.5; font-family:inherit; }
 .panel textarea.sql { width:100%; min-height:110px; font-family:'Courier New',monospace; font-size:14px; }
 table.grid { border-collapse:collapse; width:100%; margin-bottom:12px; }
 table.grid th { background:#efe6f3; border:1px solid #c9b3d6; padding:7px 8px; text-align:left; font-size:13px; cursor:pointer; white-space:nowrap; }
@@ -56,7 +58,8 @@ table.grid .null { color:#aaa; font-style:italic; }
 .form-fields input[type=text], .form-fields input[type=number], .form-fields input[type=date] { width:100%; }
 .note { font-size:13px; color:#555; line-height:1.5; max-width:760px; }
 .note p { margin-bottom:8px; }
-.builder-cols label { display:inline-block; margin:0 10px 6px 0; font-size:14px; }
+.builder-cols { line-height:1.9; margin-bottom:10px; }
+.builder-cols label { display:inline-block; margin:0 14px 8px 0; padding:2px 0; font-size:14px; line-height:1.6; }
 @media (max-width:700px) { .sidebar { width:150px; } }
 @media print {
   .toolbar, .sidebar, .status-bar, .no-print { display:none !important; }
@@ -1102,7 +1105,7 @@ function resultGridHTML(columns, rows){
 function renderSidebar(){
   $('table-list').innerHTML = db.tables.map(t=>
     '<button class="item'+(t.name===currentTable?' active':'')+'" data-table="'+esc(t.name)+'">'+esc(t.name)+
-    '<span class="sub">'+t.columns.length+' columns · '+t.rows.length+' rows</span></button>').join('')
+    '<span class="sub">'+t.columns.length+' columns - '+t.rows.length+' rows</span></button>').join('')
     || '<p class="note">No tables yet.</p>';
   $('query-list').innerHTML = db.queries.map(q=>
     '<button class="item" data-query="'+esc(q.name)+'">'+esc(q.name)+'</button>').join('')

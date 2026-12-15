@@ -8,6 +8,9 @@
 //! third-party apps, single address space. Everything here is
 //! bounded (clipboard cap, spool cap, parse caps) and fails closed.
 
+pub mod appstore;
+pub mod i18n;
+pub mod i18n_table;
 pub mod fixtures;
 pub mod fixtures76;
 pub mod pdf;
@@ -63,24 +66,60 @@ pub fn clipboard_clear() {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Locale {
-    EnGb,
-    EnUs,
-    DeDe,
+    EnGb, EnUs, EsEs, DeDe, FrFr, PtPt, ItIt, NlNl, PlPl, RuRu, ZhCn, JaJp,
 }
 
 impl Locale {
+    pub const ALL: [Locale; 12] = [
+        Locale::EnGb, Locale::EnUs, Locale::EsEs, Locale::DeDe,
+        Locale::FrFr, Locale::PtPt, Locale::ItIt, Locale::NlNl,
+        Locale::PlPl, Locale::RuRu, Locale::ZhCn, Locale::JaJp,
+    ];
+    pub fn index(self) -> u32 {
+        Locale::ALL.iter().position(|l| *l == self).unwrap_or(0) as u32
+    }
+    pub fn from_index(i: u32) -> Locale {
+        Locale::ALL.get(i as usize).copied().unwrap_or(Locale::EnGb)
+    }
+    pub fn next(self) -> Locale {
+        Locale::from_index((self.index() + 1) % 12)
+    }
     pub fn name(self) -> &'static str {
         match self {
-            Locale::EnGb => "en-GB",
-            Locale::EnUs => "en-US",
-            Locale::DeDe => "de-DE",
+            Locale::EnGb => "en-GB", Locale::EnUs => "en-US",
+            Locale::EsEs => "es-ES", Locale::DeDe => "de-DE",
+            Locale::FrFr => "fr-FR", Locale::PtPt => "pt-PT",
+            Locale::ItIt => "it-IT", Locale::NlNl => "nl-NL",
+            Locale::PlPl => "pl-PL", Locale::RuRu => "ru-RU",
+            Locale::ZhCn => "zh-CN", Locale::JaJp => "ja-JP",
+        }
+    }
+    /// Native name for the language picker.
+    pub fn native_name(self) -> &'static str {
+        match self {
+            Locale::EnGb => "English (UK)", Locale::EnUs => "English (US)",
+            Locale::EsEs => "Español", Locale::DeDe => "Deutsch",
+            Locale::FrFr => "Français", Locale::PtPt => "Português",
+            Locale::ItIt => "Italiano", Locale::NlNl => "Nederlands",
+            Locale::PlPl => "Polski", Locale::RuRu => "Русский",
+            Locale::ZhCn => "中文", Locale::JaJp => "日本語",
         }
     }
     pub fn from_name(s: &str) -> Option<Self> {
-        match s {
-            "en-GB" | "en_GB" | "gb" => Some(Locale::EnGb),
-            "en-US" | "en_US" | "us" => Some(Locale::EnUs),
-            "de-DE" | "de_DE" | "de" => Some(Locale::DeDe),
+        let lower = s.to_ascii_lowercase();
+        let lang = lower.split(['-', '_']).next().unwrap_or("");
+        match lower.as_str() {
+            "en-gb" | "gb" => return Some(Locale::EnGb),
+            "en-us" | "us" => return Some(Locale::EnUs),
+            _ => {}
+        }
+        match lang {
+            "en" => Some(Locale::EnGb), "es" => Some(Locale::EsEs),
+            "de" => Some(Locale::DeDe), "fr" => Some(Locale::FrFr),
+            "pt" => Some(Locale::PtPt), "it" => Some(Locale::ItIt),
+            "nl" => Some(Locale::NlNl), "pl" => Some(Locale::PlPl),
+            "ru" => Some(Locale::RuRu), "zh" => Some(Locale::ZhCn),
+            "ja" => Some(Locale::JaJp),
             _ => None,
         }
     }
@@ -88,15 +127,35 @@ impl Locale {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum KeyboardLayout {
-    Uk,
-    Us,
+    Uk, Us, Es, De, Fr,
 }
 
 impl KeyboardLayout {
+    pub const ALL: [KeyboardLayout; 5] = [
+        KeyboardLayout::Uk, KeyboardLayout::Us, KeyboardLayout::Es,
+        KeyboardLayout::De, KeyboardLayout::Fr,
+    ];
+    pub fn index(self) -> u32 {
+        KeyboardLayout::ALL.iter().position(|l| *l == self).unwrap_or(0) as u32
+    }
+    pub fn from_index(i: u32) -> KeyboardLayout {
+        KeyboardLayout::ALL.get(i as usize).copied().unwrap_or(KeyboardLayout::Uk)
+    }
+    pub fn next(self) -> KeyboardLayout {
+        KeyboardLayout::from_index((self.index() + 1) % 5)
+    }
     pub fn name(self) -> &'static str {
         match self {
-            KeyboardLayout::Uk => "UK",
-            KeyboardLayout::Us => "US",
+            KeyboardLayout::Uk => "UK", KeyboardLayout::Us => "US",
+            KeyboardLayout::Es => "ES", KeyboardLayout::De => "DE",
+            KeyboardLayout::Fr => "FR",
+        }
+    }
+    pub fn from_name(s: &str) -> Option<Self> {
+        match s.to_ascii_uppercase().as_str() {
+            "UK" => Some(KeyboardLayout::Uk), "US" => Some(KeyboardLayout::Us),
+            "ES" => Some(KeyboardLayout::Es), "DE" => Some(KeyboardLayout::De),
+            "FR" => Some(KeyboardLayout::Fr), _ => None,
         }
     }
 }
@@ -108,8 +167,8 @@ static SCREEN_READER: AtomicBool = AtomicBool::new(false);
 /// utterances, formant fallback if the model is absent).
 static READER_VOICE: AtomicU32 = AtomicU32::new(0);
 static TEXT_SCALE: AtomicU32 = AtomicU32::new(1); // 1 or 2
-static LOCALE: AtomicU32 = AtomicU32::new(0); // 0=GB 1=US 2=DE
-static LAYOUT: AtomicU32 = AtomicU32::new(0); // 0=UK 1=US
+static LOCALE: AtomicU32 = AtomicU32::new(0); // Locale::index
+static LAYOUT: AtomicU32 = AtomicU32::new(0); // KeyboardLayout::index
 
 pub fn high_contrast() -> bool {
     HIGH_CONTRAST.load(Ordering::Relaxed)
@@ -175,39 +234,18 @@ pub fn set_text_scale(scale: u32) {
     save_settings();
 }
 pub fn locale() -> Locale {
-    match LOCALE.load(Ordering::Relaxed) {
-        1 => Locale::EnUs,
-        2 => Locale::DeDe,
-        _ => Locale::EnGb,
-    }
+    Locale::from_index(LOCALE.load(Ordering::Relaxed))
 }
 pub fn set_locale(loc: Locale) {
-    LOCALE.store(
-        match loc {
-            Locale::EnGb => 0,
-            Locale::EnUs => 1,
-            Locale::DeDe => 2,
-        },
-        Ordering::Relaxed,
-    );
+    LOCALE.store(loc.index(), Ordering::Relaxed);
     println!("[locale] {}", loc.name());
     save_settings();
 }
 pub fn keyboard_layout() -> KeyboardLayout {
-    if LAYOUT.load(Ordering::Relaxed) == 1 {
-        KeyboardLayout::Us
-    } else {
-        KeyboardLayout::Uk
-    }
+    KeyboardLayout::from_index(LAYOUT.load(Ordering::Relaxed))
 }
 pub fn set_keyboard_layout(layout: KeyboardLayout) {
-    LAYOUT.store(
-        match layout {
-            KeyboardLayout::Uk => 0,
-            KeyboardLayout::Us => 1,
-        },
-        Ordering::Relaxed,
-    );
+    LAYOUT.store(layout.index(), Ordering::Relaxed);
     println!("[locale] keyboard layout {}", layout.name());
     save_settings();
 }
@@ -217,18 +255,19 @@ static SETTINGS_LOADED: AtomicBool = AtomicBool::new(false);
 /// Persist a11y/locale/layout to /settings.cfg (best effort;
 /// called from setters, no-op before the filesystem is up or
 /// while loading).
-fn save_settings() {
+pub(crate) fn save_settings() {
     if !SETTINGS_LOADED.load(Ordering::Relaxed) {
         return;
     }
     let text = format!(
-        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\n",
+        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\nstore_url={}\n",
         if high_contrast() { "on" } else { "off" },
         text_scale(),
         locale().name(),
         keyboard_layout().name(),
         if screen_reader() { "on" } else { "off" },
-        if reader_voice_piper() { "piper" } else { "formant" }
+        if reader_voice_piper() { "piper" } else { "formant" },
+        appstore::store_url()
     );
     let _ = crate::fs::boot_disk::write_file("/settings.cfg", text.as_bytes());
 }
@@ -245,18 +284,16 @@ pub fn load_settings() {
                 }
                 Some(("locale", v)) => {
                     if let Some(loc) = Locale::from_name(v) {
-                        LOCALE.store(
-                            match loc {
-                                Locale::EnGb => 0,
-                                Locale::EnUs => 1,
-                                Locale::DeDe => 2,
-                            },
-                            Ordering::Relaxed,
-                        );
+                        LOCALE.store(loc.index(), Ordering::Relaxed);
                     }
                 }
-                Some(("layout", "US")) => LAYOUT.store(1, Ordering::Relaxed),
+                Some(("layout", v)) => {
+                    if let Some(l) = KeyboardLayout::from_name(v) {
+                        LAYOUT.store(l.index(), Ordering::Relaxed);
+                    }
+                }
                 Some(("reader", "on")) => SCREEN_READER.store(true, Ordering::Relaxed),
+                Some(("store_url", v)) => appstore::load_store_url(v),
                 Some(("reader_voice", "piper")) => {
                     READER_VOICE.store(1, Ordering::Relaxed)
                 }
@@ -280,18 +317,68 @@ pub fn load_settings() {
 /// shift-3 is representable — it travels as a unicode key
 /// event, ascii 0). Scancodes (set 1): 0x04='3', 0x03='2',
 /// 0x28='\'', 0x2B='\\' (the UK #~ key position).
+static DEAD_KEY: AtomicU32 = AtomicU32::new(0);
+
+fn apply_dead(ch: char) -> char {
+    let dead = DEAD_KEY.swap(0, Ordering::Relaxed);
+    if dead == 0 {
+        return ch;
+    }
+    let accent = char::from_u32(dead).unwrap_or('\0');
+    i18n::compose_dead(accent, ch).unwrap_or(ch)
+}
+
 pub fn layout_char(scancode: u8, shift: bool, ascii: u8) -> char {
-    if keyboard_layout() != KeyboardLayout::Uk {
-        return ascii as char;
+    let base = ascii as char;
+    let ch = match keyboard_layout() {
+        KeyboardLayout::Us => base,
+        KeyboardLayout::Uk => match (scancode, shift) {
+            (0x04, true) => '\u{a3}',
+            (0x03, true) => '"',
+            (0x28, true) => '@',
+            (0x2B, true) => '~',
+            (0x2B, false) => '#',
+            _ => base,
+        },
+        KeyboardLayout::De => match (scancode, shift) {
+            (0x15, _) => if shift { 'Z' } else { 'z' },
+            (0x2C, _) => if shift { 'Y' } else { 'y' },
+            (0x27, _) => if shift { 'Ö' } else { 'ö' },
+            (0x28, _) => if shift { 'Ä' } else { 'ä' },
+            (0x1A, _) => if shift { 'Ü' } else { 'ü' },
+            (0x0C, false) => 'ß',
+            (0x29, _) => { DEAD_KEY.store('^' as u32, Ordering::Relaxed); '\0' }
+            (0x0D, true) => { DEAD_KEY.store('`' as u32, Ordering::Relaxed); '\0' }
+            (0x0D, false) => { DEAD_KEY.store('\'' as u32, Ordering::Relaxed); '\0' }
+            _ => base,
+        },
+        KeyboardLayout::Es => match (scancode, shift) {
+            (0x27, _) => if shift { 'Ñ' } else { 'ñ' },
+            (0x28, true) => { DEAD_KEY.store('"' as u32, Ordering::Relaxed); '\0' }
+            (0x28, false) => { DEAD_KEY.store('\'' as u32, Ordering::Relaxed); '\0' }
+            (0x1A, true) => { DEAD_KEY.store('^' as u32, Ordering::Relaxed); '\0' }
+            (0x1A, false) => { DEAD_KEY.store('`' as u32, Ordering::Relaxed); '\0' }
+            _ => base,
+        },
+        KeyboardLayout::Fr => match (scancode, shift) {
+            (0x10, _) => if shift { 'A' } else { 'a' },
+            (0x1E, _) => if shift { 'Q' } else { 'q' },
+            (0x11, _) => if shift { 'Z' } else { 'z' },
+            (0x2C, _) => if shift { 'W' } else { 'w' },
+            (0x27, _) => if shift { 'M' } else { 'm' },
+            (0x03, false) => 'é',
+            (0x07, false) => 'è',
+            (0x0A, false) => 'ç',
+            (0x0B, false) => 'à',
+            (0x1A, true) => { DEAD_KEY.store('"' as u32, Ordering::Relaxed); '\0' }
+            (0x1A, false) => { DEAD_KEY.store('^' as u32, Ordering::Relaxed); '\0' }
+            _ => base,
+        },
+    };
+    if ch == '\0' {
+        return '\0';
     }
-    match (scancode, shift) {
-        (0x04, true) => '\u{a3}', // £
-        (0x03, true) => '"',
-        (0x28, true) => '@',
-        (0x2B, true) => '~',
-        (0x2B, false) => '#',
-        _ => ascii as char,
-    }
+    apply_dead(ch)
 }
 
 // ---- locale formatting (date / number / currency) ----
@@ -300,16 +387,17 @@ pub fn layout_char(scancode: u8, shift: bool, ascii: u8) -> char {
 /// mm/dd/yyyy, DE dd.mm.yyyy.
 pub fn format_date(year: u32, month: u32, day: u32) -> String {
     match locale() {
-        Locale::EnGb => format!("{:02}/{:02}/{:04}", day, month, year),
         Locale::EnUs => format!("{:02}/{:02}/{:04}", month, day, year),
-        Locale::DeDe => format!("{:02}.{:02}.{:04}", day, month, year),
+        Locale::DeDe | Locale::RuRu => format!("{:02}.{:02}.{:04}", day, month, year),
+        Locale::ZhCn | Locale::JaJp => format!("{:04}年{}月{}日", year, month, day),
+        _ => format!("{:02}/{:02}/{:04}", day, month, year),
     }
 }
 
 /// Group an integer with the locale thousands separator
 /// (GB/US ',', DE '.').
 pub fn format_int(n: i64) -> String {
-    let sep = if locale() == Locale::DeDe { '.' } else { ',' };
+    let sep = i18n::separators(locale()).1;
     let neg = n < 0;
     let digits = format!("{}", n.unsigned_abs());
     let mut out = String::new();
@@ -334,42 +422,22 @@ pub fn format_money(minor: i64) -> String {
     let whole = format_int((abs / 100) as i64);
     let frac = abs % 100;
     let sign = if neg { "-" } else { "" };
+    let dec = i18n::separators(locale()).0;
     match locale() {
         Locale::EnGb => format!("{}\u{a3}{}.{:02}", sign, whole, frac),
         Locale::EnUs => format!("{}${}.{:02}", sign, whole, frac),
-        Locale::DeDe => format!("{}{},{:02} \u{20ac}", sign, whole, frac),
+        Locale::ZhCn => format!("{}\u{5143}{}{}{:02}", sign, whole, dec, frac),
+        Locale::JaJp => format!("{}\u{5186}{}", sign, format_int(minor)),
+        Locale::RuRu => format!("{}{}{}{:02} \u{20bd}", sign, whole, dec, frac),
+        Locale::PlPl => format!("{}{}{}{:02} z\u{142}", sign, whole, dec, frac),
+        _ => format!("{}{}{}{:02} \u{20ac}", sign, whole, dec, frac),
     }
 }
 
-/// Message catalogue: key -> per-locale string, English fallback.
-/// Structure only (a handful of real UI strings); adding a locale
-/// is adding a column, adding a string is adding a row. No IME —
-/// that stays on the later list (needs a composition UI + fonts).
+/// Message catalogue lookup — strings live in ONE place,
+/// system/i18n/catalogue.txt (generated i18n_table.rs).
 pub fn message(key: &str) -> &'static str {
-    let (gb, us, de): (&str, &str, &str) = match key {
-        "welcome" => ("Welcome", "Welcome", "Willkommen"),
-        "settings" => ("Settings", "Settings", "Einstellungen"),
-        "shutdown" => ("Shut down", "Shut down", "Herunterfahren"),
-        "copy" => ("Copy", "Copy", "Kopieren"),
-        "paste" => ("Paste", "Paste", "Einfuegen"),
-        "print" => ("Print", "Print", "Drucken"),
-        "file" => ("File", "File", "Datei"),
-        "help" => ("Help", "Help", "Hilfe"),
-        _ => return key_leak(key),
-    };
-    match locale() {
-        Locale::EnGb => gb,
-        Locale::EnUs => us,
-        Locale::DeDe => de,
-    }
-}
-
-fn key_leak(key: &str) -> &'static str {
-    // Unknown key: return a static marker rather than the key
-    // (keys are &'static in practice, but the signature cannot
-    // promise it). Callers log the key themselves.
-    let _ = key;
-    "<missing message>"
+    i18n::message_in(locale(), key)
 }
 
 // ========================= display modes =========================
@@ -1103,6 +1171,22 @@ pub fn selftest() {
     check("locale DE int", format_int(1234567) == "1.234.567");
     check("locale DE money", format_money(123456) == "1.234,56 \u{20ac}");
     check("catalogue DE", message("print") == "Drucken");
+    set_locale(Locale::EsEs);
+    check("catalogue ES", message("settings") == "Ajustes");
+    check("locale ES money", format_money(123456) == "1.234,56 \u{20ac}");
+    set_locale(Locale::FrFr);
+    check("locale FR int", format_int(1234567) == "1 234 567");
+    check("catalogue FR", message("weather") == "Météo");
+    set_locale(Locale::ZhCn);
+    check("locale ZH date", format_date(2026, 12, 3) == "2026年12月3日");
+    check("catalogue ZH", message("settings") == "设置");
+    set_locale(Locale::JaJp);
+    check("catalogue JA", message("settings") == "設定");
+    check("month JA", i18n::month_name(Locale::JaJp, 12) == "12月");
+    check("plural RU few", i18n::plural_category(Locale::RuRu, 3) == "few");
+    check("collation fold", i18n::compare(Locale::DeDe, "Äpfel", "Banane")
+        == core::cmp::Ordering::Less);
+    check("dead compose", i18n::compose_dead('^', 'w') == Some('ŵ'));
     set_locale(Locale::EnGb);
 
     // Keyboard layout remap.

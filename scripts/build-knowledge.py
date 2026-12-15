@@ -61,6 +61,7 @@ import tempfile
 
 LKB_NAME = "KNOWLEDG.LKB"
 IDX_NAME = "KNOWLEDG.IDX"
+CFG_NAME = "KNOWLEDG.CFG"
 RECORD = struct.Struct("<QQ")  # (term hash, article offset), 16 bytes
 
 # FNV-1a 64-bit parameters.  The kernel query side must use exactly
@@ -361,14 +362,24 @@ def build(input_path, out_dir, source, recursive, chunk_records):
         # Publish both files (same directory, so rename is atomic).
         # mkstemp creates 0600 files; a store meant to be copied to
         # the appliance should be plain readable.
+        # KNOWLEDG.CFG carries the exact article count: IDF
+        # scoring needs N, and the index alone cannot recover it.
+        cfg_fd, cfg_tmp = temp_file(".knowledge-cfg-")
+        with os.fdopen(cfg_fd, "w", encoding="utf-8") as cfg:
+            cfg.write("# LenaOS knowledge store config (docs/KNOWLEDGE.md)\n")
+            cfg.write("article_count=%d\n" % articles)
         os.chmod(lkb_tmp, 0o644)
         os.chmod(idx_tmp, 0o644)
+        os.chmod(cfg_tmp, 0o644)
         lkb_path = os.path.join(out_dir, LKB_NAME)
         idx_path = os.path.join(out_dir, IDX_NAME)
+        cfg_path = os.path.join(out_dir, CFG_NAME)
         os.replace(lkb_tmp, lkb_path)
         temps.remove(lkb_tmp)
         os.replace(idx_tmp, idx_path)
         temps.remove(idx_tmp)
+        os.replace(cfg_tmp, cfg_path)
+        temps.remove(cfg_tmp)
     finally:
         for path in temps:
             try:
@@ -384,6 +395,7 @@ def build(input_path, out_dir, source, recursive, chunk_records):
         "lkb_bytes": lkb_bytes,
         "idx_path": idx_path,
         "idx_bytes": records * RECORD.size,
+        "cfg_path": cfg_path,
     }
 
 

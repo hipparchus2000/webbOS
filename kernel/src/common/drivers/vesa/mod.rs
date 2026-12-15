@@ -9,6 +9,8 @@ use spin::Mutex;
 use lazy_static::lazy_static;
 
 pub mod font_aa;
+pub mod font_data;
+pub mod ttf;
 
 use crate::println;
 use crate::mm::phys_to_virt;
@@ -811,6 +813,44 @@ impl VesaDriver {
         }
     }
 
+    /// Draw text at an exact pixel size with the vector
+    /// (TrueType) rasteriser — crisp at any size, unlike atlas
+    /// scaling. `y` is the top; baseline at y + 0.92*px to
+    /// match browser text. Falls back to proportional atlas
+    /// per-glyph where the embedded faces have no glyph.
+    pub fn draw_text_px(&mut self, text: &str, x: i32, y: i32, color: u32, px: f32) {
+        let baseline = y as f32 + px * 0.92;
+        let mut cx = x as f32;
+        for ch in text.chars() {
+            if let Some(g) = cached_glyph(ch, px) {
+                for row in 0..g.h as i32 {
+                    for col in 0..g.w as i32 {
+                        let a = g.alpha[(row * g.w as i32 + col) as usize] as u32;
+                        if a == 0 { continue; }
+                        let px_x = cx as i32 + g.left + col;
+                        let px_y = baseline as i32 + g.top + row;
+                        if px_x < 0 || px_y < 0 { continue; }
+                        let dst = self.get_pixel(px_x as u32, px_y as u32);
+                        let blend = |fg: u32, bg: u32| (fg * a + bg * (255 - a)) / 255;
+                        let out = 0xFF000000
+                            | (blend((color >> 16) & 0xFF, (dst >> 16) & 0xFF) << 16)
+                            | (blend((color >> 8) & 0xFF, (dst >> 8) & 0xFF) << 8)
+                            | blend(color & 0xFF, dst & 0xFF);
+                        self.set_pixel(px_x as u32, px_y as u32, out);
+                    }
+                }
+                cx += g.advance;
+            } else {
+                let scale = ((px / 11.0) as u32).max(1);
+                self.draw_char_prop(ch, cx as i32, y, color, scale);
+                cx += match font_aa::aa_glyph(ch) {
+                    Some(g) => g.adv4 as f32 / 4.0 * px / 32.0,
+                    None => (prop_advance(ch) * scale) as f32,
+                };
+            }
+        }
+    }
+
     /// Draw text with the proportional font (variable advance per
     /// glyph). This is the font for desktop UI / browser text; the
     /// monospace `draw_text` stays for the terminal and for aligned
@@ -1040,6 +1080,25 @@ pub(crate) fn prop_advance(ch: char) -> u32 {
     } else {
         (width as u32) + 1
     }
+}
+
+/// Vector glyph cache: (codepoint, px*4) -> bitmap, capped.
+pub fn cached_glyph(ch: char, px: f32) -> Option<ttf::GlyphBitmap> {
+    static CACHE: Mutex<Vec<(u32, u32, ttf::GlyphBitmap)>> = Mutex::new(Vec::new());
+    let key = (ch as u32, (px * 4.0) as u32);
+    {
+        let cache = CACHE.lock();
+        if let Some((_, _, g)) = cache.iter().find(|(c, p, _)| (*c, *p) == key) {
+            return Some(g.clone());
+        }
+    }
+    let g = ttf::embedded_rasterise(ch as u32, px)?;
+    let mut cache = CACHE.lock();
+    if cache.len() >= 512 {
+        cache.clear();
+    }
+    cache.push((key.0, key.1, g.clone()));
+    Some(g)
 }
 
 /// Width in pixels of `text` in the proportional font at `scale`.

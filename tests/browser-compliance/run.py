@@ -15,9 +15,14 @@ Suites:
   wpt      every testharness test (.html/.htm loading
            testharness.js, .any.js/.window.js/.worker.js and
            variants), run with its real scripts and DOM.
-           Reftests (rel=match/mismatch) and manual tests are
-           counted but not run: they need pixel comparison /
-           a human. Crashtests are run for no-crash.
+           Reftests are counted here but run by the reftest
+           suite; manual tests are counted, not run (they need
+           a human). Crashtests are run for no-crash.
+  reftest  every WPT reftest (link rel=match/mismatch, not
+           testharness): test and reference rendered through
+           the real layout+render pipeline at 800x600 and
+           pixel-compared (fuzzy meta honoured; default
+           channel tolerance 1, exact diff also recorded).
   acid3    the Acid3 page, run as a page; score read from its
            own DOM/console where possible.
   html5test / css3test equivalents: feature-detection probes
@@ -32,6 +37,8 @@ Usage:
   python3 run.py --suite test262 --root ~/.../suites/test262 \
       --out ~/.../results [--shards 3] [--limit N]
   python3 run.py --suite wpt --root ... --out ...
+  python3 run.py --suite reftest --root ... --out ... \
+      [--filter css/CSS2]   # subtree prefix, e.g. one area
   python3 run.py --suite probes --out ...
 Results: <out>/<suite>.jsonl (+ <suite>-inventory.json)
 """
@@ -39,11 +46,19 @@ import argparse, json, os, re, subprocess, sys, time
 from concurrent.futures import ProcessPoolExecutor
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-RUNNER = os.path.join(HERE, "harness/target/x86_64-unknown-linux-gnu"
-                      "/release/lenaos-browser-compliance")
+RUNNER = os.environ.get(
+    "LENAOS_RUNNER",
+    os.path.join(HERE, "harness/target/x86_64-unknown-linux-gnu"
+                 "/release/lenaos-browser-compliance"))
 
 def build_harness():
-    if os.path.exists(RUNNER):
+    if os.environ.get("LENAOS_RUNNER"):
+        return  # caller-supplied binary; their responsibility
+    # Rebuild if the harness source is newer than the binary,
+    # so a stale runner never silently serves old code.
+    src = os.path.join(HERE, "harness/src/main.rs")
+    if os.path.exists(RUNNER) and \
+            os.path.getmtime(RUNNER) >= os.path.getmtime(src):
         return
     env = dict(os.environ)
     env["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + env["PATH"]
@@ -68,10 +83,14 @@ WPT_JS_SUFFIXES = (".any.js", ".window.js", ".worker.js",
                    ".sharedworker.js")
 REF_RE = re.compile(rb'rel\s*=\s*["\']?\s*(match|mismatch)\b', re.I)
 
-def classify_wpt(root):
-    """Returns (testharness, reftest, manual, crash, other) relpaths."""
+def classify_wpt(root, prefix=""):
+    """Returns (testharness, reftest, manual, crash, other) relpaths.
+
+    prefix: only walk that subtree (relpaths stay root-relative),
+    so a subset run does not read the whole clone."""
     th, ref, manual, crash, other = [], [], [], [], 0
-    for dirpath, dirs, files in os.walk(root):
+    walk_root = os.path.join(root, prefix) if prefix else root
+    for dirpath, dirs, files in os.walk(walk_root):
         if ".git" in dirs:
             dirs.remove(".git")
         for f in files:
@@ -133,13 +152,16 @@ def run_shard(args):
     suite, root, shard_files, outfile, progress = args
     done = done_paths(outfile, suite)
     remaining = [f for f in shard_files if f not in done]
-    batch_size = 50
+    # Reftests render two pages per test; smaller batches and a
+    # longer leash, still bounded so a hang costs one test.
+    batch_size = 25 if suite == "reftest" else 50
     while remaining:
         batch = remaining[:batch_size]
         listfile = progress + ".list"
         with open(listfile, "w") as fh:
             fh.write("\n".join(batch) + "\n")
-        timeout = 30 + len(batch)
+        timeout = (60 + 3 * len(batch)) if suite == "reftest" \
+            else (30 + len(batch))
         try:
             subprocess.run([RUNNER, suite, root, listfile, outfile, progress],
                            timeout=timeout, stdout=subprocess.DEVNULL,
@@ -172,6 +194,15 @@ def run_shard(args):
                 fh.write(json.dumps({"suite": suite, "path": culprit,
                                      "subtest": None, "result": result,
                                      "pass": 0, "total": 0, "msg": msg}) + "\n")
+            elif suite == "reftest":
+                fh.write(json.dumps({"suite": suite, "path": culprit,
+                                     "result": result, "kind": "-",
+                                     "ref": "", "diff_pixels": 0,
+                                     "exact_diff_pixels": 0,
+                                     "max_channel_diff": 0,
+                                     "total_pixels": 800 * 600,
+                                     "tol_channel": 1, "tol_pixels": 0,
+                                     "msg": msg}) + "\n")
             else:
                 fh.write(json.dumps({"suite": suite, "path": culprit,
                                      "mode": "-", "result": result,
@@ -179,20 +210,31 @@ def run_shard(args):
         remaining = [f for f in remaining if f != culprit]
     return outfile
 
-def run_suite(suite, root, outdir, shards, limit):
+def run_suite(suite, root, outdir, shards, limit, prefix=""):
     os.makedirs(outdir, exist_ok=True)
     if suite == "test262":
         files = list_test262(root)
         inventory = {"suite": suite, "total_test_files": len(files)}
     else:
-        th, ref, manual, crash, other = classify_wpt(root)
-        files = th + crash
-        inventory = {"suite": suite, "testharness_files": len(th),
-                     "reftest_files_not_run_visual": len(ref),
-                     "manual_files_not_run": len(manual),
-                     "crashtest_files_run": len(crash),
-                     "other_files": other,
-                     "run_files": len(files)}
+        th, ref, manual, crash, other = classify_wpt(root, prefix)
+        if suite == "reftest":
+            files = ref
+            inventory = {"suite": suite, "filter": prefix or None,
+                         "reftest_files": len(ref),
+                         "testharness_files_not_run": len(th),
+                         "manual_files_not_run": len(manual),
+                         "crashtest_files_not_run": len(crash),
+                         "other_files": other,
+                         "run_files": len(files)}
+        else:
+            files = th + crash
+            inventory = {"suite": suite, "filter": prefix or None,
+                         "testharness_files": len(th),
+                         "reftest_files_not_run_visual": len(ref),
+                         "manual_files_not_run": len(manual),
+                         "crashtest_files_run": len(crash),
+                         "other_files": other,
+                         "run_files": len(files)}
     if limit:
         files = files[:limit]
         inventory["limited_to"] = limit
@@ -223,16 +265,20 @@ def run_suite(suite, root, outdir, shards, limit):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--suite", required=True,
-                    choices=["test262", "wpt", "probes", "acid3"])
+                    choices=["test262", "wpt", "reftest",
+                             "probes", "acid3"])
     ap.add_argument("--root")
     ap.add_argument("--out", required=True)
     ap.add_argument("--shards", type=int, default=3)
     ap.add_argument("--limit", type=int, default=0)
+    ap.add_argument("--filter", default="",
+                    help="WPT subtree prefix, e.g. css/CSS2")
     a = ap.parse_args()
     build_harness()
-    if a.suite in ("test262", "wpt"):
+    if a.suite in ("test262", "wpt", "reftest"):
         run_suite(a.suite, os.path.expanduser(a.root),
-                  os.path.expanduser(a.out), a.shards, a.limit)
+                  os.path.expanduser(a.out), a.shards, a.limit,
+                  a.filter.strip("/"))
     elif a.suite == "probes":
         outdir = os.path.expanduser(a.out)
         os.makedirs(outdir, exist_ok=True)

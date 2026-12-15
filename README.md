@@ -120,10 +120,21 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   signed OTA update packages (ECDSA P-256, in-tree verify) apply with a
   backup slot and bootloader rollback if the new kernel fails to boot.
   See [docs/INSTALL-OTA.md](docs/INSTALL-OTA.md).
-- **Fonts** — proportional (Arial-like) font for desktop UI and browser
-  text, derived from the same bitmap glyphs; the terminal and the
-  Task/User Manager aligned tables stay monospace, where fixed-width is
-  correct.
+- **Fonts** — true vector text: an in-tree TrueType (glyf) rasteriser
+  with embedded Noto Sans / Noto Sans CJK subsets (OFL) renders large
+  text crisply at any size (Weather's 52px °C) and covers Latin
+  Extended, Greek, Cyrillic, kana and UI hanzi/kanji; small text keeps
+  the anti-aliased proportional atlas, terminal/tables stay monospace.
+- **Languages** — en-GB, en-US, Spanish, German, French, Portuguese,
+  Italian, Dutch, Polish, Russian, Chinese (zh-CN) and Japanese, with
+  a flag language picker in Settings, locale date/number/currency
+  formats, month/weekday names, plurals, accent-folded collation, and
+  UK/US/ES/DE/FR keyboard layouts with dead-key composition. All OS
+  strings live in one catalogue (`system/i18n/catalogue.txt`); HTML
+  games carry the same catalogue as an in-page flag picker.
+  Translations are machine-drafted, native review welcome. Welsh,
+  RTL and Indic shaping are later work. See
+  [docs/I18N-FONTS.md](docs/I18N-FONTS.md).
 
 ## 📸 Screenshots
 
@@ -559,6 +570,7 @@ From the original specification (`urs.md`):
 - [Architecture](docs/ARCHITECTURE.md) — system design and components
 - [Features](docs/FEATURES.md) — complete feature list
 - [AI evaluation](docs/EVAL.md) — RAG eval framework and datasets
+- [App store](docs/APPSTORE.md) — curated PWA store, Settings URL, hash-verified install to APPS/ADDED
 - [Code quality](docs/QUALITY.md) — lint/static-analysis choices, cadence, first-run results
 - [Agent notes](AGENTS.md) — quick reference for AI agents working on this repo
 - [Original spec](spec.md) — v0.1.0 specification, historical (design has diverged in places, e.g. the desktop is native Rust windows, not a single HTML file)

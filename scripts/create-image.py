@@ -503,6 +503,9 @@ def create_webbos_image(output_path, bootloader_path=None, kernel_path=None, siz
             games_dir = os.path.join(system_dir, 'games')
             if os.path.exists(games_dir) and os.path.isdir(games_dir):
                 add_directory_recursive(f, bpb, bpb['root_cluster'], games_dir, 'GAMES')
+            store_dir = os.path.join(system_dir, 'store')
+            if os.path.exists(store_dir) and os.path.isdir(store_dir):
+                add_directory_recursive(f, bpb, bpb['root_cluster'], store_dir, 'STORE')
         else:
             print(f"  Warning: System directory not found at {system_dir}")
 

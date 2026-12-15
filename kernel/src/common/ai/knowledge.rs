@@ -149,6 +149,7 @@ impl EntropyAcc {
 
 pub const STORE_PATH: &str = "/KNOWLEDG.LKB";
 pub const INDEX_PATH: &str = "/KNOWLEDG.IDX";
+pub const CONFIG_PATH: &str = "/KNOWLEDG.CFG";
 /// Pluggable store locations, tried in order: boot disk root,
 /// data partition root, and a drop-in directory of `.lkb` files
 /// (`/KNOWLEDGE/*.LKB`, small stores searched linearly). Dropping
@@ -164,6 +165,8 @@ pub struct Passage {
     pub title: String,
     pub source: String,
     pub text: String,
+    /// IDF-weighted retrieval score in milliunits (see
+    /// `score_article`); online hits report 1000.
     pub score: usize,
 }
 
@@ -197,22 +200,55 @@ pub fn term_hash(term: &str) -> u64 {
     h
 }
 
-/// (score, distinct terms matched, any title match).
-fn score_article(title: &str, body: &str, terms: &[String]) -> (usize, usize, bool) {
-    let title_l = title.to_lowercase();
-    let body_l = body.to_lowercase();
-    let mut score = 0usize;
+/// IDF weight for a term occurring in `df` of `n_articles`
+/// articles: BM25-style `ln(1 + (N - df + 0.5) / (df + 0.5))`,
+/// capped at 3.0 so the score scale (and the minimum-score floor
+/// below) means roughly the same thing on the 12-article seed
+/// corpus and on a million-article dump. A term absent from the
+/// corpus gets the cap: it is maximally discriminating, and its
+/// absence from a candidate is evidence against that candidate
+/// (it inflates the coverage denominator in `score_article`).
+fn idf(df: usize, n_articles: usize) -> f32 {
+    let n = n_articles.max(1) as f32;
+    let df = df as f32;
+    ln_f32(1.0 + (n - df + 0.5) / (df + 0.5)).min(3.0)
+}
+
+/// Minimum IDF-weighted score for a retrieval to count as a
+/// source. Below this the honest answer is don't-know.
+const MIN_SCORE: f32 = 2.0;
+/// Minimum fraction of the query's total IDF mass a candidate
+/// must match. This is the spurious-hit killer: TruthfulQA /
+/// HaluEval probes share a couple of generic terms with some seed
+/// article, but those terms are a small fraction of the query's
+/// discriminating mass, while a real hit matches most of it.
+const MIN_COVERAGE: f32 = 0.33;
+
+/// (score, distinct terms matched, any title match, coverage).
+/// `weights[i]` is the IDF of `terms[i]` in the store being
+/// searched. Score per matched term: `idf * (2.5 if in title +
+/// 0.5 * min(body hits, 3))` — the title bonus is kept, scaled
+/// by how discriminating the term is. Coverage is matched IDF
+/// mass over total query IDF mass.
+fn score_article(
+    title_l: &str,
+    body_l: &str,
+    terms: &[String],
+    weights: &[f32],
+) -> (f32, usize, bool, f32) {
+    let mut score = 0.0f32;
     let mut matched = 0usize;
+    let mut matched_mass = 0.0f32;
     let mut title_match = false;
-    for t in terms {
+    for (t, &w) in terms.iter().zip(weights.iter()) {
         let in_title = title_l.contains(t.as_str());
         if in_title {
-            score += 5;
+            score += 2.5 * w;
             title_match = true;
         }
         // Count up to 3 body hits per term.
         let mut n = 0;
-        let mut rest = body_l.as_str();
+        let mut rest = body_l;
         while n < 3 {
             match rest.find(t.as_str()) {
                 Some(i) => {
@@ -222,21 +258,34 @@ fn score_article(title: &str, body: &str, terms: &[String]) -> (usize, usize, bo
                 None => break,
             }
         }
-        score += n;
+        score += 0.5 * n as f32 * w;
         if in_title || n > 0 {
             matched += 1;
+            matched_mass += w;
         }
     }
-    (score, matched, title_match)
+    let total_mass: f32 = weights.iter().sum();
+    let coverage = if total_mass > 0.0 {
+        matched_mass / total_mass
+    } else {
+        0.0
+    };
+    (score, matched, title_match, coverage)
 }
 
 /// Relevance floor (found by the AI eval harness, docs/EVAL.md):
 /// a single common term must not retrieve an article — "population
 /// of Paris" matched Cardiff on "population" alone, turning an
 /// honest don't-know into a grounded-sounding wrong answer.
-/// Require two distinct query terms, or a title match.
-fn relevant(matched: usize, title_match: bool) -> bool {
-    matched >= 2 || title_match
+/// Require two distinct query terms or a title match, an
+/// IDF-weighted score of at least `MIN_SCORE`, and coverage of at
+/// least `MIN_COVERAGE` of the query's IDF mass. The last two
+/// took spurious retrieval on TruthfulQA/HaluEval probes from
+/// ~30% to under 2% with no real-hit loss on the 37-case gate
+/// (15 Dec 2026; `scripts/eval-rag.py` mirrors this exactly and
+/// gates the spurious rate).
+fn relevant(matched: usize, title_match: bool, score: f32, coverage: f32) -> bool {
+    (matched >= 2 || title_match) && score >= MIN_SCORE && coverage >= MIN_COVERAGE
 }
 
 fn excerpt(body: &str) -> String {
@@ -283,20 +332,43 @@ fn parse_article(text: &str) -> Option<(String, String, String)> {
 }
 
 fn search_text_store(store: &str, terms: &[String]) -> Option<Passage> {
+    // Parse the whole (small) store first so document frequencies
+    // — and therefore IDF weights — are exact for this corpus.
+    let articles: Vec<(String, String, String)> = store
+        .split("\n@@")
+        .filter_map(parse_article)
+        .collect();
+    // Lowercase once: df counting and scoring both work on these.
+    let lowered: Vec<(String, String)> = articles
+        .iter()
+        .map(|(title, _, body)| (title.to_lowercase(), body.to_lowercase()))
+        .collect();
+    let weights: Vec<f32> = terms
+        .iter()
+        .map(|t| {
+            let df = lowered
+                .iter()
+                .filter(|(title_l, body_l)| {
+                    title_l.contains(t.as_str()) || body_l.contains(t.as_str())
+                })
+                .count();
+            idf(df, articles.len())
+        })
+        .collect();
     let mut best: Option<Passage> = None;
-    for chunk in store.split("\n@@") {
-        let Some((title, source, body)) = parse_article(chunk) else {
-            continue;
-        };
-        let (score, matched, title_match) = score_article(&title, &body, terms);
-        if relevant(matched, title_match)
-            && best.as_ref().map_or(true, |b| score > b.score)
+    for ((title, source, body), (title_l, body_l)) in articles.iter().zip(lowered.iter()) {
+        let (score, matched, title_match, coverage) =
+            score_article(title_l, body_l, terms, &weights);
+        // Passage.score is milliunits of the IDF-weighted score.
+        let score_milli = (score * 1000.0) as usize;
+        if relevant(matched, title_match, score, coverage)
+            && best.as_ref().map_or(true, |b| score_milli > b.score)
         {
             best = Some(Passage {
-                title,
-                source,
-                text: excerpt(&body),
-                score,
+                title: title.clone(),
+                source: source.clone(),
+                text: excerpt(body),
+                score: score_milli,
             });
         }
     }
@@ -323,16 +395,19 @@ fn read_article_at(
 }
 
 /// Binary-search the fixed-record index for `hash`, returning
-/// article offsets (capped).
+/// (document frequency, article offsets capped). The posting
+/// run's length is the term's df — one posting per distinct term
+/// per article — so IDF needs no extra index data: lower and
+/// upper bounds of the run give df in O(log records) reads.
 fn index_offsets(
     idx: &mut crate::fs::fat32::PagedFile,
     hash: u64,
     cap: usize,
-) -> Vec<u64> {
+) -> (usize, Vec<u64>) {
     let records = idx.size() / 16;
     let mut out = Vec::new();
     if records == 0 {
-        return out;
+        return (0, out);
     }
     let read_rec = |idx: &mut crate::fs::fat32::PagedFile, i: u64| -> Option<(u64, u64)> {
         idx.seek(i * 16);
@@ -350,27 +425,38 @@ fn index_offsets(
             u64::from_le_bytes(b[8..16].try_into().ok()?),
         ))
     };
-    // Lower bound of hash.
-    let (mut lo, mut hi) = (0u64, records);
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
-        match read_rec(idx, mid) {
-            Some((h, _)) if h < hash => lo = mid + 1,
-            Some(_) => hi = mid,
-            None => return out,
+    // Bound of hash: first record with h >= hash (lower), or
+    // first with h > hash (upper, when `strict`).
+    let bound = |idx: &mut crate::fs::fat32::PagedFile, strict: bool| -> Option<u64> {
+        let (mut lo, mut hi) = (0u64, records);
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            match read_rec(idx, mid) {
+                Some((h, _)) if h < hash || (strict && h == hash) => lo = mid + 1,
+                Some(_) => hi = mid,
+                None => return None,
+            }
         }
-    }
-    let mut i = lo;
-    while i < records && out.len() < cap {
+        Some(lo)
+    };
+    let Some(start) = bound(idx, false) else {
+        return (0, out);
+    };
+    let Some(end) = bound(idx, true) else {
+        return (0, out);
+    };
+    let df = (end - start) as usize;
+    let mut i = start;
+    while i < end && out.len() < cap {
         match read_rec(idx, i) {
-            Some((h, off)) if h == hash => {
+            Some((_, off)) => {
                 out.push(off);
                 i += 1;
             }
-            _ => break,
+            None => break,
         }
     }
-    out
+    (df, out)
 }
 
 fn search_indexed_store(terms: &[String]) -> Option<Passage> {
@@ -403,11 +489,42 @@ fn search_indexed_store(terms: &[String]) -> Option<Passage> {
 fn search_indexed_in(dir: &str, terms: &[String]) -> Option<Passage> {
     let mut idx = crate::fs::boot_disk::open_paged(&format!("{}{}", dir, INDEX_PATH))?;
     let mut store = crate::fs::boot_disk::open_paged(&format!("{}{}", dir, STORE_PATH))?;
+    // Article count (N for IDF) comes from KNOWLEDG.CFG beside
+    // the store (`article_count=`, written by build-knowledge.py).
+    // Stores built before the CFG existed fall back to estimating
+    // N from the posting count at ~50 distinct indexed terms per
+    // article (the seed corpus averages 53); IDF is logarithmic
+    // and capped, so the estimate need not be exact.
+    let n_articles = crate::fs::boot_disk::read_file(&format!("{}{}", dir, CONFIG_PATH))
+        .and_then(|data| {
+            let text = core::str::from_utf8(&data).ok()?;
+            text.lines().find_map(|line| {
+                line.trim()
+                    .strip_prefix("article_count=")?
+                    .trim()
+                    .parse::<usize>()
+                    .ok()
+            })
+        })
+        .filter(|&n| n > 0)
+        .unwrap_or_else(|| ((idx.size() / 16) / 50).max(1) as usize);
+    // Per-term df (posting-run length) gives IDF weights; terms
+    // are then tried rarest-first so the candidate cap is spent
+    // on discriminating terms, not common ones.
+    let mut per_term: Vec<(f32, Vec<u64>)> = terms
+        .iter()
+        .map(|t| {
+            let (df, offsets) = index_offsets(&mut idx, term_hash(t), 64);
+            (idf(df, n_articles), offsets)
+        })
+        .collect();
+    let weights: Vec<f32> = per_term.iter().map(|(w, _)| *w).collect();
+    per_term.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(core::cmp::Ordering::Equal));
     // Candidate offsets from every term, deduplicated, capped so a
     // common term cannot make lookup unbounded.
     let mut candidates: Vec<u64> = Vec::new();
-    for t in terms {
-        for off in index_offsets(&mut idx, term_hash(t), 64) {
+    for (_, offsets) in &per_term {
+        for &off in offsets {
             if !candidates.contains(&off) {
                 candidates.push(off);
             }
@@ -421,15 +538,21 @@ fn search_indexed_in(dir: &str, terms: &[String]) -> Option<Passage> {
         let Some((title, source, body)) = read_article_at(&mut store, off) else {
             continue;
         };
-        let (score, matched, title_match) = score_article(&title, &body, terms);
-        if relevant(matched, title_match)
-            && best.as_ref().map_or(true, |b| score > b.score)
+        let (score, matched, title_match, coverage) = score_article(
+            &title.to_lowercase(),
+            &body.to_lowercase(),
+            terms,
+            &weights,
+        );
+        let score_milli = (score * 1000.0) as usize;
+        if relevant(matched, title_match, score, coverage)
+            && best.as_ref().map_or(true, |b| score_milli > b.score)
         {
             best = Some(Passage {
                 title,
                 source,
                 text: excerpt(&body),
-                score,
+                score: score_milli,
             });
         }
     }
@@ -597,7 +720,7 @@ pub fn lookup_online(query: &str) -> Option<Passage> {
         title,
         source: String::from("Wikipedia (online)"),
         text: excerpt(&extract),
-        score: 1,
+        score: 1000,
     })
 }
 

@@ -1,0 +1,88 @@
+# LenaOS OS string catalogue — SINGLE SOURCE OF TRUTH for OS strings.
+# Columns: key|en|es|de|fr|pt|it|nl|pl|ru|zh|ja  (en = en-GB; en-US falls back to en)
+# Machine-translated 15 Dec 2026, native review welcome. Welsh (cy) later per Jeff.
+# Regenerate kernel table + HTML snippet: python3 scripts/gen_i18n.py
+welcome|Welcome|Bienvenido|Willkommen|Bienvenue|Bem-vindo|Benvenuto|Welkom|Witaj|Добро пожаловать|欢迎|ようこそ
+settings|Settings|Ajustes|Einstellungen|Paramètres|Definições|Impostazioni|Instellingen|Ustawienia|Настройки|设置|設定
+shutdown|Shut down|Apagar|Herunterfahren|Éteindre|Desligar|Spegnere|Afsluiten|Wyłącz|Выключить|关机|シャットダウン
+restart|Restart|Reiniciar|Neustart|Redémarrer|Reiniciar|Riavvia|Herstarten|Uruchom ponownie|Перезагрузить|重启|再起動
+sleep|Sleep|Reposo|Ruhezustand|Veille|Suspender|Sospensione|Slaapstand|Uśpienie|Сон|睡眠|スリープ
+copy|Copy|Copiar|Kopieren|Copier|Copiar|Copia|Kopiëren|Kopiuj|Копировать|复制|コピー
+paste|Paste|Pegar|Einfügen|Coller|Colar|Incolla|Plakken|Wklej|Вставить|粘贴|貼り付け
+cut|Cut|Cortar|Ausschneiden|Couper|Cortar|Taglia|Knippen|Wytnij|Вырезать|剪切|切り取り
+print|Print|Imprimir|Drucken|Imprimer|Imprimir|Stampa|Afdrukken|Drukuj|Печать|打印|印刷
+file|File|Archivo|Datei|Fichier|Ficheiro|File|Bestand|Plik|Файл|文件|ファイル
+edit|Edit|Editar|Bearbeiten|Modifier|Editar|Modifica|Bewerken|Edytuj|Правка|编辑|編集
+view|View|Ver|Ansicht|Affichage|Ver|Vista|Weergave|Widok|Вид|查看|表示
+help|Help|Ayuda|Hilfe|Aide|Ajuda|Aiuto|Help|Pomoc|Справка|帮助|ヘルプ
+search|Search|Buscar|Suchen|Rechercher|Pesquisar|Cerca|Zoeken|Wyszukaj|Поиск|搜索|検索
+save|Save|Guardar|Speichern|Enregistrer|Guardar|Salva|Opslaan|Zapisz|Сохранить|保存|保存
+open|Open|Abrir|Öffnen|Ouvrir|Abrir|Apri|Openen|Otwórz|Открыть|打开|開く
+close|Close|Cerrar|Schließen|Fermer|Fechar|Chiudi|Sluiten|Zamknij|Закрыть|关闭|閉じる
+cancel|Cancel|Cancelar|Abbrechen|Annuler|Cancelar|Annulla|Annuleren|Anuluj|Отмена|取消|キャンセル
+ok|OK|Aceptar|OK|OK|OK|OK|OK|OK|ОК|确定|OK
+delete|Delete|Eliminar|Löschen|Supprimer|Eliminar|Elimina|Verwijderen|Usuń|Удалить|删除|削除
+rename|Rename|Renombrar|Umbenennen|Renommer|Renomear|Rinomina|Hernoemen|Zmień nazwę|Переименовать|重命名|名前の変更
+new|New|Nuevo|Neu|Nouveau|Novo|Nuovo|Nieuw|Nowy|Новый|新建|新規
+back|Back|Atrás|Zurück|Retour|Voltar|Indietro|Terug|Wstecz|Назад|返回|戻る
+home|Home|Inicio|Startseite|Accueil|Início|Home|Home|Strona główna|Главная|主页|ホーム
+refresh|Refresh|Actualizar|Aktualisieren|Actualiser|Atualizar|Aggiorna|Vernieuwen|Odśwież|Обновить|刷新|更新
+install|Install|Instalar|Installieren|Installer|Instalar|Installa|Installeren|Instaluj|Установить|安装|インストール
+update|Update|Actualizar|Aktualisieren|Mettre à jour|Atualizar|Aggiorna|Bijwerken|Aktualizuj|Обновить|更新|アップデート
+language|Language|Idioma|Sprache|Langue|Idioma|Lingua|Taal|Język|Язык|语言|言語
+keyboard|Keyboard|Teclado|Tastatur|Clavier|Teclado|Tastiera|Toetsenbord|Klawiatura|Клавиатура|键盘|キーボード
+weather|Weather|Tiempo|Wetter|Météo|Tempo|Meteo|Weer|Pogoda|Погода|天气|天気
+calendar|Calendar|Calendario|Kalender|Calendrier|Calendário|Calendario|Kalender|Kalendarz|Календарь|日历|カレンダー
+clock|Clock|Reloj|Uhr|Horloge|Relógio|Orologio|Klok|Zegar|Часы|时钟|時計
+photos|Photos|Fotos|Fotos|Photos|Fotografias|Foto|Foto's|Zdjęcia|Фотографии|照片|写真
+music|Music|Música|Musik|Musique|Música|Musica|Muziek|Muzyka|Музыка|音乐|音楽
+email|Email|Correo|E-Mail|E-mail|E-mail|E-mail|E-mail|Poczta|Почта|邮件|メール
+notes|Notes|Notas|Notizen|Notes|Notas|Note|Notities|Notatki|Заметки|笔记|メモ
+calculator|Calculator|Calculadora|Rechner|Calculatrice|Calculadora|Calcolatrice|Rekenmachine|Kalkulator|Калькулятор|计算器|電卓
+browser|Browser|Navegador|Browser|Navigateur|Navegador|Browser|Browser|Przeglądarka|Браузер|浏览器|ブラウザ
+desktop|Desktop|Escritorio|Desktop|Bureau|Ambiente de trabalho|Desktop|Bureaublad|Pulpit|Рабочий стол|桌面|デスクトップ
+apps|Apps|Aplicaciones|Apps|Applications|Aplicações|App|Apps|Aplikacje|Приложения|应用|アプリ
+games|Games|Juegos|Spiele|Jeux|Jogos|Giochi|Games|Gry|Игры|游戏|ゲーム
+score|Score|Puntuación|Punktestand|Score|Pontuação|Punteggio|Score|Wynik|Счёт|分数|スコア
+new_game|New game|Nueva partida|Neues Spiel|Nouvelle partie|Novo jogo|Nuova partita|Nieuw spel|Nowa gra|Новая игра|新游戏|新しいゲーム
+pause|Pause|Pausa|Pause|Pause|Pausa|Pausa|Pauze|Pauza|Пауза|暂停|一時停止
+resume|Resume|Continuar|Fortsetzen|Reprendre|Continuar|Riprendi|Hervatten|Wznów|Продолжить|继续|再開
+level|Level|Nivel|Level|Niveau|Nível|Livello|Niveau|Poziom|Уровень|等级|レベル
+lives|Lives|Vidas|Leben|Vies|Vidas|Vite|Levens|Życia|Жизни|生命|ライフ
+time|Time|Hora|Zeit|Heure|Hora|Ora|Tijd|Czas|Время|时间|時間
+date|Date|Fecha|Datum|Date|Data|Data|Datum|Data|Дата|日期|日付
+today|Today|Hoy|Heute|Aujourd'hui|Hoje|Oggi|Vandaag|Dzisiaj|Сегодня|今天|今日
+tomorrow|Tomorrow|Mañana|Morgen|Demain|Amanhã|Domani|Morgen|Jutro|Завтра|明天|明日
+yes|Yes|Sí|Ja|Oui|Sim|Sì|Ja|Tak|Да|是|はい
+no|No|No|Nein|Non|Não|No|Nee|Nie|Нет|否|いいえ
+on|On|Activado|Ein|Activé|Ligado|Attivo|Aan|Włączone|Вкл|开|オン
+off|Off|Desactivado|Aus|Désactivé|Desligado|Disattivo|Uit|Wyłączone|Выкл|关|オフ
+volume|Volume|Volumen|Lautstärke|Volume|Volume|Volume|Volume|Głośność|Громкость|音量|音量
+brightness|Brightness|Brillo|Helligkeit|Luminosité|Brilho|Luminosità|Helderheid|Jasność|Яркость|亮度|明るさ
+network|Network|Red|Netzwerk|Réseau|Rede|Rete|Netwerk|Sieć|Сеть|网络|ネットワーク
+battery|Battery|Batería|Akku|Batterie|Bateria|Batteria|Batterij|Bateria|Батарея|电池|バッテリー
+user|User|Usuario|Benutzer|Utilisateur|Utilizador|Utente|Gebruiker|Użytkownik|Пользователь|用户|ユーザー
+password|Password|Contraseña|Passwort|Mot de passe|Palavra-passe|Password|Wachtwoord|Hasło|Пароль|密码|パスワード
+login|Log in|Iniciar sesión|Anmelden|Se connecter|Iniciar sessão|Accedi|Inloggen|Zaloguj się|Войти|登录|ログイン
+logout|Log out|Cerrar sesión|Abmelden|Se déconnecter|Terminar sessão|Esci|Uitloggen|Wyloguj się|Выйти|退出|ログアウト
+lock|Lock|Bloquear|Sperren|Verrouiller|Bloquear|Blocca|Vergrendelen|Zablokuj|Заблокировать|锁定|ロック
+error|Error|Error|Fehler|Erreur|Erro|Errore|Fout|Błąd|Ошибка|错误|エラー
+loading|Loading|Cargando|Lädt|Chargement|A carregar|Caricamento|Laden|Ładowanie|Загрузка|加载中|読み込み中
+ready|Ready|Listo|Bereit|Prêt|Pronto|Pronto|Gereed|Gotowe|Готово|就绪|準備完了
+done|Done|Hecho|Fertig|Terminé|Concluído|Fatto|Klaar|Gotowe|Готово|完成|完了
+add|Add|Añadir|Hinzufügen|Ajouter|Adicionar|Aggiungi|Toevoegen|Dodaj|Добавить|添加|追加
+remove|Remove|Quitar|Entfernen|Retirer|Remover|Rimuovi|Verwijderen|Usuń|Удалить|移除|削除
+temperature|Temperature|Temperatura|Temperatur|Température|Temperatura|Temperatura|Temperatuur|Temperatura|Температура|温度|気温
+change|Change|Cambiar|Ändern|Changer|Alterar|Modifica|Wijzigen|Zmień|Изменить|更改|変更
+game_over|Game over|Fin del juego|Spiel vorbei|Partie terminée|Fim do jogo|Fine della partita|Game over|Koniec gry|Игра окончена|游戏结束|ゲームオーバー
+you_win|You win|Has ganado|Du gewinnst|Vous gagnez|Você venceu|Hai vinto|Je wint|Wygrana|Вы выиграли|你赢了|勝ちました
+you_lose|You lose|Has perdido|Du verlierst|Vous perdez|Você perdeu|Hai perso|Je verliest|Przegrana|Вы проиграли|你输了|負けました
+start|Start|Empezar|Start|Commencer|Começar|Inizia|Start|Start|Старт|开始|スタート
+undo|Undo|Deshacer|Rückgängig|Annuler|Desfazer|Annulla|Ongedaan maken|Cofnij|Отменить|撤销|元に戻す
+hint|Hint|Pista|Hinweis|Indice|Dica|Suggerimento|Hint|Podpowiedź|Подсказка|提示|ヒント
+moves|Moves|Movimientos|Züge|Coups|Jogadas|Mosse|Zetten|Ruchy|Ходы|步数|手数
+best|Best|Mejor|Bestleistung|Meilleur|Melhor|Migliore|Beste|Najlepszy|Лучший|最佳|ベスト
+easy|Easy|Fácil|Leicht|Facile|Fácil|Facile|Makkelijk|Łatwy|Лёгкий|简单|簡単
+medium|Medium|Medio|Mittel|Moyen|Médio|Medio|Gemiddeld|Średni|Средний|中等|普通
+hard|Hard|Difícil|Schwer|Difficile|Difícil|Difficile|Moeilijk|Trudny|Сложный|困难|難しい
+player|Player|Jugador|Spieler|Joueur|Jogador|Giocatore|Speler|Gracz|Игрок|玩家|プレイヤー

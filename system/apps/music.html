@@ -1,173 +1,1325 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<meta name="description" content="Local music player: playlist, file playback, sample tones, .jmusic export">
+<meta name="description" content="Local MP3 player: ID3 tags and album art, M3U playlists, visualisations, sample tones, .jmusic export">
 <meta name="theme-color" content="#1e8449"><meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-title" content="Music">
 <link rel="manifest" href="./music.manifest.json">
 <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%231e8449'/%3E%3Ccircle cx='34' cy='74' r='13' fill='white'/%3E%3Ccircle cx='76' cy='66' r='13' fill='white'/%3E%3Cpath d='M47 74 V24 L89 16 V66' stroke='white' stroke-width='7' fill='none'/%3E%3C/svg%3E">
 <title>Music</title><style>
 *{margin:0;padding:0;box-sizing:border-box}body{font-family:'Segoe UI',Tahoma,sans-serif;background:#e8f3ec;height:100vh;display:flex;flex-direction:column}
+body.drag{outline:4px dashed #27ae60;outline-offset:-4px}
 .bar{background:#1e8449;color:#fff;padding:6px 8px;display:flex;gap:5px;flex-wrap:wrap;align-items:center}
 .bar button{background:#27ae60;color:#fff;border:0;padding:6px 10px;border-radius:4px;cursor:pointer;font-size:13px}
 .bar button:hover{background:#229954}.bar button.on{background:#145a32;outline:2px solid #abebc6}
 .note{font-size:12px;background:#f9e79f;padding:5px 10px;color:#555}
-#list{flex:1;overflow:auto;padding:10px}
-.track{background:#fff;border:1px solid #c8e0d0;border-radius:5px;padding:8px 10px;margin-bottom:6px;cursor:pointer;font-size:14px;display:flex;gap:8px;align-items:center}
-.track.cur{background:#d5f5e3;border-color:#27ae60;font-weight:600}
-.track .nm{flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.track .meta{font-size:11px;color:#777;font-weight:400}
+#main{flex:1;display:flex;min-height:0}
+#side{width:300px;flex:0 0 300px;overflow:auto;padding:12px;background:#dff0e5;border-right:1px solid #bcd8c6;text-align:center}
+#art{width:240px;height:240px;max-width:100%;object-fit:cover;border-radius:8px;background:#145a32;box-shadow:0 2px 10px rgba(0,0,0,.25)}
+#nowTitle{font-size:18px;font-weight:700;margin-top:10px;word-wrap:break-word}
+#nowMeta{font-size:14px;color:#245;margin-top:3px;word-wrap:break-word}
+#nowSub{font-size:12px;color:#567;margin-top:3px;min-height:15px}
+#viz{width:100%;height:170px;margin-top:12px;border-radius:8px;background:#07130c;cursor:pointer;display:block}
+#vizLabel{font-size:11px;color:#567;margin-top:4px}
+#list{flex:1;overflow:auto;padding:10px;min-width:0}
+.track{background:#fff;border:1px solid #c8e0d0;border-radius:5px;padding:7px 10px;margin-bottom:6px;cursor:pointer;font-size:14px;display:flex;gap:9px;align-items:center}
+.track.cur{background:#d5f5e3;border-color:#27ae60}
+.track.cur .tt{font-weight:700}
+.track.missing{opacity:.65}
+.track img.thumb{width:44px;height:44px;flex:0 0 44px;object-fit:cover;border-radius:4px;background:#145a32}
+.track .nm{flex:1;min-width:0}
+.track .tt{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.track .meta{font-size:11px;color:#777;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.track .dur{font-size:12px;color:#555;min-width:38px;text-align:right}
 .track button{background:#e74c3c;color:#fff;border:0;border-radius:3px;padding:2px 8px;cursor:pointer}
-.badge{background:#f39c12;color:#fff;border-radius:3px;padding:0 4px;font-size:10px}
-.empty{text-align:center;color:#666;padding:40px}
+.badge{background:#f39c12;color:#fff;border-radius:3px;padding:0 4px;font-size:10px;font-weight:700}
+.badge.miss{background:#c0392b}
+.empty{text-align:center;color:#666;padding:40px;line-height:1.6}
 .player{background:#145a32;color:#fff;padding:10px}
 #now{font-size:14px;margin-bottom:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .controls{display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .controls button{background:#27ae60;color:#fff;border:0;padding:8px 14px;border-radius:4px;cursor:pointer;font-size:15px}
+.controls button.on{background:#0b3d22;outline:2px solid #abebc6}
 #prog{flex:1;min-width:120px}.time{font-size:12px;min-width:86px;text-align:center}
 .status{background:#f0f7f2;border-top:1px solid #bcd8c6;padding:5px 10px;font-size:12px;min-height:26px}
+@media (max-width:720px){#main{flex-direction:column}#side{width:auto;flex:0 0 auto;border-right:0;border-bottom:1px solid #bcd8c6;padding:8px}
+#art{width:130px;height:130px}#viz{height:120px}#nowTitle{font-size:16px}}
+
+/* screenshot-review fixes: badge overlap, garbled nowrap title wrap,
+   blank glyph delete button -> text button */
+.badge{display:inline-block;margin-right:6px;line-height:1.6;vertical-align:middle}
+.track .tt{white-space:normal;overflow:visible;text-overflow:clip;word-wrap:break-word;line-height:1.4}
+.track .meta{white-space:normal;overflow:visible;text-overflow:clip;line-height:1.4}
+.track button{padding:4px 9px;font-size:12px;line-height:1.4}
+#nowTitle{line-height:1.4;padding-top:3px}
+.bar b{line-height:1.45}
 </style></head><body>
 <div class="bar"><b>Music</b>
-<button id="btnAdd">Add audio files…</button><input type="file" id="fileIn" accept="audio/*" multiple style="display:none">
+<button id="btnAdd">Add MP3 / M3U files…</button><input type="file" id="fileIn" accept=".mp3,.m3u,.m3u8,audio/*" multiple style="display:none">
+<button id="btnFolder">Add folder…</button><input type="file" id="folderIn" accept=".mp3,.m3u,.m3u8,audio/*" multiple webkitdirectory directory style="display:none">
 <button id="btnTones">Add sample tones</button>
 <button id="btnShuffle">Shuffle: off</button><button id="btnRepeat">Repeat: off</button>
+<button id="btnViz" class="on">Visuals: on</button>
 <button id="btnClear">Clear playlist</button>
+<button id="btnExportM3u">Export .m3u</button>
 <button id="btnExport">Export .jmusic</button><button id="btnImport">Import .jmusic</button>
 <input type="file" id="impIn" accept=".jmusic,application/json" style="display:none"></div>
-<div class="note">Local only — audio files play from your device via object URLs and are never uploaded. File contents are not saved (re-add files after reloading; only playlist names are remembered). <span class="badge">SAMPLE</span> tones are generated live with WebAudio, if available.</div>
+<div class="note">Local only — audio files play from your device and are never uploaded. ID3 title/artist/album/art are read in this page. File contents are not saved (re-add files after reloading; only playlist details are remembered). Drop MP3s and an .m3u together, or add a whole folder: playlist entries are matched to files by name, unmatched ones show as <span class="badge miss">MISSING</span>. <span class="badge">SAMPLE</span> tones are generated live with WebAudio, if available.</div>
+<div id="main">
+<div id="side">
+<img id="art" alt="Album art">
+<div id="nowTitle">Nothing playing</div>
+<div id="nowMeta">Add MP3 files or sample tones to begin.</div>
+<div id="nowSub"></div>
+<canvas id="viz" width="272" height="170" title="Click to change visualisation"></canvas>
+<div id="vizLabel">Visualisations start when music plays. Click the picture to change mode.</div>
+</div>
 <div id="list"></div>
+</div>
 <div class="player"><div id="now">Nothing playing.</div>
-<div class="controls"><button id="btnPrev">⏮</button><button id="btnPlay">▶</button><button id="btnNext">⏭</button>
+<div class="controls"><button id="btnPrev" title="Previous">⏮</button><button id="btnPlay" title="Play / pause">▶</button><button id="btnNext" title="Next">⏭</button>
 <span class="time" id="tCur">0:00</span><input type="range" id="prog" min="0" max="1000" value="0"><span class="time" id="tDur">0:00</span>
 <label style="font-size:12px">Vol <input type="range" id="vol" min="0" max="100" value="80" style="width:70px"></label></div></div>
 <div class="status" id="status">Ready.</div>
 <audio id="audio"></audio>
 <script>
 'use strict';
-var KEY='music.v1', tracks=[], cur=-1, playing=false, shuffle=false, repeat=false;
-var audio=document.getElementById('audio'), actx=null, osc=null, gain=null, toneTimer=null, toneStart=0, toneOffset=0;
-function $(id){return document.getElementById(id);}
-function esc(s){return String(s==null?'':s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
-function status(m){$('status').textContent=m;}
-function uid(){return 't'+Date.now().toString(36)+Math.floor(Math.random()*1e6).toString(36);}
-function fmt(s){if(!isFinite(s)||s<0)s=0;s=Math.floor(s);return Math.floor(s/60)+':'+('0'+(s%60)).slice(-2);}
-function store(){try{localStorage.setItem(KEY,JSON.stringify(tracks.map(function(t){
- return {name:t.name,size:t.size||0,kind:t.kind,freq:t.freq||0,dur:t.dur||0};})));}catch(e){}}
-function load(){try{var a=JSON.parse(localStorage.getItem(KEY)||'[]');
- if(a&&a.length!==undefined)a.forEach(function(t){if(t&&t.name)tracks.push({id:uid(),name:String(t.name),
-  size:t.size||0,kind:t.kind==='sample'?'sample':'missing',freq:t.freq||440,dur:t.dur||8,url:null});});}catch(e){}}
-function render(){var L=$('list');L.innerHTML='';
- if(!tracks.length)L.innerHTML='<div class="empty">Playlist is empty. Add audio files or sample tones.</div>';
- tracks.forEach(function(t,i){var d=document.createElement('div');d.className='track'+(i===cur?' cur':'');
-  var meta=t.kind==='sample'?'generated tone · '+fmt(t.dur):t.kind==='missing'?'file not loaded — re-add it to play':
-   (t.size?Math.round(t.size/1024)+' KB':'');
-  d.innerHTML='<span>'+(i+1)+'.</span><span class="nm">'+(t.kind==='sample'?'<span class="badge">SAMPLE</span> ':'')
-   +esc(t.name)+'</span><span class="meta">'+esc(meta)+'</span><button title="Remove">✕</button>';
-  d.onclick=function(){playAt(i);};
-  d.getElementsByTagName('button')[0].onclick=function(e){e.stopPropagation();removeAt(i);};
-  L.appendChild(d);});
- $('btnPlay').textContent=playing?'⏸':'▶';}
-function removeAt(i){if(i===cur)stopAll();if(tracks[i].url){try{URL.revokeObjectURL(tracks[i].url);}catch(e){}}
- tracks.splice(i,1);if(cur>i)cur--;else if(cur===i)cur=-1;store();render();status('Removed track.');}
-function stopTone(){if(toneTimer){clearInterval(toneTimer);toneTimer=null;}
- if(osc){try{osc.stop();}catch(e){}try{osc.disconnect();}catch(e){}osc=null;}}
-function stopAll(){playing=false;try{audio.pause();}catch(e){}stopTone();render();}
-function setProgress(c,d){$('tCur').textContent=fmt(c);$('tDur').textContent=fmt(d);
- $('prog').value=d>0?Math.round(1000*c/d):0;}
-function playAt(i){if(i<0||i>=tracks.length)return;var t=tracks[i];
- stopTone();try{audio.pause();}catch(e){}
- if(t.kind==='missing'){cur=i;playing=false;render();
-  status('“'+t.name+'” is only a remembered playlist entry — re-add the file to play it.');return;}
- cur=i;$('now').textContent=(t.kind==='sample'?'[SAMPLE] ':'')+t.name;
- if(t.kind==='sample')playTone(t,0);
- else{audio.src=t.url;audio.volume=$('vol').value/100;
-  var p=null;try{p=audio.play();}catch(e){}
-  if(p&&p.catch)p.catch(function(){playing=false;render();status('Playback was blocked or the file format is unsupported.');});
-  playing=true;}
- render();}
-function playTone(t,offset){var AC=window.AudioContext||window.webkitAudioContext;
- if(!AC){playing=false;status('WebAudio is not available in this browser, so sample tones cannot play. Audio files may still work.');render();return;}
- try{if(!actx)actx=new AC();if(actx.state==='suspended')actx.resume();
-  gain=actx.createGain();gain.gain.value=($('vol').value/100)*0.18;gain.connect(actx.destination);
-  osc=actx.createOscillator();osc.type='sine';
-  /* gentle two-note sample melody around the base frequency */
-  var now=actx.currentTime,notes=[1,1.25,1.5,1.25],step=(t.dur-offset)/Math.max(1,Math.round((t.dur-offset)/2));
-  osc.frequency.setValueAtTime(t.freq*Math.pow(2,0),now);
-  for(var k=0;k*step<t.dur-offset;k++)
-   osc.frequency.setValueAtTime(t.freq*notes[k%4],now+k*step);
-  osc.connect(gain);osc.start();
-  toneOffset=offset;toneStart=Date.now();playing=true;
-  toneTimer=setInterval(function(){var c=toneOffset+(Date.now()-toneStart)/1000;
-   if(c>=t.dur){onEnded();}else setProgress(c,t.dur);},200);
-  setProgress(offset,t.dur);status('Playing generated SAMPLE tone.');
- }catch(e){playing=false;status('WebAudio failed: '+e.message);render();}}
-function pauseResume(){if(cur<0){if(tracks.length)playAt(0);return;}
- var t=tracks[cur];
- if(playing){playing=false;
-  if(t.kind==='sample'){toneOffset+=(Date.now()-toneStart)/1000;stopTone();}
-  else try{audio.pause();}catch(e){}
- }else{
-  if(t.kind==='sample')playTone(t,Math.min(toneOffset,t.dur-0.1));
-  else if(t.kind==='file'){var p=null;try{p=audio.play();}catch(e){}
-   if(p&&p.catch)p.catch(function(){status('Playback blocked.');});playing=true;}
-  else{playAt(cur);return;}}
- render();}
-function nextIndex(){if(!tracks.length)return -1;
- if(shuffle&&tracks.length>1){var n=cur;while(n===cur)n=Math.floor(Math.random()*tracks.length);return n;}
- return cur+1<tracks.length?cur+1:(repeat?0:-1);}
-function onEnded(){stopTone();playing=false;
- if(repeat&&cur>=0){playAt(cur);return;}
- var n=nextIndex();if(n>=0)playAt(n);else{setProgress(0,0);render();status('End of playlist.');}}
-function addFiles(files){var n=0;
- Array.prototype.forEach.call(files,function(f){
-  var url=null;try{url=URL.createObjectURL(f);}catch(e){}
-  if(!url){status('Object URLs unavailable — cannot play local files in this browser.');return;}
-  tracks.push({id:uid(),name:f.name,size:f.size,kind:'file',url:url});n++;});
- store();render();if(n)status('Added '+n+' track(s). Click one to play.');}
-function addTones(){[['Sample tone — C4 area',262],['Sample tone — E4 area',330],['Sample tone — A4 area',440]]
- .forEach(function(s){tracks.push({id:uid(),name:s[0],kind:'sample',freq:s[1],dur:8,size:0,url:null});});
- store();render();status('Added 3 generated SAMPLE tones (WebAudio).');}
-function download(name,text){var b=new Blob([text],{type:'application/json'}),u=null;
- try{u=URL.createObjectURL(b);}catch(e){}
- var a=document.createElement('a');a.href=u||('data:application/json;charset=utf-8,'+encodeURIComponent(text));
- a.download=name;document.body.appendChild(a);a.click();document.body.removeChild(a);
- if(u)setTimeout(function(){try{URL.revokeObjectURL(u);}catch(e){}},2000);}
-function exportData(){return {format:'jmusic',version:1,exported:new Date().toISOString(),
- note:'Playlist metadata only — audio file contents are not included; re-add files to play them.',
- tracks:tracks.map(function(t){return {name:t.name,size:t.size||0,kind:t.kind,freq:t.freq||0,dur:t.dur||0};})};}
-function importData(obj){if(!obj||obj.format!=='jmusic'||!obj.tracks||obj.tracks.length===undefined)
-  throw new Error('Not a .jmusic file.');var n=0;
- obj.tracks.forEach(function(t){if(t&&t.name){tracks.push({id:uid(),name:String(t.name),size:t.size||0,
-  kind:t.kind==='sample'?'sample':'missing',freq:t.freq||440,dur:t.dur||8,url:null});n++;}});
- store();render();return n;}
-$('btnAdd').onclick=function(){$('fileIn').click();};
-$('fileIn').onchange=function(){addFiles(this.files);this.value='';};
-$('btnTones').onclick=addTones;
-$('btnShuffle').onclick=function(){shuffle=!shuffle;this.textContent='Shuffle: '+(shuffle?'on':'off');this.className=shuffle?'on':'';};
-$('btnRepeat').onclick=function(){repeat=!repeat;this.textContent='Repeat: '+(repeat?'on':'off');this.className=repeat?'on':'';};
-$('btnClear').onclick=function(){stopAll();tracks.forEach(function(t){if(t.url)try{URL.revokeObjectURL(t.url);}catch(e){}});
- tracks=[];cur=-1;$('now').textContent='Nothing playing.';setProgress(0,0);store();render();status('Playlist cleared.');};
-$('btnExport').onclick=function(){download('playlist.jmusic',JSON.stringify(exportData(),null,2));
- status('Exported playlist metadata ('+tracks.length+' tracks) to playlist.jmusic. Audio data is not included.');};
-$('btnImport').onclick=function(){$('impIn').click();};
-$('impIn').onchange=function(){var f=this.files[0];this.value='';if(!f)return;
- var r=new FileReader();r.onload=function(){try{status('Imported '+importData(JSON.parse(String(r.result)))
-  +' playlist entr(ies). File tracks need re-adding before they can play.');}
-  catch(e){status('Import failed: '+e.message);}};
- r.onerror=function(){status('Import failed: could not read file.');};r.readAsText(f);};
-$('btnPlay').onclick=pauseResume;
-$('btnNext').onclick=function(){var n=nextIndex();if(n>=0)playAt(n);else status('No next track.');};
-$('btnPrev').onclick=function(){if(cur>0)playAt(cur-1);else if(tracks.length)playAt(0);};
-$('prog').oninput=function(){if(cur<0)return;var t=tracks[cur],frac=this.value/1000;
- if(t.kind==='sample'){if(playing){stopTone();playTone(t,frac*t.dur);}else{toneOffset=frac*t.dur;setProgress(toneOffset,t.dur);}}
- else if(isFinite(audio.duration)&&audio.duration>0){try{audio.currentTime=frac*audio.duration;}catch(e){}}};
-$('vol').oninput=function(){audio.volume=this.value/100;
- if(gain)try{gain.gain.value=(this.value/100)*0.18;}catch(e){}};
-audio.ontimeupdate=function(){setProgress(audio.currentTime,audio.duration);};
-audio.onended=onEnded;
-audio.onerror=function(){if(cur>=0&&tracks[cur].kind==='file'){playing=false;render();
- status('Could not play that file (unsupported format?).');}};
-if('serviceWorker' in navigator){try{navigator.serviceWorker.register('./music-sw.js');}catch(e){}}
-load();if(!tracks.length)addTones();else render();
-if(typeof module!=='undefined'&&module.exports)module.exports={fmt:fmt,exportData:exportData,importData:importData,esc:esc};
+/* ================= Pure helpers (also exported for Node tests) =================
+   Deliberately plain ES5-ish JS: this app must run in LenaOS's own browser
+   as well as normal browsers, so exotic APIs are feature-detected and the
+   parsers below depend on nothing but Uint8Array / strings. */
+
+var ID3_GENRES = ('Blues,Classic Rock,Country,Dance,Disco,Funk,Grunge,Hip-Hop,Jazz,Metal,New Age,Oldies,Other,Pop,R&B,Rap,Reggae,Rock,Techno,Industrial,Alternative,Ska,Death Metal,Pranks,Soundtrack,Euro-Techno,Ambient,Trip-Hop,Vocal,Jazz+Funk,Fusion,Trance,Classical,Instrumental,Acid,House,Game,Sound Clip,Gospel,Noise,AlternRock,Bass,Soul,Punk,Space,Meditative,Instrumental Pop,Instrumental Rock,Ethnic,Gothic,Darkwave,Techno-Industrial,Electronic,Pop-Folk,Eurodance,Dream,Southern Rock,Comedy,Cult,Gangsta,Top 40,Christian Rap,Pop/Funk,Jungle,Native American,Cabaret,New Wave,Psychadelic,Rave,Showtunes,Trailer,Lo-Fi,Tribal,Acid Punk,Acid Jazz,Polka,Retro,Musical,Rock & Roll,Hard Rock,Folk,Folk-Rock,National Folk,Swing,Fast Fusion,Bebob,Latin,Revival,Celtic,Bluegrass,Avantgarde,Gothic Rock,Progressive Rock,Psychedelic Rock,Symphonic Rock,Slow Rock,Big Band,Chorus,Easy Listening,Acoustic,Humour,Speech,Chanson,Opera,Chamber Music,Sonata,Symphony,Booty Bass,Primus,Porn Groove,Satire,Slow Jam,Club,Tango,Samba,Folklore,Ballad,Power Ballad,Rhythmic Soul,Freestyle,Duet,Punk Rock,Drum Solo,A capella,Euro-House,Dance Hall').split(',');
+
+function fmt(s) {
+  if (typeof s !== 'number' || !isFinite(s) || s < 0) s = 0;
+  s = Math.floor(s);
+  var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), sec = s % 60;
+  var mm = h > 0 ? ('0' + m).slice(-2) : String(m);
+  return (h > 0 ? h + ':' : '') + mm + ':' + ('0' + sec).slice(-2);
+}
+function esc(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function basename(p) {
+  var s = String(p == null ? '' : p).replace(/\\/g, '/');
+  s = s.split('?')[0].split('#')[0];
+  var i = s.lastIndexOf('/');
+  if (i >= 0) s = s.slice(i + 1);
+  try { s = decodeURIComponent(s); } catch (e) {}
+  return s;
+}
+function stripExt(name) {
+  return String(name == null ? '' : name).replace(/\.[a-z0-9]{1,5}$/i, '');
+}
+function cleanText(s) {
+  /* Drop NULs / control chars taggers leave behind, collapse whitespace. */
+  return String(s == null ? '' : s).replace(/[\u0000-\u001f\u007f]/g, ' ')
+    .replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '');
+}
+function genreName(g) {
+  var s = cleanText(g);
+  var m = s.match(/^\((\d+)\)\s*(.*)$/);
+  if (m) {
+    var name = ID3_GENRES[parseInt(m[1], 10)] || '';
+    return cleanText(m[2]) || name || s;
+  }
+  if (s === '(RX)') return 'Remix';
+  if (s === '(CR)') return 'Cover';
+  return s;
+}
+function toBytes(input) {
+  if (!input) return null;
+  if (typeof Uint8Array !== 'undefined' && input instanceof Uint8Array) return input;
+  if (typeof ArrayBuffer !== 'undefined' && input instanceof ArrayBuffer) return new Uint8Array(input);
+  if (input.buffer && typeof input.byteLength === 'number') { /* DataView / other typed array */
+    try { return new Uint8Array(input.buffer, input.byteOffset || 0, input.byteLength); } catch (e) { return null; }
+  }
+  if (typeof input.length === 'number') return new Uint8Array(input);
+  return null;
+}
+function decodeLatin1(bytes, start, end) {
+  var out = '';
+  for (var i = start; i < end; i++) out += String.fromCharCode(bytes[i]);
+  return out;
+}
+function decodeUtf8(bytes, start, end) {
+  var out = '', i = start;
+  while (i < end) {
+    var b = bytes[i];
+    if (b < 0x80) { out += String.fromCharCode(b); i++; }
+    else if (b >= 0xc2 && b < 0xe0 && i + 1 < end) {
+      out += String.fromCharCode(((b & 0x1f) << 6) | (bytes[i + 1] & 0x3f)); i += 2;
+    } else if (b >= 0xe0 && b < 0xf0 && i + 2 < end) {
+      out += String.fromCharCode(((b & 0x0f) << 12) | ((bytes[i + 1] & 0x3f) << 6) | (bytes[i + 2] & 0x3f)); i += 3;
+    } else if (b >= 0xf0 && b < 0xf8 && i + 3 < end) {
+      var cp = ((b & 0x07) << 18) | ((bytes[i + 1] & 0x3f) << 12) | ((bytes[i + 2] & 0x3f) << 6) | (bytes[i + 3] & 0x3f);
+      cp -= 0x10000;
+      if (cp >= 0 && cp < 0x100000) out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+      i += 4;
+    } else { out += '\ufffd'; i++; }
+  }
+  return out;
+}
+function decodeUtf16(bytes, start, end, bigEndian) {
+  var out = '';
+  for (var i = start; i + 1 < end; i += 2) {
+    var c = bigEndian ? (bytes[i] << 8) | bytes[i + 1] : bytes[i] | (bytes[i + 1] << 8);
+    if (c === 0xfeff) continue; /* BOM */
+    out += String.fromCharCode(c);
+  }
+  return out;
+}
+/* Decode an ID3 text-frame payload (first byte = encoding). */
+function decodeId3Text(bytes, start, end) {
+  if (end <= start) return '';
+  var enc = bytes[start], s = start + 1, out;
+  if (enc === 1) { /* UTF-16 with BOM */
+    var be = (s + 1 < end && bytes[s] === 0xfe && bytes[s + 1] === 0xff);
+    out = decodeUtf16(bytes, s, end, be);
+  } else if (enc === 2) out = decodeUtf16(bytes, s, end, true);
+  else if (enc === 3) out = decodeUtf8(bytes, s, end);
+  else out = decodeLatin1(bytes, s, end);
+  /* Multi-value frames are NUL-separated (and often NUL-terminated);
+     show the non-empty values joined. */
+  var parts = out.split('\u0000').filter(function (p) { return cleanText(p); });
+  return cleanText(parts.join(' / '));
+}
+/* Find the terminator of an encoded string inside a frame; returns
+   {text, next} where next is the offset just past the terminator. */
+function readEncodedString(bytes, start, end, enc) {
+  var i;
+  if (enc === 1 || enc === 2) {
+    for (i = start; i + 1 < end; i += 2) {
+      if (bytes[i] === 0 && bytes[i + 1] === 0) break;
+    }
+    var be = enc === 2 || (start + 1 < end && bytes[start] === 0xfe && bytes[start + 1] === 0xff);
+    return { text: cleanText(decodeUtf16(bytes, start, Math.min(i, end), be)), next: Math.min(i + 2, end) };
+  }
+  for (i = start; i < end; i++) if (bytes[i] === 0) break;
+  var raw = enc === 3 ? decodeUtf8(bytes, start, i) : decodeLatin1(bytes, start, i);
+  return { text: cleanText(raw), next: Math.min(i + 1, end) };
+}
+function syncsafe(bytes, i) {
+  return ((bytes[i] & 0x7f) << 21) | ((bytes[i + 1] & 0x7f) << 14) |
+         ((bytes[i + 2] & 0x7f) << 7) | (bytes[i + 3] & 0x7f);
+}
+function uint32be(bytes, i) {
+  return bytes[i] * 16777216 + (bytes[i + 1] << 16) + (bytes[i + 2] << 8) + bytes[i + 3];
+}
+function deUnsync(bytes, start, end) {
+  var out = [], i;
+  for (i = start; i < end; i++) {
+    out.push(bytes[i]);
+    if (bytes[i] === 0xff && i + 1 < end && bytes[i + 1] === 0x00) i++;
+  }
+  return new Uint8Array(out);
+}
+function emptyTags() {
+  return { title: '', artist: '', album: '', albumArtist: '', track: '', trackNumber: null,
+           year: '', genre: '', duration: null, art: null, version: '' };
+}
+function parseApic(bytes, start, end) {
+  if (end - start < 4) return null;
+  var enc = bytes[start], i = start + 1, mime = '';
+  while (i < end && bytes[i] !== 0) { mime += String.fromCharCode(bytes[i]); i++; }
+  i++; /* past NUL */
+  if (i >= end) return null;
+  var pictureType = bytes[i]; i++;
+  var desc = readEncodedString(bytes, i, end, enc);
+  i = desc.next;
+  if (i >= end) return null;
+  mime = cleanText(mime).toLowerCase();
+  if (mime === 'image/jpg' || mime === '-->' || mime === '') mime = 'image/jpeg';
+  if (mime.indexOf('image/') !== 0) mime = 'image/jpeg';
+  var data = new Uint8Array(end - i);
+  for (var k = 0; k < data.length; k++) data[k] = bytes[i + k];
+  return { mime: mime, pictureType: pictureType, description: desc.text, data: data };
+}
+function applyTextFrame(tags, id, value) {
+  if (!value) return;
+  if (id === 'TIT2' || id === 'TT2') { if (!tags.title) tags.title = value; }
+  else if (id === 'TPE1' || id === 'TP1') { if (!tags.artist) tags.artist = value; }
+  else if (id === 'TPE2' || id === 'TP2') { if (!tags.albumArtist) tags.albumArtist = value; }
+  else if (id === 'TALB' || id === 'TAL') { if (!tags.album) tags.album = value; }
+  else if (id === 'TRCK' || id === 'TRK') {
+    if (!tags.track) {
+      tags.track = value;
+      var n = parseInt(value, 10);
+      tags.trackNumber = isNaN(n) ? null : n;
+    }
+  } else if (id === 'TYER' || id === 'TDRC' || id === 'TDOR' || id === 'TYE' || id === 'TDAT') {
+    if (!tags.year) { var y = value.match(/\d{4}/); tags.year = y ? y[0] : value; }
+  } else if (id === 'TCON' || id === 'TCO') { if (!tags.genre) tags.genre = genreName(value); }
+  else if (id === 'TLEN') {
+    var ms = parseInt(value, 10);
+    if (!isNaN(ms) && ms > 0 && !tags.duration) tags.duration = ms / 1000;
+  }
+}
+function parseId3v2(bytes, tags) {
+  if (bytes.length < 10 || bytes[0] !== 0x49 || bytes[1] !== 0x44 || bytes[2] !== 0x33) return 0;
+  var major = bytes[3], flags = bytes[5];
+  var tagSize = syncsafe(bytes, 6);
+  var end = Math.min(bytes.length, 10 + tagSize);
+  tags.version = 'ID3v2.' + major;
+  var body = bytes, pos = 10, bodyEnd = end;
+  if (flags & 0x80) { /* whole-tag unsynchronisation: de-stuff the body */
+    body = deUnsync(bytes, 10, end); pos = 0; bodyEnd = body.length;
+  }
+  if (flags & 0x40) { /* extended header */
+    if (major === 4 && pos + 4 <= bodyEnd) pos += syncsafe(body, pos);
+    else if (pos + 4 <= bodyEnd) pos += 4 + uint32be(body, pos);
+  }
+  while (true) {
+    var id, size, headerLen, frameFlags = 0;
+    if (major === 2) {
+      if (pos + 6 > bodyEnd) break;
+      id = decodeLatin1(body, pos, pos + 3);
+      size = (body[pos + 3] << 16) | (body[pos + 4] << 8) | body[pos + 5];
+      headerLen = 6;
+    } else {
+      if (pos + 10 > bodyEnd) break;
+      id = decodeLatin1(body, pos, pos + 4);
+      size = major >= 4 ? syncsafe(body, pos + 4) : uint32be(body, pos + 4);
+      frameFlags = (body[pos + 8] << 8) | body[pos + 9];
+      headerLen = 10;
+    }
+    if (!/^[A-Z0-9]+$/.test(id) || size <= 0) break; /* padding / junk */
+    var fstart = pos + headerLen, fend = Math.min(bodyEnd, fstart + size);
+    if (fstart >= bodyEnd) break;
+    var fb = body, fs = fstart, fe = fend;
+    if (major >= 4 && (frameFlags & 0x0002)) { /* per-frame unsync (v2.4) */
+      fb = deUnsync(body, fstart, fend); fs = 0; fe = fb.length;
+    }
+    try {
+      if (id === 'APIC') {
+        var art = parseApic(fb, fs, fe);
+        /* Prefer the front cover (type 3); otherwise keep the first picture. */
+        if (art && (!tags.art || (art.pictureType === 3 && tags.art.pictureType !== 3))) tags.art = art;
+      } else if (id === 'PIC' && major === 2) {
+        /* v2.2 PIC: enc, 3-char format, type, description, data. */
+        if (fe - fs > 5) {
+          var fmtCode = decodeLatin1(fb, fs + 1, fs + 4).toLowerCase();
+          var d = readEncodedString(fb, fs + 5, fe, fb[fs]);
+          if (d.next < fe && !tags.art) {
+            var pic = new Uint8Array(fe - d.next);
+            for (var q = 0; q < pic.length; q++) pic[q] = fb[d.next + q];
+            tags.art = { mime: fmtCode === 'png' ? 'image/png' : 'image/jpeg',
+                         pictureType: fb[fs + 4], description: d.text, data: pic };
+          }
+        }
+      } else if (id.charAt(0) === 'T') {
+        applyTextFrame(tags, id, decodeId3Text(fb, fs, fe));
+      }
+    } catch (e) { /* one bad frame must not lose the rest */ }
+    pos = fstart + size;
+  }
+  return end;
+}
+function parseId3v1(bytes, tags) {
+  var n = bytes.length;
+  if (n < 128) return;
+  var o = n - 128;
+  if (bytes[o] !== 0x54 || bytes[o + 1] !== 0x41 || bytes[o + 2] !== 0x47) return; /* "TAG" */
+  function field(a, b) { return cleanText(decodeLatin1(bytes, o + a, o + b)); }
+  if (!tags.title) tags.title = field(3, 33);
+  if (!tags.artist) tags.artist = field(33, 63);
+  if (!tags.album) tags.album = field(63, 93);
+  if (!tags.year) tags.year = field(93, 97);
+  if (!tags.track && bytes[o + 125] === 0 && bytes[o + 126] !== 0) {
+    tags.track = String(bytes[o + 126]); tags.trackNumber = bytes[o + 126];
+  }
+  var g = bytes[o + 127];
+  if (!tags.genre && g < ID3_GENRES.length) tags.genre = ID3_GENRES[g];
+  if (!tags.version) tags.version = 'ID3v1';
+}
+/* Parse ID3v2.2/2.3/2.4 (preferred) plus ID3v1 (fills gaps) from file bytes. */
+function parseID3(input) {
+  var tags = emptyTags(), bytes = toBytes(input);
+  if (!bytes || !bytes.length) return tags;
+  try { parseId3v2(bytes, tags); } catch (e) {}
+  try { parseId3v1(bytes, tags); } catch (e) {}
+  if (!tags.artist && tags.albumArtist) tags.artist = tags.albumArtist;
+  return tags;
+}
+/* Rough MP3 duration: Xing/Info frame count if present, else CBR estimate
+   from the first frame's bitrate. Returns seconds or null. */
+function estimateMp3Duration(input) {
+  var bytes = toBytes(input);
+  if (!bytes || bytes.length < 4) return null;
+  var start = 0;
+  if (bytes.length >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33)
+    start = 10 + syncsafe(bytes, 6);
+  var limit = Math.min(bytes.length - 4, start + 262144), i, h = -1;
+  for (i = start; i < limit; i++) {
+    if (bytes[i] === 0xff && (bytes[i + 1] & 0xe0) === 0xe0 &&
+        ((bytes[i + 1] >> 3) & 3) !== 1 && ((bytes[i + 1] >> 1) & 3) === 1 &&
+        ((bytes[i + 2] >> 4) & 15) >= 1 && ((bytes[i + 2] >> 4) & 15) <= 14 &&
+        ((bytes[i + 2] >> 2) & 3) !== 3) { h = i; break; }
+  }
+  if (h < 0) return null;
+  var version = (bytes[h + 1] >> 3) & 3; /* 3=MPEG1, 2=MPEG2, 0=MPEG2.5 */
+  var brIdx = (bytes[h + 2] >> 4) & 15, srIdx = (bytes[h + 2] >> 2) & 3;
+  var mono = ((bytes[h + 3] >> 6) & 3) === 3;
+  var bitrates = version === 3
+    ? [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320]
+    : [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+  var rates = version === 3 ? [44100, 48000, 32000]
+    : version === 2 ? [22050, 24000, 16000] : [11025, 12000, 8000];
+  var bitrate = bitrates[brIdx] * 1000, sampleRate = rates[srIdx];
+  if (!bitrate || !sampleRate) return null;
+  var xingOff = h + 4 + (version === 3 ? (mono ? 17 : 32) : (mono ? 9 : 17));
+  if (xingOff + 12 <= bytes.length) {
+    var tag = decodeLatin1(bytes, xingOff, xingOff + 4);
+    if (tag === 'Xing' || tag === 'Info') {
+      var xflags = uint32be(bytes, xingOff + 4);
+      if (xflags & 1) {
+        var frames = uint32be(bytes, xingOff + 8);
+        if (frames > 0) return frames * (version === 3 ? 1152 : 576) / sampleRate;
+      }
+    }
+  }
+  var audioBytes = bytes.length - h;
+  if (bytes.length >= 128) {
+    var o = bytes.length - 128;
+    if (bytes[o] === 0x54 && bytes[o + 1] === 0x41 && bytes[o + 2] === 0x47) audioBytes -= 128;
+  }
+  return audioBytes * 8 / bitrate;
+}
+var B64 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/';
+function bytesToBase64(bytes) {
+  var out = '', i;
+  for (i = 0; i + 2 < bytes.length; i += 3) {
+    var n = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+    out += B64[(n >> 18) & 63] + B64[(n >> 12) & 63] + B64[(n >> 6) & 63] + B64[n & 63];
+  }
+  var rem = bytes.length - i;
+  if (rem === 1) {
+    var n1 = bytes[i] << 16;
+    out += B64[(n1 >> 18) & 63] + B64[(n1 >> 12) & 63] + '==';
+  } else if (rem === 2) {
+    var n2 = (bytes[i] << 16) | (bytes[i + 1] << 8);
+    out += B64[(n2 >> 18) & 63] + B64[(n2 >> 12) & 63] + B64[(n2 >> 6) & 63] + '=';
+  }
+  return out;
+}
+function artDataUrl(art) {
+  if (!art || !art.data || !art.data.length) return null;
+  return 'data:' + (art.mime || 'image/jpeg') + ';base64,' + bytesToBase64(art.data);
+}
+/* Parse M3U/M3U8 text into entries:
+   {path, basename, duration (seconds|null), artist, title, album} */
+function parseM3U(text) {
+  var entries = [], pending = null;
+  var lines = String(text == null ? '' : text).replace(/^\ufeff/, '').split(/\r\n|\r|\n/);
+  for (var i = 0; i < lines.length; i++) {
+    var line = lines[i].replace(/^\s+|\s+$/g, '');
+    if (!line) continue;
+    if (line.charAt(0) === '#') {
+      var up = line.toUpperCase();
+      if (up.indexOf('#EXTINF:') === 0) {
+        pending = pending || {};
+        var rest = line.slice(8), comma = rest.indexOf(',');
+        var durPart = comma >= 0 ? rest.slice(0, comma) : rest;
+        var label = comma >= 0 ? cleanText(rest.slice(comma + 1)) : '';
+        var dur = parseFloat(durPart);
+        pending.duration = (!isNaN(dur) && dur >= 0) ? dur : null;
+        if (label) {
+          var dash = label.indexOf(' - ');
+          if (dash > 0) {
+            pending.artist = cleanText(label.slice(0, dash));
+            pending.title = cleanText(label.slice(dash + 3));
+          } else pending.title = label;
+        }
+      } else if (up.indexOf('#EXTART:') === 0) {
+        pending = pending || {}; pending.artist = cleanText(line.slice(8));
+      } else if (up.indexOf('#EXTALB:') === 0) {
+        pending = pending || {}; pending.album = cleanText(line.slice(8));
+      }
+      continue;
+    }
+    var path = line.replace(/^"|"$/g, '');
+    var e = pending || {};
+    entries.push({
+      path: path, basename: basename(path),
+      duration: (typeof e.duration === 'number') ? e.duration : null,
+      artist: e.artist || '', title: e.title || '', album: e.album || ''
+    });
+    pending = null;
+  }
+  return entries;
+}
+function trackTitle(t) {
+  if (!t) return '';
+  return t.title || stripExt(t.name || '') || 'Untitled';
+}
+function trackLabel(t) {
+  var title = trackTitle(t);
+  return t && t.artist ? t.artist + ' — ' + title : title;
+}
+/* Build M3U text from track-like objects. Sample tones have no file, so
+   they are skipped (the caller can report how many were written). */
+function buildM3U(list) {
+  var out = ['#EXTM3U'], written = 0;
+  (list || []).forEach(function (t) {
+    if (!t || t.kind === 'sample') return;
+    var dur = (typeof t.dur === 'number' && isFinite(t.dur) && t.dur > 0) ? Math.round(t.dur) : -1;
+    var label = t.artist ? t.artist + ' - ' + trackTitle(t) : trackTitle(t);
+    out.push('#EXTINF:' + dur + ',' + label);
+    out.push(t.path || t.name || trackTitle(t));
+    written++;
+  });
+  return { text: out.join('\n') + '\n', written: written };
+}
+function isPlaylistName(name) { return /\.m3u8?$/i.test(String(name || '')); }
+function isAudioName(name, type) {
+  if (type && type.indexOf('audio/') === 0) return true;
+  return /\.(mp3|m4a|aac|ogg|oga|opus|wav|flac|webm)$/i.test(String(name || ''));
+}
+/* Generated placeholder art (SVG data URL) for tracks without a cover. */
+function placeholderArt(t) {
+  var label = trackTitle(t || {});
+  var hue = 0, i;
+  for (i = 0; i < label.length; i++) hue = (hue * 31 + label.charCodeAt(i)) % 360;
+  var initials = '';
+  var words = label.split(/\s+/);
+  for (i = 0; i < words.length && initials.length < 2; i++)
+    if (words[i]) initials += words[i].charAt(0).toUpperCase();
+  if (!initials) initials = '♪';
+  var svg = '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="300">' +
+    '<rect width="300" height="300" fill="hsl(' + hue + ',45%,32%)"/>' +
+    '<circle cx="150" cy="128" r="72" fill="hsl(' + hue + ',55%,22%)"/>' +
+    '<circle cx="150" cy="128" r="26" fill="hsl(' + ((hue + 40) % 360) + ',70%,65%)"/>' +
+    '<text x="150" y="255" font-family="sans-serif" font-size="52" font-weight="bold" ' +
+    'fill="#ffffff" text-anchor="middle">' + esc(initials) + '</text></svg>';
+  return 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(svg);
+}
+function exportData(list) {
+  return { format: 'jmusic', version: 2, exported: new Date().toISOString(),
+    note: 'Playlist metadata only — audio file contents are not included; re-add files to play them.',
+    tracks: (list || []).map(function (t) {
+      return { name: t.name, size: t.size || 0, kind: t.kind, freq: t.freq || 0, dur: t.dur || 0,
+               title: t.title || '', artist: t.artist || '', album: t.album || '',
+               track: t.track || '', year: t.year || '', genre: t.genre || '', path: t.path || '' };
+    }) };
+}
+
+if (typeof module !== 'undefined' && module.exports) {
+  module.exports = { parseID3: parseID3, parseM3U: parseM3U, buildM3U: buildM3U,
+    estimateMp3Duration: estimateMp3Duration, artDataUrl: artDataUrl,
+    bytesToBase64: bytesToBase64, fmt: fmt, formatTime: fmt, esc: esc,
+    basename: basename, stripExt: stripExt, genreName: genreName,
+    trackTitle: trackTitle, trackLabel: trackLabel, placeholderArt: placeholderArt,
+    isPlaylistName: isPlaylistName, isAudioName: isAudioName, exportData: exportData,
+    decodeUtf8: decodeUtf8, ID3_GENRES: ID3_GENRES };
+}
+
+/* ================= Browser app (skipped under Node) ================= */
+if (typeof document !== 'undefined' && document.getElementById) (function () {
+  var KEY = 'music.v1', tracks = [], cur = -1, playing = false, shuffle = false, repeat = false;
+  var audio = document.getElementById('audio');
+  var actx = null, osc = null, gain = null, toneTimer = null, toneStart = 0, toneOffset = 0;
+  var analyser = null, analyserData = null, mediaSource = null, analyserFailed = false;
+
+  function $(id) { return document.getElementById(id); }
+  function status(m) { $('status').textContent = m; }
+  function uid() { return 't' + Date.now().toString(36) + Math.floor(Math.random() * 1e6).toString(36); }
+
+  /* ---------- persistence (metadata only, never file contents/art) ---------- */
+  function store() {
+    try {
+      localStorage.setItem(KEY, JSON.stringify(tracks.map(function (t) {
+        return { name: t.name, size: t.size || 0, kind: t.kind, freq: t.freq || 0, dur: t.dur || 0,
+                 title: t.title || '', artist: t.artist || '', album: t.album || '',
+                 track: t.track || '', year: t.year || '', genre: t.genre || '', path: t.path || '' };
+      })));
+    } catch (e) {}
+  }
+  function revive(t) {
+    return { id: uid(), name: String(t.name).replace(/\u2014/g, '-'), size: t.size || 0,
+             kind: t.kind === 'sample' ? 'sample' : 'missing',
+             freq: t.freq || 440, dur: t.dur || (t.kind === 'sample' ? 8 : 0),
+             title: String(t.title || '').replace(/\u2014/g, '-'), artist: t.artist || '', album: t.album || '',
+             track: t.track || '', year: t.year || '', genre: t.genre || '',
+             path: t.path || '', url: null, artUrl: null };
+  }
+  function load() {
+    try {
+      var a = JSON.parse(localStorage.getItem(KEY) || '[]');
+      if (a && a.length !== undefined) a.forEach(function (t) { if (t && t.name) tracks.push(revive(t)); });
+    } catch (e) {}
+  }
+
+  /* ---------- rendering ---------- */
+  function metaLine(t) {
+    var bits = [];
+    if (t.album) bits.push(t.album);
+    if (t.track) bits.push('Track ' + t.track);
+    if (t.year) bits.push(t.year);
+    if (t.genre) bits.push(t.genre);
+    if (t.kind === 'sample') bits.push('generated tone');
+    else if (t.kind === 'missing') bits.push('file not loaded — re-add it to play');
+    else if (t.size) bits.push(Math.round(t.size / 1024) + ' KB');
+    return bits.join(' · ');
+  }
+  function render() {
+    var L = $('list');
+    L.innerHTML = '';
+    if (!tracks.length)
+      L.innerHTML = '<div class="empty">Playlist is empty.<br>Add MP3 files, an .m3u playlist ' +
+        '(with its MP3s), a whole folder, or sample tones.<br>You can also drag &amp; drop files here.</div>';
+    tracks.forEach(function (t, i) {
+      var d = document.createElement('div');
+      d.className = 'track' + (i === cur ? ' cur' : '') + (t.kind === 'missing' ? ' missing' : '');
+      var badge = t.kind === 'sample' ? '<span class="badge">SAMPLE</span> '
+        : t.kind === 'missing' ? '<span class="badge miss">MISSING</span> ' : '';
+      d.innerHTML = '<span>' + (i + 1) + '.</span>' +
+        '<img class="thumb" alt="" src="' + esc(t.artUrl || placeholderArt(t)) + '">' +
+        '<span class="nm"><div class="tt">' + badge + esc(trackLabel(t)) + '</div>' +
+        '<div class="meta">' + esc(metaLine(t)) + '</div></span>' +
+        '<span class="dur">' + (t.dur ? fmt(t.dur) : '') + '</span>' +
+        '<button title="Remove track">Delete</button>';
+      d.onclick = function () { playAt(i); };
+      d.getElementsByTagName('button')[0].onclick = function (e) {
+        if (e && e.stopPropagation) e.stopPropagation();
+        removeAt(i);
+      };
+      L.appendChild(d);
+    });
+    $('btnPlay').textContent = playing ? '⏸' : '▶';
+  }
+  function updateNow(t) {
+    if (!t) {
+      $('art').src = placeholderArt({ title: 'Music' });
+      $('nowTitle').textContent = 'Nothing playing';
+      $('nowMeta').textContent = 'Add MP3 files or sample tones to begin.';
+      $('nowSub').textContent = '';
+      $('now').textContent = 'Nothing playing.';
+      return;
+    }
+    $('art').src = t.artUrl || placeholderArt(t);
+    $('nowTitle').textContent = (t.kind === 'sample' ? '[SAMPLE] ' : '') + trackTitle(t);
+    $('nowMeta').textContent = t.artist || (t.kind === 'sample' ? 'Generated tone' : 'Unknown artist');
+    var bits = [];
+    if (t.album) bits.push(t.album);
+    if (t.track) bits.push('Track ' + t.track);
+    if (t.year) bits.push(t.year);
+    if (t.genre) bits.push(t.genre);
+    if (t.kind === 'missing') bits.push('MISSING — re-add the file to play');
+    $('nowSub').textContent = bits.join(' · ');
+    $('now').textContent = (t.kind === 'sample' ? '[SAMPLE] ' : '') + trackLabel(t) +
+      (t.album ? ' — ' + t.album : '');
+  }
+  function setProgress(c, d) {
+    $('tCur').textContent = fmt(c);
+    $('tDur').textContent = fmt(d);
+    $('prog').value = d > 0 ? Math.round(1000 * c / d) : 0;
+  }
+
+  /* ---------- visualisations ----------
+     Canvas 2D, several modes, random on track start, cycles every ~30s,
+     click to change, stops on pause. Everything is guarded: if canvas or
+     the analyser is missing/broken (LenaOS browser included) playback
+     carries on regardless and the bars fall back to a simulated spectrum. */
+  var VIZ_MODES = ['bars', 'starfield', 'plasma', 'waves', 'shapes', 'tunnel'];
+  var vizOn = true, vizMode = Math.floor(Math.random() * VIZ_MODES.length);
+  var vizRunning = false, vizRaf = null, vizTimer = null, vizLast = 0, vizTime = 0, vizModeSince = 0;
+  var stars = [], shapes = [], plasmaCanvas = null;
+  function vizLabel() {
+    $('vizLabel').textContent = !vizOn ? 'Visualisations off.'
+      : 'Visualisation: ' + VIZ_MODES[vizMode] +
+        (playing ? ' — changes every ~30s, click picture for next mode.'
+                 : ' — starts when music plays, click picture to change mode.');
+  }
+  function vizCtx() {
+    try {
+      var c = $('viz');
+      if (!c || !c.getContext) return null;
+      return c.getContext('2d');
+    } catch (e) { return null; }
+  }
+  function sizeViz() {
+    try {
+      var c = $('viz'), w = c.clientWidth || 272, h = c.clientHeight || 170;
+      if (c.width !== w) c.width = w;
+      if (c.height !== h) c.height = h;
+    } catch (e) {}
+  }
+  function seedViz() {
+    var i;
+    stars = [];
+    for (i = 0; i < 150; i++)
+      stars.push({ x: Math.random() * 2 - 1, y: Math.random() * 2 - 1, z: 0.05 + Math.random() * 0.95 });
+    shapes = [];
+    for (i = 0; i < 14; i++)
+      shapes.push({ x: Math.random(), y: Math.random(),
+                    vx: (Math.random() - 0.5) * 0.35, vy: (Math.random() - 0.5) * 0.35,
+                    r: 8 + Math.random() * 26, hue: Math.floor(Math.random() * 360),
+                    square: Math.random() < 0.4 });
+  }
+  function spectrumValue(i, n, t) {
+    /* Real analyser data if we have it, else a plausible simulation driven
+       by playback time (and the tone frequency for SAMPLE tracks). */
+    if (analyser && analyserData) {
+      try {
+        analyser.getByteFrequencyData(analyserData);
+        var idx = Math.floor(Math.pow(i / n, 1.6) * analyserData.length * 0.85);
+        return analyserData[Math.min(idx, analyserData.length - 1)] / 255;
+      } catch (e) { analyser = null; }
+    }
+    var beat = 0.55 + 0.45 * Math.sin(t * 4.4);
+    var v = Math.abs(Math.sin(t * 2.1 + i * 0.55)) * 0.55 +
+            Math.abs(Math.sin(t * 5.7 - i * 0.23)) * 0.3 +
+            Math.abs(Math.sin(t * 11.3 + i * 1.7)) * 0.15;
+    return Math.max(0.04, Math.min(1, v * beat * (1 - i / (n * 1.8))));
+  }
+  function drawViz(dt) {
+    var ctx = vizCtx();
+    if (!ctx) return;
+    sizeViz();
+    var c = $('viz'), W = c.width, H = c.height, t = vizTime, i;
+    try {
+      ctx.fillStyle = '#07130c';
+      ctx.fillRect(0, 0, W, H);
+      var mode = VIZ_MODES[vizMode];
+      if (mode === 'bars') {
+        var n = 36, bw = W / n;
+        for (i = 0; i < n; i++) {
+          var v = spectrumValue(i, n, t), bh = Math.max(2, v * (H - 14));
+          ctx.fillStyle = 'hsl(' + Math.floor(120 + v * 140 + t * 12) % 360 + ',80%,' +
+            Math.floor(38 + v * 28) + '%)';
+          ctx.fillRect(i * bw + 1, H - bh, bw - 2, bh);
+          ctx.fillStyle = 'rgba(255,255,255,0.75)';
+          ctx.fillRect(i * bw + 1, H - bh - 3, bw - 2, 2);
+        }
+      } else if (mode === 'starfield') {
+        var cx = W / 2, cy = H / 2, speed = dt * (0.35 + 0.3 * spectrumValue(2, 36, t));
+        for (i = 0; i < stars.length; i++) {
+          var s = stars[i];
+          s.z -= speed;
+          if (s.z <= 0.03) { s.x = Math.random() * 2 - 1; s.y = Math.random() * 2 - 1; s.z = 1; }
+          var px = cx + s.x / s.z * cx * 0.8, py = cy + s.y / s.z * cy * 0.8;
+          var r = Math.max(0.6, (1 - s.z) * 3.2);
+          ctx.fillStyle = 'hsl(' + Math.floor(190 + (1 - s.z) * 130) + ',90%,' +
+            Math.floor(45 + (1 - s.z) * 45) + '%)';
+          ctx.beginPath(); ctx.arc(px, py, r, 0, 6.2832); ctx.fill();
+          ctx.strokeStyle = 'rgba(160,220,255,0.35)';
+          ctx.beginPath();
+          ctx.moveTo(cx + s.x / (s.z + 0.06) * cx * 0.8, cy + s.y / (s.z + 0.06) * cy * 0.8);
+          ctx.lineTo(px, py); ctx.stroke();
+        }
+      } else if (mode === 'plasma') {
+        var pw = 96, ph = 54;
+        if (!plasmaCanvas) {
+          plasmaCanvas = document.createElement('canvas');
+          plasmaCanvas.width = pw; plasmaCanvas.height = ph;
+        }
+        var pctx = plasmaCanvas.getContext && plasmaCanvas.getContext('2d');
+        if (pctx && pctx.createImageData) {
+          var img = pctx.createImageData(pw, ph), d = img.data, x, y;
+          for (y = 0; y < ph; y++) for (x = 0; x < pw; x++) {
+            var val = Math.sin(x * 0.11 + t * 1.7) + Math.sin(y * 0.13 - t * 1.3) +
+                      Math.sin((x + y) * 0.07 + t) +
+                      Math.sin(Math.sqrt((x - pw / 2) * (x - pw / 2) + (y - ph / 2) * (y - ph / 2)) * 0.16 - t * 2.2);
+            var o = (y * pw + x) * 4, hue = (val * 45 + t * 40) % 360;
+            if (hue < 0) hue += 360;
+            /* cheap HSV->RGB with S=V=~0.85 */
+            var seg = Math.floor(hue / 60), f = hue / 60 - seg, p = 38, q = 217 * (1 - f * 0.85), u = 217 * (1 - (1 - f) * 0.85);
+            var rgb = [[217, u, p], [q, 217, p], [p, 217, u], [p, q, 217], [u, p, 217], [217, p, q]][seg % 6];
+            d[o] = rgb[0]; d[o + 1] = rgb[1]; d[o + 2] = rgb[2]; d[o + 3] = 255;
+          }
+          pctx.putImageData(img, 0, 0);
+          if (ctx.imageSmoothingEnabled !== undefined) ctx.imageSmoothingEnabled = true;
+          ctx.drawImage(plasmaCanvas, 0, 0, W, H);
+        } else { vizMode = VIZ_MODES.indexOf('waves'); }
+      } else if (mode === 'waves') {
+        for (var wv = 0; wv < 5; wv++) {
+          ctx.strokeStyle = 'hsla(' + Math.floor(140 + wv * 45 + t * 20) % 360 + ',85%,65%,0.85)';
+          ctx.lineWidth = 2.5;
+          ctx.beginPath();
+          for (i = 0; i <= 60; i++) {
+            var wx = W * i / 60;
+            var wy = H / 2 + Math.sin(i * 0.22 + t * (1.6 + wv * 0.35) + wv) * H * 0.16 *
+                     (0.5 + spectrumValue(wv * 4, 36, t)) +
+                     Math.sin(i * 0.05 - t * 0.9) * H * 0.08;
+            if (i === 0) ctx.moveTo(wx, wy); else ctx.lineTo(wx, wy);
+          }
+          ctx.stroke();
+        }
+        ctx.lineWidth = 1;
+      } else if (mode === 'shapes') {
+        for (i = 0; i < shapes.length; i++) {
+          var sh = shapes[i];
+          sh.x += sh.vx * dt; sh.y += sh.vy * dt;
+          if (sh.x < 0.03 || sh.x > 0.97) sh.vx = -sh.vx;
+          if (sh.y < 0.05 || sh.y > 0.95) sh.vy = -sh.vy;
+          sh.x = Math.max(0.02, Math.min(0.98, sh.x));
+          sh.y = Math.max(0.04, Math.min(0.96, sh.y));
+          var pulse = 1 + 0.35 * spectrumValue(i * 2, 36, t);
+          ctx.fillStyle = 'hsla(' + (sh.hue + Math.floor(t * 25)) % 360 + ',80%,60%,0.8)';
+          if (sh.square) {
+            var half = sh.r * pulse * 0.8;
+            ctx.fillRect(sh.x * W - half, sh.y * H - half, half * 2, half * 2);
+          } else {
+            ctx.beginPath(); ctx.arc(sh.x * W, sh.y * H, sh.r * pulse, 0, 6.2832); ctx.fill();
+          }
+        }
+      } else { /* tunnel */
+        var tcx = W / 2 + Math.sin(t * 0.7) * W * 0.08, tcy = H / 2 + Math.cos(t * 0.9) * H * 0.08;
+        for (i = 14; i >= 1; i--) {
+          var frac = ((i / 14) + (t * 0.22) % (1 / 14)) ;
+          var rad = Math.pow(frac, 1.7) * Math.max(W, H) * 0.75;
+          var sides = 6, rot = t * 0.35 + i * 0.12;
+          ctx.strokeStyle = 'hsl(' + Math.floor(160 + i * 14 + t * 30) % 360 + ',85%,' +
+            Math.floor(30 + frac * 40) + '%)';
+          ctx.lineWidth = 2;
+          ctx.beginPath();
+          for (var k = 0; k <= sides; k++) {
+            var ang = rot + k * 6.2832 / sides;
+            var vx = tcx + Math.cos(ang) * rad, vy = tcy + Math.sin(ang) * rad * 0.72;
+            if (k === 0) ctx.moveTo(vx, vy); else ctx.lineTo(vx, vy);
+          }
+          ctx.stroke();
+        }
+        ctx.lineWidth = 1;
+      }
+    } catch (e) { /* a broken canvas must never break playback */ }
+  }
+  function vizFrame(nowMs) {
+    if (!vizRunning) return;
+    var now = (typeof nowMs === 'number') ? nowMs : Date.now();
+    var dt = vizLast ? Math.min(0.1, (now - vizLast) / 1000) : 0.016;
+    vizLast = now;
+    vizTime += dt;
+    if (now - vizModeSince > 30000) { /* cycle every ~30 seconds */
+      vizMode = (vizMode + 1) % VIZ_MODES.length;
+      vizModeSince = now;
+      seedViz(); vizLabel();
+    }
+    drawViz(dt);
+    scheduleViz();
+  }
+  function scheduleViz() {
+    try {
+      if (typeof requestAnimationFrame === 'function') vizRaf = requestAnimationFrame(vizFrame);
+      else vizTimer = setTimeout(function () { vizFrame(Date.now()); }, 50);
+    } catch (e) { vizTimer = setTimeout(function () { vizFrame(Date.now()); }, 50); }
+  }
+  function startViz() {
+    vizLabel();
+    if (!vizOn || vizRunning || !vizCtx()) return;
+    vizRunning = true;
+    vizLast = 0;
+    if (!vizModeSince) vizModeSince = Date.now();
+    scheduleViz();
+  }
+  function stopViz() {
+    vizRunning = false;
+    vizLast = 0;
+    try { if (vizRaf !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(vizRaf); } catch (e) {}
+    if (vizTimer) { clearTimeout(vizTimer); vizTimer = null; }
+    vizRaf = null;
+    vizLabel();
+  }
+  function pickRandomViz() {
+    if (VIZ_MODES.length > 1) {
+      var n = vizMode;
+      while (n === vizMode) n = Math.floor(Math.random() * VIZ_MODES.length);
+      vizMode = n;
+    }
+    vizModeSince = Date.now();
+    seedViz();
+    vizLabel();
+  }
+
+  /* ---------- WebAudio analyser (optional, heavily guarded) ---------- */
+  function ensureAnalyser() {
+    if (analyser || analyserFailed) return;
+    try {
+      var AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) { analyserFailed = true; return; }
+      if (!actx) actx = new AC();
+      if (actx.state && actx.state !== 'running') {
+        /* Only reroute the <audio> element through WebAudio once the
+           context is actually running, otherwise it could go silent. */
+        if (actx.resume) {
+          var p = actx.resume();
+          if (p && p.then) p.then(function () { ensureAnalyser(); }, function () {});
+        }
+        return;
+      }
+      if (!actx.createAnalyser) { analyserFailed = true; return; }
+      analyser = actx.createAnalyser();
+      analyser.fftSize = 256;
+      analyserData = new Uint8Array(analyser.frequencyBinCount || 128);
+      if (!mediaSource && actx.createMediaElementSource) {
+        mediaSource = actx.createMediaElementSource(audio);
+        mediaSource.connect(actx.destination); /* audible path first */
+        try { mediaSource.connect(analyser); } catch (e) {} /* then the tap */
+      }
+    } catch (e) {
+      /* Playback stays on the plain <audio> path; bars are simulated. */
+      analyser = null; analyserData = null; analyserFailed = true;
+    }
+  }
+
+  /* ---------- playback ---------- */
+  function removeAt(i) {
+    if (i === cur) stopAll();
+    var url = tracks[i] && tracks[i].url;
+    tracks.splice(i, 1);
+    if (url && !tracks.some(function (t) { return t.url === url; })) {
+      try { URL.revokeObjectURL(url); } catch (e) {}
+    }
+    if (cur > i) cur--; else if (cur === i) { cur = -1; updateNow(null); setProgress(0, 0); }
+    store(); render(); status('Removed track.');
+  }
+  function stopTone() {
+    if (toneTimer) { clearInterval(toneTimer); toneTimer = null; }
+    if (osc) { try { osc.stop(); } catch (e) {} try { osc.disconnect(); } catch (e) {} osc = null; }
+  }
+  function stopAll() {
+    playing = false;
+    try { audio.pause(); } catch (e) {}
+    stopTone(); stopViz(); render();
+  }
+  function playAt(i) {
+    if (i < 0 || i >= tracks.length) return;
+    var t = tracks[i];
+    stopTone();
+    try { audio.pause(); } catch (e) {}
+    cur = i;
+    updateNow(t);
+    if (t.kind === 'missing') {
+      playing = false; stopViz(); render();
+      status('“' + trackLabel(t) + '” is a remembered / playlist entry with no file loaded — ' +
+             're-add ' + (t.name || 'the file') + ' to play it.');
+      return;
+    }
+    pickRandomViz(); /* fresh random visualisation per track */
+    if (t.kind === 'sample') playTone(t, 0);
+    else {
+      ensureAnalyser();
+      if (audio.src !== t.url) audio.src = t.url;
+      try { audio.currentTime = 0; } catch (e) {}
+      audio.volume = $('vol').value / 100;
+      var p = null;
+      try { p = audio.play(); } catch (e) {}
+      if (p && p.catch) p.catch(function () {
+        playing = false; stopViz(); render();
+        status('Playback was blocked or the file format is unsupported.');
+      });
+      playing = true;
+      status('Playing ' + trackLabel(t) + '.');
+    }
+    if (playing) startViz();
+    render();
+  }
+  function playTone(t, offset) {
+    var AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) {
+      playing = false; stopViz();
+      status('WebAudio is not available in this browser, so sample tones cannot play. Audio files may still work.');
+      render(); return;
+    }
+    try {
+      if (!actx) actx = new AC();
+      if (actx.state === 'suspended' && actx.resume) actx.resume();
+      ensureAnalyser();
+      gain = actx.createGain();
+      gain.gain.value = ($('vol').value / 100) * 0.18;
+      gain.connect(actx.destination);
+      if (analyser) { try { gain.connect(analyser); } catch (e) {} }
+      osc = actx.createOscillator();
+      osc.type = 'sine';
+      /* gentle two-note sample melody around the base frequency */
+      var now = actx.currentTime, notes = [1, 1.25, 1.5, 1.25];
+      var step = (t.dur - offset) / Math.max(1, Math.round((t.dur - offset) / 2));
+      osc.frequency.setValueAtTime(t.freq, now);
+      for (var k = 0; k * step < t.dur - offset; k++)
+        osc.frequency.setValueAtTime(t.freq * notes[k % 4], now + k * step);
+      osc.connect(gain);
+      osc.start();
+      toneOffset = offset; toneStart = Date.now(); playing = true;
+      toneTimer = setInterval(function () {
+        var c = toneOffset + (Date.now() - toneStart) / 1000;
+        if (c >= t.dur) onEnded(); else setProgress(c, t.dur);
+      }, 200);
+      setProgress(offset, t.dur);
+      status('Playing generated SAMPLE tone.');
+      startViz();
+    } catch (e) {
+      playing = false; stopViz(); status('WebAudio failed: ' + e.message); render();
+    }
+  }
+  function pauseResume() {
+    if (cur < 0) { if (tracks.length) playAt(0); return; }
+    var t = tracks[cur];
+    if (playing) {
+      playing = false;
+      if (t.kind === 'sample') { toneOffset += (Date.now() - toneStart) / 1000; stopTone(); }
+      else try { audio.pause(); } catch (e) {}
+      stopViz();
+      status('Paused.');
+    } else {
+      if (t.kind === 'sample') playTone(t, Math.min(toneOffset, t.dur - 0.1));
+      else if (t.kind === 'file') {
+        ensureAnalyser();
+        var p = null;
+        try { p = audio.play(); } catch (e) {}
+        if (p && p.catch) p.catch(function () { status('Playback blocked.'); });
+        playing = true;
+        vizModeSince = Date.now();
+        startViz();
+      } else { playAt(cur); return; }
+    }
+    render();
+  }
+  function nextIndex() {
+    if (!tracks.length) return -1;
+    if (shuffle && tracks.length > 1) {
+      var n = cur;
+      while (n === cur) n = Math.floor(Math.random() * tracks.length);
+      return n;
+    }
+    return cur + 1 < tracks.length ? cur + 1 : (repeat ? 0 : -1);
+  }
+  function onEnded() {
+    stopTone(); playing = false;
+    if (repeat && cur >= 0) { playAt(cur); return; }
+    var n = nextIndex();
+    if (n >= 0) playAt(n);
+    else { stopViz(); setProgress(0, 0); render(); status('End of playlist.'); }
+  }
+
+  /* ---------- adding files / playlists ---------- */
+  function readFileBytes(file, done) {
+    try {
+      if (file.arrayBuffer) {
+        var p = file.arrayBuffer();
+        if (p && p.then) { p.then(function (buf) { done(new Uint8Array(buf)); }, function () { done(null); }); return; }
+      }
+    } catch (e) {}
+    try {
+      var r = new FileReader();
+      r.onload = function () { done(r.result ? new Uint8Array(r.result) : null); };
+      r.onerror = function () { done(null); };
+      r.readAsArrayBuffer(file);
+    } catch (e) { done(null); }
+  }
+  function trackFromFile(file, bytes) {
+    var tags = bytes ? parseID3(bytes) : emptyTags();
+    var url = null;
+    try { url = URL.createObjectURL(file); } catch (e) {}
+    var dur = tags.duration || (bytes ? estimateMp3Duration(bytes) : null) || 0;
+    var artUrl = null;
+    if (tags.art && tags.art.data && tags.art.data.length <= 5 * 1024 * 1024) {
+      try { artUrl = artDataUrl(tags.art); } catch (e) { artUrl = null; }
+    }
+    return { id: uid(), name: file.name, size: file.size || 0, kind: url ? 'file' : 'missing',
+             url: url, title: tags.title || '', artist: tags.artist || '', album: tags.album || '',
+             track: tags.track || '', year: tags.year || '', genre: tags.genre || '',
+             dur: dur || 0, freq: 0, path: file.webkitRelativePath || file.name, artUrl: artUrl };
+  }
+  function findMissingByName(name) {
+    var want = basename(name).toLowerCase();
+    for (var i = 0; i < tracks.length; i++) {
+      var t = tracks[i];
+      if (t.kind === 'missing' && basename(t.path || t.name).toLowerCase() === want) return t;
+    }
+    return null;
+  }
+  function fillMissing(missing, fresh) {
+    /* A re-added file upgrades its remembered / M3U entry in place. */
+    missing.kind = fresh.kind; missing.url = fresh.url; missing.size = fresh.size;
+    missing.name = fresh.name; missing.path = fresh.path;
+    ['title', 'artist', 'album', 'track', 'year', 'genre'].forEach(function (k) {
+      if (fresh[k]) missing[k] = fresh[k];
+    });
+    if (fresh.dur) missing.dur = fresh.dur;
+    if (fresh.artUrl) missing.artUrl = fresh.artUrl;
+    return missing;
+  }
+  function addFiles(fileList) {
+    var files = [];
+    Array.prototype.forEach.call(fileList || [], function (f) { if (f) files.push(f); });
+    if (!files.length) return;
+    var playlistFiles = files.filter(function (f) { return isPlaylistName(f.name); });
+    var audioFiles = files.filter(function (f) {
+      return !isPlaylistName(f.name) && isAudioName(f.name, f.type);
+    });
+    var ignored = files.length - playlistFiles.length - audioFiles.length;
+    status('Reading ' + files.length + ' file(s)…');
+
+    /* 1. Read + tag every audio file in the batch. */
+    var batch = [], ai = 0;
+    function readNextAudio() {
+      if (ai >= audioFiles.length) { readPlaylists(); return; }
+      var f = audioFiles[ai++];
+      readFileBytes(f, function (bytes) {
+        batch.push(trackFromFile(f, bytes));
+        readNextAudio();
+      });
+    }
+    /* 2. Read every M3U in the batch. */
+    var playlists = [], pi = 0;
+    function readPlaylists() {
+      if (pi >= playlistFiles.length) { merge(); return; }
+      var f = playlistFiles[pi++];
+      readFileBytes(f, function (bytes) {
+        var text = bytes ? decodeUtf8(bytes, 0, bytes.length) : '';
+        playlists.push({ name: f.name, entries: parseM3U(text) });
+        readPlaylists();
+      });
+    }
+    /* 3. Merge: M3U order first (matched by basename), then leftovers. */
+    function merge() {
+      var added = 0, filled = 0, matched = 0, missing = 0, usedBatch = {};
+      function takeFromBatch(name) {
+        var want = basename(name).toLowerCase();
+        for (var i = 0; i < batch.length; i++) {
+          if (!usedBatch[i] && basename(batch[i].name).toLowerCase() === want) {
+            usedBatch[i] = true; return batch[i];
+          }
+        }
+        return null;
+      }
+      function findLoaded(name) {
+        var want = basename(name).toLowerCase();
+        for (var i = 0; i < tracks.length; i++) {
+          var t = tracks[i];
+          if (t.kind === 'file' && basename(t.path || t.name).toLowerCase() === want) return t;
+        }
+        return null;
+      }
+      playlists.forEach(function (pl) {
+        pl.entries.forEach(function (e) {
+          var fresh = takeFromBatch(e.basename);
+          if (fresh) {
+            if (!fresh.title && e.title) fresh.title = e.title;
+            if (!fresh.artist && e.artist) fresh.artist = e.artist;
+            if (!fresh.album && e.album) fresh.album = e.album;
+            if (!fresh.dur && e.duration) fresh.dur = e.duration;
+            fresh.path = e.path;
+            var miss = findMissingByName(e.basename);
+            if (miss) { fillMissing(miss, fresh); filled++; }
+            else { tracks.push(fresh); added++; }
+            matched++;
+            return;
+          }
+          var loaded = findLoaded(e.basename);
+          if (loaded) {
+            /* Already in the playlist: add a playlist-order copy sharing
+               the same object URL (revocation checks for sharers). */
+            var copy = {};
+            for (var k in loaded) if (Object.prototype.hasOwnProperty.call(loaded, k)) copy[k] = loaded[k];
+            copy.id = uid();
+            if (e.title && !copy.title) copy.title = e.title;
+            if (e.artist && !copy.artist) copy.artist = e.artist;
+            if (e.album && !copy.album) copy.album = e.album;
+            if (e.duration && !copy.dur) copy.dur = e.duration;
+            copy.path = e.path;
+            tracks.push(copy); added++; matched++;
+            return;
+          }
+          if (!findMissingByName(e.basename)) {
+            tracks.push({ id: uid(), name: e.basename || e.path, size: 0, kind: 'missing',
+                          url: null, title: e.title || '', artist: e.artist || '',
+                          album: e.album || '', track: '', year: '', genre: '',
+                          dur: e.duration || 0, freq: 0, path: e.path, artUrl: null });
+            added++;
+          }
+          missing++;
+        });
+      });
+      batch.forEach(function (t, i) {
+        if (usedBatch[i]) return;
+        var miss = findMissingByName(t.name);
+        if (miss) { fillMissing(miss, t); filled++; }
+        else { tracks.push(t); added++; }
+      });
+      store(); render();
+      var msg = [];
+      if (added) msg.push('added ' + added + ' track(s)');
+      if (filled) msg.push('filled in ' + filled + ' missing entr' + (filled === 1 ? 'y' : 'ies'));
+      if (playlists.length) msg.push(matched + ' playlist entr' + (matched === 1 ? 'y' : 'ies') +
+        ' matched to files, ' + missing + ' missing');
+      if (ignored) msg.push(ignored + ' non-audio file(s) ignored');
+      status(msg.length ? 'Done: ' + msg.join('; ') + '. Click a track to play.'
+                        : 'Nothing added — no audio or .m3u files found.');
+      if (cur >= 0 && tracks[cur]) updateNow(tracks[cur]);
+    }
+    readNextAudio();
+  }
+  function addTones() {
+    [['Sample tone C4 (262 Hz)', 262], ['Sample tone E4 (330 Hz)', 330], ['Sample tone A4 (440 Hz)', 440]]
+      .forEach(function (s) {
+        tracks.push({ id: uid(), name: s[0], title: s[0], artist: '', album: '', track: '',
+                      year: '', genre: '', kind: 'sample', freq: s[1], dur: 8, size: 0,
+                      url: null, path: '', artUrl: null });
+      });
+    store(); render();
+    status('Added 3 generated SAMPLE tones (WebAudio).');
+  }
+  function download(name, text, mime) {
+    var u = null;
+    try { u = URL.createObjectURL(new Blob([text], { type: mime })); } catch (e) {}
+    var a = document.createElement('a');
+    a.href = u || ('data:' + mime + ';charset=utf-8,' + encodeURIComponent(text));
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    if (u) setTimeout(function () { try { URL.revokeObjectURL(u); } catch (e) {} }, 2000);
+  }
+  function importData(obj) {
+    if (!obj || obj.format !== 'jmusic' || !obj.tracks || obj.tracks.length === undefined)
+      throw new Error('Not a .jmusic file.');
+    var n = 0;
+    obj.tracks.forEach(function (t) { if (t && t.name) { tracks.push(revive(t)); n++; } });
+    store(); render();
+    return n;
+  }
+
+  /* ---------- wiring ---------- */
+  $('btnAdd').onclick = function () { $('fileIn').click(); };
+  $('fileIn').onchange = function () { addFiles(this.files); this.value = ''; };
+  $('btnFolder').onclick = function () { $('folderIn').click(); };
+  $('folderIn').onchange = function () { addFiles(this.files); this.value = ''; };
+  $('btnTones').onclick = addTones;
+  $('btnShuffle').onclick = function () {
+    shuffle = !shuffle;
+    this.textContent = 'Shuffle: ' + (shuffle ? 'on' : 'off');
+    this.className = shuffle ? 'on' : '';
+  };
+  $('btnRepeat').onclick = function () {
+    repeat = !repeat;
+    this.textContent = 'Repeat: ' + (repeat ? 'on' : 'off');
+    this.className = repeat ? 'on' : '';
+  };
+  $('btnViz').onclick = function () {
+    vizOn = !vizOn;
+    this.textContent = 'Visuals: ' + (vizOn ? 'on' : 'off');
+    this.className = vizOn ? 'on' : '';
+    $('viz').style.display = vizOn ? 'block' : 'none';
+    if (vizOn && playing) startViz(); else stopViz();
+    vizLabel();
+  };
+  $('viz').onclick = function () {
+    vizMode = (vizMode + 1) % VIZ_MODES.length;
+    vizModeSince = Date.now();
+    seedViz(); vizLabel();
+    if (!vizRunning) { vizTime += 0.5; drawViz(0.016); }
+  };
+  $('btnClear').onclick = function () {
+    stopAll();
+    var seen = {};
+    tracks.forEach(function (t) {
+      if (t.url && !seen[t.url]) { seen[t.url] = true; try { URL.revokeObjectURL(t.url); } catch (e) {} }
+    });
+    tracks = []; cur = -1;
+    updateNow(null); setProgress(0, 0); store(); render(); status('Playlist cleared.');
+  };
+  $('btnExportM3u').onclick = function () {
+    var r = buildM3U(tracks);
+    download('playlist.m3u', r.text, 'audio/x-mpegurl');
+    status('Exported playlist.m3u (' + r.written + ' track(s)' +
+      (r.written < tracks.length ? '; sample tones have no file and were skipped' : '') +
+      '). Paths are file names — keep the .m3u with the MP3s.');
+  };
+  $('btnExport').onclick = function () {
+    download('playlist.jmusic', JSON.stringify(exportData(tracks), null, 2), 'application/json');
+    status('Exported playlist metadata (' + tracks.length + ' tracks) to playlist.jmusic. Audio data is not included.');
+  };
+  $('btnImport').onclick = function () { $('impIn').click(); };
+  $('impIn').onchange = function () {
+    var f = this.files[0];
+    this.value = '';
+    if (!f) return;
+    var r = new FileReader();
+    r.onload = function () {
+      try {
+        status('Imported ' + importData(JSON.parse(String(r.result))) +
+          ' playlist entr(ies). File tracks need re-adding before they can play.');
+      } catch (e) { status('Import failed: ' + e.message); }
+    };
+    r.onerror = function () { status('Import failed: could not read file.'); };
+    r.readAsText(f);
+  };
+  $('btnPlay').onclick = pauseResume;
+  $('btnNext').onclick = function () {
+    var n = nextIndex();
+    if (n >= 0) playAt(n); else status('No next track.');
+  };
+  $('btnPrev').onclick = function () {
+    /* Restart the track if well into it, otherwise go back one. */
+    if (cur >= 0 && tracks[cur] && tracks[cur].kind === 'file' && audio.currentTime > 3) {
+      try { audio.currentTime = 0; } catch (e) {}
+      return;
+    }
+    if (cur > 0) playAt(cur - 1); else if (tracks.length) playAt(0);
+  };
+  $('prog').oninput = function () {
+    if (cur < 0) return;
+    var t = tracks[cur], frac = this.value / 1000;
+    if (t.kind === 'sample') {
+      if (playing) { stopTone(); playTone(t, frac * t.dur); }
+      else { toneOffset = frac * t.dur; setProgress(toneOffset, t.dur); }
+    } else if (isFinite(audio.duration) && audio.duration > 0) {
+      try { audio.currentTime = frac * audio.duration; } catch (e) {}
+    }
+  };
+  $('vol').oninput = function () {
+    audio.volume = this.value / 100;
+    if (gain) try { gain.gain.value = (this.value / 100) * 0.18; } catch (e) {}
+  };
+  audio.ontimeupdate = function () {
+    setProgress(audio.currentTime, audio.duration);
+    if (cur >= 0 && tracks[cur] && isFinite(audio.duration) && audio.duration > 0 &&
+        Math.abs((tracks[cur].dur || 0) - audio.duration) > 1.5) {
+      tracks[cur].dur = audio.duration;
+      store(); render();
+    }
+  };
+  audio.onloadedmetadata = function () {
+    if (cur >= 0 && tracks[cur] && isFinite(audio.duration) && audio.duration > 0) {
+      tracks[cur].dur = audio.duration;
+      store(); render();
+    }
+    setProgress(audio.currentTime || 0, audio.duration);
+  };
+  audio.onended = onEnded;
+  audio.onerror = function () {
+    if (cur >= 0 && tracks[cur] && tracks[cur].kind === 'file' && audio.src) {
+      playing = false; stopViz(); render();
+      status('Could not play that file (unsupported format?).');
+    }
+  };
+  /* Drag & drop anywhere on the page. */
+  try {
+    document.addEventListener('dragover', function (e) {
+      if (e.preventDefault) e.preventDefault();
+      document.body.className = 'drag';
+    });
+    document.addEventListener('dragleave', function () { document.body.className = ''; });
+    document.addEventListener('drop', function (e) {
+      if (e.preventDefault) e.preventDefault();
+      document.body.className = '';
+      if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length)
+        addFiles(e.dataTransfer.files);
+    });
+    window.addEventListener('resize', function () { if (!vizRunning && vizOn) drawViz(0.016); });
+  } catch (e) {}
+  if ('serviceWorker' in navigator) {
+    try { navigator.serviceWorker.register('./music-sw.js'); } catch (e) {}
+  }
+
+  seedViz();
+  load();
+  if (!tracks.length) addTones(); else render();
+  updateNow(null);
+  vizLabel();
+  drawViz(0.016); /* one still frame so the panel is not blank */
+})();
 </script></body></html>

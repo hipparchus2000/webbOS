@@ -59,7 +59,9 @@ answer, and a simulated mean answer entropy.
 Minimums, enforced by both harnesses (exit code / `eval gate:`):
 retrieval ≥ 0.95, branch ≥ 0.85, answer ≥ 0.95,
 hallucination detection = 1.00, citation = 1.00,
-grounding ≥ 0.50. `scripts/eval-rag.py --baseline eval/baseline.json`
+grounding ≥ 0.50. The host harness additionally gates the
+spurious-probe rate (below) at ≤ 0.05.
+`scripts/eval-rag.py --baseline eval/baseline.json`
 additionally fails if any gated metric drops below the committed
 baseline. Tighten the gate as corpus and model improve; never
 loosen it silently.
@@ -92,6 +94,22 @@ don't-know into a grounded-sounding wrong answer. Fix, in
 two distinct query terms or a title match before any passage is
 returned. Retrieval accuracy went 0.9375 → 1.0000; the two
 dontknow cases that exposed it stay in the set as regression cases.
+
+Retrieval scoring is IDF-weighted (15 Dec 2026): per matched
+term, `idf * (2.5 if in title + 0.5 * min(body hits, 3))` with
+BM25-style `idf = ln(1 + (N - df + 0.5) / (df + 0.5))` capped at
+3.0, and a candidate must clear both a minimum score (2.0) and a
+minimum coverage (0.33 of the query's total IDF mass matched).
+Before this, ~30% of TruthfulQA/HaluEval questions — none of
+which the 12-article seed corpus answers — retrieved a spurious
+seed article on a couple of generic shared terms, which would
+have grounded a wrong answer instead of an honest don't-know.
+After: **spurious rate 0.0171 (TruthfulQA 19/790, HaluEval
+3/495)**, with all 28 local+probe real hits and the 37/37 gate
+unchanged. `scripts/eval-rag.py` reports and gates this rate on
+every run; kernel `knowledge.rs` implements the identical
+scoring (df from posting-run length on the indexed store, exact
+df on text stores).
 
 Branch accuracy is 0.9459, not 1.0, by design: two local cases
 carry borderline simulated entropies (0.80, 0.90 nats) below the

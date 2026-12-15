@@ -46,6 +46,22 @@ input[type=time] { width:130px; }
 .alarm-item.off { opacity:.55; }
 .note { font-size:13px; color:#555; line-height:1.5; }
 .status-bar { background:#212f3d; color:#d6dbdf; padding:5px 12px; font-size:13px; }
+
+/* screenshot-review fixes: explicit line-height (heading clipping), DOM clock
+   face instead of canvas, panels shown via inline style not .panel.open */
+.panel { display:block; }
+.panel h2 { line-height:1.45; padding-top:5px; }
+.toolbar .title { line-height:1.45; }
+.digital { line-height:1.25; padding-top:6px; }
+.date-line { line-height:1.45; }
+.big { line-height:1.25; padding-top:6px; }
+.face { position:relative; width:300px; height:300px; max-width:90vw; margin:12px auto; border:4px solid #212f3d; border-radius:150px; background:#fdfefe; }
+.face .num { position:absolute; width:36px; height:28px; margin:-14px 0 0 -18px; text-align:center; font-size:22px; font-weight:700; color:#212f3d; line-height:28px; }
+.face .hand { position:absolute; left:50%; bottom:50%; background:#212f3d; border-radius:3px; transform-origin:50% 100%; }
+#hand-h { width:8px; height:80px; margin-left:-4px; }
+#hand-m { width:5px; height:116px; margin-left:-2px; }
+#hand-s { width:2px; height:130px; margin-left:-1px; background:#c0392b; }
+.face .pin { position:absolute; left:50%; top:50%; width:14px; height:14px; margin:-7px 0 0 -7px; border-radius:7px; background:#c0392b; }
 </style>
 </head>
 <body>
@@ -63,14 +79,14 @@ input[type=time] { width:130px; }
 <div class="content">
   <div class="msg" id="msg"></div>
 
-  <section class="panel open" id="panel-clock">
+  <div class="panel" id="panel-clock" style="display:block">
     <h2>Clock</h2>
     <div class="digital" id="digital">--:--:--</div>
     <div class="date-line" id="date-line"></div>
-    <canvas id="analogue" width="320" height="320">Analogue clock (canvas not supported in this browser)</canvas>
-  </section>
+    <div class="face" id="face"><div class="hand" id="hand-h"></div><div class="hand" id="hand-m"></div><div class="hand" id="hand-s"></div><div class="pin"></div></div>
+  </div>
 
-  <section class="panel" id="panel-timer">
+  <div class="panel" id="panel-timer" style="display:none">
     <h2>Timer</h2>
     <div class="row">
       <label>Hours <input type="number" id="timer-h" min="0" max="99" value="0"></label>
@@ -90,9 +106,9 @@ input[type=time] { width:130px; }
       <button class="quick" data-secs="600">10 minutes</button>
       <button class="quick" data-secs="1800">30 minutes</button>
     </div>
-  </section>
+  </div>
 
-  <section class="panel" id="panel-stopwatch">
+  <div class="panel" id="panel-stopwatch" style="display:none">
     <h2>Stopwatch</h2>
     <div class="big" id="sw-display">00:00.0</div>
     <div class="row">
@@ -102,9 +118,9 @@ input[type=time] { width:130px; }
       <button id="btn-sw-reset" class="secondary">Reset stopwatch</button>
     </div>
     <ol class="laps" id="laps"></ol>
-  </section>
+  </div>
 
-  <section class="panel" id="panel-alarms">
+  <div class="panel" id="panel-alarms" style="display:none">
     <h2>Alarms</h2>
     <div class="row">
       <label>Time <input type="time" id="alarm-time" value="07:00"></label>
@@ -114,7 +130,7 @@ input[type=time] { width:130px; }
     <div class="alarms" id="alarm-list"></div>
     <p class="note">Alarms are saved in this browser and ring while this page is open.
     They cannot ring if the page or browser is closed — that is an honest limit of a web page.</p>
-  </section>
+  </div>
 </div>
 <div class="status-bar"><span id="status"></span></div>
 <script>
@@ -266,52 +282,42 @@ tabs.forEach(function(name){
     tabs.forEach(function(n){
       $('tab-' + n).className = n === name ? 'active' : '';
       $('panel-' + n).className = 'panel' + (n === name ? ' open' : '');
+      $('panel-' + n).style.display = n === name ? 'block' : 'none';
     });
   };
 });
 
-/* Analogue clock */
-function drawAnalogue(d){
-  var canvas = $('analogue');
-  if (!canvas.getContext) return;
-  var ctx;
-  try { ctx = canvas.getContext('2d'); } catch (e) { return; }
-  if (!ctx) return;
-  var cx = 160, cy = 160, r = 150, i, ang;
-  ctx.clearRect(0, 0, 320, 320);
-  ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2);
-  ctx.fillStyle = '#fdfefe'; ctx.fill();
-  ctx.lineWidth = 4; ctx.strokeStyle = '#212f3d'; ctx.stroke();
-  ctx.fillStyle = '#212f3d'; ctx.font = 'bold 22px sans-serif';
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+/* Analogue clock: plain DOM face (numerals + rotated hand divs), no canvas.
+   Canvas/compound-selector rendering left this panel blank in the LenaOS
+   browser; DOM + inline styles degrade gracefully everywhere. */
+var faceBuilt = false;
+function buildFace(){
+  if (faceBuilt) return;
+  faceBuilt = true;
+  var face = $('face'), i, ang, s;
   for (i = 1; i <= 12; i++){
-    ang = i * Math.PI / 6 - Math.PI / 2;
-    ctx.fillText(String(i), cx + Math.cos(ang) * (r - 26), cy + Math.sin(ang) * (r - 26));
+    ang = i * Math.PI / 6;
+    s = document.createElement('span');
+    s.className = 'num';
+    s.textContent = String(i);
+    s.style.left = (50 + 40 * Math.sin(ang)) + '%';
+    s.style.top = (50 - 40 * Math.cos(ang)) + '%';
+    face.appendChild(s);
   }
-  for (i = 0; i < 60; i++){
-    ang = i * Math.PI / 30;
-    ctx.beginPath();
-    ctx.lineWidth = i % 5 === 0 ? 3 : 1;
-    ctx.strokeStyle = '#5d6d7e';
-    ctx.moveTo(cx + Math.sin(ang) * (r - (i % 5 === 0 ? 14 : 8)), cy - Math.cos(ang) * (r - (i % 5 === 0 ? 14 : 8)));
-    ctx.lineTo(cx + Math.sin(ang) * (r - 4), cy - Math.cos(ang) * (r - 4));
-    ctx.stroke();
-  }
-  function hand(fraction, length, width, colour){
-    var a = fraction * Math.PI * 2 - Math.PI / 2;
-    ctx.beginPath(); ctx.lineWidth = width; ctx.strokeStyle = colour; ctx.lineCap = 'round';
-    ctx.moveTo(cx, cy);
-    ctx.lineTo(cx + Math.cos(a) * length, cy + Math.sin(a) * length);
-    ctx.stroke();
-  }
+}
+function setHand(id, fraction){
+  var el = $(id), deg = 'rotate(' + (fraction * 360) + 'deg)';
+  el.style.transform = deg;
+  el.style.webkitTransform = deg;
+}
+function drawAnalogue(d){
+  buildFace();
   var secs = d.getSeconds() + d.getMilliseconds() / 1000;
   var mins = d.getMinutes() + secs / 60;
   var hrs = (d.getHours() % 12) + mins / 60;
-  hand(hrs / 12, r * 0.52, 8, '#212f3d');
-  hand(mins / 60, r * 0.78, 5, '#212f3d');
-  hand(secs / 60, r * 0.86, 2, '#c0392b');
-  ctx.beginPath(); ctx.arc(cx, cy, 6, 0, Math.PI * 2);
-  ctx.fillStyle = '#c0392b'; ctx.fill();
+  setHand('hand-h', hrs / 12);
+  setHand('hand-m', mins / 60);
+  setHand('hand-s', secs / 60);
 }
 
 /* Timer */
@@ -346,7 +352,10 @@ $('btn-timer-reset').onclick = function(){
   }
   showMsg('Timer reset.', 'ok'); renderTimer();
 };
-var quickBtns = document.getElementsByClassName('quick');
+var quickBtns = [];
+var allBtns = document.getElementsByTagName('button');
+for (var qj = 0; qj < allBtns.length; qj++)
+  if ((' ' + allBtns[qj].className + ' ').indexOf(' quick ') >= 0) quickBtns.push(allBtns[qj]);
 for (var qi = 0; qi < quickBtns.length; qi++) quickBtns[qi].onclick = (function(btn){
   return function(){
     var secs = +btn.getAttribute('data-secs');

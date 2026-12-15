@@ -306,3 +306,64 @@ QEMU was absent from the VM, so the office-apps pipeline and
 platformtest could not run; all 29 vendored apps/games were
 loaded in the host harness instead — clean except timer
 errors in the two capybara games (not previously QEMU-verified).
+
+## Reftests + WebSocket transport + DOM — 15 Dec 2026
+
+The three remaining care items, subset-verified (full suites
+still intermittent cadence):
+
+- **CSS layout reftest path built.** The harness renders each
+  WPT reftest and its `rel=match`/`mismatch` reference through
+  the real html/css/layout/render pipeline at 800x600 and
+  pixel-compares (channel tolerance 1, fuzzy meta honoured,
+  exact-diff also recorded). `run.py --suite reftest
+  --filter css/CSS2`, `analyse.py` summarises per area.
+  Caveats: linked CSS/@import/img are harness-supplied from
+  the local clone (the kernel does not fetch them yet), stub
+  fixed-metric fonts, no iframe sub-rendering.
+  First subsets: css/CSS2 107/416 (25.7%), css/css-flexbox
+  224/1013 (22.1%). Dominant failure was systematic:
+  explicit-vs-implied `<head>`/`<body>` pairs passed 0%.
+  Root cause was a tokenizer bug — the doctype's closing `>`
+  was left as a stray text node, first body child of every
+  implied-structure page, shifting layout by one line
+  (19px). Fixed, plus implied head/body normalisation
+  (head-content elements before body content go to an
+  implicit head). After: **css/CSS2 129/416 (31.0%),
+  css/css-flexbox 239/1013 (23.6%)**, exact-pixel identical
+  for nearly all passes. Remaining failures are genuine
+  layout gaps (abspos/floats/tables/percentage heights/
+  writing-mode) and SVG `<img>` not decoded.
+- **WebSocket transport** (was API surface only):
+  RFC 6455 client in-tree (`net/http/websocket.rs`) over TCP,
+  TLS 1.3 for wss (non-blocking `TlsStream::try_read`).
+  Handshake verifies Sec-WebSocket-Accept, subprotocol
+  negotiation, Origin; masked client frames; fragmentation
+  reassembly (16MiB cap); ping->pong; close echo/handshake;
+  protocol violations fail the connection. JS wiring:
+  open/message (text, Blob/ArrayBuffer per binaryType)/
+  error/close events, send text/binary/Blob/typed array,
+  close code/reason validation, DOMException names
+  (InvalidStateError/InvalidAccessError/SyntaxError).
+  DHCP is started on first use like fetch/XHR.
+  Verified end-to-end in QEMU against a host echo server
+  (`tests/websocket_dom.py`): handshake+subprotocol, masked
+  text/binary echo, fragmented message, ping/pong, clean
+  close 1000 wasClean, refused connection error+1006.
+  wss is code-complete but not yet exercised against a live
+  TLS server. WPT websockets subset in the (networkless)
+  harness: 110/340 (32.4%) — transport itself is not
+  measurable there; WebSocketStream/AbortController absent.
+- **DOM core exactness beyond basics:** Node constants on
+  the interface and instances, `namespaceURI`/`prefix`/
+  `baseURI`, `attributes` NamedNodeMap (item/getNamedItem/
+  getNamedItemNS, snapshot not live), get/set/remove
+  AttributeNode, get/set/remove/hasAttributeNS,
+  `compareDocumentPosition`, `getRootNode`, `normalize`,
+  `isEqualNode`, `hasAttributes`, `document.doctype`/
+  `childNodes`/`firstChild`/`lastChild`/`implementation`
+  stubs, `createAttribute` (InvalidCharacterError),
+  `adoptNode`, `importNode`. WPT dom/nodes subset:
+  **452/4803 (9.4%), was 326/4503 (7.2%)**. Still weak:
+  live NodeList/HTMLCollection (snapshots instead),
+  createElementNS validation, mutation observers.

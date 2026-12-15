@@ -24,6 +24,15 @@
 .vbar{color:#fff;padding:8px;display:flex;gap:6px;align-items:center;flex-wrap:wrap}
 .vbar button{background:#9b59b6;color:#fff;border:0;padding:6px 12px;border-radius:4px;cursor:pointer}
 #vname{flex:1;font-size:13px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+
+/* screenshot-review fixes: grid auto-fill/minmax collapses to one narrow
+   column in LenaOS browser -> flex-wrap with fixed-width cards; badge below */
+#grid{display:flex;flex-wrap:wrap;align-content:flex-start}
+.card{width:170px;margin:0 12px 12px 0}
+.cap{white-space:normal;overflow:visible;text-overflow:clip;word-wrap:break-word;line-height:1.45}
+.badge{display:inline-block;margin-top:3px;line-height:1.6;vertical-align:middle}
+.empty{width:100%}
+.bar b{line-height:1.45}
 </style></head><body>
 <div class="bar"><b>Photos</b>
 <button id="btnAdd">Add photos…</button><input type="file" id="fileIn" accept="image/*" multiple style="display:none">
@@ -59,7 +68,7 @@ function addSamples(){var hues=[265,200,140,25];for(var i=0;i<4;i++)
 function render(){var g=$('grid');g.innerHTML='';
  if(!photos.length)g.innerHTML='<div class="empty">No photos yet. Use “Add photos…” or add sample placeholders.</div>';
  photos.forEach(function(p,i){var d=document.createElement('div');d.className='card'+(p.id===selId?' sel':'');
-  d.innerHTML='<img alt=""><div class="cap">'+(p.sample?'<span class="badge">SAMPLE</span> ':'')+esc(p.name)+'</div>';
+  d.innerHTML='<img alt=""><div class="cap">'+esc(p.name)+(p.sample?'<div><span class="badge">SAMPLE</span></div>':'')+'</div>';
   d.getElementsByTagName('img')[0].src=p.dataUrl;
   d.onclick=function(){selId=p.id;render();};
   d.ondblclick=function(){openViewer(i);};g.appendChild(d);});

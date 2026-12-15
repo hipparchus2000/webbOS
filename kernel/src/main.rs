@@ -1451,15 +1451,14 @@ fn process_platform_command(cmd_str: &str) -> bool {
         }
         "locale" => {
             if let Some(layout) = rest.strip_prefix("layout ") {
-                match layout.trim() {
-                    "uk" => platform::set_keyboard_layout(KeyboardLayout::Uk),
-                    "us" => platform::set_keyboard_layout(KeyboardLayout::Us),
-                    _ => println!("Usage: locale layout uk|us"),
+                match KeyboardLayout::from_name(layout.trim()) {
+                    Some(l) => platform::set_keyboard_layout(l),
+                    None => println!("Usage: locale layout uk|us|es|de|fr"),
                 }
             } else if !rest.is_empty() {
                 match Locale::from_name(rest) {
                     Some(loc) => platform::set_locale(loc),
-                    None => println!("Usage: locale en-GB|en-US|de-DE | locale layout uk|us"),
+                    None => println!("Usage: locale en-GB|en-US|es|de|fr|pt|it|nl|pl|ru|zh|ja | locale layout uk|us|es|de|fr"),
                 }
             }
             let rtc = crate::drivers::timer::read_rtc();
@@ -1471,6 +1470,9 @@ fn process_platform_command(cmd_str: &str) -> bool {
                 platform::format_int(1234567),
                 platform::format_money(123456)
             );
+            println!("locale sample: {} / {} / {}",
+                platform::message("welcome"), platform::message("settings"),
+                platform::message("weather"));
             true
         }
         "pdf" => {
@@ -1981,6 +1983,10 @@ fn process_command(cmd: &[u8]) {
     if cmd_str == "jobs" || cmd_str.starts_with("jobs ") {
         // Scheduled inference jobs (same backend as Settings pane).
         scheduler::handle_command(cmd_str.strip_prefix("jobs").unwrap_or("").trim());
+        return;
+    }
+    if cmd_str == "store" || cmd_str.starts_with("store ") {
+        platform::appstore::handle_command(cmd_str.strip_prefix("store").unwrap_or("").trim());
         return;
     }
     if cmd_str.starts_with("dns ") {

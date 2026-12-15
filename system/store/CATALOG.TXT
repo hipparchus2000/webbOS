@@ -1,0 +1,10 @@
+unit-converter|UNITCONV.HTM|1.0.0|0d25cdfb754cc279f791981a7fe0a704f02609edf0242beb7bd918ab5a89cb66|none|Unit Converter
+tip-splitter|TIPSPLIT.HTM|1.0.0|840723608f9c3bc6429ff7b2147358a67c37b3c34b9c59119ced215e37b416b9|none|Tip Splitter
+password-generator|PASSWORD.HTM|1.0.0|7f3065d0d5d716efa1410ebf03cbf03f7ae7e65d34da62dd38f0a34f84d597d7|none|Password Generator
+pomodoro|POMODORO.HTM|1.0.0|bbf116e3f93139980ea58818ee8a25fe51ff377be4cbb1f5ee1e0de70e667f04|notifications (optional)|Pomodoro Timer
+habit-tracker|HABITTRA.HTM|1.0.0|29dfe6c7dfeb9f49bdb1d9659e4334e68b4c9ffec3cd7a4cc4605fea1b7ac13c|local storage|Habit Tracker
+shopping-list|SHOPPING.HTM|1.0.0|b07efe1de720708ec2d5d7ec757009db6f0034f582ec5ba644b792352af6594c|local storage|Shopping List
+dice-roller|DICEROLL.HTM|1.0.0|de04a161c5a063dcde44316a0d6e272d7060cfffcfaa0194a2468f20cd87efa6|none|Dice Roller
+metronome|METRONOM.HTM|1.0.0|1d476b469f4451adb79ac43a41a01375912b433c10245e32c535ec8772260b03|audio|Metronome
+colour-picker|COLOURPI.HTM|1.0.0|501d405ff9000b6031615d6a4972d40cf87bdbbc3858650f4d669f55f5a628c0|local storage|Colour Picker
+morse-code|MORSECOD.HTM|1.0.0|60c02c25d070734afb38cbbf03bccb0f3a5be6c5041fec2f42d6a583369c4cc9|none|Morse Code

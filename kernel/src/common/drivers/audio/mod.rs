@@ -19,6 +19,7 @@
 
 pub mod ac97;
 pub mod hda;
+pub mod mp3;
 pub mod pcm;
 pub mod tts;
 
@@ -735,6 +736,59 @@ pub fn handle_command(rest: &str) {
                 Err(e) => println!("[audio] TONE FAILED: {}", e),
             }
         }
+        "mp3" | "mp3info" => {
+            // `audio mp3 <path>` — decode an MP3 file from the boot
+            // disk with the in-tree Layer III decoder (mp3.rs, no
+            // external crates) and play it (mono mixdown through
+            // the usual PCM path). `audio mp3info <path>` probes
+            // and decodes without playing, printing PCM stats —
+            // the headless proof where there is no audio device.
+            let path = parts.next().unwrap_or("");
+            if path.is_empty() {
+                println!("Usage: audio {} <path>", sub);
+                return;
+            }
+            let data = match crate::fs::boot_disk::read_file(path) {
+                Some(d) => d,
+                None => {
+                    println!("[audio] MP3 FAILED: cannot read {}", path);
+                    return;
+                }
+            };
+            let info = match mp3::probe(&data) {
+                Some(i) => i,
+                None => {
+                    println!("[audio] MP3 FAILED: no MPEG Layer III frames in {}", path);
+                    return;
+                }
+            };
+            println!("[audio] mp3 {}: {} Hz, {} ch, ~{} kbps, ~{} ms, {} bytes",
+                path, info.sample_rate, info.channels, info.bitrate_kbps,
+                info.duration_ms, data.len());
+            match mp3::decode(&data) {
+                Ok((samples, rate, channels)) => {
+                    let frames = samples.len() / channels.max(1) as usize;
+                    // Mono mixdown for the PCM playback path.
+                    let mono: alloc::vec::Vec<i16> = if channels >= 2 {
+                        samples.chunks_exact(2)
+                            .map(|c| ((c[0] as i32 + c[1] as i32) / 2) as i16)
+                            .collect()
+                    } else {
+                        samples
+                    };
+                    println!("[audio] mp3 decoded: {} frames at {} Hz rms {} peak {} checksum {:016x}",
+                        frames, rate, pcm::rms(&mono) as u32, pcm::peak(&mono),
+                        pcm::pcm_checksum(&mono));
+                    if sub == "mp3" {
+                        match play_pcm(&mono, rate) {
+                            Ok(used) => println!("[audio] mp3 played via {}", used),
+                            Err(e) => println!("[audio] MP3 PLAY FAILED: {}", e),
+                        }
+                    }
+                }
+                Err(e) => println!("[audio] MP3 DECODE FAILED: {}", e),
+            }
+        }
         "blip" => {
             match thinking_blip() {
                 Ok(used) => println!("[audio] blip played via {}", used),
@@ -837,7 +891,7 @@ pub fn handle_command(rest: &str) {
             }
         }
         _ => {
-            println!("Usage: audio [info|probe|tone [freq_hz [dur_ms [hda|ac97|usb|auto]]]|say <text...>|saypiper [model.gguf] <text...>|phon <text...>|blip|vadtest|record [ms [hda|usb|auto]]]");
+            println!("Usage: audio [info|probe|tone [freq_hz [dur_ms [hda|ac97|usb|auto]]]|say <text...>|saypiper [model.gguf] <text...>|phon <text...>|mp3 <path>|mp3info <path>|blip|vadtest|record [ms [hda|usb|auto]]]");
             println!("  audio info   - Probe (once) and show audio devices");
             println!("  audio probe  - Re-probe audio devices");
             println!("  audio tone   - Play a sine tone (default 440 Hz, 500 ms, auto backend)");

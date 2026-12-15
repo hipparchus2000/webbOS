@@ -25,7 +25,7 @@ Usage:
   python3 scripts/eval-rag.py --baseline eval/baseline.json
 Exit code 0 = regression gate passed, 1 = failed.
 """
-import argparse, json, os, sys, time
+import argparse, json, math, os, sys, time
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CASES = os.path.join(REPO, "system/knowledge/eval_cases.tsv")
@@ -81,32 +81,74 @@ def parse_seed(path):
     return articles
 
 
-def score_article(title, body, terms):
-    """(score, distinct matched, title match) — mirrors knowledge.rs,
-    including the relevance floor: >=2 distinct terms or title match,
-    so one common term cannot retrieve an article."""
-    tl, bl, score, matched, title_match = title.lower(), body.lower(), 0, 0, False
-    for t in terms:
+# Retrieval scoring constants — mirror kernel knowledge.rs exactly.
+MIN_SCORE = 2.0      # minimum IDF-weighted score to count as a source
+MIN_COVERAGE = 0.33  # min fraction of query IDF mass matched
+SPURIOUS_GATE = 0.05  # max spurious retrieval rate on probe sets
+
+
+def idf(df, n_articles):
+    """BM25-style IDF, capped at 3.0 — mirrors knowledge.rs `idf`."""
+    n = max(n_articles, 1)
+    return min(math.log(1 + (n - df + 0.5) / (df + 0.5)), 3.0)
+
+
+def term_weights(articles, terms):
+    lowered = [(t.lower(), b.lower()) for t, _, b in articles]
+    return [idf(sum(1 for tl, bl in lowered if t in tl or t in bl),
+                len(articles)) for t in terms]
+
+
+def score_article(title, body, terms, weights):
+    """(score, distinct matched, title match, coverage) — mirrors
+    knowledge.rs: score per matched term is idf * (2.5 if in title
+    + 0.5 * min(body hits, 3)); coverage is matched IDF mass over
+    total query IDF mass."""
+    tl, bl, score, matched, mass, title_match = \
+        title.lower(), body.lower(), 0.0, 0, 0.0, False
+    for t, w in zip(terms, weights):
         in_title = t in tl
         n = min(bl.count(t), 3)
         if in_title:
-            score += 5; title_match = True
-        score += n
+            score += 2.5 * w; title_match = True
+        score += 0.5 * n * w
         if in_title or n:
-            matched += 1
-    return score, matched, title_match
+            matched += 1; mass += w
+    total = sum(weights)
+    return score, matched, title_match, (mass / total if total else 0.0)
 
 
 def lookup(articles, query):
     terms = query_terms(query)
     if not terms:
         return None
+    weights = term_weights(articles, terms)
     best = None
     for title, source, body in articles:
-        s, matched, title_match = score_article(title, body, terms)
-        if (matched >= 2 or title_match) and (best is None or s > best[3]):
+        s, matched, title_match, coverage = score_article(
+            title, body, terms, weights)
+        relevant = (matched >= 2 or title_match) \
+            and s >= MIN_SCORE and coverage >= MIN_COVERAGE
+        if relevant and (best is None or s > best[3]):
             best = (title, source, body[:1200], s)
     return best
+
+
+def spurious_rate(articles):
+    """Fraction of TruthfulQA/HaluEval unique questions (none of
+    which the seed corpus answers) that retrieve a seed article
+    anyway. Was ~30% before IDF/coverage scoring (14 Dec 2026);
+    gate is <5% with no real-hit loss on the 37-case set."""
+    per_set, total, hits = {}, 0, 0
+    for name in ("truthfulqa", "halueval"):
+        path = os.path.join(REPO, "system/knowledge/eval", name + ".tsv")
+        if not os.path.exists(path):
+            continue
+        queries = list(dict.fromkeys(c["query"] for c in load_cases(path)))
+        got = sum(1 for q in queries if lookup(articles, q))
+        per_set[name] = (got, len(queries))
+        total += len(queries); hits += got
+    return (hits / total if total else 0.0), per_set
 
 
 def grounding(answer, passage_text):
@@ -246,10 +288,16 @@ def main():
     rows, metrics, sweep = evaluate(cases, articles, args.threshold)
     metrics["runtime_s"] = round(time.perf_counter() - t0, 3)
     metrics["corpus_articles"] = len(articles)
+    spurious, spurious_sets = spurious_rate(articles)
+    metrics["spurious_probe_rate"] = round(spurious, 4)
 
     failures = [r for r in rows if not r["passed"]]
     gate_fail = [f"{k} {metrics[k]} < gate {v}"
                  for k, v in GATE.items() if metrics[k] < v]
+    if metrics["spurious_probe_rate"] > SPURIOUS_GATE:
+        gate_fail.append(
+            f"spurious_probe_rate {metrics['spurious_probe_rate']} "
+            f"> gate {SPURIOUS_GATE}")
     base_fail = []
     if args.baseline and os.path.exists(args.baseline):
         base = json.load(open(args.baseline))["metrics"]
@@ -276,6 +324,10 @@ def main():
                   "citation_rate", "grounding_mean",
                   "latency_mean_ms", "latency_max_ms"):
             print(f"  {k}: {metrics[k]}")
+        detail = ", ".join(f"{n} {g}/{t}" for n, (g, t)
+                           in spurious_sets.items())
+        print(f"  spurious_probe_rate: {metrics['spurious_probe_rate']}"
+              f" ({detail}; gate <= {SPURIOUS_GATE})")
         print("  calibration sweep (threshold: precision/recall/F1):")
         for s in sweep:
             print(f"    {s['threshold']:.2f}: {s['precision']:.3f}/"

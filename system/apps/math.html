@@ -15,7 +15,7 @@
         * { margin: 0; padding: 0; box-sizing: border-box; }
         body {
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-            background: #f5f5f5; min-height: 100vh; display: flex; flex-direction: column;
+            background: #f5f5f5; min-height: 100vh; line-height: 1.5;
         }
         .toolbar {
             background: #2c3e50; color: white; padding: 8px 10px;
@@ -23,51 +23,58 @@
         }
         .toolbar button {
             background: #3498db; color: white; border: none; padding: 7px 11px;
-            border-radius: 4px; cursor: pointer; font-size: 13px;
+            border-radius: 4px; cursor: pointer; font-size: 13px; line-height: 1.5; min-height: 36px;
         }
         .toolbar button:hover { background: #2980b9; }
         .toolbar button:disabled { background: #7f8c8d; cursor: default; }
         .toolbar .sep { width: 1px; align-self: stretch; background: #5d6d7e; margin: 2px 2px; }
         .toolbar .title { font-weight: 600; font-size: 15px; margin-right: 6px; }
         .toolbar label { font-size: 13px; }
-        main { flex: 1; display: flex; flex-direction: column; gap: 10px; padding: 12px; max-width: 1100px; width: 100%; margin: 0 auto; }
-        .panel { background: white; border: 1px solid #bdc3c7; border-radius: 6px; padding: 12px; }
-        .panel h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: #5d6d7e; margin-bottom: 8px; }
+        main { display: block; padding: 12px; max-width: 1100px; width: 100%; margin: 0 auto; }
+        .panel { display: block; background: white; border: 1px solid #bdc3c7; border-radius: 6px; padding: 14px 12px; margin-bottom: 12px; overflow: hidden; }
+        .panel h2 { font-size: 13px; line-height: 1.7; padding: 3px 0 5px; text-transform: uppercase; letter-spacing: .05em; color: #5d6d7e; margin-bottom: 8px; }
         #source {
             width: 100%; min-height: 84px; padding: 10px; border: 1px solid #bdc3c7; border-radius: 4px;
             font-family: 'Courier New', monospace; font-size: 16px; line-height: 1.45; resize: vertical;
         }
         #source:focus { outline: 2px solid #3498db; border-color: transparent; }
         #preview {
-            min-height: 110px; display: flex; align-items: center; justify-content: center;
-            overflow-x: auto; padding: 18px 10px; font-size: 28px; color: #1a1a1a;
+            min-height: 72px; display: block; text-align: center;
+            overflow-x: auto; padding: 20px 10px; font-size: 28px; line-height: 1.7;
+            color: #1a1a1a; word-break: break-word;
         }
-        #preview math { max-width: 100%; }
+        #preview .frac { display: inline-block; vertical-align: middle; text-align: center; margin: 0 4px; }
+        #preview .frac-num { display: block; padding: 0 8px 3px; border-bottom: 2px solid #1a1a1a; line-height: 1.4; }
+        #preview .frac-den { display: block; padding: 3px 8px 0; line-height: 1.4; }
+        #preview .radicand { border-top: 2px solid #1a1a1a; padding: 2px 4px 0; }
+        #preview sup, #preview sub { font-size: 62%; line-height: 1.2; }
         .error {
             display: none; background: #fdedec; border: 1px solid #e74c3c; color: #922b21;
             border-radius: 4px; padding: 9px 11px; font-size: 14px; margin-top: 8px;
         }
         .error.open { display: block; }
         .error pre { font-family: 'Courier New', monospace; font-size: 13px; margin-top: 5px; white-space: pre-wrap; word-break: break-all; }
-        .palette-group { margin-bottom: 8px; }
-        .palette-group .group-label { font-size: 12px; color: #5d6d7e; margin-bottom: 4px; }
+        .palette-group { display: block; margin-bottom: 12px; }
+        .palette-group .group-label { font-size: 12px; line-height: 1.7; padding: 3px 0; color: #5d6d7e; margin-bottom: 5px; }
         .palette { display: flex; flex-wrap: wrap; gap: 4px; }
         .palette button {
             background: #ecf0f1; border: 1px solid #bdc3c7; border-radius: 4px; cursor: pointer;
-            min-width: 38px; padding: 6px 8px; font-size: 16px; font-family: Georgia, 'Times New Roman', serif;
+            min-width: 46px; min-height: 38px; padding: 8px 9px; margin: 0 4px 5px 0;
+            font-size: 13px; line-height: 1.45; font-family: inherit;
         }
         .palette button:hover { background: #d6eaf8; border-color: #3498db; }
         .examples { display: flex; flex-wrap: wrap; gap: 6px; }
         .examples button {
             background: #eaf2f8; border: 1px solid #aed6f1; color: #1a5276; border-radius: 20px;
-            padding: 6px 13px; cursor: pointer; font-size: 13px;
+            padding: 8px 13px; margin: 0 5px 6px 0; min-height: 38px; line-height: 1.5; cursor: pointer; font-size: 13px;
         }
         .examples button:hover { background: #d6eaf8; }
         #mathmlOut {
             width: 100%; min-height: 90px; padding: 9px; border: 1px solid #d5dbdb; border-radius: 4px;
             font-family: 'Courier New', monospace; font-size: 12px; background: #fafafa; resize: vertical;
         }
-        .preview-controls { display: flex; gap: 16px; align-items: center; flex-wrap: wrap; font-size: 13px; color: #555; }
+        .preview-controls { display: block; margin-top: 10px; line-height: 1.7; font-size: 13px; color: #555; }
+        .preview-controls label { margin-right: 18px; }
         .status-bar {
             background: #2c3e50; color: #ecf0f1; padding: 5px 12px; font-size: 13px;
             display: flex; gap: 22px; flex-wrap: wrap; min-height: 28px; align-items: center;
@@ -92,18 +99,18 @@
 </head>
 <body>
     <div class="toolbar">
-        <span class="title">∑ Math</span>
-        <button onclick="saveJMath()" title="Save .jmath (Ctrl+S)">💾 Save</button>
-        <button onclick="loadFile()" title="Load .jmath, .odf formula, .mml, or .tex/.txt (Ctrl+O)">📂 Load</button>
-        <button onclick="exportODF()" title="Export as ODF formula (.odf, LibreOffice Math)">⬇ ODF</button>
-        <button onclick="importODF()" title="Import an ODF formula (.odf) or MathML (.mml) file">⬆ ODF</button>
-        <button onclick="downloadMML()" title="Download MathML (.mml)">⬇ .mml</button>
-        <button onclick="copyMathML()" title="Copy MathML to clipboard">📋 MathML</button>
-        <button onclick="copyHTML()" title="Copy HTML (MathML wrapped in a div) to clipboard">📋 HTML</button>
-        <button onclick="window.print()" title="Print formula">🖨 Print</button>
+        <span class="title">Math</span>
+        <button onclick="saveJMath()" title="Save .jmath (Ctrl+S)">Save</button>
+        <button onclick="loadFile()" title="Load .jmath, .odf formula, .mml, or .tex/.txt (Ctrl+O)">Load</button>
+        <button onclick="exportODF()" title="Export as ODF formula (.odf, LibreOffice Math)">Export ODF</button>
+        <button onclick="importODF()" title="Import an ODF formula (.odf) or MathML (.mml) file">Import ODF</button>
+        <button onclick="downloadMML()" title="Download MathML (.mml)">.mml</button>
+        <button onclick="copyMathML()" title="Copy MathML to clipboard">Copy MathML</button>
+        <button onclick="copyHTML()" title="Copy HTML (MathML wrapped in a div) to clipboard">Copy HTML</button>
+        <button onclick="window.print()" title="Print formula">Print</button>
         <span class="sep"></span>
-        <button id="btnUndo" onclick="undo()" title="Undo (Ctrl+Z)">↩ Undo</button>
-        <button id="btnRedo" onclick="redo()" title="Redo (Ctrl+Shift+Z / Ctrl+Y)">↪ Redo</button>
+        <button id="btnUndo" onclick="undo()" title="Undo (Ctrl+Z)">Undo</button>
+        <button id="btnRedo" onclick="redo()" title="Redo (Ctrl+Shift+Z / Ctrl+Y)">Redo</button>
         <button onclick="clearFormula()" title="Clear the formula">Clear</button>
     </div>
 
@@ -126,7 +133,7 @@
         </section>
 
         <section class="panel no-print">
-            <h2>Symbols — click to insert</h2>
+            <h2>Symbols - click to insert</h2>
             <div id="palette"></div>
         </section>
 
@@ -1556,37 +1563,37 @@ const EXAMPLES = [
 ];
 const PALETTE = [
     ['Structures', [
-        ['a⁄b', '\\frac{a}{b}', 'Fraction'], ['√', '\\sqrt{x}', 'Square root'],
-        ['∛', '\\sqrt[n]{x}', 'Nth root'], ['xⁿ', 'x^{n}', 'Superscript'],
-        ['xₙ', 'x_{n}', 'Subscript'], ['xₙⁿ', 'x_{n}^{m}', 'Sub + superscript'],
+        ['a/b', '\\frac{a}{b}', 'Fraction'], ['sqrt', '\\sqrt{x}', 'Square root'],
+        ['root', '\\sqrt[n]{x}', 'Nth root'], ['x^n', 'x^{n}', 'Superscript'],
+        ['x_n', 'x_{n}', 'Subscript'], ['x_n^m', 'x_{n}^{m}', 'Sub + superscript'],
         ['( )', '\\left( x \\right)', 'Brackets'], ['[ ]', '\\left[ x \\right]', 'Square brackets'],
         ['{ }', '\\left\\{ x \\right\\}', 'Braces'], ['| |', '\\left| x \\right|', 'Absolute value'],
-        ['⟨⟩', '\\left\\langle x \\right\\rangle', 'Angle brackets'],
+        ['< >', '\\left\\langle x \\right\\rangle', 'Angle brackets'],
         ['binom', '\\binom{n}{k}', 'Binomial coefficient'],
         ['matrix', '\\begin{pmatrix} a & b \\\\ c & d \\end{pmatrix}', 'Matrix'],
         ['cases', '\\begin{cases} a & x > 0 \\\\ b & x < 0 \\end{cases}', 'Cases'],
-        ['text', '\\text{text}', 'Text'], ['𝐱', '\\mathbf{x}', 'Bold'],
-        ['ℝ', '\\mathbb{R}', 'Blackboard bold'], ['𝒜', '\\mathcal{A}', 'Calligraphic']
+        ['text', '\\text{text}', 'Text'], ['bold', '\\mathbf{x}', 'Bold'],
+        ['mathbb', '\\mathbb{R}', 'Blackboard bold'], ['mathcal', '\\mathcal{A}', 'Calligraphic']
     ]],
-    ['Greek', Object.keys(GREEK).map(k => [GREEK[k], '\\' + k, '\\' + k])],
+    ['Greek', Object.keys(GREEK).map(k => [k, '\\' + k, '\\' + k])],
     ['Operators', [
-        ['+', '+'], ['−', '-'], ['×', '\\times '], ['÷', '\\div '],
-        ['±', '\\pm '], ['·', '\\cdot '], ['=', '='], ['≠', '\\neq '],
-        ['≤', '\\leq '], ['≥', '\\geq '], ['≈', '\\approx '], ['≡', '\\equiv '],
-        ['∝', '\\propto '], ['∞', '\\infty '], ['∂', '\\partial '],
-        ['∇', '\\nabla '], ['→', '\\to '], ['⇒', '\\Rightarrow '],
-        ['↦', '\\mapsto '], ['∈', '\\in '], ['∉', '\\notin '],
-        ['⊂', '\\subset '], ['⊆', '\\subseteq '], ['∪', '\\cup '],
-        ['∩', '\\cap '], ['∅', '\\emptyset '], ['∀', '\\forall '],
-        ['∃', '\\exists '], ['⊥', '\\perp '], ['∥', '\\parallel '],
-        ['∠', '\\angle '], ['′', "'"], ['…', '\\ldots '], ['⋯', '\\cdots ']
+        ['+', '+'], ['-', '-'], ['x', '\\times '], ['/', '\\div '],
+        ['+/-', '\\pm '], ['.', '\\cdot '], ['=', '='], ['!=', '\\neq '],
+        ['leq', '\\leq '], ['geq', '\\geq '], ['approx', '\\approx '], ['equiv', '\\equiv '],
+        ['propto', '\\propto '], ['inf', '\\infty '], ['partial', '\\partial '],
+        ['nabla', '\\nabla '], ['->', '\\to '], ['=>', '\\Rightarrow '],
+        ['mapsto', '\\mapsto '], ['in', '\\in '], ['notin', '\\notin '],
+        ['subset', '\\subset '], ['subseteq', '\\subseteq '], ['cup', '\\cup '],
+        ['cap', '\\cap '], ['empty', '\\emptyset '], ['forall', '\\forall '],
+        ['exists', '\\exists '], ['perp', '\\perp '], ['parallel', '\\parallel '],
+        ['angle', '\\angle '], ['prime', "'"], ['...', '\\ldots '], ['cdots', '\\cdots ']
     ].map(([label, snippet]) => [label, snippet, snippet.trim()])],
     ['Big operators & functions', [
-        ['∑', '\\sum_{i=1}^{n} ', 'Sum with limits'],
-        ['∏', '\\prod_{i=1}^{n} ', 'Product with limits'],
-        ['∫', '\\int_{a}^{b} ', 'Integral with limits'],
-        ['∮', '\\oint ', 'Contour integral'],
-        ['⋃', '\\bigcup_{i} ', 'Big union'],
+        ['sum', '\\sum_{i=1}^{n} ', 'Sum with limits'],
+        ['prod', '\\prod_{i=1}^{n} ', 'Product with limits'],
+        ['int', '\\int_{a}^{b} ', 'Integral with limits'],
+        ['oint', '\\oint ', 'Contour integral'],
+        ['bigcup', '\\bigcup_{i} ', 'Big union'],
         ['lim', '\\lim_{x \\to 0} ', 'Limit'],
         ['sin', '\\sin ', 'sin'], ['cos', '\\cos ', 'cos'],
         ['tan', '\\tan ', 'tan'], ['log', '\\log ', 'log'],
@@ -1595,11 +1602,11 @@ const PALETTE = [
         ['det', '\\det ', 'det']
     ]],
     ['Accents & spacing', [
-        ['x̂', '\\hat{x}', 'Hat'], ['x̄', '\\bar{x}', 'Bar'],
-        ['x⃗', '\\vec{x}', 'Vector'], ['x̃', '\\tilde{x}', 'Tilde'],
-        ['ẋ', '\\dot{x}', 'Dot'], ['ẍ', '\\ddot{x}', 'Double dot'],
-        ['x‾', '\\overline{x}', 'Overline'], ['x̲', '\\underline{x}', 'Underline'],
-        ['␣', '\\,', 'Thin space'], ['␣␣', '\\quad ', 'Quad space']
+        ['hat(x)', '\\hat{x}', 'Hat'], ['bar(x)', '\\bar{x}', 'Bar'],
+        ['vec(x)', '\\vec{x}', 'Vector'], ['tilde(x)', '\\tilde{x}', 'Tilde'],
+        ['dot(x)', '\\dot{x}', 'Dot'], ['ddot(x)', '\\ddot{x}', 'Double dot'],
+        ['overline', '\\overline{x}', 'Overline'], ['underline', '\\underline{x}', 'Underline'],
+        ['space', '\\,', 'Thin space'], ['quad', '\\quad ', 'Quad space']
     ]]
 ];
 
@@ -1688,6 +1695,104 @@ function errorLocation(src, pos) {
     const col = pos - before.lastIndexOf('\n');
     return { line, col };
 }
+
+/* AST -> plain HTML for the preview. Deliberately uses only
+   span/sup/sub/br and ASCII text names (alpha, pi, sum, int,
+   leq, inf, ...) so it renders in browsers with no MathML
+   support and no symbol-glyph font coverage. The generated
+   MathML itself is unchanged and still shown/exported below. */
+const PREVIEW_SYMBOL_NAMES = {
+    '−': '-', '–': '-', '×': 'x', '÷': '/', '±': '+/-', '∓': '-/+',
+    '≤': '<=', '≥': '>=', '≠': '!=', '≈': 'approx', '≡': 'equiv',
+    '∞': 'inf', '→': '->', '⇒': '=>', '←': '<-', '↔': '<->',
+    '⟨': '<', '⟩': '>', '′': "'", '…': '...', '⋯': '...', '·': '.',
+    '√': 'sqrt', '∑': 'sum', '∏': 'prod', '∫': 'int', '∮': 'oint',
+    '∈': 'in', '∉': 'not in', '∅': 'empty', '∀': 'for all',
+    '∃': 'exists', '∂': 'partial', '∇': 'nabla', '⟶': '-->',
+    '∣': '|', '∥': 'parallel', '⊥': 'perp', '∠': 'angle'
+};
+function previewText(text) {
+    return String(text).split('').map(ch => {
+        if (ch.charCodeAt(0) < 128) return xmlEscape(ch);
+        const name = PREVIEW_SYMBOL_NAMES[ch] || CHAR_TO_GREEK[ch] ||
+            CHAR_TO_BIGOP[ch] || CHAR_TO_SYMBOL[ch] || '';
+        return name ? ' ' + xmlEscape(name) + ' ' : '';
+    }).join('');
+}
+function nodeToPreviewHTML(node) {
+    switch (node.t) {
+        case 'row':
+            return node.children.map(nodeToPreviewHTML).join(' ');
+        case 'empty': return '';
+        case 'mi': return '<i>' + previewText(node.text) + '</i>';
+        case 'mn': return previewText(node.text);
+        case 'mo': return ' ' + previewText(node.text) + ' ';
+        case 'mtext': return xmlEscape(node.text);
+        case 'func': return ' ' + xmlEscape(node.name) + ' ';
+        case 'bigop': return ' ' + previewText(node.text) + ' ';
+        case 'space': return node.linebreak ? '<br>' : ' ';
+        case 'frac':
+            return '<span class="frac"><span class="frac-num">' +
+                nodeToPreviewHTML(node.num) +
+                '</span><span class="frac-den">' +
+                nodeToPreviewHTML(node.den) + '</span></span>';
+        case 'binom':
+            return '(' + nodeToPreviewHTML({ t: 'frac', num: node.num, den: node.den }) + ')';
+        case 'sqrt':
+            return 'sqrt(<span class="radicand">' +
+                nodeToPreviewHTML(node.child) + '</span>)';
+        case 'root':
+            return 'root[' + nodeToPreviewHTML(node.index) + '](<span class="radicand">' +
+                nodeToPreviewHTML(node.child) + '</span>)';
+        case 'sup':
+            return nodeToPreviewHTML(node.base) + '<sup>' +
+                nodeToPreviewHTML(node.sup) + '</sup>';
+        case 'sub':
+            return nodeToPreviewHTML(node.base) + '<sub>' +
+                nodeToPreviewHTML(node.sub) + '</sub>';
+        case 'subsup':
+            return nodeToPreviewHTML(node.base) + '<sub>' +
+                nodeToPreviewHTML(node.sub) + '</sub><sup>' +
+                nodeToPreviewHTML(node.sup) + '</sup>';
+        case 'under':
+            return nodeToPreviewHTML(node.base) + '<sub>' +
+                nodeToPreviewHTML(node.under) + '</sub>';
+        case 'over':
+            return nodeToPreviewHTML(node.base) + '<sup>' +
+                nodeToPreviewHTML(node.over) + '</sup>';
+        case 'underover':
+            return nodeToPreviewHTML(node.base) + '<sub>' +
+                nodeToPreviewHTML(node.under) + '</sub><sup>' +
+                nodeToPreviewHTML(node.over) + '</sup>';
+        case 'accent':
+            return nodeToPreviewHTML(node.child) + '<sup>' +
+                previewText(node.accent) + '</sup>';
+        case 'styled': {
+            const inner = nodeToPreviewHTML(node.child);
+            return node.variant && node.variant.indexOf('bold') !== -1
+                ? '<b>' + inner + '</b>' : inner;
+        }
+        case 'colored': return nodeToPreviewHTML(node.child);
+        case 'phantom': return '';
+        case 'fence':
+            return previewText(node.left || '') +
+                nodeToPreviewHTML(node.child) +
+                previewText(node.right || '');
+        case 'table': {
+            const fence = MATRIX_ENVS[node.env] || ['', ''];
+            const rows = node.rows.map(r => r.map(cell =>
+                cell.children.map(nodeToPreviewHTML).join(' ')
+            ).join(' , ')).join('<br>');
+            return previewText(fence[0] || '') + ' ' + rows + ' ' +
+                previewText(fence[1] || '');
+        }
+        default: return '';
+    }
+}
+function sourceToPreviewHTML(src) {
+    return nodeToPreviewHTML(parseFormula(src));
+}
+
 function render() {
     const src = getSource();
     const preview = el('preview');
@@ -1703,7 +1808,7 @@ function render() {
     try {
         const mathml = sourceToMathML(src,
             { display: el('displayToggle').checked });
-        preview.innerHTML = mathml;
+        preview.innerHTML = sourceToPreviewHTML(src);
         el('mathmlOut').value = mathml;
         errorBox.className = 'error';
         errorBox.textContent = '';
@@ -1945,6 +2050,7 @@ const MathApp = {
     parseFormula, ParseError, sourceToMathML, mathMLDocument,
     nodeToMathML, parseXML, mathMLToSource, parseMathMLText,
     buildODF, buildODFEntries, buildODFCompressed, parseODFBuffer,
+    sourceToPreviewHTML, nodeToPreviewHTML,
     serializeState, validateJMath, crc32, readZipDirectory,
     extractZipEntry, EXAMPLES, PALETTE, DEFAULT_SOURCE, ODF_MIMETYPE
 };

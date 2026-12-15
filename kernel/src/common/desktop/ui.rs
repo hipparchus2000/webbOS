@@ -36,6 +36,59 @@ mod palette {
     pub fn text_white() -> u32 { 0xFFFFFFFF }
 }
 
+
+/// Procedural flag for the language picker (24x16): stripes /
+/// disc / cross per locale — flag emoji glyphs are not in the
+/// embedded font, and drawing them is honest pixels anyway.
+fn draw_flag(driver: &mut VesaDriver, x: i32, y: i32, loc: crate::platform::Locale) {
+    use crate::platform::Locale::*;
+    let (w, h) = (24u32, 16u32);
+    let stripe_h = |driver: &mut VesaDriver, colors: &[u32]| {
+        let n = colors.len() as u32;
+        for (i, c) in colors.iter().enumerate() {
+            driver.fill_rect(x, y + (h * i as u32 / n) as i32, w, h / n + 1, *c);
+        }
+    };
+    let stripe_v = |driver: &mut VesaDriver, colors: &[u32]| {
+        let n = colors.len() as u32;
+        for (i, c) in colors.iter().enumerate() {
+            driver.fill_rect(x + (w * i as u32 / n) as i32, y, w / n + 1, h, *c);
+        }
+    };
+    match loc {
+        EnGb => {
+            driver.fill_rect(x, y, w, h, 0xFF012169);
+            driver.fill_rect(x + 10, y, 4, h, 0xFFFFFFFF);
+            driver.fill_rect(x, y + 6, w, 4, 0xFFFFFFFF);
+            driver.fill_rect(x + 11, y, 2, h, 0xFFC8102E);
+            driver.fill_rect(x, y + 7, w, 2, 0xFFC8102E);
+        }
+        EnUs => {
+            stripe_h(driver, &[0xFFB22234, 0xFFFFFFFF, 0xFFB22234, 0xFFFFFFFF,
+                              0xFFB22234, 0xFFFFFFFF, 0xFFB22234]);
+            driver.fill_rect(x, y, 10, 8, 0xFF3C3B6E);
+        }
+        EsEs => stripe_h(driver, &[0xFFAA151B, 0xFFF1BF00, 0xFFF1BF00, 0xFFAA151B]),
+        DeDe => stripe_h(driver, &[0xFF000000, 0xFFDD0000, 0xFFFFCC00]),
+        FrFr => stripe_v(driver, &[0xFF0055A4, 0xFFFFFFFF, 0xFFEF4135]),
+        PtPt => stripe_v(driver, &[0xFF046A38, 0xFFDA291C, 0xFFDA291C]),
+        ItIt => stripe_v(driver, &[0xFF009246, 0xFFFFFFFF, 0xFFCE2B37]),
+        NlNl => stripe_h(driver, &[0xFFAE1C28, 0xFFFFFFFF, 0xFF21468B]),
+        PlPl => stripe_h(driver, &[0xFFFFFFFF, 0xFFDC143C]),
+        RuRu => stripe_h(driver, &[0xFFFFFFFF, 0xFF0039A6, 0xFFD52B1E]),
+        ZhCn => {
+            driver.fill_rect(x, y, w, h, 0xFFDE2910);
+            driver.fill_rect(x + 3, y + 3, 4, 4, 0xFFFFDE00);
+        }
+        JaJp => {
+            driver.fill_rect(x, y, w, h, 0xFFFFFFFF);
+            driver.fill_circle(x + 12, y + 8, 4, 0xFFBC002D);
+        }
+    }
+    driver.fill_rect(x, y, w, 1, 0xFF888888);
+    driver.fill_rect(x, y + h as i32 - 1, w, 1, 0xFF888888);
+}
+
 /// Desktop icon
 #[derive(Debug, Clone)]
 pub struct Icon {
@@ -1266,19 +1319,26 @@ impl DesktopUI {
                 } else {
                     // General tab: real platform settings, persisted
                     // by platform::save_settings on every change.
-                    let rows: [(&str, String); 6] = [
+                    let rows: [(&str, String); 7] = [
                         ("High contrast", if crate::platform::high_contrast() { "on".into() } else { "off".into() }),
                         ("Text scale", format!("{}", crate::platform::text_scale())),
                         ("Screen reader", if crate::platform::screen_reader() { "on".into() } else { "off".into() }),
                         ("Reader voice", if crate::platform::reader_voice_piper() { "Piper".into() } else { "formant".into() }),
-                        ("Locale", crate::platform::locale().name().into()),
+                        ("Locale", format!("{} ({})", crate::platform::locale().native_name(), crate::platform::locale().name())),
                         ("Keyboard layout", crate::platform::keyboard_layout().name().into()),
+                        ("App store", crate::platform::appstore::store_url()),
                     ];
                     let mut ry = y + 84;
-                    for (label, value) in &rows {
+                    for (i, (label, value)) in rows.iter().enumerate() {
                         driver.draw_text_prop(label, x + 12, ry + 6, palette::text_black(), 1);
-                        driver.draw_text_prop(value, x + 300, ry + 6, palette::text_black(), 1);
-                        btn(driver, x + 560, ry, 110, "Change", false);
+                        let shown: String = value.chars().take(38).collect();
+                        if i == 4 {
+                            draw_flag(driver, x + 300, ry + 6, crate::platform::locale());
+                            driver.draw_text_prop(&shown, x + 332, ry + 6, palette::text_black(), 1);
+                        } else {
+                            driver.draw_text_prop(&shown, x + 300, ry + 6, palette::text_black(), 1);
+                        }
+                        btn(driver, x + 560, ry, 110, if i == 6 { "Open" } else { "Change" }, false);
                         ry += 36;
                     }
                     let modes = crate::platform::display_modes();
@@ -1841,21 +1901,18 @@ impl DesktopUI {
                     // General rows: y+84, 36px each, Change at x+560.
                     if x >= ox + 560 && x < ox + 670 {
                         let row = (y - (oy + 84)) / 36;
-                        if y >= oy + 84 && (0..6).contains(&row) {
+                        if y >= oy + 84 && (0..7).contains(&row) {
                             match row {
                                 0 => crate::platform::set_high_contrast(!crate::platform::high_contrast()),
                                 1 => crate::platform::set_text_scale(if crate::platform::text_scale() == 1 { 2 } else { 1 }),
                                 2 => crate::platform::set_screen_reader(!crate::platform::screen_reader()),
                                 3 => crate::platform::set_reader_voice_piper(!crate::platform::reader_voice_piper()),
-                                4 => crate::platform::set_locale(match crate::platform::locale() {
-                                    crate::platform::Locale::EnGb => crate::platform::Locale::EnUs,
-                                    crate::platform::Locale::EnUs => crate::platform::Locale::DeDe,
-                                    crate::platform::Locale::DeDe => crate::platform::Locale::EnGb,
-                                }),
-                                _ => crate::platform::set_keyboard_layout(match crate::platform::keyboard_layout() {
-                                    crate::platform::KeyboardLayout::Uk => crate::platform::KeyboardLayout::Us,
-                                    crate::platform::KeyboardLayout::Us => crate::platform::KeyboardLayout::Uk,
-                                }),
+                                4 => crate::platform::set_locale(crate::platform::locale().next()),
+                                5 => crate::platform::set_keyboard_layout(crate::platform::keyboard_layout().next()),
+                                _ => {
+                                    app.set_status = format!("App store: {} (set via serial: store url <url>)", crate::platform::appstore::store_url());
+                                    println!("[desktop] Settings app store {}", crate::platform::appstore::store_url());
+                                }
                             }
                             app.set_status = String::from("Setting changed and saved");
                             println!("[desktop] Settings general row {} changed", row);

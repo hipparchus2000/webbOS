@@ -23,8 +23,54 @@ merges results. `analyse.py` summarises a results directory.
 detection page. Acid3 lives in the WPT clone at `acid/acid3/`
 and currently reports NORESULT (needs iframe + postMessage).
 
-Reftests (visual) and manual tests are counted but not run —
-no pixel comparison in the headless harness.
+Manual tests are counted but not run (they need a human).
+
+## Reftests
+
+`--suite reftest` runs WPT reftests (every file with
+`<link rel=match>` or `rel=mismatch` that is not a testharness
+test): the test and each reference are rendered through the
+real `layout.rs` + `render.rs` into 800×600 pixel buffers (the
+WPT reftest viewport) and compared. A match reference passes
+if any is within tolerance; a mismatch reference passes only
+if all differ. Tolerance comes from the test's
+`<meta name=fuzzy>` when present (upper bounds of
+maxDifference/totalPixels), otherwise a pixel counts as
+differing only when a channel differs by more than 1 — the
+exact-diff pixel count is in every JSONL record
+(`exact_diff_pixels`, alongside `diff_pixels` beyond
+tolerance, `max_channel_diff`, `ref`, `kind`), so exact-match
+rates can be derived after the fact.
+
+Harness edges, honestly: external stylesheets, `@import`,
+`<img>` and scripts are read from the local WPT clone (what a
+WPT server would serve). The kernel itself does not fetch
+linked CSS or `@import`, so those two are harness-only help —
+a reftest pass does not prove the shipped browser loads them.
+Fonts are fixed-metric stubs (one 8-unit cell per glyph,
+synthetic bitmaps; AA atlas and TTF paths off), identical on
+both sides, so text layout is monospace-ish and font-specific
+tests measure the stub, not the shipped fonts. CSS
+`background-image: url(...)` is not painted by layout,
+iframes/objects are not sub-rendered, and there is no
+scrolling — content below 600px is clipped on both sides.
+`reftest-wait` is honoured only as far as the virtual-clock
+timer pump clears it; records note when it did not.
+
+```bash
+# one area (few hundred tests), then analyse
+python3 run.py --suite reftest --root <wpt> --out <results> \
+    --shards 3 --filter css/CSS2
+python3 analyse.py <results>
+
+# full run: every reftest in the clone (~19k under css/ alone
+# at the Dec 2026 clone; classification reads the whole tree)
+python3 run.py --suite reftest --root <wpt> --out <results> --shards 3
+
+# eyeball one test/reference pair as PPMs
+harness/target/x86_64-unknown-linux-gnu/release/lenaos-browser-compliance \
+    render <wpt> css/CSS2/floats/float-001.html /tmp/test.ppm
+```
 
 ## Running
 
@@ -43,6 +89,7 @@ git clone --depth 1 https://github.com/web-platform-tests/wpt
 cd tests/browser-compliance
 python3 run.py --suite test262 --root <test262> --out <results> --shards 3
 python3 run.py --suite wpt     --root <wpt>     --out <results> --shards 3
+python3 run.py --suite reftest --root <wpt>     --out <results> --shards 3
 python3 run.py --suite probes  --out <results>
 python3 analyse.py <results>
 ```

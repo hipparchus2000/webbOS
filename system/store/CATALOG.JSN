@@ -1,0 +1,178 @@
+{
+  "store": "LenaOS App Store",
+  "version": 1,
+  "curated": true,
+  "note": "Curated catalog. sha256 pins each app file; install verifies the hash before saving. Real code-signing key is a later step - hashes here are the audit trail.",
+  "apps": [
+    {
+      "id": "unit-converter",
+      "name": "Unit Converter",
+      "icon": "\ud83d\udccf",
+      "category": "utilities",
+      "description": "Convert length, mass and temperature, offline.",
+      "version": "1.0.0",
+      "file": "unit-converter.html",
+      "manifest": "unit-converter.manifest.json",
+      "service_worker": "unit-converter-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 1291,
+      "sha256": "0d25cdfb754cc279f791981a7fe0a704f02609edf0242beb7bd918ab5a89cb66"
+    },
+    {
+      "id": "tip-splitter",
+      "name": "Tip Splitter",
+      "icon": "\ud83e\uddfe",
+      "category": "utilities",
+      "description": "Split a bill and tip between any number of people.",
+      "version": "1.0.0",
+      "file": "tip-splitter.html",
+      "manifest": "tip-splitter.manifest.json",
+      "service_worker": "tip-splitter-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 1266,
+      "sha256": "840723608f9c3bc6429ff7b2147358a67c37b3c34b9c59119ced215e37b416b9"
+    },
+    {
+      "id": "password-generator",
+      "name": "Password Generator",
+      "icon": "\ud83d\udd11",
+      "category": "utilities",
+      "description": "Strong random passwords generated on this device only.",
+      "version": "1.0.0",
+      "file": "password-generator.html",
+      "manifest": "password-generator.manifest.json",
+      "service_worker": "password-generator-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 1333,
+      "sha256": "7f3065d0d5d716efa1410ebf03cbf03f7ae7e65d34da62dd38f0a34f84d597d7"
+    },
+    {
+      "id": "pomodoro",
+      "name": "Pomodoro Timer",
+      "icon": "\ud83c\udf45",
+      "category": "productivity",
+      "description": "25-minute focus timer with breaks.",
+      "version": "1.0.0",
+      "file": "pomodoro.html",
+      "manifest": "pomodoro.manifest.json",
+      "service_worker": "pomodoro-sw.js",
+      "permissions": [
+        "notifications (optional)"
+      ],
+      "offline": true,
+      "size_bytes": 1467,
+      "sha256": "bbf116e3f93139980ea58818ee8a25fe51ff377be4cbb1f5ee1e0de70e667f04"
+    },
+    {
+      "id": "habit-tracker",
+      "name": "Habit Tracker",
+      "icon": "\u2705",
+      "category": "productivity",
+      "description": "Tick off daily habits; stored only on this device.",
+      "version": "1.0.0",
+      "file": "habit-tracker.html",
+      "manifest": "habit-tracker.manifest.json",
+      "service_worker": "habit-tracker-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 1642,
+      "sha256": "29dfe6c7dfeb9f49bdb1d9659e4334e68b4c9ffec3cd7a4cc4605fea1b7ac13c"
+    },
+    {
+      "id": "shopping-list",
+      "name": "Shopping List",
+      "icon": "\ud83d\uded2",
+      "category": "productivity",
+      "description": "Simple offline shopping list with tick-off.",
+      "version": "1.0.0",
+      "file": "shopping-list.html",
+      "manifest": "shopping-list.manifest.json",
+      "service_worker": "shopping-list-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 1656,
+      "sha256": "b07efe1de720708ec2d5d7ec757009db6f0034f582ec5ba644b792352af6594c"
+    },
+    {
+      "id": "dice-roller",
+      "name": "Dice Roller",
+      "icon": "\ud83c\udfb2",
+      "category": "games",
+      "description": "Roll any dice, from d4 to d100.",
+      "version": "1.0.0",
+      "file": "dice-roller.html",
+      "manifest": "dice-roller.manifest.json",
+      "service_worker": "dice-roller-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 1126,
+      "sha256": "de04a161c5a063dcde44316a0d6e272d7060cfffcfaa0194a2468f20cd87efa6"
+    },
+    {
+      "id": "metronome",
+      "name": "Metronome",
+      "icon": "\ud83c\udfb5",
+      "category": "music",
+      "description": "Steady click from 40 to 208 bpm.",
+      "version": "1.0.0",
+      "file": "metronome.html",
+      "manifest": "metronome.manifest.json",
+      "service_worker": "metronome-sw.js",
+      "permissions": [
+        "audio"
+      ],
+      "offline": true,
+      "size_bytes": 1657,
+      "sha256": "1d476b469f4451adb79ac43a41a01375912b433c10245e32c535ec8772260b03"
+    },
+    {
+      "id": "colour-picker",
+      "name": "Colour Picker",
+      "icon": "\ud83c\udfa8",
+      "category": "utilities",
+      "description": "Pick a colour, get hex and RGB, build a palette.",
+      "version": "1.0.0",
+      "file": "colour-picker.html",
+      "manifest": "colour-picker.manifest.json",
+      "service_worker": "colour-picker-sw.js",
+      "permissions": [
+        "local storage"
+      ],
+      "offline": true,
+      "size_bytes": 1586,
+      "sha256": "501d405ff9000b6031615d6a4972d40cf87bdbbc3858650f4d669f55f5a628c0"
+    },
+    {
+      "id": "morse-code",
+      "name": "Morse Code",
+      "icon": "\ud83d\udce1",
+      "category": "utilities",
+      "description": "Translate text to and from Morse code.",
+      "version": "1.0.0",
+      "file": "morse-code.html",
+      "manifest": "morse-code.manifest.json",
+      "service_worker": "morse-code-sw.js",
+      "permissions": [
+        "none"
+      ],
+      "offline": true,
+      "size_bytes": 1443,
+      "sha256": "60c02c25d070734afb38cbbf03bccb0f3a5be6c5041fec2f42d6a583369c4cc9"
+    }
+  ]
+}

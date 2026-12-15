@@ -32,7 +32,7 @@ class VM:
                "-m", mem, "-smp", "1", "-cpu", "qemu64",
                "-display", "none",
                "-netdev", "user,id=net0",
-               "-device", "virtio-net-pci,netdev=net0",
+               "-device", "virtio-net-pci,netdev=net0,romfile=",  # pinned QEMU: no efi-virtio.rom
                "-serial", f"unix:{self.serial_path},server,nowait",
                "-monitor", f"unix:{self.monitor_path},server,nowait"]
         for i, path in enumerate(drives):
@@ -42,8 +42,9 @@ class VM:
             cmd += ["-audiodev", f"wav,id=snd0,path={wav}",
                     "-device", "intel-hda",
                     "-device", "hda-duplex,audiodev=snd0"]
+        self.qemu_log = open(os.path.join(self.dir, "qemu.log"), "wb")
         self.proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                                     stderr=subprocess.DEVNULL)
+                                     stderr=self.qemu_log)
         self.buf = b""
         self.serial = self._connect(self.serial_path)
         self.serial.settimeout(0.2)

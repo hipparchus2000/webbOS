@@ -51,6 +51,13 @@ textarea { min-height:70px; }
 .note { font-size:13px; color:#555; line-height:1.5; }
 .status-bar { background:#2471a3; color:#d6eaf8; padding:5px 12px; font-size:13px; }
 @media (max-width:800px) { .main { flex-direction:column; } .sidebar { width:auto; border-left:none; border-top:1px solid #aed6f1; } .cell { min-height:58px; } }
+
+/* screenshot-review fixes: headings clipped at top -> explicit line-height/padding */
+.sidebar h2, .content h2 { line-height:1.45; padding-top:5px; }
+.sidebar h3 { line-height:1.45; padding-top:3px; }
+.toolbar .title { line-height:1.45; }
+.weekdays div { line-height:1.45; }
+.cell .dnum { line-height:1.45; }
 </style>
 </head>
 <body>

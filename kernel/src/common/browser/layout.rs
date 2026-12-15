@@ -1724,7 +1724,13 @@ pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
     // Natural proportional advances from the AA atlas (Noto Sans);
     // fallback to the old 8x8-derived units for other glyphs.
     text.chars().map(|ch| {
-        match crate::drivers::vesa::font_aa::aa_glyph(ch) {
+        let atlas = crate::drivers::vesa::font_aa::aa_glyph(ch);
+        if crate::drivers::vesa::ttf::use_vector(ch as u32, font_size, atlas.is_some()) {
+            if let Some(a) = crate::drivers::vesa::ttf::embedded_advance(ch as u32, font_size) {
+                return a;
+            }
+        }
+        match atlas {
             Some(g) => g.adv4 as f32 / 4.0 * font_size / 32.0,
             None => crate::drivers::vesa::prop_advance(ch) as f32 * font_size * 0.6 / 8.0,
         }

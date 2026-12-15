@@ -35,7 +35,7 @@ def main():
     run([sys.executable, f"{REPO}/scripts/create-image.py", "--size", "384",
          "-o", img, "--setup-pending", "--system-dir",
          os.path.join(REPO, "system"), BOOTLOADER, KERNEL])
-    for name in ("KNOWLEDG.LKB", "KNOWLEDG.IDX"):
+    for name in ("KNOWLEDG.LKB", "KNOWLEDG.IDX", "KNOWLEDG.CFG"):
         run([sys.executable, f"{REPO}/scripts/add-files-to-image.py",
              img, name, os.path.join(WORK, name)])
 
