@@ -167,8 +167,10 @@ webbOs/
 ### ⚠️ Partially Complete
 - **Web Browser Engine**: HTML/CSS/JS parsers, layout engine, and renderer all implemented. Needs testing.
 
-### ❌ Not Implemented (from requirements)
-- **App Store**: Requirement #4 from urs.md - download/persist apps and demo apps
+### ✅ App Store (requirement #4, implemented 15 Dec 2026)
+- Curated searchable store (Settings URL, zip / local `/STORE`),
+  hash-verified install of single-file PWAs to `/APPS/ADDED/`,
+  audit registry, remove, 10 launch apps — see APPSTORE.md
 
 ### 🔮 Deferred to Future Work
 - **WebAssembly Execution**: Parser exists, execution runtime not needed for this project phase
@@ -200,7 +202,7 @@ From original specification (urs.md):
 | 1 | Minimal x64 OS | ✅ Complete |
 | 2 | Web Browser | ⚠️ Core Complete (needs testing) |
 | 3 | Login/Desktop | ✅ Complete |
-| 4 | App Store | ❌ Not Implemented |
+| 4 | App Store | ✅ Complete (15 Dec 2026) |
 
 See [STATUS.md](STATUS.md) for detailed breakdown.
 

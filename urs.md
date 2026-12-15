@@ -43,7 +43,7 @@ WebbOS). Current state against the brief:
    apps (Paint, Notepad, Terminal, Task/User Manager, Settings with scheduled
    inference jobs), plus 28 vendored HTML apps/games (office suite, daily
    apps, games incl. Swans derbies) in the browser.
-4. App store: superseded — no third-party apps; own apps vendored in build.
+4. App store: implemented 15 Dec 2026 as curated store (Settings URL, hash-verified PWA install to /APPS/ADDED, 10 launch apps); no uncurated third-party submissions, own apps also vendored in build.
 
 Added since brief (Jeff-directed): local inference (Qwen/Whisper/Piper voice
 loop), entropy-triggered RAG lookup (local pluggable store, online fallback,

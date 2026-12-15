@@ -1,5 +1,8 @@
 # LenaOS Architecture
 
+> **Update 15 Dec 2026:** the app store below as not implemented/pending is now implemented — curated store, Settings URL, hash-verified install to `/APPS/ADDED`, 10 launch apps, QEMU 9/9 (docs/APPSTORE.md). Rest of this document is the dated snapshot it says it is.
+
+
 This document describes the architecture of WebbOS, a web browser operating system written in Rust for x86_64 platforms.
 
 > **Status:** ~85% Complete (see STATUS.md for details)

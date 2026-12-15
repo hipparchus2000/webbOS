@@ -99,5 +99,6 @@ December 2026 tyre-kicking and LenaOS work. Detailed status lives in
 ## Out of scope / deferred
 
 - **WebAssembly runtime** — parser exists, execution engine deferred.
-- **App Store** — dock icon is a correct stub ("coming soon"); the
-  apps/games on the image are HTML files, not a package manager.
+- **App-store catalog signing** — store implemented 15 Dec 2026
+  (docs/APPSTORE.md); sha256 pins content but is not a signature.
+  OTA-style catalog signing before any third-party submissions.

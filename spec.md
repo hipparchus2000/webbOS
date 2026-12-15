@@ -861,7 +861,7 @@ Sections 1–10 are the original Jan 2026 draft, kept for history; where they
 conflict with this addendum, the addendum and Jeff's later decisions win.
 
 - Renamed LenaOS; appliance OS, single address space, no third-party apps
-  (app store §6 superseded), no preemption/user-mode/syscall completeness.
+  (app store §6 superseded in form; curated store implemented 15 Dec 2026, docs/APPSTORE.md), no preemption/user-mode/syscall completeness.
 - x86_64 + ARM64 (Pi 3/4/5 build; QEMU boot x86 + Pi 3). Real hardware pending.
 - Own browser runs 28 vendored HTML apps/games: office suite (Writer, Sheet,
   Slides, Draw, Math, Base), daily apps (Calendar, Notes, Weather, Clock,

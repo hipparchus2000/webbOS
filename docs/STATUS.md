@@ -1,5 +1,8 @@
 # LenaOS Implementation Status
 
+> **Update 15 Dec 2026:** the app store below as not implemented/pending is now implemented — curated store, Settings URL, hash-verified install to `/APPS/ADDED`, 10 launch apps, QEMU 9/9 (docs/APPSTORE.md). Rest of this document is the dated snapshot it says it is.
+
+
 > Last updated: 2026-01-29
 
 ## 🎯 Original Requirements (from urs.md)

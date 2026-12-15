@@ -2256,7 +2256,13 @@ impl DesktopUI {
                             }
                             return true; // Redraw needed
                         } else if app_name == "appstore" {
-                            println!("[desktop] App Store coming soon!");
+                            println!("[desktop] Opening app store");
+                            self.browser_open = true;
+                            self.sync_browser_viewport();
+                            self.raise(WinId::Browser);
+                            self.browser_url = crate::platform::appstore::store_url();
+                            self.browser_navigate();
+                            return true;
                         } else if self.open_app_window(&app_name) {
                             // Stage 11 native app window (notepad,
                             // terminal, taskmanager, usermanager, paint)

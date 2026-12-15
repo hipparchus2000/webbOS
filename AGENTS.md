@@ -327,7 +327,7 @@ unless the test's purpose is to update it.
 - 🔄 M3/M4 llama in progress (no Qwen text loop yet)
 
 **Not Implemented:**
-- ❌ App Store (requirement #4 from urs.md — dock icon is a stub)
+- ✅ App Store (requirement #4 — implemented 15 Dec 2026, docs/APPSTORE.md; this status summary is otherwise the 10 Dec snapshot)
 - ⚠️ WebAssembly runtime (parser complete, execution deferred)
 - ❌ LBA48, exFAT (future stages, in that order — after V8 gaps)
 

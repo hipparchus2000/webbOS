@@ -61,9 +61,15 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   Terminal has history, Tab completion and file commands; Task
   Manager sorts and shows parent/child counts; User Manager toggles
   admin (never demoting the last admin) and confirms deletes.
-  The App Store dock icon
-  is a stub ("coming soon") — beyond the native windows, the appliance
-  ships Jeff's own single-file HTML office suite and games in
+  The **App Store** (dock icon, or Settings → General for its URL)
+  is a curated, searchable store page served from a zip / the local
+  `/STORE` copy: icon, description, declared permissions and a
+  pinned sha256 per app; install verifies the hash and copies the
+  single-file PWA into `/APPS/ADDED/` (never mixed with vendored
+  system apps), with an audit registry and remove. 10 launch apps,
+  offline-first; catalog signing is the remaining gap — see
+  [docs/APPSTORE.md](docs/APPSTORE.md). Beyond the native windows,
+  the appliance ships Jeff's own single-file HTML office suite and games in
   `system/apps/` and `system/games/`, running in LenaOS's own browser
   (see [Office apps and games](#office-apps-and-games)).
 - **Files** — FAT32 and exFAT filesystems, read and write, with LBA48
@@ -505,7 +511,7 @@ From the original specification (`urs.md`):
 | 1 | Minimal x64 OS | ✅ Complete |
 | 2 | Web Browser | ✅ Core complete, V8-compatible JS surface, TLS 1.3 |
 | 3 | Login/Desktop | ✅ Complete |
-| 4 | App Store | ❌ Not implemented (dock icon is a stub) |
+| 4 | App Store | ✅ Complete — curated store, Settings URL, hash-verified install to `/APPS/ADDED`, 10 launch apps (QEMU 9/9, 15 Dec 2026) |
 
 ## Testing
 

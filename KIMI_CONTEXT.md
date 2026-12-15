@@ -1,5 +1,8 @@
 # Kimi Context Save - WebbOS Project
 
+> **Update 15 Dec 2026:** the app store below as not implemented/pending is now implemented — curated store, Settings URL, hash-verified install to `/APPS/ADDED`, 10 launch apps, QEMU 9/9 (docs/APPSTORE.md). Rest of this document is the dated snapshot it says it is.
+
+
 **Date:** 2026-01-30  
 **Project:** WebbOS - Web Browser Operating System  
 **Status:** ~95% Complete - **FULLY BOOTING! 🎉**
