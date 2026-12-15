@@ -112,7 +112,10 @@ webbOS/
 └── OVMF.fd              # UEFI firmware
 ```
 
-Work-folder docs (detailed status, logs, plans) live outside this
+The Pi emulator lives in-repo at `tools/pi-emu/` (moved 15 Dec
+2026; see `docs/WORKSPACE-AUDIT.md` for the full audit of what
+moved and what deliberately stayed out). Work-folder docs
+(detailed status, logs, plans) live outside this
 repo at `~/workspace/your_files/webbos-x86-work/`: `REPORT.md`,
 `ACTIVITY_LOG.md`, `TYRE_KICKING.md`, `TYRE_KICKING_2.md`,
 `LENAOS_PLAN.md`, `PI5_PORT_PLAN.md`, `FILE_AUDIT.md`. Read those

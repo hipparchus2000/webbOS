@@ -33,3 +33,7 @@ qemu_out.txt
 # Eval dataset downloads / full conversions (periodic, not committed)
 eval/cache/
 eval/full/
+
+# Python tooling (tools/pi-emu etc.)
+__pycache__/
+.venv/

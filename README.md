@@ -4,8 +4,9 @@ Complete operating system (x86_64 and ARM64) with its own browser, desktop and l
 
 A lean OS and desktop written in Rust with built-in inference engines — a low attack surface for local embedded intelligence. (Formerly WebbOS; renamed LenaOS at the top level only, 13 Dec 2026 — code identifiers and stage history keep the old name.) It boots
 from UEFI on x86_64, and the full kernel also boots on ARM64 (Raspberry
-Pi 3/4/5 in emulation — own Unicorn-based emulator and the Ebiroll
-QEMU fork, 1080p desktop; real hardware untested). It has
+Pi 3/4/5 in emulation — own Unicorn-based emulator in
+[`tools/pi-emu/`](tools/pi-emu/) and the Ebiroll QEMU fork,
+1080p desktop; real hardware untested). It has
 its own browser with a JavaScript engine and in-tree TLS 1.3, a desktop with apps, FAT32
 and exFAT filesystems, networking, audio playback, and it runs local LLMs
 (Qwen2.5 0.5B and 1.5B), speech-in (Whisper) and speech-out
@@ -284,7 +285,8 @@ import/export.
 - **Writer** (`system/apps/richtext-editor.html`, `.jdoc`) — rich
   text with styles, tables, images, page layout and headers/footers,
   ODT import/export verified against LibreOffice, HTML/Markdown/text
-  in and out.
+  in and out, and a native PDF exporter (own layout/PDF writer, no
+  library; `tests/pdf_export.py`).
 - **Slides** (`system/apps/slides.html`, `.jslides`) — thumbnails,
   text boxes/shapes/images, themes, speaker notes, present mode,
   ODP import/export.
