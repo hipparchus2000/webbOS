@@ -653,3 +653,44 @@ min-height, align-baseline, gap, percentage-heights,
 balance intrinsic; DOM createElement, cloneNode remainder,
 textContent identity, form-owner-after-move, ChildNode,
 getElementsByTagName, MutationObserver.
+
+## Round 4 of 5 (15 Dec 2026)
+
+Re-measured first at f4aeb66 with Jeff's go-ahead to run
+the WPT clone (`compliance-r3/wpt`, 494eb53f, sparse
+checkout expanded with css/reference, fonts, common,
+images): round 3 movement was CSS2 223→225, flexbox
+572→576, dom/nodes 4809→4826 (total 5624 on this clone),
+collections/lists flat. Detail:
+`tests/browser-compliance/CLUSTERS-R4.md`.
+
+| Subset | R3 re-measured | Round 4 after |
+|---|---:|---:|
+| css/CSS2 reftests | 225/416 (54.1%) | 227/416 (54.6%) |
+| css/css-flexbox reftests | 576/1013 (56.9%) | 587/1013 (57.9%) |
+| dom/nodes subtests | 4826/5624 (85.8%) | 4863/5624 (86.5%) |
+| dom/collections | 54/60 (90.0%) | 58/60 (96.7%) |
+| dom/lists | 145/187 (77.5%) | 186/187 (99.5%) |
+
+What was fixed, genuinely:
+
+- **DOMTokenList attributes**: token lists generalised
+  beyond `class`; `relList`/`sandbox`/`sizes`/output
+  `htmlFor` are live [SameObject] lists with
+  [PutForwards=value] and `supports()`; `htmlFor` gated to
+  label/output (was `""` on every element — the whole
+  dom/lists bucket).
+- **Form owner**: listed elements had no `form` property;
+  now `form` attribute by id in the same tree, else
+  nearest ancestor form.
+- **Missing Node methods**: `isSameNode`, Attr namespace
+  lookup from owner, `webkitMatchesSelector`,
+  `DocumentFragment.getElementById`, empty-id null.
+- **Supported property names**: NamedNodeMap own keys are
+  indices + qualified names only; dataset keeps a hyphen
+  not before a lowercase letter.
+- **Table auto width** is fit-content, not the containing
+  width; wide captions widen the table.
+- **align-content stretch** (the default) grows flex lines
+  equally into free cross space. Flexbox gained 13 reftests,
+  lost 2 multi-line baseline ones; CSS2 lost none.

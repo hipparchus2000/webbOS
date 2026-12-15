@@ -257,6 +257,7 @@ pub enum Justify {
     SpaceBetween,
     SpaceAround,
     SpaceEvenly,
+    Stretch,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -548,7 +549,7 @@ impl LayoutStyles {
             justify_content: Justify::Start,
             align_items: Align::Stretch,
             align_self: None,
-            align_content: Justify::Start,
+            align_content: Justify::Stretch,
             row_gap: None,
             column_gap: None,
             flex_grow: 0.0,
@@ -2621,7 +2622,7 @@ fn parse_justify(low: &str) -> Justify {
         "space-between" => Justify::SpaceBetween,
         "space-around" => Justify::SpaceAround,
         "space-evenly" => Justify::SpaceEvenly,
-        "stretch" => Justify::Start,
+        "stretch" | "normal" => Justify::Stretch,
         _ => Justify::Start,
     }
 }
@@ -3870,8 +3871,17 @@ fn calculate_layout(
         }
     } else if let Some(spec) = specified_width(b, containing.width, ctx) {
         spec
-    } else if b.box_type == BoxType::Table && b.styles.table_layout_fixed {
-        natural_width(b, ctx)
+    } else if b.box_type == BoxType::Table {
+        // A table with auto width is fit-content (shrink-to-fit
+        // capped by the available width; columns then shrink
+        // in layout_table), never the full containing width.
+        // table-layout:fixed may overflow its container.
+        if b.styles.table_layout_fixed {
+            natural_width(b, ctx) + extras_w(b)
+        } else {
+            (natural_width(b, ctx) + extras_w(b))
+                .min(containing.width - b.margin.horizontal())
+        }
     } else if b.text.is_some() {
         natural_width(b, ctx)
     } else if shrink {
@@ -5614,9 +5624,18 @@ fn layout_flex(
             } else {
                 b.styles.align_content
             };
-            let (off, extra) = distribute(align_content, cc - total_cross, lines.len());
-            cross_offset = off;
-            cross_extra_gap = extra;
+            if align_content == Justify::Stretch {
+                // align-content: normal/stretch (the default):
+                // free cross space grows every line equally.
+                let grow = (cc - total_cross) / lines.len() as f32;
+                for lc in line_cross.iter_mut() {
+                    *lc += grow;
+                }
+            } else {
+                let (off, extra) = distribute(align_content, cc - total_cross, lines.len());
+                cross_offset = off;
+                cross_extra_gap = extra;
+            }
         }
     }
     // Physical cross position of each line. Without wrap-reverse
@@ -6144,7 +6163,7 @@ fn distribute(kind: Justify, free: f32, count: usize) -> (f32, f32) {
         return (0.0, 0.0);
     }
     match kind {
-        Justify::Start => (0.0, 0.0),
+        Justify::Start | Justify::Stretch => (0.0, 0.0),
         Justify::End => (free, 0.0),
         Justify::Center => (free / 2.0, 0.0),
         Justify::SpaceBetween => {
@@ -6763,7 +6782,13 @@ fn table_natural_width(b: &LayoutBox, ctx: &Ctx) -> f32 {
         }
     }
     let spacing = if b.styles.border_collapse { 0.0 } else { b.styles.border_spacing };
-    col_w.iter().sum::<f32>() + spacing * (col_w.len() + 1) as f32
+    let grid = col_w.iter().sum::<f32>() + spacing * (col_w.len() + 1) as f32;
+    // A caption wider than the grid widens the table.
+    let caption = b.children.iter()
+        .filter(|c| c.tag == "caption")
+        .map(|c| natural_width(c, ctx))
+        .fold(0.0f32, f32::max);
+    grid.max(caption)
 }
 
 fn layout_table(

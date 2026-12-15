@@ -188,8 +188,9 @@ pub enum DomRef {
     Element(String),
     /// The `style` object of the element at this path.
     Style(String),
-    /// The `classList` object of the element at this path.
-    ClassList(String),
+    /// A DOMTokenList of the element at this path over the
+    /// named attribute (class/rel/for/sandbox/sizes).
+    ClassList(String, String),
     /// The `dataset` object of the element at this path.
     Dataset(String),
     /// A text node: path of the node itself (parent path + child
@@ -760,8 +761,8 @@ pub struct IteratorData {
     /// Live DOM iterator: (spec, kind) kind 0=values 1=keys
     /// 2=entries; entries recomputed on each next().
     pub live: Option<(CollectionSpec, u8)>,
-    /// Live classList iterator: (element path, kind).
-    pub live_class_list: Option<(String, u8)>,
+    /// Live token-list iterator: (element path, attribute, kind).
+    pub live_class_list: Option<(String, String, u8)>,
 }
 
 /// Stage 63 (generators) — what a suspended generator remembers
@@ -2579,6 +2580,7 @@ impl JsContext {
                 ("entries", native_fn("entries", 8, native_classlist_method)),
                 ("keys", native_fn("keys", 9, native_classlist_method)),
                 ("values", native_fn("values", 10, native_classlist_method)),
+                ("supports", native_fn("supports", 11, native_classlist_method)),
             ]),
         ] {
             let f = native_fn(name, 200, native_ctor);
@@ -8123,9 +8125,9 @@ impl JsContext {
                         let spec = spec.clone();
                         return self.collection_entries(&spec);
                     }
-                    Some(DomRef::ClassList(path)) => {
-                        let path = path.clone();
-                        return self.class_list(&path).into_iter()
+                    Some(DomRef::ClassList(path, attr)) => {
+                        let (path, attr) = (path.clone(), attr.clone());
+                        return self.class_list(&path, &attr).into_iter()
                             .map(Value::String).collect();
                     }
                     _ => {}
@@ -8517,9 +8519,9 @@ impl JsContext {
                         }
                     }
                 }
-                Some(DomRef::ClassList(path)) => {
+                Some(DomRef::ClassList(path, attr)) => {
                     if let Some(i) = canonical_index(key) {
-                        let tokens = self.class_list(path);
+                        let tokens = self.class_list(path, attr);
                         if let Some(t) = tokens.get(i) {
                             return desc(Value::String(t.clone()), true);
                         }
@@ -8550,6 +8552,37 @@ impl JsContext {
                         return Ok((0..t.length).map(|i| alloc::format!("{}", i)).collect());
                     }
                 }
+                if borrowed.ctor.as_deref() == Some("NamedNodeMap") {
+                    // Supported property names: indices, then
+                    // attribute qualified names in order (only
+                    // all-lowercase ones for an HTML element in
+                    // an HTML document), deduplicated. Methods
+                    // and length live on the prototype in a real
+                    // browser, so they are not own keys.
+                    let owner = match borrowed.get("__owner_path") {
+                        Value::String(p) => p,
+                        _ => String::new(),
+                    };
+                    drop(borrowed);
+                    let attrs = current_attrs(self, &owner);
+                    let wrapper = self.element_wrapper(&owner);
+                    let html_doc = !self.doc_content_type(&wrapper)
+                        .contains("xml");
+                    let lower_only = html_doc && self.is_html_element(&owner);
+                    let mut out: Vec<String> = (0..attrs.len())
+                        .map(|i| alloc::format!("{}", i)).collect();
+                    for (name, _) in &attrs {
+                        if lower_only
+                            && name.chars().any(|c| c.is_ascii_uppercase())
+                        {
+                            continue;
+                        }
+                        if !out.contains(name) {
+                            out.push(name.clone());
+                        }
+                    }
+                    return Ok(out);
+                }
                 match &borrowed.dom {
                     Some(DomRef::Dataset(path)) => {
                         let path = path.clone();
@@ -8558,17 +8591,25 @@ impl JsContext {
                             e.attributes.iter()
                                 .filter(|(k, _)| k.starts_with("data-"))
                                 .map(|(k, _)| {
-                                    // data-foo-bar -> fooBar
+                                    // data-foo-bar -> fooBar; a
+                                    // hyphen not before a lowercase
+                                    // letter is kept (data-id- ->
+                                    // "id-").
+                                    let rest: Vec<char> =
+                                        k[5..].chars().collect();
                                     let mut out = String::new();
-                                    let mut upper = false;
-                                    for c in k[5..].chars() {
-                                        if c == '-' {
-                                            upper = true;
-                                        } else if upper {
-                                            out.extend(c.to_uppercase());
-                                            upper = false;
+                                    let mut i = 0;
+                                    while i < rest.len() {
+                                        if rest[i] == '-'
+                                            && i + 1 < rest.len()
+                                            && rest[i + 1].is_ascii_lowercase()
+                                        {
+                                            out.push(rest[i + 1]
+                                                .to_ascii_uppercase());
+                                            i += 2;
                                         } else {
-                                            out.push(c);
+                                            out.push(rest[i]);
+                                            i += 1;
                                         }
                                     }
                                     out
@@ -8576,10 +8617,10 @@ impl JsContext {
                                 .collect::<Vec<String>>()
                         }).unwrap_or_default());
                     }
-                    Some(DomRef::ClassList(path)) => {
-                        let path = path.clone();
+                    Some(DomRef::ClassList(path, attr)) => {
+                        let (path, attr) = (path.clone(), attr.clone());
                         drop(borrowed);
-                        let len = self.class_list(&path).len();
+                        let len = self.class_list(&path, &attr).len();
                         return Ok((0..len).map(|i| alloc::format!("{}", i)).collect());
                     }
                     Some(DomRef::Collection(spec)) => {
@@ -8962,7 +9003,7 @@ impl JsContext {
                 if b.map.is_some() || b.set.is_some() || b.iter.is_some() || b.generator.is_some()
                     || b.typed.as_ref().map(|t| t.elem != 255).unwrap_or(false)
                     || matches!(b.dom, Some(DomRef::Collection(_))
-                        | Some(DomRef::ClassList(_)))
+                        | Some(DomRef::ClassList(..)))
                 {
                     drop(b);
                     Ok(self.iterable_values(value))
@@ -9300,19 +9341,19 @@ impl JsContext {
                 // classList / dataset / text-node objects are
                 // live views of the element, synthesized per read.
                 match &dom_ref {
-                    Some(DomRef::ClassList(path)) => {
+                    Some(DomRef::ClassList(path, attr)) => {
                         // Own props (length/value/index) win over
                         // expandos; expandos shadow prototype
                         // methods; Object.prototype falls through.
                         let own = matches!(prop, "length" | "value")
                             || canonical_index(prop).is_some();
                         if own {
-                            return Ok(self.class_list_get(path, prop));
+                            return Ok(self.class_list_get(path, attr, prop));
                         }
                         if !is_object_proto_prop(prop)
                             && o.lock().properties.get(prop).is_none()
                         {
-                            let v = self.class_list_get(path, prop);
+                            let v = self.class_list_get(path, attr, prop);
                             if !matches!(v, Value::Undefined) {
                                 return Ok(v);
                             }
@@ -9496,7 +9537,7 @@ impl JsContext {
                                 return Ok(v);
                             }
                         }
-                        DomRef::Style(_) | DomRef::ClassList(_)
+                        DomRef::Style(_) | DomRef::ClassList(..)
                         | DomRef::Dataset(_) | DomRef::TextNode(_)
                         | DomRef::Collection(_) => {}
                     }
@@ -9709,11 +9750,11 @@ impl JsContext {
                         self.dataset_set(path, prop, &value);
                         return Ok(());
                     }
-                    Some(DomRef::ClassList(path)) => {
+                    Some(DomRef::ClassList(path, attr)) => {
                         if prop == "value" {
                             let v = value.to_string();
-                            let path = path.clone();
-                            self.set_attr_mutating(&path, "class", &v);
+                            let (path, attr) = (path.clone(), attr.clone());
+                            self.set_attr_mutating(&path, &attr, &v);
                             return Ok(());
                         }
                         if prop == "length"
@@ -9907,7 +9948,7 @@ impl JsContext {
                         || b.generator.is_some()
                         || b.typed.as_ref().map(|t| t.elem != 255).unwrap_or(false)
                         || matches!(b.dom, Some(DomRef::Collection(_))
-                            | Some(DomRef::ClassList(_)))
+                            | Some(DomRef::ClassList(..)))
                 }
                 _ => false,
             };
@@ -10042,9 +10083,9 @@ impl JsContext {
                         return Ok(false);
                     }
                 }
-                Some(DomRef::ClassList(path)) => {
+                Some(DomRef::ClassList(path, attr)) => {
                     if let Some(i) = canonical_index(prop) {
-                        if i < self.class_list(path).len() {
+                        if i < self.class_list(path, attr).len() {
                             return Ok(false);
                         }
                     }
@@ -10167,12 +10208,18 @@ impl JsContext {
     }
 
     fn classlist_wrapper(&mut self, path: &str) -> Value {
-        let key = alloc::format!("{}#classlist", path);
+        self.token_list_wrapper(path, "class")
+    }
+
+    /// [SameObject] DOMTokenList over `attr` of the element.
+    fn token_list_wrapper(&mut self, path: &str, attr: &str) -> Value {
+        let key = alloc::format!("{}#tokenlist-{}", path, attr);
         if let Some(w) = self.wrappers.get(&key) {
             return Value::Object(w.clone());
         }
         let o = Arc::new(Mutex::new(JsObject::new()));
-        o.lock().dom = Some(DomRef::ClassList(String::from(path)));
+        o.lock().dom = Some(DomRef::ClassList(
+            String::from(path), String::from(attr)));
         o.lock().ctor = Some(String::from("DOMTokenList"));
         self.set_interface_proto(&o, "DOMTokenList");
         self.wrappers.insert(key, o.clone());
@@ -10355,7 +10402,7 @@ impl JsContext {
             "createRange" if tag == "#document" => {
                 native_fn("createRange", 70, native_dom_method)
             }
-            "getElementById" if tag == "#document" => {
+            "getElementById" if tag == "#document" || tag == "#document-fragment" => {
                 native_fn("getElementById", 0, native_dom_method)
             }
             "body" | "head" if tag == "#document" => {
@@ -10421,6 +10468,38 @@ impl JsContext {
             "id" => Value::String(attr(self, "id")),
             "className" => Value::String(attr(self, "class")),
             "classList" => self.classlist_wrapper(path),
+            // DOMTokenList-valued reflected attributes, only on
+            // the elements that actually have them.
+            "relList" if (self.is_html_element(path)
+                    && matches!(tag.as_str(), "a" | "area" | "link"))
+                || (self.element_namespace(path).as_deref()
+                        == Some("http://www.w3.org/2000/svg")
+                    && tag == "a") => {
+                self.token_list_wrapper(path, "rel")
+            }
+            "sandbox" if self.is_html_element(path) && tag == "iframe" => {
+                self.token_list_wrapper(path, "sandbox")
+            }
+            "sizes" if self.is_html_element(path) && tag == "link" => {
+                self.token_list_wrapper(path, "sizes")
+            }
+            // htmlFor: label reflects it as a string, output as
+            // a token list; other elements do not have it.
+            "htmlFor" if self.is_html_element(path) && tag == "label" => {
+                Value::String(attr(self, "for"))
+            }
+            "htmlFor" if self.is_html_element(path) && tag == "output" => {
+                self.token_list_wrapper(path, "for")
+            }
+            // Form owner of listed form-associated elements.
+            "form" if self.is_html_element(path) && matches!(tag.as_str(),
+                    "button" | "fieldset" | "input" | "object"
+                    | "output" | "select" | "textarea") => {
+                match self.form_owner(path) {
+                    Some(p) => self.element_wrapper(&p),
+                    None => Value::Null,
+                }
+            }
             "dataset" => self.dataset_wrapper(path),
             "value" => {
                 // textarea/select value is their text/selected
@@ -10435,11 +10514,10 @@ impl JsContext {
                 }
             }
             "src" | "href" | "alt" | "title" | "name" | "type" | "placeholder"
-            | "for" | "htmlFor" | "action" | "method" | "rel" | "target"
+            | "for" | "action" | "method" | "rel" | "target"
             | "min" | "max" | "step" | "pattern" | "accept" | "role"
             | "ariaLabel" | "lang" | "dir" | "autocomplete" | "poster" => {
                 let name = match prop {
-                    "htmlFor" => "for",
                     "ariaLabel" => "aria-label",
                     other => other,
                 };
@@ -10607,7 +10685,7 @@ impl JsContext {
             "insertAdjacentText" => native_fn("insertAdjacentText", 49, native_dom_method),
             "cloneNode" => native_fn("cloneNode", 50, native_dom_method),
             "closest" => native_fn("closest", 51, native_dom_method),
-            "matches" => native_fn("matches", 52, native_dom_method),
+            "matches" | "webkitMatchesSelector" => native_fn(prop, 52, native_dom_method),
             "contains" => native_fn("contains", 53, native_dom_method),
             "hasChildNodes" => native_fn("hasChildNodes", 54, native_dom_method),
             "getContext" => native_fn("getContext", 55, native_dom_method),
@@ -10670,6 +10748,7 @@ impl JsContext {
             "getRootNode" => native_fn("getRootNode", 81, native_dom_method),
             "normalize" => native_fn("normalize", 82, native_dom_method),
             "isEqualNode" => native_fn("isEqualNode", 83, native_dom_method),
+            "isSameNode" => native_fn("isSameNode", 109, native_dom_method),
             "hasAttributes" => native_fn("hasAttributes", 84, native_dom_method),
             "getAttributeNode" => native_fn("getAttributeNode", 85, native_dom_method),
             "getAttributeNodeNS" => native_fn("getAttributeNodeNS", 97, native_dom_method),
@@ -10949,9 +11028,46 @@ impl JsContext {
                 Ok(true)
             }
             "htmlFor" => {
-                let v = value.to_string();
-                self.with_element_mut(path, |e| html::set_attr(e, "for", &v));
-                Ok(true)
+                let tag = self.with_element(path, |e| e.tag.clone())
+                    .unwrap_or_default();
+                if self.is_html_element(path)
+                    && matches!(tag.as_str(), "label" | "output")
+                {
+                    let v = value.to_string();
+                    self.set_attr_mutating(path, "for", &v);
+                    Ok(true)
+                } else {
+                    Ok(false)
+                }
+            }
+            // [PutForwards=value] token lists.
+            "relList" | "sandbox" | "sizes" => {
+                let tag = self.with_element(path, |e| e.tag.clone())
+                    .unwrap_or_default();
+                let attr = match (prop, tag.as_str()) {
+                    ("relList", "a" | "area" | "link") => Some("rel"),
+                    ("sandbox", "iframe") => Some("sandbox"),
+                    ("sizes", "link") => Some("sizes"),
+                    _ => None,
+                };
+                match attr {
+                    Some(a) if self.is_html_element(path)
+                        || (prop == "relList" && tag == "a") =>
+                    {
+                        let v = value.to_string();
+                        self.set_attr_mutating(path, a, &v);
+                        Ok(true)
+                    }
+                    _ => Ok(false),
+                }
+            }
+            "form" => {
+                // Read-only on listed elements; expando elsewhere.
+                let tag = self.with_element(path, |e| e.tag.clone())
+                    .unwrap_or_default();
+                Ok(self.is_html_element(path) && matches!(tag.as_str(),
+                    "button" | "fieldset" | "input" | "object"
+                    | "output" | "select" | "textarea"))
             }
             "value" => {
                 let v = value.to_string();
@@ -11274,6 +11390,7 @@ impl JsContext {
             "getRootNode" => native_fn("getRootNode", 81, native_dom_method),
             "normalize" => native_fn("normalize", 82, native_dom_method),
             "isEqualNode" => native_fn("isEqualNode", 83, native_dom_method),
+            "isSameNode" => native_fn("isSameNode", 109, native_dom_method),
             "ELEMENT_NODE" => Value::Number(1.0),
             "TEXT_NODE" => Value::Number(3.0),
             "COMMENT_NODE" => Value::Number(8.0),
@@ -13089,7 +13206,7 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
                 }
             } else if matches!(&target, Value::Object(o)
                 if o.lock().typed.is_some()
-                    || matches!(o.lock().dom, Some(DomRef::Dataset(_)) | Some(DomRef::ClassList(_))))
+                    || matches!(o.lock().dom, Some(DomRef::Dataset(_)) | Some(DomRef::ClassList(..))))
             {
                 for k in ctx.enumerable_keys(&target)? {
                     match kind {
@@ -13250,7 +13367,7 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
                         canonical_index(&key).is_some()
                             || ctx.collection_named(&spec, &key).is_some()
                     }
-                    Some(DomRef::ClassList(_)) => {
+                    Some(DomRef::ClassList(..)) => {
                         canonical_index(&key).is_some()
                     }
                     _ => false,
@@ -14575,11 +14692,11 @@ fn make_live_iterator(spec: CollectionSpec, kind: u8) -> Value {
     Value::Object(o)
 }
 
-fn make_live_class_list_iterator(path: String, kind: u8) -> Value {
+fn make_live_class_list_iterator(path: String, attr: String, kind: u8) -> Value {
     let o = Arc::new(Mutex::new(JsObject::new()));
     o.lock().iter = Some(Arc::new(Mutex::new(IteratorData {
         items: Vec::new(), pos: 0,
-        live: None, live_class_list: Some((path, kind)) })));
+        live: None, live_class_list: Some((path, attr, kind)) })));
     Value::Object(o)
 }
 
@@ -15086,8 +15203,8 @@ fn native_iterator_method(ctx: &mut JsContext, _kind: u32, this: Value, _args: V
         }
         return Ok(done(Value::Undefined, true));
     }
-    if let Some((path, kind)) = live_cl {
-        let tokens = ctx.class_list(&path);
+    if let Some((path, attr, kind)) = live_cl {
+        let tokens = ctx.class_list(&path, &attr);
         if pos < tokens.len() {
             it.lock().pos += 1;
             let v = match kind {
@@ -16207,9 +16324,9 @@ fn native_array_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Va
                             return Ok(make_live_iterator(
                                 spec.clone(), ikind));
                         }
-                        Some(DomRef::ClassList(path)) => {
+                        Some(DomRef::ClassList(path, attr)) => {
                             return Ok(make_live_class_list_iterator(
-                                path.clone(), ikind));
+                                path.clone(), attr.clone(), ikind));
                         }
                         _ => {}
                     }
@@ -16734,7 +16851,7 @@ fn rekey_wrappers(ctx: &mut JsContext, old: &str, new: &str) {
                     let moved = match &obj.dom {
                         Some(DomRef::Element(p)) => remap(p).map(DomRef::Element),
                         Some(DomRef::Style(p)) => remap(p).map(DomRef::Style),
-                        Some(DomRef::ClassList(p)) => remap(p).map(DomRef::ClassList),
+                        Some(DomRef::ClassList(p, a)) => remap(p).map(|np| DomRef::ClassList(np, a.clone())),
                         Some(DomRef::Dataset(p)) => remap(p).map(DomRef::Dataset),
                         Some(DomRef::TextNode(p)) => remap(p).map(DomRef::TextNode),
                         Some(DomRef::Collection(spec)) => {
@@ -16926,6 +17043,18 @@ fn make_attr_full(name: &str, value: &str,
     ]);
     if let Value::Object(o) = &obj {
         o.lock().ctor = Some(String::from("Attr"));
+        // Node methods an Attr carries (identity, namespace
+        // lookup from its owner element).
+        for (mname, kind) in [
+            ("isSameNode", 109), ("isEqualNode", 83),
+            ("lookupNamespaceURI", 106), ("lookupPrefix", 107),
+            ("isDefaultNamespace", 108),
+            ("compareDocumentPosition", 80), ("getRootNode", 81),
+            ("hasChildNodes", 54), ("contains", 53),
+            ("normalize", 82),
+        ] {
+            o.lock().set(mname, native_fn(mname, kind, native_dom_method));
+        }
     }
     obj
 }
@@ -17885,8 +18014,15 @@ fn namespace_lookup(
     arg: Option<&str>,
 ) -> Option<String> {
     // Resolve the element to start locating from, per node type.
+    // Clone the DomRef first: a guard temporary in the match
+    // scrutinee would live through the arms and deadlock the
+    // Attr arm's re-lock (spin mutex).
+    let this_dom = match this {
+        Value::Object(o) => o.lock().dom.clone(),
+        _ => None,
+    };
     let start: Option<String> = match this {
-        Value::Object(o) => match &o.lock().dom {
+        Value::Object(o) => match &this_dom {
             Some(DomRef::Document) => Some(String::new()), // root html
             Some(DomRef::Element(p)) => {
                 let tag = ctx.with_element(p, |e| e.tag.clone())
@@ -17913,7 +18049,19 @@ fn namespace_lookup(
                 }
             }
             Some(DomRef::TextNode(p)) => parent_path(p),
-            _ => None,
+            _ => {
+                // Attr node: locate from its owner element;
+                // a disconnected Attr locates nothing.
+                let is_attr = o.lock().ctor.as_deref() == Some("Attr");
+                if is_attr {
+                    match o.lock().get("__owner_path") {
+                        Value::String(p) if !p.is_empty() => Some(p),
+                        _ => None,
+                    }
+                } else {
+                    None
+                }
+            }
         },
         _ => None,
     };
@@ -17944,6 +18092,9 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
     match kind {
         0 => {
             let id = arg_str(&args, 0);
+            if id.is_empty() {
+                return Ok(Value::Null);
+            }
             if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
                 // Scoped search (e.g. a DOMParser document root).
                 let self_match = ctx.with_element(&p, |e| {
@@ -19091,6 +19242,28 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             // isEqualNode(other)
             let other = args.first().cloned().unwrap_or(Value::Null);
             Ok(Value::Boolean(nodes_equal(ctx, &this, &other)))
+        }
+        109 => {
+            // isSameNode(other): reference identity. Wrappers
+            // are cached per path, so same-path element/text
+            // wrappers are the same node; Attr identity is the
+            // cached object itself.
+            let other = args.first().cloned().unwrap_or(Value::Null);
+            let same = match (&this, &other) {
+                (Value::Object(a), Value::Object(b)) => {
+                    Arc::ptr_eq(a, b) || {
+                        let (da, db) = (a.lock().dom.clone(), b.lock().dom.clone());
+                        match (da, db) {
+                            (Some(DomRef::Element(x)), Some(DomRef::Element(y))) => x == y,
+                            (Some(DomRef::TextNode(x)), Some(DomRef::TextNode(y))) => x == y,
+                            (Some(DomRef::Document), Some(DomRef::Document)) => true,
+                            _ => false,
+                        }
+                    }
+                }
+                _ => false,
+            };
+            Ok(Value::Boolean(same))
         }
         84 => {
             let n = match dom_scope_of(&this) {
@@ -22328,12 +22501,12 @@ fn adler32(data: &[u8]) -> u32 {
 // ---- classList / dataset / text nodes ----
 
 impl JsContext {
-    fn class_list(&self, path: &str) -> Vec<String> {
+    fn class_list(&self, path: &str, attr: &str) -> Vec<String> {
         // DOMTokenList token set: ASCII-whitespace split,
         // deduplicated, first occurrence wins.
         self.with_element(path, |e| {
             let mut out: Vec<String> = Vec::new();
-            for tok in e.get_attr("class").unwrap_or("")
+            for tok in e.get_attr(attr).unwrap_or("")
                 .split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r'))
                 .filter(|t| !t.is_empty())
             {
@@ -22346,16 +22519,16 @@ impl JsContext {
         .unwrap_or_default()
     }
 
-    fn class_attr_raw(&self, path: &str) -> String {
+    fn class_attr_raw(&self, path: &str, attr: &str) -> String {
         self.with_element(path, |e| {
-            e.get_attr("class").unwrap_or("").to_string()
+            e.get_attr(attr).unwrap_or("").to_string()
         })
         .unwrap_or_default()
     }
 
-    fn set_class_list(&mut self, path: &str, classes: &[String]) {
+    fn set_class_list(&mut self, path: &str, attr: &str, classes: &[String]) {
         let joined = classes.join(" ");
-        self.set_attr_mutating(path, "class", &joined);
+        self.set_attr_mutating(path, attr, &joined);
     }
 
     fn collection_wrapper(&mut self, spec: CollectionSpec) -> Value {
@@ -22582,16 +22755,16 @@ impl JsContext {
         Value::Undefined
     }
 
-    fn class_list_get(&mut self, path: &str, prop: &str) -> Value {
+    fn class_list_get(&mut self, path: &str, attr: &str, prop: &str) -> Value {
         // Own properties only; methods live on
         // DOMTokenList.prototype.
         match prop {
-            "length" => Value::Number(self.class_list(path).len() as f64),
+            "length" => Value::Number(self.class_list(path, attr).len() as f64),
             // value reflects the raw attribute, not the
             // deduplicated serialization.
-            "value" => Value::String(self.class_attr_raw(path)),
+            "value" => Value::String(self.class_attr_raw(path, attr)),
             _ => match canonical_index(prop) {
-                Some(i) => self.class_list(path).get(i)
+                Some(i) => self.class_list(path, attr).get(i)
                     .map(|c| Value::String(c.clone()))
                     .unwrap_or(Value::Undefined),
                 None => Value::Undefined,
@@ -22671,6 +22844,55 @@ impl JsContext {
     fn is_html_element(&self, path: &str) -> bool {
         self.element_namespace(path).as_deref()
             == Some("http://www.w3.org/1999/xhtml")
+    }
+
+    /// Form owner: the `form` content attribute names an element
+    /// by id in the same tree (owner is null when that element
+    /// is missing or not a form); otherwise the nearest ancestor
+    /// form element, if any.
+    fn form_owner(&self, path: &str) -> Option<String> {
+        let form_attr = self.with_element(path, |e| {
+            e.get_attr("form").map(String::from)
+        }).flatten();
+        if let Some(id) = form_attr {
+            if id.is_empty() {
+                return None;
+            }
+            // Search the element's tree (document or detached
+            // root) for the first element with that id.
+            let root = if path.starts_with('d') {
+                path.split('/').next().unwrap_or(path).to_string()
+            } else {
+                String::new()
+            };
+            let hit = self.with_element(&root, |e| {
+                html::find_by_id_from(e, &root, &id)
+            }).flatten().or_else(|| {
+                // The root itself may carry the id (detached form).
+                self.with_element(&root, |e| {
+                    if e.get_attr("id") == Some(id.as_str()) {
+                        Some(root.clone())
+                    } else {
+                        None
+                    }
+                }).flatten()
+            })?;
+            let is_form = self.with_element(&hit, |e| e.tag == "form")
+                .unwrap_or(false)
+                && self.is_html_element(&hit);
+            return if is_form { Some(hit) } else { None };
+        }
+        let mut cur = parent_path(path);
+        while let Some(p) = cur {
+            let is_form = self.with_element(&p, |e| e.tag == "form")
+                .unwrap_or(false)
+                && self.is_html_element(&p);
+            if is_form {
+                return Some(p);
+            }
+            cur = parent_path(&p);
+        }
+        None
     }
 
     /// Attribute name as stored: HTML elements in an HTML
@@ -23083,6 +23305,7 @@ impl JsContext {
             "getRootNode" => native_fn("getRootNode", 81, native_dom_method),
             "normalize" => native_fn("normalize", 82, native_dom_method),
             "isEqualNode" => native_fn("isEqualNode", 83, native_dom_method),
+            "isSameNode" => native_fn("isSameNode", 109, native_dom_method),
             "childNodes" => self.collection_wrapper(
                 CollectionSpec::Snapshot(Vec::new())),
             "children" => self.collection_wrapper(
@@ -23251,8 +23474,9 @@ fn native_symbol_iterator(ctx: &mut JsContext, _kind: u32, this: Value, _args: V
             Some(DomRef::Collection(spec)) => {
                 return Ok(make_live_iterator(spec.clone(), 0));
             }
-            Some(DomRef::ClassList(path)) => {
-                return Ok(make_live_class_list_iterator(path.clone(), 0));
+            Some(DomRef::ClassList(path, attr)) => {
+                return Ok(make_live_class_list_iterator(
+                    path.clone(), attr.clone(), 0));
             }
             _ => {}
         }
@@ -23358,14 +23582,14 @@ fn validate_token(ctx: &JsContext, tok: &str) -> Result<(), JsErr> {
 }
 
 fn native_classlist_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
-    let path = match &this {
+    let (path, attr) = match &this {
         Value::Object(o) => match &o.lock().dom {
-            Some(DomRef::ClassList(p)) => p.clone(),
+            Some(DomRef::ClassList(p, a)) => (p.clone(), a.clone()),
             _ => return Ok(Value::Undefined),
         },
         _ => return Ok(Value::Undefined),
     };
-    let mut classes = ctx.class_list(&path);
+    let mut classes = ctx.class_list(&path, &attr);
     // DOMTokenList update steps: serialize the token set into
     // the attribute (add/remove do this even when the set did
     // not change, normalising duplicates/spacing), except
@@ -23375,10 +23599,10 @@ fn native_classlist_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
     macro_rules! update {
         () => {
             let has_attr = ctx.with_element(&path, |e| {
-                e.get_attr("class").is_some()
+                e.get_attr(&attr).is_some()
             }).unwrap_or(false);
             if has_attr || !classes.is_empty() {
-                ctx.set_class_list(&path, &classes);
+                ctx.set_class_list(&path, &attr, &classes);
             }
         };
     }
@@ -23452,7 +23676,7 @@ fn native_classlist_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
                 });
                 // replace() returning true always writes, even
                 // when old == new (mutation record expected).
-                ctx.set_class_list(&path, &classes);
+                ctx.set_class_list(&path, &attr, &classes);
                 Value::Boolean(true)
             } else {
                 Value::Boolean(false)
@@ -23469,7 +23693,7 @@ fn native_classlist_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
             classes.get(i as usize)
                 .map(|c| Value::String(c.clone())).unwrap_or(Value::Null)
         }
-        6 => Value::String(ctx.class_attr_raw(&path)),
+        6 => Value::String(ctx.class_attr_raw(&path, &attr)),
         7 => {
             let f = args.first().cloned().unwrap_or(Value::Undefined);
             let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
@@ -23485,6 +23709,32 @@ fn native_classlist_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
             .collect()),
         9 => make_iterator((0..classes.len())
             .map(|i| Value::Number(i as f64)).collect()),
+        11 => {
+            // supports(): only relList/sandbox have a supported
+            // token set; classList/sizes/htmlFor throw TypeError.
+            let tok = arg_str(&args, 0).to_ascii_lowercase();
+            let supported: &[&str] = match attr.as_str() {
+                "rel" => &["alternate", "author", "bookmark", "external",
+                    "help", "license", "next", "nofollow", "noopener",
+                    "noreferrer", "prev", "search", "tag", "stylesheet",
+                    "icon", "manifest", "modulepreload", "preload",
+                    "dns-prefetch", "preconnect", "prefetch", "prerender",
+                    "canonical", "amphtml", "apple-touch-icon", "mask-icon",
+                    "shortcut"],
+                "sandbox" => &["allow-downloads", "allow-forms",
+                    "allow-modals", "allow-orientation-lock",
+                    "allow-pointer-lock", "allow-popups",
+                    "allow-popups-to-escape-sandbox", "allow-presentation",
+                    "allow-same-origin", "allow-scripts",
+                    "allow-storage-access-by-user-activation",
+                    "allow-top-navigation",
+                    "allow-top-navigation-by-user-activation",
+                    "allow-top-navigation-to-custom-protocols"],
+                _ => return Err(ctx.throw_error("TypeError",
+                    String::from("DOMTokenList has no supported tokens"))),
+            };
+            Value::Boolean(supported.contains(&tok.as_str()))
+        }
         _ => make_iterator(classes.iter()
             .map(|c| Value::String(c.clone())).collect()),
     };
