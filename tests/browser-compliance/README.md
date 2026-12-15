@@ -43,10 +43,14 @@ tolerance, `max_channel_diff`, `ref`, `kind`), so exact-match
 rates can be derived after the fact.
 
 Harness edges, honestly: external stylesheets, `@import`,
-`<img>` and scripts are read from the local WPT clone (what a
-WPT server would serve). The kernel itself does not fetch
-linked CSS or `@import`, so those two are harness-only help —
-a reftest pass does not prove the shipped browser loads them.
+`<img>`, scripts and `<iframe src>` documents are read from
+the local WPT clone (what a WPT server would serve). The
+kernel itself does not fetch linked CSS or `@import`, so
+those two are harness-only help — a reftest pass does not
+prove the shipped browser loads them. Iframe src content is
+supplied the same way; the shipped shell does fetch iframe
+documents itself, but nested iframe scripts do not run
+(single JS realm) and iframe content is not sub-rendered.
 Fonts are fixed-metric stubs (one 8-unit cell per glyph,
 synthetic bitmaps; AA atlas and TTF paths off), identical on
 both sides, so text layout is monospace-ish and font-specific

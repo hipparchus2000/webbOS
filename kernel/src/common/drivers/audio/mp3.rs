@@ -254,7 +254,7 @@ impl<'a> Iterator for Decoder<'a> {
 // Small math helpers (core only, no libm)
 // ---------------------------------------------------------------------
 
-const PI: f32 = 3.141592653589793;
+const PI: f32 = core::f32::consts::PI;
 
 fn sin_f32(x: f32) -> f32 {
     // Range-reduce to [-pi, pi]; callers pass small arguments.
@@ -308,7 +308,7 @@ fn pow43(x: f32) -> f32 {
 /// 2^(q/4) for integer q (quarter-power steps, the requantisation
 /// exponent granularity).
 fn pow2_quarter(q: i32) -> f32 {
-    const FRAC: [f32; 4] = [1.0, 1.18920712, 1.41421356, 1.68179283];
+    const FRAC: [f32; 4] = [1.0, 1.18920712, core::f32::consts::SQRT_2, 1.68179283];
     let whole = q.div_euclid(4);
     let frac = q.rem_euclid(4) as usize;
     // 2^whole by exponent-field construction; clamp to sane range.
@@ -1503,7 +1503,7 @@ fn stereo_process(
         } else if ms {
             let m = xr_l[f];
             let s = xr_r[f];
-            let inv_sqrt2 = 0.70710678f32;
+            let inv_sqrt2 = core::f32::consts::FRAC_1_SQRT_2;
             xr_l[f] = (m + s) * inv_sqrt2;
             xr_r[f] = (m - s) * inv_sqrt2;
         }

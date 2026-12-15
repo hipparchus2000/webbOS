@@ -402,6 +402,7 @@ pub struct LayoutStyles {
     pub writing_mode: WritingMode,
     pub direction_rtl: bool,
     pub flex_wrap: bool,
+    pub flex_wrap_reverse: bool,
     pub justify_content: Justify,
     pub align_items: Align,
     pub align_self: Option<Align>,
@@ -479,6 +480,7 @@ impl LayoutStyles {
             writing_mode: WritingMode::HorizontalTb,
             direction_rtl: false,
             flex_wrap: false,
+            flex_wrap_reverse: false,
             justify_content: Justify::Start,
             align_items: Align::Stretch,
             align_self: None,
@@ -1070,6 +1072,14 @@ fn compute_styles(
         styles.text_align = TextAlign::Center;
     }
 
+    // Logical properties (block-size, margin-inline-start, ...)
+    // map through the element's own writing-mode/direction,
+    // wherever in the cascade they are declared.
+    for (prop, val) in decls {
+        if prop == "writing-mode" || prop == "direction" {
+            apply_declaration(&mut styles, prop, val, inherited, ctx);
+        }
+    }
     for (prop, val) in decls {
         apply_declaration(&mut styles, prop, val, inherited, ctx);
     }
@@ -1361,6 +1371,93 @@ fn apply_declaration(
         "border-right-style" => styles.border_style[1] = low.clone(),
         "border-bottom-style" => styles.border_style[2] = low.clone(),
         "border-left-style" => styles.border_style[3] = low.clone(),
+        // Logical properties, mapped through writing-mode and
+        // direction (horizontal-tb: inline=horizontal,
+        // block=vertical; vertical modes swap the axes).
+        "inline-size" | "block-size" | "min-inline-size" | "max-inline-size"
+        | "min-block-size" | "max-block-size" => {
+            let vertical = !matches!(styles.writing_mode, WritingMode::HorizontalTb);
+            let inline_is_width = !vertical;
+            let is_inline = prop.contains("inline");
+            let to_width = is_inline == inline_is_width;
+            let slot = match (prop.starts_with("min-"), prop.starts_with("max-"), to_width) {
+                (true, _, true) => &mut styles.min_width,
+                (true, _, false) => &mut styles.min_height,
+                (_, true, true) => &mut styles.max_width,
+                (_, true, false) => &mut styles.max_height,
+                (_, _, true) => &mut styles.width,
+                (_, _, false) => &mut styles.height,
+            };
+            *slot = opt_len(v);
+        }
+        "margin-inline-start" | "margin-inline-end" | "margin-block-start"
+        | "margin-block-end" | "padding-inline-start" | "padding-inline-end"
+        | "padding-block-start" | "padding-block-end"
+        | "border-inline-start-width" | "border-inline-end-width"
+        | "border-block-start-width" | "border-block-end-width"
+        | "inset-inline-start" | "inset-inline-end" | "inset-block-start"
+        | "inset-block-end" => {
+            // Physical side index [top, right, bottom, left].
+            let vertical = !matches!(styles.writing_mode, WritingMode::HorizontalTb);
+            let rtl = styles.direction_rtl;
+            let is_inline = prop.contains("inline");
+            let is_start = prop.ends_with("start")
+                || prop.ends_with("start-width");
+            let side = if !vertical {
+                // inline: left/right by direction; block: top/bottom.
+                if is_inline {
+                    if is_start == rtl { 1 } else { 3 }
+                } else if is_start {
+                    0
+                } else {
+                    2
+                }
+            } else {
+                // vertical: inline is top/bottom (direction flips
+                // in sideways modes; approximated), block is
+                // right/left for vertical-rl, left/right for lr.
+                if is_inline {
+                    if is_start { 0 } else { 2 }
+                } else {
+                    let block_start_is_right = matches!(
+                        styles.writing_mode,
+                        WritingMode::VerticalRl | WritingMode::SidewaysRl
+                    );
+                    if is_start == block_start_is_right { 1 } else { 3 }
+                }
+            };
+            if prop.starts_with("margin-") {
+                styles.margin[side] = String::from(v);
+            } else if prop.starts_with("padding-") {
+                styles.padding[side] = String::from(v);
+            } else if prop.starts_with("border-") {
+                styles.border_width[side] = String::from(v);
+            } else {
+                match side {
+                    0 => styles.top = opt_len(v),
+                    1 => styles.right = opt_len(v),
+                    2 => styles.bottom = opt_len(v),
+                    _ => styles.left = opt_len(v),
+                }
+            }
+        }
+        "margin-inline" | "margin-block" | "padding-inline" | "padding-block"
+        | "inset-inline" | "inset-block" => {
+            let parts = split_top_level_ws(v);
+            if let Some(first) = parts.first() {
+                let second = parts.get(1).unwrap_or(first);
+                let (start_prop, end_prop) = match prop {
+                    "margin-inline" => ("margin-inline-start", "margin-inline-end"),
+                    "margin-block" => ("margin-block-start", "margin-block-end"),
+                    "padding-inline" => ("padding-inline-start", "padding-inline-end"),
+                    "padding-block" => ("padding-block-start", "padding-block-end"),
+                    "inset-inline" => ("inset-inline-start", "inset-inline-end"),
+                    _ => ("inset-block-start", "inset-block-end"),
+                };
+                apply_declaration(styles, start_prop, first, inherited, ctx);
+                apply_declaration(styles, end_prop, second, inherited, ctx);
+            }
+        }
         "border-radius" => styles.border_radius = Some(String::from(v)),
         "box-sizing" => styles.box_sizing_border = low == "border-box",
         "background-color" => {
@@ -1483,7 +1580,10 @@ fn apply_declaration(
                 _ => FlexDirection::Row,
             };
         }
-        "flex-wrap" => styles.flex_wrap = low == "wrap" || low == "wrap-reverse",
+        "flex-wrap" => {
+            styles.flex_wrap = low == "wrap" || low == "wrap-reverse";
+            styles.flex_wrap_reverse = low == "wrap-reverse";
+        }
         "writing-mode" => {
             styles.writing_mode = match low.as_str() {
                 "vertical-rl" => WritingMode::VerticalRl,
@@ -1502,6 +1602,15 @@ fn apply_declaration(
         "align-content" => styles.align_content = parse_justify(&low),
         "row-gap" => styles.row_gap = opt_len(v),
         "column-gap" => styles.column_gap = opt_len(v),
+        // gap shorthand: <row-gap> [<column-gap>]; calc() may
+        // contain spaces, so split on top-level whitespace only.
+        "gap" => {
+            let parts = split_top_level_ws(v);
+            if let Some(r) = parts.first() {
+                styles.row_gap = opt_len(r);
+                styles.column_gap = opt_len(parts.get(1).unwrap_or(r));
+            }
+        }
         "flex-grow" => styles.flex_grow = v.parse().unwrap_or(0.0),
         "flex-shrink" => styles.flex_shrink = v.parse().unwrap_or(1.0),
         "flex-basis" => styles.flex_basis = opt_len(v),
@@ -1510,7 +1619,21 @@ fn apply_declaration(
         "grid-template-rows" => styles.grid_template_rows = Some(String::from(v)),
         "grid-column" | "grid-column-start" => styles.grid_column = Some(String::from(v)),
         "grid-row" | "grid-row-start" => styles.grid_row = Some(String::from(v)),
-        "transform" => styles.transform = parse_transform(v),
+        "transform" => {
+            // transform-origin is a separate property; applying
+            // `transform` must not reset an origin already set by
+            // the cascade (Clock hands set origin in the sheet and
+            // rotate via inline style).
+            let (ox, oy) = (styles.transform.origin_x, styles.transform.origin_y);
+            styles.transform = parse_transform(v);
+            styles.transform.origin_x = ox;
+            styles.transform.origin_y = oy;
+        }
+        "rotate" => {
+            if low != "none" {
+                styles.transform.rotate = parse_angle(v);
+            }
+        }
         "text-decoration-line" | "text-decoration" => {
             styles.text_underline = low.contains("underline");
             styles.text_strike = low.contains("line-through");
@@ -1591,6 +1714,33 @@ fn apply_declaration(
         }
         _ => {}
     }
+}
+
+/// Split on whitespace that is not inside parentheses (calc()).
+fn split_top_level_ws(v: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut depth = 0i32;
+    let mut start: Option<usize> = None;
+    for (i, c) in v.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            c if c.is_whitespace() && depth == 0 => {
+                if let Some(s) = start.take() {
+                    parts.push(&v[s..i]);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        if start.is_none() && !c.is_whitespace() {
+            start = Some(i);
+        }
+    }
+    if let Some(s) = start {
+        parts.push(&v[s..]);
+    }
+    parts
 }
 
 fn opt_len(v: &str) -> Option<String> {
@@ -1967,7 +2117,7 @@ fn natural_content_width(b: &LayoutBox, ctx: &Ctx) -> f32 {
     }
     match b.box_type {
         BoxType::Flex | BoxType::InlineFlex => {
-            let gap = gap_value(&b.styles.column_gap, b, ctx);
+            let gap = gap_value(&b.styles.column_gap, b, b.content_width, ctx);
             let items: Vec<&LayoutBox> = b.children.iter().filter(|c| !c.is_out_of_flow()).collect();
             if matches!(b.styles.flex_direction, FlexDirection::Row | FlexDirection::RowReverse) {
                 let mut total = 0.0;
@@ -1987,7 +2137,7 @@ fn natural_content_width(b: &LayoutBox, ctx: &Ctx) -> f32 {
             if cols.is_empty() {
                 return b.children.iter().map(|c| natural_width(c, ctx)).fold(0.0, f32::max);
             }
-            let gap = gap_value(&b.styles.column_gap, b, ctx);
+            let gap = gap_value(&b.styles.column_gap, b, b.content_width, ctx);
             let mut total = gap * (cols.len().saturating_sub(1)) as f32;
             for (ci, track) in cols.iter().enumerate() {
                 total += match track {
@@ -2029,9 +2179,12 @@ fn margin_estimate(b: &LayoutBox, ctx: &Ctx) -> f32 {
     edge_estimate(&b.styles.margin, b, ctx)
 }
 
-fn gap_value(raw: &Option<String>, b: &LayoutBox, ctx: &Ctx) -> f32 {
+fn gap_value(raw: &Option<String>, b: &LayoutBox, basis: f32, ctx: &Ctx) -> f32 {
+    // Percentage gaps resolve against the container's content
+    // size in the gap's axis (column-gap: width, row-gap:
+    // height; indefinite height basis is 0).
     raw.as_ref()
-        .and_then(|g| eval(g, 0.0, b.styles.font_size, ctx))
+        .and_then(|g| eval(g, basis, b.styles.font_size, ctx))
         .unwrap_or(0.0)
         .max(0.0)
 }
@@ -3195,14 +3348,14 @@ fn layout_flex(
         }
     };
     let main_gap = if row {
-        gap_value(&b.styles.column_gap, b, ctx)
+        gap_value(&b.styles.column_gap, b, content_w, ctx)
     } else {
-        gap_value(&b.styles.row_gap, b, ctx)
+        gap_value(&b.styles.row_gap, b, content_h_def.unwrap_or(0.0), ctx)
     };
     let cross_gap = if row {
-        gap_value(&b.styles.row_gap, b, ctx)
+        gap_value(&b.styles.row_gap, b, content_h_def.unwrap_or(0.0), ctx)
     } else {
-        gap_value(&b.styles.column_gap, b, ctx)
+        gap_value(&b.styles.column_gap, b, content_w, ctx)
     };
     // Item indices in order-modified document order.
     let mut items: Vec<usize> = (0..b.children.len())
@@ -3336,18 +3489,51 @@ fn layout_flex(
         line_cross.iter().sum::<f32>() + cross_gap * (lines.len().saturating_sub(1)) as f32;
     let mut cross_offset = 0.0f32;
     let mut cross_extra_gap = 0.0f32;
+    // wrap-reverse swaps cross-start/cross-end: lines stack from
+    // the physical cross-end, align-content start/end flip, and
+    // align-items/self start/end flip within each line.
+    let wrap_reverse = b.styles.flex_wrap_reverse;
     if let Some(cc) = container_cross {
         if lines.len() == 1 {
             line_cross[0] = line_cross[0].max(cc);
         } else if cc > total_cross {
-            let (off, extra) = distribute(b.styles.align_content, cc - total_cross, lines.len());
+            let align_content = if wrap_reverse {
+                match b.styles.align_content {
+                    Justify::Start => Justify::End,
+                    Justify::End => Justify::Start,
+                    other => other,
+                }
+            } else {
+                b.styles.align_content
+            };
+            let (off, extra) = distribute(align_content, cc - total_cross, lines.len());
             cross_offset = off;
             cross_extra_gap = extra;
         }
     }
+    // Physical cross position of each line. Without wrap-reverse
+    // lines advance from cross_offset; with it, the first line
+    // sits at the cross-end side of the packed stack.
+    let packed_cross = total_cross
+        + cross_extra_gap * (lines.len().saturating_sub(1)) as f32;
+    let cross_extent = container_cross.unwrap_or(packed_cross).max(packed_cross);
+    let mut line_cross_pos: Vec<f32> = Vec::new();
+    {
+        let mut pos = cross_offset;
+        for li in 0..lines.len() {
+            if wrap_reverse {
+                line_cross_pos.push(
+                    cross_extent - cross_offset - (pos - cross_offset)
+                        - line_cross[li],
+                );
+            } else {
+                line_cross_pos.push(pos);
+            }
+            pos += line_cross[li] + cross_gap + cross_extra_gap;
+        }
+    }
 
     // Place items.
-    let mut cross_pos = cross_offset;
     for (li, line) in lines.iter().enumerate() {
         let used = line_main_used[li];
         let (mut main_pos, extra_gap) = if container_main.is_finite() {
@@ -3394,48 +3580,65 @@ fn layout_flex(
             }
             let child = &mut b.children[i];
             if row {
-                if child.margin_auto_left {
+                // In reverse, main-start is the physical right:
+                // margin-right (and its auto share) comes first.
+                let auto_start = if reverse {
+                    child.margin_auto_right
+                } else {
+                    child.margin_auto_left
+                };
+                let auto_end = if reverse {
+                    child.margin_auto_left
+                } else {
+                    child.margin_auto_right
+                };
+                if auto_start {
                     main_pos += auto_share;
                 }
                 let mut x = content_x + main_pos + child.margin.left;
                 if reverse {
-                    x = content_x + content_w - (main_pos + child.margin.left + child.width);
+                    x = content_x + content_w
+                        - (main_pos + child.margin.right + child.width);
                 }
                 child.x = x;
                 let child_cross = child.height + child.margin.vertical();
                 child.y = content_y
-                    + cross_pos
-                    + match align {
-                        Align::Center => (line_cross[li] - child_cross) / 2.0,
-                        Align::End => line_cross[li] - child_cross,
+                    + line_cross_pos[li]
+                    + match (align, wrap_reverse) {
+                        (Align::Center, _) => (line_cross[li] - child_cross) / 2.0,
+                        (Align::End, false) | (Align::Start, true) => {
+                            line_cross[li] - child_cross
+                        }
                         _ => 0.0,
                     }
                     + child.margin.top;
                 main_pos += child.width + child.margin.horizontal() + main_gap + extra_gap;
-                if child.margin_auto_right {
+                if auto_end {
                     main_pos += auto_share;
                 }
             } else {
                 let mut y = content_y + main_pos + child.margin.top;
                 if reverse {
                     if let Some(ch) = content_h_def {
-                        y = content_y + ch - (main_pos + child.margin.top + child.height);
+                        y = content_y + ch
+                            - (main_pos + child.margin.bottom + child.height);
                     }
                 }
                 child.y = y;
                 let child_cross = child.width + child.margin.horizontal();
                 child.x = content_x
-                    + cross_pos
-                    + match align {
-                        Align::Center => (line_cross[li] - child_cross) / 2.0,
-                        Align::End => line_cross[li] - child_cross,
+                    + line_cross_pos[li]
+                    + match (align, wrap_reverse) {
+                        (Align::Center, _) => (line_cross[li] - child_cross) / 2.0,
+                        (Align::End, false) | (Align::Start, true) => {
+                            line_cross[li] - child_cross
+                        }
                         _ => 0.0,
                     }
                     + child.margin.left;
                 main_pos += child.height + child.margin.vertical() + main_gap + extra_gap;
             }
         }
-        cross_pos += line_cross[li] + cross_gap + cross_extra_gap;
     }
 
     if row {
@@ -3814,8 +4017,8 @@ fn layout_grid(
     let content_y = b.border.top + b.padding.top;
     let content_w = b.content_width;
     let content_h_def = definite_height.map(|h| (h - extras_h(b)).max(0.0));
-    let col_gap = gap_value(&b.styles.column_gap, b, ctx);
-    let row_gap = gap_value(&b.styles.row_gap, b, ctx);
+    let col_gap = gap_value(&b.styles.column_gap, b, content_w, ctx);
+    let row_gap = gap_value(&b.styles.row_gap, b, content_h_def.unwrap_or(0.0), ctx);
     let mut items: Vec<usize> = (0..b.children.len())
         .filter(|&i| b.children[i].box_type != BoxType::None && !b.children[i].is_out_of_flow())
         .collect();

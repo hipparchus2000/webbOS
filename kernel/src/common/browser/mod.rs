@@ -281,6 +281,10 @@ impl Browser {
                 // dispatch machinery) before page scripts run,
                 // so load-time calls work.
                 self.install_hooks();
+                // Fetch <iframe src> documents before scripts
+                // run, so contentDocument is populated when
+                // page script first reads it.
+                self.load_iframes();
                 // Execute JavaScript if enabled
                 if self.config.js_enabled {
                     println!("[browser] navigate: executing scripts...");
@@ -297,6 +301,8 @@ impl Browser {
                 if self.config.images_enabled {
                     self.load_new_images();
                 }
+                // Iframes scripts added get their documents too.
+                self.load_iframes();
                 // Elements scripts created need hooks too, and
                 // the window title follows <title>.
                 self.install_hooks();
@@ -562,6 +568,96 @@ impl Browser {
     /// every sweep. Caps, shared across all sweeps of a page:
     /// 32 images, 2M decoded pixels. Returns whether any
     /// element's image changed (caller re-layouts/renders).
+    /// Fetch every <iframe src> document not yet fetched at
+    /// its current src, storing (body, content type) on the
+    /// element for js::iframe_document. srcdoc/data:/about:
+    /// are handled in the JS layer and skipped here. Caps:
+    /// 8 iframes, 512 KiB each. Nested iframe scripts do not
+    /// run (single JS context); the document is readable and
+    /// writable from the parent, and contentWindow.postMessage
+    /// delivers to listeners registered on it.
+    fn load_iframes(&mut self) {
+        let Some(doc_rc) = self.document.clone() else {
+            return;
+        };
+        fn collect(elem: &html::Element, path: &str,
+                   out: &mut Vec<(String, String)>)
+        {
+            if elem.tag == "iframe" && elem.iframe_content.is_none()
+                && elem.get_attr("srcdoc").is_none()
+            {
+                if let Some(src) = elem.get_attr("src") {
+                    let lower = src.to_ascii_lowercase();
+                    if !src.is_empty() && !lower.starts_with("data:")
+                        && !lower.starts_with("about:")
+                    {
+                        out.push((String::from(path),
+                                  String::from(src)));
+                    }
+                }
+            }
+            for (i, child) in elem.children.iter().enumerate() {
+                if let html::Node::Element(child_elem) = child {
+                    let child_path = if path.is_empty() {
+                        alloc::format!("{}", i)
+                    } else {
+                        alloc::format!("{}/{}", path, i)
+                    };
+                    collect(child_elem, &child_path, out);
+                }
+            }
+        }
+        let mut frames: Vec<(String, String)> = Vec::new();
+        collect(&doc_rc.lock().root, "", &mut frames);
+        for (path, src) in frames.iter().take(8) {
+            let resolved = resolve_url(&self.current_url, src);
+            let lower = resolved.to_ascii_lowercase();
+            let content_type = if lower.ends_with(".xml") {
+                "application/xml"
+            } else if lower.ends_with(".xhtml")
+                || lower.ends_with(".xht")
+            {
+                "application/xhtml+xml"
+            } else {
+                "text/html"
+            };
+            match Url::parse(&resolved).and_then(|u| self.fetch(&u)) {
+                Ok(bytes) => {
+                    let bytes = if bytes.len() > 512 * 1024 {
+                        &bytes[..512 * 1024]
+                    } else {
+                        &bytes[..]
+                    };
+                    let body = String::from_utf8_lossy(bytes)
+                        .into_owned();
+                    println!("[browser] iframe fetched: {} ({} bytes, {})",
+                             resolved, body.len(), content_type);
+                    let mut doc = doc_rc.lock();
+                    if let Some(elem) =
+                        html::element_at_mut(&mut doc, path)
+                    {
+                        elem.iframe_content = Some((
+                            body, String::from(content_type)));
+                    }
+                }
+                Err(e) => {
+                    println!("[browser] iframe fetch failed: {} ({:?})",
+                             resolved, e);
+                    // Record the attempt (empty body) so later
+                    // sweeps do not refetch a broken src.
+                    let mut doc = doc_rc.lock();
+                    if let Some(elem) =
+                        html::element_at_mut(&mut doc, path)
+                    {
+                        elem.iframe_content = Some((
+                            String::new(),
+                            String::from(content_type)));
+                    }
+                }
+            }
+        }
+    }
+
     fn load_new_images(&mut self) -> bool {
         if !self.config.images_enabled {
             return false;

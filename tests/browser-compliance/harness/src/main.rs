@@ -583,6 +583,7 @@ fn run_wpt_one(root: &str, rel: &str) -> Vec<String> {
                                   String::new()),
             };
             let mut doc = doc;
+            inject_iframes(root, rel, &mut doc.root);
             let scripts = std::mem::take(&mut doc.scripts);
             ctx = JsContext::with_dom(Arc::new(Mutex::new(doc)));
             ctx.set_base_url(&format!("http://web-platform.test/{}", rel));
@@ -851,6 +852,41 @@ fn expand_imports(root: &str, rel: &str, css: &str, depth: u32) -> String {
 }
 
 /// Render one page (test or reference) to a pixel buffer.
+/// Supply <iframe src> content from the clone, the way a WPT
+/// server would serve it (kernel JS has no synchronous fetch;
+/// the shipped browser shell fetches it into the same field).
+/// Content type from the file extension, as the server would.
+fn inject_iframes(root: &str, rel: &str, elem: &mut browser::html::Element) {
+    if elem.tag == "iframe" && elem.iframe_content.is_none() {
+        if let Some(src) = elem.get_attr("src").map(|s| s.to_string()) {
+            let lower = src.to_ascii_lowercase();
+            if !src.is_empty() && !lower.starts_with("data:")
+                && !lower.starts_with("about:")
+            {
+                if let Some(bytes) = read_subresource(root, rel, &src) {
+                    let ty = if lower.ends_with(".xml") {
+                        "application/xml"
+                    } else if lower.ends_with(".xhtml")
+                        || lower.ends_with(".xht")
+                    {
+                        "application/xhtml+xml"
+                    } else {
+                        "text/html"
+                    };
+                    elem.iframe_content = Some((
+                        String::from_utf8_lossy(&bytes).to_string(),
+                        ty.to_string()));
+                }
+            }
+        }
+    }
+    for child in &mut elem.children {
+        if let browser::html::Node::Element(e) = child {
+            inject_iframes(root, rel, e);
+        }
+    }
+}
+
 /// Returns (framebuffer, notes) — script/resource problems are
 /// notes, not failures: a browser still paints the page.
 fn render_page(root: &str, rel: &str)
@@ -902,6 +938,7 @@ fn render_page(root: &str, rel: &str)
         }
     }
     expand_dom_styles(root, rel, &mut doc.root);
+    inject_iframes(root, rel, &mut doc.root);
 
     // Scripts (external resolved from the clone), load event,
     // virtual-clock timer pump — same as WPT testharness mode.

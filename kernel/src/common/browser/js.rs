@@ -259,6 +259,18 @@ pub struct EventInit {
     pub data: Option<String>,
 }
 
+/// Event interfaces beyond Event/Custom/Mouse/Keyboard/Message,
+/// in native_ctor kind order (84..).
+pub const EVENT_INTERFACES: &[&str] = &[
+    "UIEvent", "FocusEvent", "WheelEvent", "PointerEvent",
+    "DragEvent", "CompositionEvent", "TextEvent", "InputEvent",
+    "HashChangeEvent", "StorageEvent", "BeforeUnloadEvent",
+    "DeviceMotionEvent", "DeviceOrientationEvent",
+    "AnimationEvent", "TransitionEvent", "ClipboardEvent",
+    "ErrorEvent", "PopStateEvent", "PageTransitionEvent",
+    "ProgressEvent", "CloseEvent",
+];
+
 impl EventInit {
     pub fn new(type_: &str) -> Self {
         Self {
@@ -1413,6 +1425,140 @@ pub fn strict_eq(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// The HTML element interface for a local name, or None for
+/// an unknown element (HTMLUnknownElement). Local names are
+/// case-sensitive here: createElementNS(HTMLNS, "SPAN") is
+/// unknown, createElement("span") is HTMLSpanElement.
+fn html_interface_for(tag: &str) -> Option<&'static str> {
+    Some(match tag {
+        "html" => "HTMLHtmlElement",
+        "head" => "HTMLHeadElement",
+        "title" => "HTMLTitleElement",
+        "base" => "HTMLBaseElement",
+        "link" => "HTMLLinkElement",
+        "meta" => "HTMLMetaElement",
+        "style" => "HTMLStyleElement",
+        "body" => "HTMLBodyElement",
+        "article" | "aside" | "nav" | "section" | "header"
+        | "footer" | "address" | "main" | "search" => "HTMLElement",
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => "HTMLHeadingElement",
+        "hgroup" | "div" => "HTMLDivElement",
+        "p" => "HTMLParagraphElement",
+        "hr" => "HTMLHRElement",
+        "pre" => "HTMLPreElement",
+        "blockquote" | "q" => "HTMLQuoteElement",
+        "ol" => "HTMLOListElement",
+        "ul" => "HTMLUListElement",
+        "menu" => "HTMLMenuElement",
+        "li" => "HTMLLIElement",
+        "dl" => "HTMLDListElement",
+        "span" => "HTMLSpanElement",
+        "dt" | "dd" | "figcaption" | "figure" | "legend"
+        | "summary" => "HTMLElement",
+        "a" => "HTMLAnchorElement",
+        "em" | "strong" | "small" | "s" | "cite" | "dfn" | "abbr"
+        | "ruby" | "data" | "time" | "code" | "var" | "samp"
+        | "kbd" | "sub" | "sup" | "i" | "b" | "u" | "mark" | "bdi"
+        | "bdo" | "wbr" => "HTMLElement",
+        "ins" | "del" => "HTMLModElement",
+        "picture" => "HTMLPictureElement",
+        "source" => "HTMLSourceElement",
+        "img" => "HTMLImageElement",
+        "iframe" => "HTMLIFrameElement",
+        "embed" => "HTMLEmbedElement",
+        "object" => "HTMLObjectElement",
+        "video" => "HTMLVideoElement",
+        "audio" => "HTMLAudioElement",
+        "track" => "HTMLTrackElement",
+        "map" => "HTMLMapElement",
+        "area" => "HTMLAreaElement",
+        "table" => "HTMLTableElement",
+        "caption" => "HTMLTableCaptionElement",
+        "colgroup" => "HTMLTableColElement",
+        "col" => "HTMLTableColElement",
+        "tbody" | "thead" | "tfoot" => "HTMLTableSectionElement",
+        "tr" => "HTMLTableRowElement",
+        "td" | "th" => "HTMLTableCellElement",
+        "form" => "HTMLFormElement",
+        "label" => "HTMLLabelElement",
+        "input" => "HTMLInputElement",
+        "button" => "HTMLButtonElement",
+        "select" => "HTMLSelectElement",
+        "datalist" => "HTMLDataListElement",
+        "optgroup" => "HTMLOptGroupElement",
+        "option" => "HTMLOptionElement",
+        "textarea" => "HTMLTextAreaElement",
+        "output" => "HTMLOutputElement",
+        "progress" => "HTMLProgressElement",
+        "meter" => "HTMLMeterElement",
+        "fieldset" => "HTMLFieldSetElement",
+        "details" => "HTMLDetailsElement",
+        "dialog" => "HTMLDialogElement",
+        "script" => "HTMLScriptElement",
+        "noscript" => "HTMLElement",
+        "canvas" => "HTMLCanvasElement",
+        "template" => "HTMLTemplateElement",
+        "slot" => "HTMLSlotElement",
+        "br" => "HTMLBRElement",
+        _ => return None,
+    })
+}
+
+/// Is event interface `ctor` the interface `want` or a subclass?
+fn event_is_a(ctor: &str, want: &str) -> bool {
+    if ctor == want {
+        return true;
+    }
+    // Parent chain, most specific first.
+    let parents: &[&str] = match ctor {
+        "MouseEvent" | "KeyboardEvent" | "FocusEvent"
+        | "WheelEvent" | "InputEvent" | "CompositionEvent"
+        | "TextEvent" => &["UIEvent", "Event"],
+        "PointerEvent" | "DragEvent" => {
+            &["MouseEvent", "UIEvent", "Event"]
+        }
+        "UIEvent" | "CustomEvent" | "MessageEvent"
+        | "HashChangeEvent" | "StorageEvent" | "BeforeUnloadEvent"
+        | "DeviceMotionEvent" | "DeviceOrientationEvent"
+        | "AnimationEvent" | "TransitionEvent" | "ClipboardEvent"
+        | "ErrorEvent" | "PopStateEvent" | "PageTransitionEvent"
+        | "ProgressEvent" | "CloseEvent" => &["Event"],
+        _ => &[],
+    };
+    parents.contains(&want)
+}
+
+/// Abstract Equality Comparison (`==`), primitive cases exact:
+/// null == undefined (and nothing else), number/string coercion,
+/// boolean to number, object/array/function to primitive via
+/// toString (Date included; user valueOf/toString overrides are
+/// not consulted). The old implementation compared to_string()
+/// of both sides, so `undefined == null` was false — which broke
+/// the Slides app's `if (text != null)` guard and printed
+/// "undefined" labels.
+pub fn loose_eq(a: &Value, b: &Value) -> bool {
+    use Value::*;
+    match (a, b) {
+        (Undefined, Undefined) | (Null, Null) => true,
+        (Undefined, Null) | (Null, Undefined) => true,
+        (Undefined, _) | (Null, _) | (_, Undefined) | (_, Null) => false,
+        (Boolean(x), _) => loose_eq(&Number(if *x { 1.0 } else { 0.0 }), b),
+        (_, Boolean(y)) => loose_eq(a, &Number(if *y { 1.0 } else { 0.0 })),
+        (Number(x), String(_)) => *x == b.to_number(),
+        (String(_), Number(y)) => a.to_number() == *y,
+        (Object(_) | Array(_) | Function(_), Object(_) | Array(_) | Function(_)) => {
+            strict_eq(a, b)
+        }
+        (Object(_) | Array(_) | Function(_), _) => {
+            loose_eq(&String(a.to_string()), b)
+        }
+        (_, Object(_) | Array(_) | Function(_)) => {
+            loose_eq(a, &String(b.to_string()))
+        }
+        _ => strict_eq(a, b),
+    }
+}
+
 /// Make a plain object from (key, value) pairs.
 fn make_object(props: Vec<(String, Value)>) -> Value {
     let o = Arc::new(Mutex::new(JsObject::new()));
@@ -1603,6 +1749,16 @@ pub struct JsContext {
     /// MutationObservers created in this context.
     mutation_observers: Vec<MutationObserverState>,
     next_observer_id: u64,
+    /// Nested iframe documents by iframe element path:
+    /// (content signature, document value, window value).
+    /// Rebuilt when src/srcdoc/fetched content changes.
+    iframe_docs: BTreeMap<String, (String, Value, Value)>,
+    /// Live Range objects (for boundary adjustment when a
+    /// processing instruction's data is replaced wholesale).
+    live_ranges: Vec<Value>,
+    /// Owner document for detached nodes created through a
+    /// non-main document (iframe/XML), by detached root path.
+    owners: BTreeMap<String, Value>,
 }
 
 /// TK2-04: maximum interpreter steps per script block / event
@@ -1676,6 +1832,9 @@ impl JsContext {
             websockets: Vec::new(),
             mutation_observers: Vec::new(),
             next_observer_id: 1,
+            iframe_docs: BTreeMap::new(),
+            live_ranges: Vec::new(),
+            owners: BTreeMap::new(),
         };
         ctx.install_builtins();
         ctx
@@ -2289,6 +2448,21 @@ impl JsContext {
         }
         self.define_global("WebSocket", ws_ctor);
         self.define_global("MessageEvent", native_fn("MessageEvent", 83, native_ctor));
+        // Remaining event interfaces (constructors + prototypes).
+        // TouchEvent deliberately absent: no touch-event support
+        // is claimed (PointerEvent is the input model).
+        for (i, name) in EVENT_INTERFACES.iter().enumerate() {
+            self.define_global(name,
+                native_fn(name, 84 + i as u32, native_ctor));
+        }
+        // Event phase constants on the interface and prototype.
+        if let Some(Value::Function(f)) = self.global.get("Event") {
+            for (k, v) in [("NONE", 0.0), ("CAPTURING_PHASE", 1.0),
+                           ("AT_TARGET", 2.0), ("BUBBLING_PHASE", 3.0)] {
+                f.props.lock().insert(String::from(k), Value::Number(v));
+                f.prototype.lock().set(k, Value::Number(v));
+            }
+        }
         // DOM interface names: callable constructors (mostly
         // illegal to construct) with real .prototype objects,
         // so `HTMLCollection.prototype.item` identity holds.
@@ -2297,7 +2471,19 @@ impl JsContext {
             "HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement",
             "HTMLAnchorElement", "HTMLImageElement", "HTMLButtonElement",
             "HTMLFormElement", "HTMLDivElement", "HTMLSpanElement",
-            "HTMLDocument", "Window", "Attr", "CharacterData",
+            "HTMLUnknownElement", "HTMLHeadingElement",
+            "HTMLParagraphElement", "HTMLBodyElement",
+            "HTMLHeadElement", "HTMLHtmlElement", "HTMLTitleElement",
+            "HTMLTableElement", "HTMLTableRowElement",
+            "HTMLTableCellElement", "HTMLLIElement", "HTMLUListElement",
+            "HTMLOListElement", "HTMLLabelElement", "HTMLOptionElement",
+            "HTMLScriptElement", "HTMLStyleElement", "HTMLLinkElement",
+            "HTMLMetaElement", "HTMLBRElement", "HTMLHRElement",
+            "HTMLPreElement", "HTMLQuoteElement", "HTMLIFrameElement",
+            "HTMLVideoElement", "HTMLAudioElement", "HTMLSourceElement",
+            "HTMLTemplateElement", "HTMLSlotElement",
+            "HTMLDocument", "XMLDocument", "Window", "Attr",
+            "CharacterData", "ProcessingInstruction", "DocumentType",
             "CanvasRenderingContext2D", "NamedNodeMap", "DOMStringMap",
             "MutationRecord", "EventTarget",
             "SVGElement", "MathMLElement",
@@ -3472,12 +3658,55 @@ impl<'a> Tokenizer<'a> {
                 Some(v as char)
             }
             b'u' => {
+                if self.peek() == Some(b'{') {
+                    // \u{...} code-point escape.
+                    self.next();
+                    let mut hex = String::new();
+                    while let Some(c) = self.peek() {
+                        if c == b'}' {
+                            break;
+                        }
+                        hex.push(c as char);
+                        self.next();
+                    }
+                    if self.peek() == Some(b'}') {
+                        self.next();
+                    }
+                    let v = u32::from_str_radix(&hex, 16)
+                        .unwrap_or(0xFFFD);
+                    return char::from_u32(v).or(Some('\u{FFFD}'));
+                }
                 let mut hex = String::new();
                 for _ in 0..4 {
                     let c = self.next()?;
                     hex.push(c as char);
                 }
                 let v = u32::from_str_radix(&hex, 16).unwrap_or(0);
+                if (0xD800..0xDC00).contains(&v)
+                    && self.peek() == Some(b'\\')
+                    && self.peek_at(1) == Some(b'u')
+                {
+                    // Surrogate pair: combine into one scalar.
+                    let save = self.pos;
+                    self.next();
+                    self.next();
+                    let mut hex2 = String::new();
+                    for _ in 0..4 {
+                        match self.next() {
+                            Some(c) => hex2.push(c as char),
+                            None => break,
+                        }
+                    }
+                    let v2 = u32::from_str_radix(&hex2, 16)
+                        .unwrap_or(0);
+                    if (0xDC00..0xE000).contains(&v2) {
+                        let cp = 0x10000
+                            + ((v - 0xD800) << 10)
+                            + (v2 - 0xDC00);
+                        return char::from_u32(cp);
+                    }
+                    self.pos = save;
+                }
                 char::from_u32(v)
             }
             b'\n' => None, // line continuation
@@ -7087,8 +7316,8 @@ impl JsContext {
                 }
             }
             "**" => Ok(Value::Number(pow_approx(left.to_number(), right.to_number()))),
-            "==" => Ok(Value::Boolean(left.to_string() == right.to_string())),
-            "!=" => Ok(Value::Boolean(left.to_string() != right.to_string())),
+            "==" => Ok(Value::Boolean(loose_eq(&left, &right))),
+            "!=" => Ok(Value::Boolean(!loose_eq(&left, &right))),
             "===" => Ok(Value::Boolean(strict_eq(&left, &right))),
             "!==" => Ok(Value::Boolean(!strict_eq(&left, &right))),
             "<" => Ok(Value::Boolean(compare_values(&left, &right) == core::cmp::Ordering::Less)),
@@ -7174,31 +7403,144 @@ impl JsContext {
                 o.lock().ctor.as_deref().map(|c| c.ends_with("Error")).unwrap_or(false)
                     || o.lock().properties.contains_key("message")
             }
-            ("Element" | "HTMLElement" | "Node", Value::Object(o)) => {
-                matches!(o.lock().dom, Some(DomRef::Element(_)) | Some(DomRef::TextNode(_)))
+            ("Node" | "EventTarget", Value::Object(o)) => {
+                matches!(o.lock().dom,
+                    Some(DomRef::Element(_)) | Some(DomRef::TextNode(_))
+                    | Some(DomRef::Document) | Some(DomRef::Window))
+                    || o.lock().ctor.as_deref() == Some("Attr")
+            }
+            ("Element", Value::Object(o)) => {
+                match &o.lock().dom {
+                    Some(DomRef::Element(p)) => self
+                        .with_element(p, |e| !e.tag.starts_with('#'))
+                        .unwrap_or(false),
+                    _ => false,
+                }
+            }
+            ("HTMLElement", Value::Object(o)) => {
+                match &o.lock().dom {
+                    Some(DomRef::Element(p)) => {
+                        self.is_html_element(p)
+                            && self.with_element(p, |e| {
+                                !e.tag.starts_with('#')
+                            }).unwrap_or(false)
+                    }
+                    _ => false,
+                }
+            }
+            ("HTMLUnknownElement", Value::Object(o)) => {
+                match &o.lock().dom {
+                    Some(DomRef::Element(p)) => {
+                        self.is_html_element(p)
+                            && self.with_element(p, |e| {
+                                html_interface_for(&e.tag).is_none()
+                            }).unwrap_or(false)
+                    }
+                    _ => false,
+                }
+            }
+            (n, Value::Object(o))
+                if n.starts_with("HTML") && n.ends_with("Element") =>
+            {
+                match &o.lock().dom {
+                    Some(DomRef::Element(p)) => {
+                        self.is_html_element(p)
+                            && self.with_element(p, |e| {
+                                html_interface_for(&e.tag) == Some(n)
+                            }).unwrap_or(false)
+                    }
+                    _ => false,
+                }
+            }
+            ("SVGElement", Value::Object(o)) => {
+                match &o.lock().dom {
+                    Some(DomRef::Element(p)) => self
+                        .element_namespace(p).as_deref()
+                        == Some("http://www.w3.org/2000/svg"),
+                    _ => false,
+                }
+            }
+            ("MathMLElement", Value::Object(o)) => {
+                match &o.lock().dom {
+                    Some(DomRef::Element(p)) => self
+                        .element_namespace(p).as_deref()
+                        == Some("http://www.w3.org/1998/Math/MathML"),
+                    _ => false,
+                }
+            }
+            ("CharacterData", Value::Object(o)) => {
+                matches!(o.lock().dom, Some(DomRef::TextNode(_)))
+                    || match &o.lock().dom {
+                        Some(DomRef::Element(p)) => self
+                            .with_element(p, |e| {
+                                matches!(e.tag.as_str(),
+                                    "#text" | "#comment" | "#pi")
+                            }).unwrap_or(false),
+                        _ => false,
+                    }
             }
             ("Text", Value::Object(o)) => {
                 matches!(o.lock().dom, Some(DomRef::TextNode(_)))
+                    || match &o.lock().dom {
+                        Some(DomRef::Element(p)) => self
+                            .with_element(p, |e| e.tag == "#text")
+                            .unwrap_or(false),
+                        _ => false,
+                    }
             }
-            ("HTMLCanvasElement", Value::Object(o)) => {
-                matches!(&o.lock().dom, Some(DomRef::Element(p))
-                    if self.with_element(p, |e| e.tag == "canvas").unwrap_or(false))
+            ("Comment", Value::Object(o)) => {
+                match &o.lock().dom {
+                    Some(DomRef::Element(p)) => self
+                        .with_element(p, |e| e.tag == "#comment")
+                        .unwrap_or(false),
+                    _ => false,
+                }
             }
-            ("HTMLInputElement", Value::Object(o)) => {
-                matches!(&o.lock().dom, Some(DomRef::Element(p))
-                    if self.with_element(p, |e| e.tag == "input").unwrap_or(false))
+            ("ProcessingInstruction", Value::Object(o)) => {
+                match &o.lock().dom {
+                    Some(DomRef::Element(p)) => self
+                        .with_element(p, |e| e.tag == "#pi")
+                        .unwrap_or(false),
+                    _ => false,
+                }
             }
-            ("Document" | "HTMLDocument", Value::Object(o)) => {
+            ("DocumentType", Value::Object(o)) => {
+                match &o.lock().dom {
+                    Some(DomRef::Element(p)) => self
+                        .with_element(p, |e| e.tag == "#doctype")
+                        .unwrap_or(false),
+                    _ => false,
+                }
+            }
+            ("DocumentFragment", Value::Object(o)) => {
+                match &o.lock().dom {
+                    Some(DomRef::Element(p)) => self
+                        .with_element(p, |e| {
+                            e.tag == "#document-fragment"
+                        }).unwrap_or(false),
+                    _ => false,
+                }
+            }
+            ("Document" | "HTMLDocument" | "XMLDocument",
+             Value::Object(o)) => {
                 matches!(o.lock().dom, Some(DomRef::Document))
+                    || match &o.lock().dom {
+                        Some(DomRef::Element(p)) => self
+                            .with_element(p, |e| e.tag == "#document")
+                            .unwrap_or(false),
+                        _ => false,
+                    }
             }
             ("Window", Value::Object(o)) => {
                 matches!(o.lock().dom, Some(DomRef::Window))
             }
-            ("Event" | "CustomEvent" | "MouseEvent" | "KeyboardEvent",
-             Value::Object(o)) => {
-                o.lock().ctor.as_deref() == Some(name.as_str())
-                    || o.lock().properties.contains_key("type")
-                        && o.lock().properties.contains_key("preventDefault")
+            (n, Value::Object(o)) if n.ends_with("Event") => {
+                // Event interface hierarchy (single realm):
+                // ctor name, or a subclass of the asked interface.
+                let ctor = o.lock().ctor.clone().unwrap_or_default();
+                let is_event = o.lock().properties
+                    .contains_key("preventDefault");
+                is_event && event_is_a(&ctor, n)
             }
             (typed_name, Value::Object(o))
                 if TYPED_ARRAY_NAMES.iter().any(|(n, _)| *n == typed_name) =>
@@ -9857,6 +10199,18 @@ impl JsContext {
             "createProcessingInstruction" if tag == "#document" => {
                 native_fn("createProcessingInstruction", 100, native_dom_method)
             }
+            "createEvent" if tag == "#document" => {
+                native_fn("createEvent", 104, native_dom_method)
+            }
+            "adoptNode" if tag == "#document" => {
+                native_fn("adoptNode", 93, native_dom_method)
+            }
+            "importNode" if tag == "#document" => {
+                native_fn("importNode", 94, native_dom_method)
+            }
+            "createRange" if tag == "#document" => {
+                native_fn("createRange", 70, native_dom_method)
+            }
             "getElementById" if tag == "#document" => {
                 native_fn("getElementById", 0, native_dom_method)
             }
@@ -9895,23 +10249,23 @@ impl JsContext {
                     Value::Null
                 }
             }
-            "length" if tag == "#text" || tag == "#comment" => {
+            "length" if tag == "#text" || tag == "#comment" || tag == "#pi" => {
                 Value::Number(
                     self.text_node_text(path).encode_utf16().count() as f64)
             }
-            "appendData" if tag == "#text" || tag == "#comment" => {
+            "appendData" if tag == "#text" || tag == "#comment" || tag == "#pi" => {
                 native_fn("appendData", 0, native_character_data_method)
             }
-            "insertData" if tag == "#text" || tag == "#comment" => {
+            "insertData" if tag == "#text" || tag == "#comment" || tag == "#pi" => {
                 native_fn("insertData", 1, native_character_data_method)
             }
-            "deleteData" if tag == "#text" || tag == "#comment" => {
+            "deleteData" if tag == "#text" || tag == "#comment" || tag == "#pi" => {
                 native_fn("deleteData", 2, native_character_data_method)
             }
-            "replaceData" if tag == "#text" || tag == "#comment" => {
+            "replaceData" if tag == "#text" || tag == "#comment" || tag == "#pi" => {
                 native_fn("replaceData", 3, native_character_data_method)
             }
-            "substringData" if tag == "#text" || tag == "#comment" => {
+            "substringData" if tag == "#text" || tag == "#comment" || tag == "#pi" => {
                 native_fn("substringData", 4, native_character_data_method)
             }
             "splitText" if tag == "#text" => {
@@ -10052,10 +10406,7 @@ impl JsContext {
                     None => Value::Null,
                 }
             }
-            "ownerDocument" => match self.document_obj.clone() {
-                Some(d) => Value::Object(d),
-                None => Value::Null,
-            },
+            "ownerDocument" => self.owner_document_for(path),
             "isConnected" => Value::Boolean(!path.starts_with('d')),
             "selectionStart" | "selectionEnd" => {
                 let wrapper = self.element_wrapper(path);
@@ -10194,15 +10545,32 @@ impl JsContext {
                 }
             }
             "contentWindow" if tag == "iframe" => {
-                match self.window_obj.clone() {
-                    Some(w) => Value::Object(w),
-                    None => Value::Null,
-                }
+                self.iframe_document(path).1
             }
             "contentDocument" if tag == "iframe" => {
-                match self.document_obj.clone() {
-                    Some(d) => Value::Object(d),
-                    None => Value::Null,
+                self.iframe_document(path).0
+            }
+            "defaultView" if tag == "#document" => {
+                // Stored on the wrapper by iframe_document;
+                // detached documents have no browsing context.
+                let wrapper = self.element_wrapper(path);
+                match self.get_member(&wrapper, "__default_view") {
+                    Ok(v @ Value::Object(_)) => v,
+                    _ => Value::Null,
+                }
+            }
+            "contentType" if tag == "#document" => {
+                let wrapper = self.element_wrapper(path);
+                match self.get_member(&wrapper, "__content_type") {
+                    Ok(Value::String(t)) => Value::String(t),
+                    _ => Value::String(String::from("text/html")),
+                }
+            }
+            "URL" | "documentURI" if tag == "#document" => {
+                let wrapper = self.element_wrapper(path);
+                match self.get_member(&wrapper, "__url") {
+                    Ok(Value::String(u)) => Value::String(u),
+                    _ => Value::String(String::from("about:blank")),
                 }
             }
             "srcdoc" if tag == "iframe" => Value::String(attr(self, "srcdoc")),
@@ -10705,6 +11073,7 @@ impl JsContext {
             "createComment" => native_fn("createComment", 69, native_dom_method),
             "createProcessingInstruction" => native_fn(
                 "createProcessingInstruction", 100, native_dom_method),
+            "createEvent" => native_fn("createEvent", 104, native_dom_method),
             "append" => native_fn("append", 30, native_dom_method),
             "prepend" => native_fn("prepend", 31, native_dom_method),
             "replaceChildren" => native_fn(
@@ -10773,6 +11142,263 @@ impl JsContext {
         self.next_detached += 1;
         self.detached.insert(id, elem);
         self.element_wrapper(&alloc::format!("d{}", id))
+    }
+
+
+    /// ownerDocument for a node path: the main document for
+    /// connected nodes, the containing #document for nodes in a
+    /// detached document tree, the recorded creator document
+    /// for detached nodes made through an iframe/XML document,
+    /// null for a document itself.
+    fn owner_document_for(&mut self, path: &str) -> Value {
+        if path.starts_with('d') {
+            let root = path.split('/').next().unwrap_or(path).to_string();
+            let root_tag = self.with_element(&root, |e| e.tag.clone())
+                .unwrap_or_default();
+            if root_tag == "#document" {
+                if path == root {
+                    return Value::Null;
+                }
+                return self.element_wrapper(&root);
+            }
+            if let Some(owner) = self.owners.get(&root).cloned() {
+                return owner;
+            }
+        }
+        match self.document_obj.clone() {
+            Some(d) => Value::Object(d),
+            None => Value::Null,
+        }
+    }
+
+    /// Record `this` as owner of a freshly detached node when
+    /// `this` is a non-main document (detached #document or an
+    /// <html> root of one).
+    fn record_owner(&mut self, this: &Value, detached_id: u32) {
+        if let Value::Object(o) = this {
+            let is_detached_doc = match &o.lock().dom {
+                Some(DomRef::Element(p)) if p.starts_with('d') => {
+                    self.with_element(p, |e| e.tag == "#document")
+                        .unwrap_or(false)
+                }
+                _ => false,
+            };
+            if is_detached_doc {
+                self.owners.insert(
+                    alloc::format!("d{}", detached_id), this.clone());
+            }
+        }
+    }
+
+    /// Content type of the document `this` belongs to, for
+    /// createElement case/namespace rules.
+    fn doc_content_type(&mut self, this: &Value) -> String {
+        if let Value::Object(o) = this {
+            // Clone first: holding the guard across get_member
+            // deadlocks on the same wrapper (spin mutex).
+            let dom_ref = o.lock().dom.clone();
+            if let Some(DomRef::Element(p)) = dom_ref {
+                let root = p.split('/').next().unwrap_or(&p).to_string();
+                let wrapper = self.element_wrapper(&root);
+                if let Ok(Value::String(t)) =
+                    self.get_member(&wrapper, "__content_type")
+                {
+                    return t;
+                }
+                // Owner-recorded nodes: ask the owner document.
+                if let Some(owner) = self.owners.get(&root).cloned() {
+                    if let Ok(Value::String(t)) =
+                        self.get_member(&owner, "__content_type")
+                    {
+                        return t;
+                    }
+                }
+            }
+        }
+        String::from("text/html")
+    }
+
+    /// The nested browsing context for an <iframe>: a real
+    /// detached #document parsed from srcdoc, a data: URL, or
+    /// content fetched by the browser shell / harness and
+    /// stashed in `Element::iframe_content` (the kernel
+    /// JS layer has no synchronous fetch; mod.rs fills it the
+    /// way it fills <img> pixels). Empty/about:blank/unfetched
+    /// src gives an empty HTML document. Scripts inside the
+    /// iframe do not run (single-context appliance; the
+    /// document is readable/writable from the parent).
+    /// Returns (document, window).
+    fn iframe_document(&mut self, path: &str) -> (Value, Value) {
+        let (src, srcdoc, fetched, fetched_type) = self
+            .with_element(path, |e| {
+                (
+                    e.get_attr("src").map(String::from),
+                    e.get_attr("srcdoc").map(String::from),
+                    e.iframe_content.as_ref().map(|(b, _)| b.clone()),
+                    e.iframe_content.as_ref().map(|(_, t)| t.clone()),
+                )
+            })
+            .unwrap_or_default();
+        let signature = alloc::format!(
+            "{:?}|{:?}|{}|{:?}",
+            src, srcdoc,
+            fetched.as_ref().map(|f| f.len()).unwrap_or(0),
+            fetched_type);
+        if let Some((sig, doc, win)) = self.iframe_docs.get(path) {
+            if *sig == signature {
+                return (doc.clone(), win.clone());
+            }
+        }
+        // Resolve content + content type + URL.
+        let (content, content_type, url): (String, String, String) =
+            if let Some(sd) = &srcdoc {
+                (sd.clone(), String::from("text/html"),
+                 String::from("about:srcdoc"))
+            } else if let Some(src) = &src {
+                let lower = src.to_ascii_lowercase();
+                if lower.starts_with("data:") {
+                    let (mime, body) = match src[5..].split_once(',') {
+                        Some((m, b)) => (m.to_string(), b.to_string()),
+                        None => (String::new(), String::new()),
+                    };
+                    let (mime, is_b64) = match mime.strip_suffix(";base64") {
+                        Some(m) => (m.to_string(), true),
+                        None => (mime, false),
+                    };
+                    let text = if is_b64 {
+                        String::from_utf8_lossy(&b64_decode(&body))
+                            .into_owned()
+                    } else {
+                        percent_decode_str(&body)
+                    };
+                    let mime = if mime.is_empty() {
+                        String::from("text/plain")
+                    } else {
+                        mime
+                    };
+                    (text, mime, src.clone())
+                } else if let Some(f) = &fetched {
+                    let ty = fetched_type.clone().unwrap_or_else(|| {
+                        if lower.ends_with(".xml") {
+                            String::from("application/xml")
+                        } else if lower.ends_with(".xhtml")
+                            || lower.ends_with(".xht")
+                        {
+                            String::from("application/xhtml+xml")
+                        } else {
+                            String::from("text/html")
+                        }
+                    });
+                    (f.clone(), ty,
+                     crate::browser::resolve_url(&self.base_url, src))
+                } else {
+                    // Not fetched (yet): empty document at the
+                    // resolved URL, like a pending navigation.
+                    (String::new(), String::from("text/html"),
+                     crate::browser::resolve_url(&self.base_url, src))
+                }
+            } else {
+                (String::new(), String::from("text/html"),
+                 String::from("about:blank"))
+            };
+        let is_xml = content_type.contains("xml");
+        let mut doc_el = html::Element::new("#document");
+        if is_xml {
+            // XML/XHTML: keep the authored root(s); no implied
+            // html/head/body. XHTML root gets the XHTML
+            // namespace from its xmlns declaration.
+            for node in html::parse_fragment(&content) {
+                if let html::Node::Element(mut e) = node {
+                    if let Some(ns) = e.get_attr("xmlns")
+                        .map(String::from)
+                    {
+                        e.namespace = Some(ns);
+                    } else if content_type.contains("xhtml") {
+                        e.namespace = Some(String::from(
+                            "http://www.w3.org/1999/xhtml"));
+                    } else {
+                        e.namespace_null = true;
+                    }
+                    doc_el.children.push(html::Node::Element(e));
+                } else if let html::Node::Comment(c) = node {
+                    doc_el.children.push(html::Node::Comment(c));
+                }
+            }
+        } else if content.trim().is_empty() {
+            let mut html_el = html::Element::new("html");
+            html_el.children.push(html::Node::Element(
+                html::Element::new("head")));
+            html_el.children.push(html::Node::Element(
+                html::Element::new("body")));
+            doc_el.children.push(html::Node::Element(html_el));
+        } else {
+            match html::parse(content.as_bytes()) {
+                Ok(parsed) => {
+                    doc_el.children.push(
+                        html::Node::Element(parsed.root));
+                }
+                Err(_) => {
+                    let mut html_el = html::Element::new("html");
+                    html_el.children.push(html::Node::Element(
+                        html::Element::new("head")));
+                    html_el.children.push(html::Node::Element(
+                        html::Element::new("body")));
+                    doc_el.children.push(
+                        html::Node::Element(html_el));
+                }
+            }
+        }
+        let doc = self.detached_wrapper(doc_el);
+        // Nested window: distinct object, parent/top are the
+        // main window, document is the nested document, and the
+        // usual interface constructors resolve to the same
+        // intrinsics (single realm — noted limitation).
+        let win = make_object(vec![]);
+        if let Value::Object(wo) = &win {
+            let mut wo = wo.lock();
+            wo.ctor = Some(String::from("Window"));
+            wo.set("document", doc.clone());
+            wo.set("window", win.clone());
+            wo.set("self", win.clone());
+            if let Some(main) = self.window_obj.clone() {
+                wo.set("parent", Value::Object(main.clone()));
+                wo.set("top", Value::Object(main));
+            }
+            wo.set("frameElement", self.element_wrapper(path));
+            wo.set("location", url_object(&url));
+            wo.set("length", Value::Number(0.0));
+            wo.set("closed", Value::Boolean(false));
+            wo.set("postMessage",
+                native_fn("postMessage", 0, native_post_message));
+            wo.set("addEventListener",
+                native_fn("addEventListener", 12, native_dom_method));
+            wo.set("removeEventListener",
+                native_fn("removeEventListener", 13, native_dom_method));
+            wo.set("dispatchEvent",
+                native_fn("dispatchEvent", 60, native_dom_method));
+            for name in ["DOMException", "Event", "CustomEvent",
+                         "MouseEvent", "KeyboardEvent", "Node",
+                         "Element", "HTMLElement", "Document",
+                         "HTMLDocument", "Window", "navigator",
+                         "localStorage", "sessionStorage",
+                         "getComputedStyle", "requestAnimationFrame",
+                         "setTimeout", "clearTimeout", "setInterval",
+                         "clearInterval", "console"] {
+                if let Some(v) = self.global.get(name) {
+                    wo.set(name, v);
+                }
+            }
+        }
+        if let Value::Object(dobj) = &doc {
+            let mut dobj = dobj.lock();
+            dobj.set("__default_view", win.clone());
+            dobj.set("__content_type",
+                Value::String(content_type.clone()));
+            dobj.set("__url", Value::String(url.clone()));
+        }
+        self.iframe_docs.insert(
+            String::from(path), (signature, doc.clone(), win.clone()));
+        (doc, win)
     }
 
     fn elements_by_tag_value(&mut self, tag: &str) -> Value {
@@ -11183,7 +11809,7 @@ impl JsContext {
         let mut props: Vec<(String, Value)> = vec![
             (String::from("type"), Value::String(init.type_.clone())),
             (String::from("target"), target.clone()),
-            (String::from("currentTarget"), target),
+            (String::from("currentTarget"), target.clone()),
             (String::from("bubbles"), Value::Boolean(init.bubbles)),
             (String::from("cancelable"), Value::Boolean(init.cancelable)),
             (String::from("defaultPrevented"), Value::Boolean(false)),
@@ -11215,6 +11841,16 @@ impl JsContext {
             (String::from("preventDefault"), native_fn("preventDefault", 0, native_event_method)),
             (String::from("stopPropagation"), native_fn("stopPropagation", 1, native_event_method)),
             (String::from("stopImmediatePropagation"), native_fn("stopImmediatePropagation", 2, native_event_method)),
+            (String::from("initEvent"), native_fn("initEvent", 3, native_event_method)),
+            (String::from("initUIEvent"), native_fn("initUIEvent", 4, native_event_method)),
+            (String::from("initMouseEvent"), native_fn("initMouseEvent", 5, native_event_method)),
+            (String::from("initKeyboardEvent"), native_fn("initKeyboardEvent", 6, native_event_method)),
+            (String::from("initCustomEvent"), native_fn("initCustomEvent", 7, native_event_method)),
+            (String::from("composedPath"), native_fn("composedPath", 8, native_event_method)),
+            (String::from("composed"), Value::Boolean(false)),
+            (String::from("cancelBubble"), Value::Boolean(false)),
+            (String::from("returnValue"), Value::Boolean(true)),
+            (String::from("srcElement"), target.clone()),
             (String::from("__stop"), Value::Boolean(false)),
             (String::from("__stop_immediate"), Value::Boolean(false)),
         ];
@@ -11226,6 +11862,165 @@ impl JsContext {
 
     fn make_event(&mut self, type_: &str, target: Value) -> Value {
         self.make_event_init(&EventInit::new(type_), target)
+    }
+
+    /// A constructed / createEvent() event of interface `name`:
+    /// prototype is the interface's .prototype, phase NONE,
+    /// target/currentTarget null, isTrusted false, interface
+    /// fields defaulted then overridden from `opts` when present.
+    fn make_typed_event(&mut self, name: &str, type_: &str, opts: &Value) -> Value {
+        let mut init = EventInit::new(type_);
+        init.bubbles = self.get_member(opts, "bubbles")
+            .map(|v| v.is_truthy()).unwrap_or(false);
+        init.cancelable = self.get_member(opts, "cancelable")
+            .map(|v| v.is_truthy()).unwrap_or(false);
+        init.client_x = self.get_member(opts, "clientX")
+            .map(|v| v.to_number()).unwrap_or(0.0);
+        init.client_y = self.get_member(opts, "clientY")
+            .map(|v| v.to_number()).unwrap_or(0.0);
+        init.button = self.get_member(opts, "button")
+            .map(|v| v.to_number() as i64).unwrap_or(0);
+        init.buttons = self.get_member(opts, "buttons")
+            .map(|v| v.to_number() as i64).unwrap_or(0);
+        init.key = self.get_member(opts, "key")
+            .map(|v| if matches!(v, Value::Undefined) { String::new() } else { v.to_string() })
+            .unwrap_or_default();
+        init.code = self.get_member(opts, "code")
+            .map(|v| if matches!(v, Value::Undefined) { String::new() } else { v.to_string() })
+            .unwrap_or_default();
+        init.ctrl = self.get_member(opts, "ctrlKey")
+            .map(|v| v.is_truthy()).unwrap_or(false);
+        init.alt = self.get_member(opts, "altKey")
+            .map(|v| v.is_truthy()).unwrap_or(false);
+        init.shift = self.get_member(opts, "shiftKey")
+            .map(|v| v.is_truthy()).unwrap_or(false);
+        init.meta = self.get_member(opts, "metaKey")
+            .map(|v| v.is_truthy()).unwrap_or(false);
+        let event = self.make_event_init(&init, Value::Null);
+        if let Value::Object(o) = &event {
+            let mut o = o.lock();
+            o.ctor = Some(String::from(name));
+            if let Some(Value::Function(f)) = self.global.get(name) {
+                o.proto = Some(function_prototype(&f));
+            }
+            o.set("eventPhase", Value::Number(0.0));
+            o.set("isTrusted", Value::Boolean(false));
+            o.set("composed", Value::Boolean(
+                self.get_member(opts, "composed")
+                    .map(|v| v.is_truthy()).unwrap_or(false)));
+            // Interface fields: defaults, then opts override.
+            let fields: &[(&str, Value)] = match name {
+                "UIEvent" | "MouseEvent" | "KeyboardEvent" | "FocusEvent"
+                | "WheelEvent" | "PointerEvent" | "DragEvent"
+                | "CompositionEvent" | "TextEvent" | "InputEvent" => &[
+                    ("view", Value::Null), ("detail", Value::Number(0.0)),
+                ],
+                _ => &[],
+            };
+            for (k, v) in fields {
+                o.set(k, v.clone());
+            }
+            match name {
+                "CustomEvent" => o.set("detail", Value::Null),
+                "FocusEvent" => o.set("relatedTarget", Value::Null),
+                "MouseEvent" | "PointerEvent" | "DragEvent" | "WheelEvent" => {
+                    o.set("relatedTarget", Value::Null);
+                    o.set("movementX", Value::Number(0.0));
+                    o.set("movementY", Value::Number(0.0));
+                    o.set("region", Value::Null);
+                }
+                _ => {}
+            }
+            match name {
+                "PointerEvent" => {
+                    o.set("pointerId", Value::Number(0.0));
+                    o.set("width", Value::Number(1.0));
+                    o.set("height", Value::Number(1.0));
+                    o.set("pressure", Value::Number(0.0));
+                    o.set("tangentialPressure", Value::Number(0.0));
+                    o.set("tiltX", Value::Number(0.0));
+                    o.set("tiltY", Value::Number(0.0));
+                    o.set("twist", Value::Number(0.0));
+                    o.set("pointerType", Value::String(String::new()));
+                    o.set("isPrimary", Value::Boolean(false));
+                }
+                "WheelEvent" => {
+                    o.set("deltaX", Value::Number(0.0));
+                    o.set("deltaY", Value::Number(0.0));
+                    o.set("deltaZ", Value::Number(0.0));
+                    o.set("deltaMode", Value::Number(0.0));
+                }
+                "DragEvent" => o.set("dataTransfer", Value::Null),
+                "CompositionEvent" | "TextEvent" => {
+                    o.set("data", Value::String(String::new()));
+                }
+                "InputEvent" => {
+                    o.set("data", Value::Null);
+                    o.set("inputType", Value::String(String::new()));
+                    o.set("isComposing", Value::Boolean(false));
+                }
+                "KeyboardEvent" => {
+                    o.set("location", Value::Number(0.0));
+                    o.set("isComposing", Value::Boolean(false));
+                }
+                "HashChangeEvent" => {
+                    o.set("oldURL", Value::String(String::new()));
+                    o.set("newURL", Value::String(String::new()));
+                }
+                "StorageEvent" => {
+                    o.set("key", Value::Null);
+                    o.set("oldValue", Value::Null);
+                    o.set("newValue", Value::Null);
+                    o.set("url", Value::String(String::new()));
+                    o.set("storageArea", Value::Null);
+                }
+                "BeforeUnloadEvent" => {
+                    o.set("returnValue", Value::String(String::new()));
+                }
+                "DeviceMotionEvent" => {
+                    o.set("acceleration", Value::Null);
+                    o.set("accelerationIncludingGravity", Value::Null);
+                    o.set("rotationRate", Value::Null);
+                    o.set("interval", Value::Number(0.0));
+                }
+                "DeviceOrientationEvent" => {
+                    o.set("alpha", Value::Null);
+                    o.set("beta", Value::Null);
+                    o.set("gamma", Value::Null);
+                    o.set("absolute", Value::Boolean(false));
+                }
+                "MessageEvent" => {
+                    o.set("data", Value::Null);
+                    o.set("origin", Value::String(String::new()));
+                    o.set("lastEventId", Value::String(String::new()));
+                    o.set("source", Value::Null);
+                    o.set("ports", make_array(vec![]));
+                }
+                _ => {}
+            }
+            // Copy any of these init fields the caller supplied.
+            for k in ["detail", "data", "view", "relatedTarget",
+                      "oldURL", "newURL", "key", "oldValue", "newValue",
+                      "url", "storageArea", "returnValue", "alpha",
+                      "beta", "gamma", "absolute", "acceleration",
+                      "accelerationIncludingGravity", "rotationRate",
+                      "interval", "deltaX", "deltaY", "deltaZ",
+                      "deltaMode", "dataTransfer", "inputType",
+                      "isComposing", "location", "pointerId", "width",
+                      "height", "pressure", "pointerType", "isPrimary",
+                      "origin", "lastEventId", "source", "movementX",
+                      "movementY", "screenX", "screenY", "pageX",
+                      "pageY", "offsetX", "offsetY"] {
+                if name == "StorageEvent" && k == "key" || k != "key" {
+                    if let Ok(v) = self.get_member(opts, k) {
+                        if !matches!(v, Value::Undefined) {
+                            o.set(k, v);
+                        }
+                    }
+                }
+            }
+        }
+        event
     }
 
     /// The bubble chain for a target: the target, then element
@@ -15958,13 +16753,22 @@ fn attr_for(ctx: &mut JsContext, path: &str, name: &str) -> Option<Value> {
 /// NamedNodeMap snapshot: array-like with item()/getNamedItem().
 /// (Live-ness is approximated by re-reading `el.attributes`.)
 fn make_named_node_map(ctx: &mut JsContext, path: &str) -> Value {
-    let attrs = ctx.with_element(path, |e| e.attributes.clone())
-        .unwrap_or_default();
+    let attrs = if is_pi_path(ctx, path) {
+        pi_attributes(&ctx.text_node_text(path))
+    } else {
+        ctx.with_element(path, |e| e.attributes.clone())
+            .unwrap_or_default()
+    };
     let mut pairs: Vec<(String, Value)> = Vec::new();
     pairs.push((String::from("length"),
                 Value::Number(attrs.len() as f64)));
-    for (i, (k, _)) in attrs.iter().enumerate() {
-        if let Some(attr) = attr_for(ctx, path, k) {
+    for (i, (k, v)) in attrs.iter().enumerate() {
+        let attr = if is_pi_path(ctx, path) {
+            Some(make_attr(k, v))
+        } else {
+            attr_for(ctx, path, k)
+        };
+        if let Some(attr) = attr {
             pairs.push((alloc::format!("{}", i), attr.clone()));
             pairs.push((k.clone(), attr));
         }
@@ -16366,6 +17170,220 @@ fn validate_insert_replacing(ctx: &mut JsContext, parent_path: Option<&str>,
     Ok(())
 }
 
+/// Processing-instruction pseudo-attributes: parse `data` as a
+/// sequence of `name="value"` / `name='value'` pairs (XML
+/// pseudo-attribute grammar). Any deviation makes the whole
+/// list empty. Values have character references unescaped.
+fn xml_name_start(c: char) -> bool {
+    // XML 1.0 NameStartChar.
+    matches!(c, ':' | '_')
+        || ('A'..='Z').contains(&c)
+        || ('a'..='z').contains(&c)
+        || ('\u{c0}'..='\u{d6}').contains(&c)
+        || ('\u{d8}'..='\u{f6}').contains(&c)
+        || ('\u{f8}'..='\u{2ff}').contains(&c)
+        || ('\u{370}'..='\u{37d}').contains(&c)
+        || ('\u{37f}'..='\u{1fff}').contains(&c)
+        || ('\u{200c}'..='\u{200d}').contains(&c)
+        || ('\u{2070}'..='\u{218f}').contains(&c)
+        || ('\u{2c00}'..='\u{2fef}').contains(&c)
+        || ('\u{3001}'..='\u{d7ff}').contains(&c)
+        || ('\u{f900}'..='\u{fdcf}').contains(&c)
+        || ('\u{fdf0}'..='\u{fffd}').contains(&c)
+        || ('\u{10000}'..='\u{effff}').contains(&c)
+}
+
+fn xml_name_char(c: char) -> bool {
+    xml_name_start(c)
+        || matches!(c, '-' | '.' | '\u{b7}')
+        || ('0'..='9').contains(&c)
+        || ('\u{300}'..='\u{36f}').contains(&c)
+        || ('\u{203f}'..='\u{2040}').contains(&c)
+}
+
+fn xml_name_valid(name: &str) -> bool {
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if xml_name_start(c) => chars.all(xml_name_char),
+        _ => false,
+    }
+}
+
+fn xml_char_valid(c: char) -> bool {
+    // XML 1.0 Char.
+    matches!(c, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{d7ff}').contains(&c)
+        || ('\u{e000}'..='\u{fffd}').contains(&c)
+        || ('\u{10000}'..='\u{10ffff}').contains(&c)
+}
+
+/// Decode a pseudo-attribute value: literal characters must be
+/// XML Char and not '<'; references are the five predefined
+/// entities or a CharRef to a valid XML Char. Anything else
+/// invalidates the whole pseudo-attribute list.
+fn pi_value_decode(raw: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut rest = raw;
+    while let Some(i) = rest.find('&') {
+        let literal = &rest[..i];
+        if literal.chars().any(|c| c == '<' || !xml_char_valid(c)) {
+            return None;
+        }
+        out.push_str(literal);
+        let tail = &rest[i..];
+        let semi = tail.find(';')?;
+        let body = &tail[1..semi];
+        let ch = match body {
+            "amp" => '&',
+            "lt" => '<',
+            "gt" => '>',
+            "quot" => '"',
+            "apos" => '\'',
+            _ => {
+                let code = if let Some(hex) = body.strip_prefix("#x") {
+                    if hex.is_empty()
+                        || !hex.chars().all(|c| c.is_ascii_hexdigit())
+                    {
+                        return None;
+                    }
+                    u64::from_str_radix(hex, 16).ok()?
+                } else if let Some(dec) = body.strip_prefix('#') {
+                    if dec.is_empty()
+                        || !dec.chars().all(|c| c.is_ascii_digit())
+                    {
+                        return None;
+                    }
+                    dec.parse::<u64>().ok()?
+                } else {
+                    return None;
+                };
+                let c = char::from_u32(u32::try_from(code).ok()?)?;
+                if !xml_char_valid(c) {
+                    return None;
+                }
+                c
+            }
+        };
+        out.push(ch);
+        rest = &tail[semi + 1..];
+    }
+    if rest.chars().any(|c| c == '<' || !xml_char_valid(c)) {
+        return None;
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+fn pi_attributes(data: &str) -> Vec<(String, String)> {
+    let chars: Vec<char> = data.chars().collect();
+    let mut i = 0usize;
+    let mut out: Vec<(String, String)> = Vec::new();
+    let skip_ws = |i: &mut usize| {
+        let start = *i;
+        while *i < chars.len()
+            && matches!(chars[*i], ' ' | '\t' | '\n' | '\r')
+        {
+            *i += 1;
+        }
+        *i > start
+    };
+    loop {
+        let had_ws = skip_ws(&mut i);
+        if i >= chars.len() {
+            return out;
+        }
+        // PseudoAtts are whitespace-separated; adjacent
+        // attributes with no separator are malformed.
+        if !out.is_empty() && !had_ws {
+            return Vec::new();
+        }
+        let start = i;
+        while i < chars.len() && xml_name_char(chars[i]) {
+            i += 1;
+        }
+        if i == start {
+            return Vec::new();
+        }
+        let name: String = chars[start..i].iter().collect();
+        if !xml_name_valid(&name)
+            || out.iter().any(|(k, _)| *k == name)
+        {
+            // Duplicate names invalidate the whole list.
+            return Vec::new();
+        }
+        skip_ws(&mut i);
+        if i >= chars.len() || chars[i] != '=' {
+            return Vec::new();
+        }
+        i += 1;
+        skip_ws(&mut i);
+        if i >= chars.len() || (chars[i] != '"' && chars[i] != '\'') {
+            return Vec::new();
+        }
+        let quote = chars[i];
+        i += 1;
+        let vstart = i;
+        while i < chars.len() && chars[i] != quote {
+            i += 1;
+        }
+        if i >= chars.len() {
+            return Vec::new();
+        }
+        let raw: String = chars[vstart..i].iter().collect();
+        i += 1;
+        match pi_value_decode(&raw) {
+            Some(value) => out.push((name, value)),
+            None => return Vec::new(),
+        }
+    }
+}
+
+fn pi_data_from_attributes(attrs: &[(String, String)]) -> String {
+    attrs
+        .iter()
+        .map(|(k, v)| {
+            let mut esc = String::new();
+            for c in v.chars() {
+                match c {
+                    '&' => esc.push_str("&amp;"),
+                    '<' => esc.push_str("&lt;"),
+                    '>' => esc.push_str("&gt;"),
+                    '"' => esc.push_str("&quot;"),
+                    _ => esc.push(c),
+                }
+            }
+            alloc::format!("{}=\"{}\"", k, esc)
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn is_pi_path(ctx: &JsContext, path: &str) -> bool {
+    ctx.with_element(path, |e| e.tag == "#pi").unwrap_or(false)
+}
+
+/// Replacing a PI's data wholesale (attribute mutation)
+/// collapses live-range boundary points inside it to offset 0.
+fn collapse_ranges_in(ctx: &mut JsContext, path: &str) {
+    for range in ctx.live_ranges.clone() {
+        if let Value::Object(o) = &range {
+            let mut o = o.lock();
+            if o.get("__sp").to_string() == path {
+                o.set("__so", Value::Number(0.0));
+                o.set("startOffset", Value::Number(0.0));
+            }
+            if o.get("__ep").to_string() == path {
+                o.set("__eo", Value::Number(0.0));
+                o.set("endOffset", Value::Number(0.0));
+            }
+            let collapsed = o.get("__sp").to_string()
+                == o.get("__ep").to_string()
+                && o.get("__so").to_number() == o.get("__eo").to_number();
+            o.set("collapsed", Value::Boolean(collapsed));
+        }
+    }
+}
+
 fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     match kind {
         0 => {
@@ -16458,11 +17476,27 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                 return Err(ctx.dom_exception("InvalidCharacterError",
                     String::from("The string did not match the expected pattern.")));
             }
-            let tag = raw.to_ascii_lowercase();
-            let elem = html::Element::new(&tag);
+            // HTML document: ASCII-lowercase, HTML namespace.
+            // XML document: case preserved, null namespace.
+            // XHTML document: case preserved, XHTML namespace.
+            let ctype = ctx.doc_content_type(&this);
+            let (tag, namespace, namespace_null) =
+                if ctype.contains("xhtml") {
+                    (raw.clone(),
+                     Some(String::from("http://www.w3.org/1999/xhtml")),
+                     false)
+                } else if ctype.contains("xml") {
+                    (raw.clone(), None, true)
+                } else {
+                    (raw.to_ascii_lowercase(), None, false)
+                };
+            let mut elem = html::Element::new(&tag);
+            elem.namespace = namespace;
+            elem.namespace_null = namespace_null;
             let id = ctx.next_detached;
             ctx.next_detached += 1;
             ctx.detached.insert(id, elem);
+            ctx.record_owner(&this, id);
             Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
         }
         6 => {
@@ -16518,14 +17552,36 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let value = arg_str(&args, 1);
             if name.is_empty()
                 || name.bytes().any(|b| b.is_ascii_whitespace()
+                    || b == 0
                     || matches!(b, b'"' | b'\'' | b'>' | b'/' | b'='))
             {
                 return Err(ctx.dom_exception("InvalidCharacterError",
                     String::from("The string did not match the expected pattern.")));
             }
             if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
-                let name = ctx.html_attr_name(&p, &name);
-                ctx.set_attr_mutating(&p, &name, &value);
+                if is_pi_path(ctx, &p) {
+                    if !xml_name_valid(&name)
+                        || !value.chars().all(xml_char_valid)
+                    {
+                        return Err(ctx.dom_exception(
+                            "InvalidCharacterError",
+                            String::from(
+                                "The string did not match the expected pattern.",
+                            ),
+                        ));
+                    }
+                    let mut attrs = pi_attributes(&ctx.text_node_text(&p));
+                    match attrs.iter_mut().find(|(k, _)| *k == name) {
+                        Some(slot) => slot.1 = value.clone(),
+                        None => attrs.push((name.clone(), value.clone())),
+                    }
+                    let data = pi_data_from_attributes(&attrs);
+                    ctx.text_node_set(&p, &data);
+                    collapse_ranges_in(ctx, &p);
+                } else {
+                    let name = ctx.html_attr_name(&p, &name);
+                    ctx.set_attr_mutating(&p, &name, &value);
+                }
             }
             Ok(Value::Undefined)
         }
@@ -16535,6 +17591,12 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                 _ => arg_str(&args, 0),
             };
             let v = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) if is_pi_path(ctx, &p) => {
+                    pi_attributes(&ctx.text_node_text(&p))
+                        .into_iter()
+                        .find(|(k, _)| *k == arg_str(&args, 0))
+                        .map(|(_, v)| v)
+                }
                 Some(DomScope::Elem(p)) => ctx
                     .with_element(&p, |e| e.get_attr(&name).map(String::from))
                     .flatten(),
@@ -16548,8 +17610,19 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         10 => {
             let name = arg_str(&args, 0);
             if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
-                let name = ctx.html_attr_name(&p, &name);
-                ctx.remove_attr_mutating(&p, &name);
+                if is_pi_path(ctx, &p) {
+                    let mut attrs = pi_attributes(&ctx.text_node_text(&p));
+                    let before = attrs.len();
+                    attrs.retain(|(k, _)| *k != name);
+                    if attrs.len() != before {
+                        let data = pi_data_from_attributes(&attrs);
+                        ctx.text_node_set(&p, &data);
+                    collapse_ranges_in(ctx, &p);
+                    }
+                } else {
+                    let name = ctx.html_attr_name(&p, &name);
+                    ctx.remove_attr_mutating(&p, &name);
+                }
             }
             Ok(Value::Undefined)
         }
@@ -16559,6 +17632,10 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                 _ => arg_str(&args, 0),
             };
             let has = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) if is_pi_path(ctx, &p) => {
+                    pi_attributes(&ctx.text_node_text(&p))
+                        .iter().any(|(k, _)| *k == arg_str(&args, 0))
+                }
                 Some(DomScope::Elem(p)) => ctx
                     .with_element(&p, |e| e.get_attr(&name).is_some())
                     .unwrap_or(false),
@@ -16665,6 +17742,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                     let id = ctx.next_detached;
                     ctx.next_detached += 1;
                     ctx.detached.insert(id, elem);
+            ctx.record_owner(&this, id);
                     let new_key = alloc::format!("d{}", id);
                     if let Value::Object(o) = &this {
                         o.lock().dom = Some(DomRef::Element(new_key.clone()));
@@ -16738,6 +17816,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                         let id = ctx.next_detached;
                         ctx.next_detached += 1;
                         ctx.detached.insert(id, elem);
+            ctx.record_owner(&this, id);
                         let new_key = alloc::format!("d{}", id);
                         if let Value::Object(o) = &old_node {
                             o.lock().dom = Some(DomRef::Element(new_key.clone()));
@@ -16801,6 +17880,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                             let id = ctx.next_detached;
                             ctx.next_detached += 1;
                             ctx.detached.insert(id, elem);
+            ctx.record_owner(&this, id);
                             let new_key = alloc::format!("d{}", id);
                             if let Value::Object(o) = &this {
                                 o.lock().dom = Some(DomRef::Element(new_key.clone()));
@@ -16947,6 +18027,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                     let id = ctx.next_detached;
                     ctx.next_detached += 1;
                     ctx.detached.insert(id, frag);
+            ctx.record_owner(&this, id);
                     let wrapper = ctx.element_wrapper(&alloc::format!("d{}", id));
                     if let Value::Object(o) = &wrapper {
                         o.lock().ctor = Some(String::from("DocumentFragment"));
@@ -16964,6 +18045,9 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                             let id = ctx.next_detached;
                             ctx.next_detached += 1;
                             ctx.detached.insert(id, elem);
+                            let owner = ctx.owner_document_for(&p);
+                            ctx.owners.insert(
+                                alloc::format!("d{}", id), owner);
                             Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
                         }
                         None => Ok(Value::Null),
@@ -17086,12 +18170,39 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let name = arg_str(&args, 0);
             if name.is_empty()
                 || name.bytes().any(|b| b.is_ascii_whitespace()
+                    || b == 0
                     || matches!(b, b'"' | b'\'' | b'>' | b'/' | b'='))
             {
                 return Err(ctx.dom_exception("InvalidCharacterError",
                     String::from("The string did not match the expected pattern.")));
             }
             if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                if is_pi_path(ctx, &p) {
+                    if !xml_name_valid(&name) {
+                        return Err(ctx.dom_exception(
+                            "InvalidCharacterError",
+                            String::from(
+                                "The string did not match the expected pattern.",
+                            ),
+                        ));
+                    }
+                    let mut attrs = pi_attributes(&ctx.text_node_text(&p));
+                    let has = attrs.iter().any(|(k, _)| *k == name);
+                    let want = args.get(1)
+                        .map(|v| v.is_truthy()).unwrap_or(!has);
+                    if want && !has {
+                        attrs.push((name.clone(), String::new()));
+                        let data = pi_data_from_attributes(&attrs);
+                        ctx.text_node_set(&p, &data);
+                    collapse_ranges_in(ctx, &p);
+                    } else if !want && has {
+                        attrs.retain(|(k, _)| *k != name);
+                        let data = pi_data_from_attributes(&attrs);
+                        ctx.text_node_set(&p, &data);
+                    collapse_ranges_in(ctx, &p);
+                    }
+                    return Ok(Value::Boolean(want));
+                }
                 let name = ctx.html_attr_name(&p, &name);
                 let has = ctx.with_element(&p, |e| e.get_attr(&name).is_some()).unwrap_or(false);
                 let want = args.get(1).map(|v| v.is_truthy()).unwrap_or(!has);
@@ -17106,6 +18217,12 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         }
         59 => {
             let names = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) if is_pi_path(ctx, &p) => {
+                    pi_attributes(&ctx.text_node_text(&p))
+                        .into_iter()
+                        .map(|(k, _)| Value::String(k))
+                        .collect::<Vec<_>>()
+                }
                 Some(DomScope::Elem(p)) => ctx.with_element(&p, |e| {
                     e.attributes.iter().map(|(k, _)| Value::String(k.clone())).collect::<Vec<_>>()
                 }).unwrap_or_default(),
@@ -17157,6 +18274,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let id = ctx.next_detached;
             ctx.next_detached += 1;
             ctx.detached.insert(id, elem);
+            ctx.record_owner(&this, id);
             Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
         }
         66 => {
@@ -17185,6 +18303,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let id = ctx.next_detached;
             ctx.next_detached += 1;
             ctx.detached.insert(id, elem);
+            ctx.record_owner(&this, id);
             Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
         }
         68 => {
@@ -17193,6 +18312,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let id = ctx.next_detached;
             ctx.next_detached += 1;
             ctx.detached.insert(id, elem);
+            ctx.record_owner(&this, id);
             Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
         }
         69 => {
@@ -17202,6 +18322,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let id = ctx.next_detached;
             ctx.next_detached += 1;
             ctx.detached.insert(id, elem);
+            ctx.record_owner(&this, id);
             Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
         }
         100 => {
@@ -17217,8 +18338,20 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             }
             let mut elem = html::Element::new("#pi");
             html::set_attr(&mut elem, "target", &target);
-            elem.children.push(html::Node::Text(data));
-            Ok(ctx.detached_wrapper(elem))
+            if !data.is_empty() {
+                elem.children.push(html::Node::Text(data));
+            }
+            let wrapper = ctx.detached_wrapper(elem);
+            if let Value::Object(o) = &wrapper {
+                if let Some(DomRef::Element(p)) = o.lock().dom.clone() {
+                    if let Some(id) = p.strip_prefix('d')
+                        .and_then(|n| n.parse::<u32>().ok())
+                    {
+                        ctx.record_owner(&this, id);
+                    }
+                }
+            }
+            Ok(wrapper)
         }
         101 => {
             // implementation.createDocumentType(name, public, system)
@@ -17370,6 +18503,9 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         }
         84 => {
             let n = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) if is_pi_path(ctx, &p) => {
+                    pi_attributes(&ctx.text_node_text(&p)).len()
+                }
                 Some(DomScope::Elem(p)) => ctx
                     .with_element(&p, |e| e.attributes.len())
                     .unwrap_or(0),
@@ -17552,6 +18688,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                         let id = ctx.next_detached;
                         ctx.next_detached += 1;
                         ctx.detached.insert(id, elem);
+            ctx.record_owner(&this, id);
                         let new_key = alloc::format!("d{}", id);
                         if let Value::Object(o) = &node {
                             o.lock().dom = Some(DomRef::Element(new_key.clone()));
@@ -17570,17 +18707,14 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             match dom_scope_of(&node) {
                 Some(DomScope::Elem(p)) => {
                     let cloned = ctx.with_element(&p, |e| {
-                        let mut c = e.clone();
-                        if !deep {
-                            c.children.clear();
-                        }
-                        c
+                        html::clone_element(e, deep)
                     });
                     match cloned {
                         Some(elem) => {
                             let id = ctx.next_detached;
                             ctx.next_detached += 1;
                             ctx.detached.insert(id, elem);
+            ctx.record_owner(&this, id);
                             Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
                         }
                         None => Ok(Value::Null),
@@ -17589,8 +18723,103 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                 _ => Ok(node),
             }
         }
+        104 => {
+            // document.createEvent(interface): legacy alias table
+            // (DOM spec), ASCII case-insensitive; anything else
+            // throws NotSupportedError.
+            let raw = arg_str(&args, 0);
+            let lower = raw.to_ascii_lowercase();
+            let name = match lower.as_str() {
+                "beforeunloadevent" => "BeforeUnloadEvent",
+                "compositionevent" => "CompositionEvent",
+                "customevent" => "CustomEvent",
+                "devicemotionevent" => "DeviceMotionEvent",
+                "deviceorientationevent" => "DeviceOrientationEvent",
+                "dragevent" => "DragEvent",
+                "event" | "events" | "htmlevents" | "svgevents" => "Event",
+                "focusevent" => "FocusEvent",
+                "hashchangeevent" => "HashChangeEvent",
+                "keyboardevent" => "KeyboardEvent",
+                "messageevent" => "MessageEvent",
+                "mouseevent" | "mouseevents" => "MouseEvent",
+                "storageevent" => "StorageEvent",
+                "textevent" => "TextEvent",
+                "uievent" | "uievents" => "UIEvent",
+                _ => return Err(ctx.dom_exception("NotSupportedError",
+                    alloc::format!(
+                        "The provided event type ('{}') is invalid.", raw))),
+            };
+            Ok(ctx.make_typed_event(name, "", &Value::Undefined))
+        }
         _ => Ok(Value::Undefined),
     }
+}
+
+/// Percent-decode a data: URL body (UTF-8 lossy).
+fn percent_decode_str(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |c: u8| -> Option<u8> {
+                match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    b'A'..=b'F' => Some(c - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push(h * 16 + l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// iframe contentWindow.postMessage(data, targetOrigin):
+/// deliver a MessageEvent to that window's listeners,
+/// asynchronously, source = the parent window.
+fn native_post_message(ctx: &mut JsContext, _kind: u32, this: Value, args: Vec<Value>)
+    -> Result<Value, JsErr>
+{
+    let data = args.first().cloned().unwrap_or(Value::Undefined);
+    let event = ctx.make_event("message", this.clone());
+    if let Value::Object(o) = &event {
+        let mut o = o.lock();
+        o.ctor = Some(String::from("MessageEvent"));
+        o.set("data", data);
+        o.set("origin", Value::String(
+            parse_url_parts(&ctx.base_url)
+                .map(|p| alloc::format!("{}://{}", p.scheme, p.host))
+                .unwrap_or_default()));
+        if let Some(w) = ctx.window_obj.clone() {
+            o.set("source", Value::Object(w));
+        }
+        o.set("ports", make_array(vec![]));
+    }
+    if let Value::Object(w) = &this {
+        let listeners = w.lock().get("__listeners_message");
+        if let Value::Array(arr) = listeners {
+            for f in arr.lock().clone() {
+                ctx.microtasks.push_back(Microtask::Call {
+                    func: f, args: vec![event.clone()],
+                });
+            }
+        }
+        let on = w.lock().get("onmessage");
+        if matches!(on, Value::Function(_)) {
+            ctx.microtasks.push_back(Microtask::Call {
+                func: on, args: vec![event],
+            });
+        }
+    }
+    Ok(Value::Undefined)
 }
 
 fn native_add_event_listener(_ctx: &mut JsContext, _kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
@@ -18706,15 +19935,80 @@ fn native_computed_style(ctx: &mut JsContext, _kind: u32, this: Value, args: Vec
     Ok(ctx.computed_style_get(&path, &name))
 }
 
-fn native_event_method(_ctx: &mut JsContext, kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+fn native_event_method(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     if let Value::Object(o) = &this {
         match kind {
             0 => o.lock().set("defaultPrevented", Value::Boolean(true)),
             1 => o.lock().set("__stop", Value::Boolean(true)),
-            _ => {
+            2 => {
                 o.lock().set("__stop", Value::Boolean(true));
                 o.lock().set("__stop_immediate", Value::Boolean(true));
             }
+            3..=7 => {
+                // initEvent/initUIEvent/initMouseEvent/
+                // initKeyboardEvent/initCustomEvent (legacy):
+                // (type, bubbles, cancelable, ...). No-op while
+                // dispatching (eventPhase != 0 with a target).
+                let mut o = o.lock();
+                let phase = o.get("eventPhase").to_number();
+                let has_target = !matches!(o.get("target"),
+                    Value::Null | Value::Undefined);
+                if phase != 0.0 && has_target {
+                    return Ok(Value::Undefined);
+                }
+                o.set("type", Value::String(arg_str(&args, 0)));
+                o.set("bubbles", Value::Boolean(
+                    args.get(1).map(|v| v.is_truthy()).unwrap_or(false)));
+                o.set("cancelable", Value::Boolean(
+                    args.get(2).map(|v| v.is_truthy()).unwrap_or(false)));
+                o.set("defaultPrevented", Value::Boolean(false));
+                o.set("__stop", Value::Boolean(false));
+                o.set("__stop_immediate", Value::Boolean(false));
+                if kind >= 4 {
+                    // view, detail
+                    o.set("view", args.get(3).cloned()
+                        .unwrap_or(Value::Null));
+                    o.set("detail", Value::Number(
+                        args.get(4).map(|v| v.to_number()).unwrap_or(0.0)));
+                }
+                if kind == 5 {
+                    // screenX, screenY, clientX, clientY, ctrl,
+                    // alt, shift, meta, button, relatedTarget
+                    for (i, k) in [(5, "screenX"), (6, "screenY"),
+                                   (7, "clientX"), (8, "clientY")] {
+                        o.set(k, Value::Number(args.get(i)
+                            .map(|v| v.to_number()).unwrap_or(0.0)));
+                    }
+                    for (i, k) in [(9, "ctrlKey"), (10, "altKey"),
+                                   (11, "shiftKey"), (12, "metaKey")] {
+                        o.set(k, Value::Boolean(args.get(i)
+                            .map(|v| v.is_truthy()).unwrap_or(false)));
+                    }
+                    o.set("button", Value::Number(args.get(13)
+                        .map(|v| v.to_number()).unwrap_or(0.0)));
+                    o.set("relatedTarget", args.get(14).cloned()
+                        .unwrap_or(Value::Null));
+                }
+                if kind == 6 {
+                    // view, char, key, location, modifiers
+                    o.set("key", Value::String(arg_str(&args, 5)));
+                    o.set("location", Value::Number(args.get(6)
+                        .map(|v| v.to_number()).unwrap_or(0.0)));
+                }
+                if kind == 7 {
+                    o.set("detail", args.get(3).cloned()
+                        .unwrap_or(Value::Null));
+                }
+            }
+            8 => {
+                // composedPath(): target chain if known.
+                let target = o.lock().get("target");
+                return Ok(match target {
+                    Value::Null | Value::Undefined => make_array(vec![]),
+                    t => make_array(vec![t]),
+                });
+            }
+            _ => {}
         }
     }
     Ok(Value::Undefined)
@@ -19094,28 +20388,7 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
             let name = names[(kind - 26) as usize];
             let type_ = arg_str(&args, 0);
             let opts = args.get(1).cloned().unwrap_or(Value::Undefined);
-            let mut init = EventInit::new(&type_);
-            init.bubbles = ctx.get_member(&opts, "bubbles").map(|v| v.is_truthy()).unwrap_or(false);
-            init.cancelable = ctx.get_member(&opts, "cancelable").map(|v| v.is_truthy()).unwrap_or(false);
-            init.client_x = ctx.get_member(&opts, "clientX").map(|v| v.to_number()).unwrap_or(0.0);
-            init.client_y = ctx.get_member(&opts, "clientY").map(|v| v.to_number()).unwrap_or(0.0);
-            init.button = ctx.get_member(&opts, "button").map(|v| v.to_number() as i64).unwrap_or(0);
-            init.key = ctx.get_member(&opts, "key").map(|v| v.to_string()).unwrap_or_default();
-            init.code = ctx.get_member(&opts, "code").map(|v| v.to_string()).unwrap_or_default();
-            init.ctrl = ctx.get_member(&opts, "ctrlKey").map(|v| v.is_truthy()).unwrap_or(false);
-            init.alt = ctx.get_member(&opts, "altKey").map(|v| v.is_truthy()).unwrap_or(false);
-            init.shift = ctx.get_member(&opts, "shiftKey").map(|v| v.is_truthy()).unwrap_or(false);
-            init.meta = ctx.get_member(&opts, "metaKey").map(|v| v.is_truthy()).unwrap_or(false);
-            let event = ctx.make_event_init(&init, Value::Null);
-            if let Value::Object(o) = &event {
-                o.lock().ctor = Some(String::from(name));
-                o.lock().set("isTrusted", Value::Boolean(false));
-                if kind == 27 {
-                    let detail = ctx.get_member(&opts, "detail").unwrap_or(Value::Null);
-                    o.lock().set("detail", detail);
-                }
-            }
-            Ok(event)
+            Ok(ctx.make_typed_event(name, &type_, &opts))
         }
         40 => {
             let obj = instance(ctx, "ArrayBuffer");
@@ -19542,20 +20815,13 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
         83 => {
             let type_ = arg_str(&args, 0);
             let opts = args.get(1).cloned().unwrap_or(Value::Undefined);
-            let event = ctx.make_event(&type_, Value::Null);
-            if let Value::Object(o) = &event {
-                o.lock().ctor = Some(String::from("MessageEvent"));
-                o.lock().set("isTrusted", Value::Boolean(false));
-                o.lock().set("data",
-                    ctx.get_member(&opts, "data").unwrap_or(Value::Null));
-                o.lock().set("origin",
-                    Value::String(ctx.get_member(&opts, "origin")
-                        .map(|v| v.to_string()).unwrap_or_default()));
-                o.lock().set("source",
-                    ctx.get_member(&opts, "source").unwrap_or(Value::Null));
-                o.lock().set("ports", make_array(vec![]));
-            }
-            Ok(event)
+            Ok(ctx.make_typed_event("MessageEvent", &type_, &opts))
+        }
+        84..=104 => {
+            let name = EVENT_INTERFACES[(kind - 84) as usize];
+            let type_ = arg_str(&args, 0);
+            let opts = args.get(1).cloned().unwrap_or(Value::Undefined);
+            Ok(ctx.make_typed_event(name, &type_, &opts))
         }
         80 => Err(ctx.throw_error("TypeError", String::from("URL constructor requires 'new'"))),
         _ => Ok(Value::Undefined),
@@ -20907,7 +22173,9 @@ impl JsContext {
     fn text_node_text(&self, path: &str) -> String {
         // Detached #text element, or a Text child in the tree.
         if let Some(elem) = self.with_element(path, |e| e.clone()) {
-            if elem.tag == "#text" || elem.tag == "#comment" {
+            if elem.tag == "#text" || elem.tag == "#comment"
+                || elem.tag == "#pi"
+            {
                 return html::text_content(&elem);
             }
         }
@@ -20926,7 +22194,11 @@ impl JsContext {
         if !self.mutation_observers.is_empty() {
             let old = self.text_node_text(path);
             if old != text {
-                let target = self.text_wrapper(path);
+                let target = if is_pi_path(self, path) {
+                    self.element_wrapper(path)
+                } else {
+                    self.text_wrapper(path)
+                };
                 let path_owned = String::from(path);
                 self.queue_character_data_mutation(&path_owned, old, target);
             }
@@ -22100,7 +23372,7 @@ impl JsContext {
             }
         };
         let collapsed = sp == ep && so == eo;
-        make_object(vec![
+        let range = make_object(vec![
             (String::from("startContainer"), start_node),
             (String::from("startOffset"), Value::Number(so as f64)),
             (String::from("endContainer"), end_node),
@@ -22132,7 +23404,9 @@ impl JsContext {
             (String::from("getBoundingClientRect"), native_fn("getBoundingClientRect", 16, native_range_method)),
             (String::from("getClientRects"), native_fn("getClientRects", 17, native_range_method)),
             (String::from("detach"), native_fn("detach", 18, native_range_method)),
-        ])
+        ]);
+        self.live_ranges.push(range.clone());
+        range
     }
 
     fn make_tree_walker(&mut self, root: &Value, what: u32,
@@ -22683,32 +23957,257 @@ fn native_range_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Va
         }
         9 => Ok(ctx.make_range(Some((sp, so, ep, eo, s_text, e_text)))),
         10 | 11 | 12 => {
-            // deleteContents / extractContents / cloneContents:
-            // single-text-node ranges are exact; element ranges
-            // clear the common element's children in range.
+            // deleteContents / extractContents / cloneContents.
+            // Boundaries may be child indices of a container or
+            // character offsets inside a CharacterData node
+            // (text/comment/PI) that is a direct child of the
+            // common container — the general case the PI tests
+            // exercise. Partial CharacterData nodes are cloned
+            // with the selected substring; extract/delete trim
+            // the originals and remove intervening nodes.
             let fragment = {
                 let elem = html::Element::new("#document-fragment");
                 let id = ctx.next_detached;
                 ctx.next_detached += 1;
                 ctx.detached.insert(id, elem);
+                let owner = ctx.owner_document_for(&sp);
+                ctx.owners.insert(
+                    alloc::format!("d{}", id), owner);
                 ctx.element_wrapper(&alloc::format!("d{}", id))
             };
-            if sp == ep && s_text {
-                let full = ctx.text_node_text(&sp);
-                let chars: Vec<char> = full.chars().collect();
-                let start = so.min(chars.len());
-                let end = eo.min(chars.len());
-                let middle: String = chars[start..end].iter().collect();
-                if kind != 12 {
-                    let mut out: String = chars[..start].iter().collect();
-                    out.extend(chars[end..].iter());
-                    ctx.text_node_set(&sp, &out);
+            // Resolve a boundary to (container, child index,
+            // partial char offset if inside CharacterData).
+            let resolve = |ctx: &JsContext, path: &str,
+                           offset: usize, is_text: bool|
+                -> Option<(String, usize, Option<usize>)>
+            {
+                if is_text {
+                    let (parent, idx) = split_parent_index(path)?;
+                    return Some((parent, idx, Some(offset)));
                 }
-                if kind != 10 {
-                    if let Some((fp, _)) = node_path_of(&fragment) {
-                        ctx.with_element_mut(&fp, |e| {
-                            e.children.push(html::Node::Text(middle));
+                let tag = ctx.with_element(path, |e| e.tag.clone())
+                    .unwrap_or_default();
+                if matches!(tag.as_str(), "#pi" | "#text" | "#comment") {
+                    let (parent, idx) = split_parent_index(path)?;
+                    return Some((parent, idx, Some(offset)));
+                }
+                Some((String::from(path), offset, None))
+            };
+            let start_b = resolve(ctx, &sp, so, s_text);
+            let end_b = resolve(ctx, &ep, eo, e_text);
+            if let (Some((s_cont, s_idx, s_part)),
+                    Some((e_cont, e_idx, e_part))) = (start_b, end_b)
+            {
+                if s_cont == e_cont {
+                    let cont = s_cont.clone();
+                    // Snapshot children.
+                    let children = ctx.with_element(&cont, |e| {
+                        e.children.clone()
+                    }).unwrap_or_default();
+                    let char_sub = |node: &html::Node,
+                                    from: usize, to: usize|
+                        -> html::Node
+                    {
+                        match node {
+                            html::Node::Text(t) => {
+                                let chars: Vec<char> =
+                                    t.chars().collect();
+                                let a = from.min(chars.len());
+                                let b = to.min(chars.len()).max(a);
+                                html::Node::Text(
+                                    chars[a..b].iter().collect())
+                            }
+                            html::Node::Comment(t) => {
+                                let chars: Vec<char> =
+                                    t.chars().collect();
+                                let a = from.min(chars.len());
+                                let b = to.min(chars.len()).max(a);
+                                html::Node::Comment(
+                                    chars[a..b].iter().collect())
+                            }
+                            html::Node::Element(e) => {
+                                let mut clone =
+                                    html::clone_element(e, true);
+                                let full = html::text_content(e);
+                                let chars: Vec<char> =
+                                    full.chars().collect();
+                                let a = from.min(chars.len());
+                                let b = to.min(chars.len()).max(a);
+                                let sub: String =
+                                    chars[a..b].iter().collect();
+                                clone.children = if sub.is_empty() {
+                                    Vec::new()
+                                } else {
+                                    vec![html::Node::Text(sub)]
+                                };
+                                html::Node::Element(clone)
+                            }
+                        }
+                    };
+                    let node_len = |node: &html::Node| -> usize {
+                        match node {
+                            html::Node::Text(t)
+                            | html::Node::Comment(t) => {
+                                t.chars().count()
+                            }
+                            html::Node::Element(e) => {
+                                html::text_content(e).chars().count()
+                            }
+                        }
+                    };
+                    // Build fragment children.
+                    let mut frag_children: Vec<html::Node> = Vec::new();
+                    if s_idx == e_idx && s_part.is_some()
+                        && e_part.is_some()
+                    {
+                        if let Some(node) = children.get(s_idx) {
+                            frag_children.push(char_sub(
+                                node, s_part.unwrap(),
+                                e_part.unwrap()));
+                        }
+                    } else {
+                        if let Some(off) = s_part {
+                            if let Some(node) = children.get(s_idx) {
+                                frag_children.push(char_sub(
+                                    node, off, node_len(node)));
+                            }
+                        }
+                        let mid_start = if s_part.is_some() {
+                            s_idx + 1
+                        } else {
+                            s_idx
+                        };
+                        let mid_end = e_idx.min(children.len());
+                        for node in children.iter()
+                            .take(mid_end).skip(mid_start)
+                        {
+                            frag_children.push(match node {
+                                html::Node::Element(e) => {
+                                    html::Node::Element(
+                                        html::clone_element(e, true))
+                                }
+                                other => other.clone(),
+                            });
+                        }
+                        if let Some(off) = e_part {
+                            if e_idx != s_idx {
+                                if let Some(node) =
+                                    children.get(e_idx)
+                                {
+                                    frag_children.push(
+                                        char_sub(node, 0, off));
+                                }
+                            }
+                        }
+                    }
+                    if kind != 10 {
+                        if let Some((fp, _)) = node_path_of(&fragment) {
+                            ctx.with_element_mut(&fp, |e| {
+                                e.children = frag_children;
+                            });
+                        }
+                    }
+                    if kind != 12 {
+                        // Trim partials, remove intervening.
+                        let mut drained: Option<(usize, usize)> = None;
+                        ctx.with_element_mut(&cont, |e| {
+                            if s_idx == e_idx && s_part.is_some()
+                                && e_part.is_some()
+                            {
+                                if let Some(node) =
+                                    e.children.get(s_idx).cloned()
+                                {
+                                    let len = node_len(&node);
+                                    let before = char_sub(
+                                        &node, 0, s_part.unwrap());
+                                    let after = char_sub(
+                                        &node, e_part.unwrap(), len);
+                                    // Reassemble data in place for
+                                    // CharacterData elements/text.
+                                    let joined = match (&before, &after) {
+                                        (html::Node::Text(a),
+                                         html::Node::Text(b)) => {
+                                            html::Node::Text(
+                                                alloc::format!(
+                                                    "{}{}", a, b))
+                                        }
+                                        (html::Node::Comment(a),
+                                         html::Node::Comment(b)) => {
+                                            html::Node::Comment(
+                                                alloc::format!(
+                                                    "{}{}", a, b))
+                                        }
+                                        (html::Node::Element(a),
+                                         html::Node::Element(b)) => {
+                                            let mut el = a.clone();
+                                            let data = alloc::format!(
+                                                "{}{}",
+                                                html::text_content(a),
+                                                html::text_content(b));
+                                            el.children =
+                                                if data.is_empty() {
+                                                    Vec::new()
+                                                } else {
+                                                    vec![html::Node::Text(
+                                                        data)]
+                                                };
+                                            html::Node::Element(el)
+                                        }
+                                        _ => before,
+                                    };
+                                    e.children[s_idx] = joined;
+                                }
+                            } else {
+                                // End partial first (indices
+                                // after it unaffected), then
+                                // remove intervening, then start
+                                // partial.
+                                if let Some(off) = e_part {
+                                    if let Some(node) =
+                                        e.children.get(e_idx).cloned()
+                                    {
+                                        let len = node_len(&node);
+                                        e.children[e_idx] =
+                                            char_sub(&node, off, len);
+                                    }
+                                }
+                                let mid_start = if s_part.is_some() {
+                                    s_idx + 1
+                                } else {
+                                    s_idx
+                                };
+                                let mid_end = if e_part.is_some() {
+                                    e_idx
+                                } else {
+                                    e_idx.min(e.children.len())
+                                };
+                                if mid_end > mid_start
+                                    && mid_start < e.children.len()
+                                {
+                                    let end = mid_end
+                                        .min(e.children.len());
+                                    e.children.drain(mid_start..end);
+                                    drained = Some((mid_start, end));
+                                }
+                                if let Some(off) = s_part {
+                                    if let Some(node) =
+                                        e.children.get(s_idx).cloned()
+                                    {
+                                        e.children[s_idx] =
+                                            char_sub(&node, 0, off);
+                                    }
+                                }
+                            }
                         });
+                        if let Some((ds, de)) = drained {
+                            shift_sibling_wrappers(
+                                ctx, &cont, de,
+                                -((de - ds) as i64), None);
+                        }
+                        ctx.needs_rerender = true;
+                        // Collapse range to its start.
+                        set_state(ctx, &sp, so, &sp, so,
+                                  s_text, s_text);
                     }
                 }
             }
@@ -23161,41 +24660,68 @@ fn native_filereader_method(ctx: &mut JsContext, kind: u32, this: Value, args: V
 fn native_parser_method(ctx: &mut JsContext, _kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let text = arg_str(&args, 0);
     let mime = arg_str(&args, 1);
-    let root = if mime.contains("xml") || mime.contains("svg") {
-        // Parse as a fragment and wrap: XML roots keep their tag
-        // (lowercased by the HTML tokenizer — noted limitation).
-        let nodes = html::parse_fragment(&text);
-        let mut found: Option<html::Element> = None;
-        for node in nodes {
-            if let html::Node::Element(e) = node {
-                found = Some(e);
-                break;
+    let is_xml = mime.contains("xml") || mime.contains("svg");
+    let mut doc_el = html::Element::new("#document");
+    if is_xml {
+        // XML: keep authored top-level nodes (PIs, comments,
+        // the root element) in order; no implied html/body.
+        // Tag names are lowercased by the HTML tokenizer —
+        // noted limitation.
+        let mut saw_root = false;
+        for node in html::parse_fragment(&text) {
+            match node {
+                html::Node::Element(mut e) => {
+                    if e.tag == "#pi" || e.tag == "#comment" {
+                        doc_el.children.push(html::Node::Element(e));
+                    } else if !saw_root {
+                        saw_root = true;
+                        if let Some(ns) = e.get_attr("xmlns")
+                            .map(String::from)
+                        {
+                            e.namespace = Some(ns);
+                        } else if mime.contains("svg") {
+                            e.namespace = Some(String::from(
+                                "http://www.w3.org/2000/svg"));
+                        } else if mime.contains("xhtml") {
+                            e.namespace = Some(String::from(
+                                "http://www.w3.org/1999/xhtml"));
+                        } else {
+                            e.namespace_null = true;
+                        }
+                        doc_el.children.push(html::Node::Element(e));
+                    }
+                }
+                html::Node::Comment(c) => {
+                    doc_el.children.push(html::Node::Comment(c));
+                }
+                html::Node::Text(_) => {}
             }
         }
-        match found {
-            Some(e) => e,
-            None => html::Element::new("parsererror"),
+        if !saw_root {
+            doc_el.children.push(html::Node::Element(
+                html::Element::new("parsererror")));
         }
     } else {
         match html::parse(text.as_bytes()) {
-            Ok(doc) => doc.root,
-            Err(_) => html::Element::new("html"),
+            Ok(doc) => {
+                doc_el.children.push(html::Node::Element(doc.root));
+            }
+            Err(_) => {
+                doc_el.children.push(html::Node::Element(
+                    html::Element::new("html")));
+            }
         }
-    };
-    // The parsed root becomes a detached element; document-ish
-    // props (documentElement/body/head/createElement/
-    // getElementById) are synthesized for <html> roots in
-    // dom_element_get, and element query methods scope to it.
-    let is_html = root.tag == "html";
-    let id = ctx.next_detached;
-    ctx.next_detached += 1;
-    ctx.detached.insert(id, root);
-    let wrapper = ctx.element_wrapper(&alloc::format!("d{}", id));
-    if !is_html {
-        // XML document: documentElement is the root itself.
-        if let Value::Object(o) = &wrapper {
-            o.lock().set("documentElement", wrapper.clone());
-        }
+    }
+    let wrapper = ctx.detached_wrapper(doc_el);
+    if let Value::Object(o) = &wrapper {
+        let mut o = o.lock();
+        o.set("__content_type", Value::String(
+            if mime.is_empty() {
+                String::from("text/html")
+            } else {
+                mime.clone()
+            }));
+        o.set("__url", Value::String(String::from("about:blank")));
     }
     Ok(wrapper)
 }

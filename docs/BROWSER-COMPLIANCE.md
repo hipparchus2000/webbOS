@@ -367,3 +367,121 @@ still intermittent cadence):
   **452/4803 (9.4%), was 326/4503 (7.2%)**. Still weak:
   live NodeList/HTMLCollection (snapshots instead),
   createElementNS validation, mutation observers.
+
+## Compliance iteration round 1 of 5 — 15 Dec 2026
+
+Baseline re-measured at HEAD 1d01607 (WPT clone 914ed2a2),
+failure clusters recorded in
+`tests/browser-compliance/CLUSTERS-R1.md`, biggest buckets
+fixed genuinely in the kernel browser, same subsets
+re-measured:
+
+| Subset | Before | After |
+|---|---:|---:|
+| css/CSS2 reftests | 173/416 (41.6%) | 177/416 (42.5%) |
+| css/css-flexbox reftests | 386/1013 (38.1%) | 460/1013 (45.4%) |
+| dom/nodes subtests | 2898/4875 (59.4%) | 4635/5622 (82.4%) |
+| dom/collections subtests | 54/60 (90.0%) | 54/60 (90.0%) |
+| dom/lists subtests | 145/187 (77.5%) | 145/187 (77.5%) |
+
+dom/nodes denominator grew (4875 -> 5622) because subtests
+that previously errored in setup now run: iframe XML/XHTML
+documents load, `document.createEvent` exists, and
+`processing-instruction-attributes.html` no longer times out
+(746/762 subtests pass; the 16 failures are lone-surrogate
+string values, which the Rust-String-based JS engine cannot
+represent). Failing dom/nodes subtests fell 1948 -> 958.
+Files: FAIL 215 -> 192, ERROR 170 -> 161, NORESULT 34 -> 31,
+TIMEOUT 1 -> 0, PANIC 1 (unchanged), PASS 67.
+
+What was fixed:
+
+- **Nested iframe documents are real.** `iframe.contentDocument`
+  / `contentWindow` no longer alias the main document/window:
+  srcdoc, data: URLs and fetched src (HTML/XML/XHTML, content
+  type by fetch/extension) parse into a detached `#document`
+  with its own window (parent/top/frameElement, location,
+  postMessage to the nested window, copied globals).
+  `ownerDocument` tracks the creating document, including
+  nodes created through detached documents; `createElement`
+  case/namespace follows the document type. The browser shell
+  fetches iframe src documents before/after scripts (capped);
+  the harness supplies src content from the WPT clone, the
+  same documented help it gives linked CSS/img/scripts.
+  Limits, honestly: single JS realm, scripts inside iframes do
+  not run, no sub-rendering of iframe content in reftests.
+  Document-createElementNS: 196 -> 595 passing subtests;
+  Document-createElement: 47 -> 109.
+- **`document.createEvent`** with the legacy interface table
+  (case-insensitive aliases, NotSupportedError otherwise) and
+  real event interfaces/prototypes (UI/Mouse/Keyboard/Pointer/
+  Focus/Wheel/Input/Composition/Drag/Animation/Transition/
+  Clipboard/HashChange/Storage/PopState/PageTransition/
+  Progress/Close/Error/Message/Custom, init*Event methods,
+  composedPath, phase constants). TouchEvent deliberately
+  absent — no touch support is claimed. createEvent file:
+  0 -> 273 passing subtests.
+- **Processing instructions**: tokenizer PI + CDATA, PI nodes
+  in HTML/XML/DOMParser documents, pseudo-attributes derived
+  from data (strict XML Name/Char/reference grammar; duplicate
+  or malformed attributes invalidate the whole list),
+  set/remove/toggleAttribute with XML name/value validation,
+  CharacterData behaviour, clone/import/range
+  clone/extract/delete across PI boundaries with live-range
+  collapse, mutation records targeted at the PI node.
+- **instanceof exactness**: HTML*Element interface table
+  (incl. HTMLUnknownElement), namespace-based
+  HTMLElement/SVGElement/MathMLElement, event interface
+  hierarchy, Document/HTMLDocument/XMLDocument.
+- **JS loose equality** (`undefined == null` was false —
+  equality was string comparison): proper null/undefined,
+  number/string/boolean/object coercion. This was the Slides
+  "undefined" labels regression; verified gone in the app.
+  Also `\u{...}` code-point escapes and surrogate-pair
+  combination in string literals.
+- **CSS rotate() painted**: subtree rendered to a transparent
+  offscreen buffer and inverse-mapped about transform-origin
+  (ancestor clip applied in destination space, source-over
+  alpha preserved). `transform` no longer resets a
+  previously-cascaded `transform-origin` (Clock hands set
+  origin in the sheet, rotate inline — hands now rotate,
+  verified at 0/90/180/270 degrees). Sin/cos Taylor extended
+  (cos(90deg) was -0.075, shearing rotated boxes).
+- **Flex/layout**: `flex-wrap: wrap-reverse` (line stacking,
+  align-content and align-items/self start/end flip),
+  reverse-direction main-start margins/auto margins,
+  percentage/calc gap basis (column-gap vs width, row-gap vs
+  height), `gap` shorthand, logical properties
+  (inline/block-size, min/max, margin/padding/border/inset
+  inline/block start/end + shorthands, mapped through
+  writing-mode/direction), and a tree-construction fix: a
+  top-level `<body>`/`<head>` with no `<html>` wrapper was
+  nested inside an implicit body/head, doubling the body
+  margin (16px instead of 8px) on implied-structure pages.
+
+Remaining clusters for rounds 2-5 (ranked, detail in
+CLUSTERS-R1.md): dom/nodes — Node-lookupNamespaceURI 75,
+querySelector escapes 48, createElement 38, textContent 35,
+cloneNode 33, attributes/NamedNodeMap 33, moveBefore ~81
+across files, insertBefore/replaceChild/removeChild 58,
+namespaced-attribute-mutations 15, node-creation-realm 13,
+createHTMLDocument 13, ChildNode before/after 24,
+MutationObserver ~29; assert_throws_dom did-not-throw and
+"undefined is not a function" remain the top messages.
+Flexbox — gap 15, col-wrap 15, aspect-ratio ~36,
+percentage-heights 13, automatic minimum size ~26,
+writing-mode 11, flex-basis-content 8, min-width-auto 8,
+balance ~20, baseline ~12, anonymous items 6, grid-in-flex
+5, svg-root-as-flex-item 5. CSS2 — floats/clear/BFC still
+dominant (floats-wrap-bfc-with-margin 11, float-nowrap 6,
+floats-placement 4, floats-clear-multicol 6),
+block-in-inline/split-inline (remove-from-split-inline 8),
+negative-margin-inline 7, normal-flow/visudet remainder.
+
+Known regressions: 7 dom/nodes subtests that passed at
+baseline now fail, all realm/adoption identity checks
+(node/attr realm preserved across adoption, XHTML namespace
+in created document) — the single-realm nested-document model
+changed what those observe; net dom/nodes gain is +1737
+passing subtests. No reftest regressions in CSS2/flexbox
+(gained 4 and 74, lost 0). Collections/lists unchanged.

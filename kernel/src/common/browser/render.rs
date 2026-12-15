@@ -77,11 +77,30 @@ impl Framebuffer {
             return;
         }
         let dst = self.data[idx];
-        let blend = |s: u32, d: u32| (s * a + d * (255 - a)) / 255;
+        let dst_a = (dst >> 24) & 0xFF;
+        if dst_a >= 255 {
+            let blend = |s: u32, d: u32| (s * a + d * (255 - a)) / 255;
+            let r = blend((color >> 16) & 0xFF, (dst >> 16) & 0xFF);
+            let g = blend((color >> 8) & 0xFF, (dst >> 8) & 0xFF);
+            let b = blend(color & 0xFF, dst & 0xFF);
+            self.data[idx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+            return;
+        }
+        // Source-over onto a translucent/transparent destination
+        // (the offscreen buffer used for CSS rotate): preserve
+        // coverage instead of darkening toward transparent black.
+        let out_a = a + dst_a * (255 - a) / 255;
+        if out_a == 0 {
+            self.data[idx] = 0;
+            return;
+        }
+        let blend = |s: u32, d: u32| {
+            (s * a + d * dst_a * (255 - a) / 255) / out_a
+        };
         let r = blend((color >> 16) & 0xFF, (dst >> 16) & 0xFF);
         let g = blend((color >> 8) & 0xFF, (dst >> 8) & 0xFF);
         let b = blend(color & 0xFF, dst & 0xFF);
-        self.data[idx] = 0xFF000000 | (r << 16) | (g << 8) | b;
+        self.data[idx] = (out_a << 24) | (r << 16) | (g << 8) | b;
     }
 
     /// Fill rectangle (row slice fills, clipped to framebuffer).
@@ -410,14 +429,261 @@ fn sin_f32(x: f32) -> f32 {
         v += 2.0 * pi;
     }
     let v2 = v * v;
-    v * (1.0 - v2 / 6.0 + v2 * v2 / 120.0 - v2 * v2 * v2 / 5040.0)
+    // Terms to x^13: cos() shifts by pi/2, so sin must stay
+    // accurate near pi (rotate(90deg) sheared visibly with x^7).
+    v * (1.0 - v2 / 6.0 + v2 * v2 / 120.0 - v2 * v2 * v2 / 5040.0
+        + v2 * v2 * v2 * v2 / 362880.0
+        - v2 * v2 * v2 * v2 * v2 / 39916800.0
+        + v2 * v2 * v2 * v2 * v2 * v2 / 6227020800.0)
 }
 fn cos_f32(x: f32) -> f32 {
     sin_f32(x + core::f32::consts::FRAC_PI_2)
 }
 
+/// Device-space transform-origin point for a box.
+fn transform_origin(
+    b: &LayoutBox,
+    offset_x: f32,
+    offset_y: f32,
+    scale: (f32, f32),
+) -> (f32, f32) {
+    (
+        offset_x
+            + (b.x + b.visual_dx + b.styles.transform.origin_x * b.width)
+                * scale.0,
+        offset_y
+            + (b.y + b.visual_dy + b.styles.transform.origin_y * b.height)
+                * scale.1,
+    )
+}
+
+/// Conservative painted bounds (x0, y0, x1, y1) of a subtree in
+/// device coordinates. `apply_own_rotate` is false for the root
+/// of a rotate offscreen pass (its children keep their own
+/// rotations, which are folded into the bounds).
+fn subtree_bounds(
+    b: &LayoutBox,
+    offset_x: f32,
+    offset_y: f32,
+    scale: (f32, f32),
+    apply_own_rotate: bool,
+) -> Option<(f32, f32, f32, f32)> {
+    if b.box_type == BoxType::None {
+        return None;
+    }
+    let sx = scale.0 * b.styles.transform.sx;
+    let sy = scale.1 * b.styles.transform.sy;
+    let origin_dx =
+        b.styles.transform.origin_x * b.width * (1.0 - b.styles.transform.sx);
+    let origin_dy =
+        b.styles.transform.origin_y * b.height * (1.0 - b.styles.transform.sy);
+    let x = offset_x + (b.x + b.visual_dx + origin_dx) * scale.0;
+    let y = offset_y + (b.y + b.visual_dy + origin_dy) * scale.1;
+    let w = b.width * sx;
+    let h = b.height * sy;
+    let mut bounds = (
+        x.min(x + w),
+        y.min(y + h),
+        x.max(x + w),
+        y.max(y + h),
+    );
+    if let Some(shadow) = &b.styles.box_shadow {
+        if !shadow.inset {
+            let spread = shadow.blur / 2.0 + 1.0;
+            bounds.0 = bounds.0.min(bounds.0 + shadow.dx - spread);
+            bounds.1 = bounds.1.min(bounds.1 + shadow.dy - spread);
+            bounds.2 = bounds.2.max(bounds.2 + shadow.dx + spread);
+            bounds.3 = bounds.3.max(bounds.3 + shadow.dy + spread);
+        }
+    }
+    // Text/markers/controls can paint a few px outside the border
+    // box; pad so rotation does not crop glyphs.
+    bounds.0 -= 4.0;
+    bounds.1 -= 4.0;
+    bounds.2 += 4.0;
+    bounds.3 += 4.0;
+    let child_offset_x =
+        offset_x + (b.x + b.visual_dx + origin_dx) * scale.0;
+    let child_offset_y =
+        offset_y + (b.y + b.visual_dy + origin_dy) * scale.1;
+    for child in &b.children {
+        if let Some(cb) =
+            subtree_bounds(child, child_offset_x, child_offset_y, (sx, sy), true)
+        {
+            bounds.0 = bounds.0.min(cb.0);
+            bounds.1 = bounds.1.min(cb.1);
+            bounds.2 = bounds.2.max(cb.2);
+            bounds.3 = bounds.3.max(cb.3);
+        }
+    }
+    let angle = b.styles.transform.rotate % 360.0;
+    if apply_own_rotate && angle.abs() > 0.01 && angle.abs() < 359.99 {
+        let (ox, oy) = transform_origin(b, offset_x, offset_y, scale);
+        let rad = angle * core::f32::consts::PI / 180.0;
+        let (sin, cos) = (sin_f32(rad), cos_f32(rad));
+        let mut rotated = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+        for (px, py) in [
+            (bounds.0, bounds.1),
+            (bounds.2, bounds.1),
+            (bounds.0, bounds.3),
+            (bounds.2, bounds.3),
+        ] {
+            let dx = px - ox;
+            let dy = py - oy;
+            let rx = ox + dx * cos - dy * sin;
+            let ry = oy + dx * sin + dy * cos;
+            rotated.0 = rotated.0.min(rx);
+            rotated.1 = rotated.1.min(ry);
+            rotated.2 = rotated.2.max(rx);
+            rotated.3 = rotated.3.max(ry);
+        }
+        bounds = rotated;
+    }
+    Some(bounds)
+}
+
+/// Paint a box with a CSS rotate() transform: render the subtree
+/// unrotated into a transparent offscreen buffer, then inverse-map
+/// destination pixels through the rotation about transform-origin.
+/// Ancestor clipping applies in destination space, after rotation.
+#[allow(clippy::too_many_arguments)]
+fn render_rotated_box(
+    b: &LayoutBox,
+    fb: &mut Framebuffer,
+    offset_x: f32,
+    offset_y: f32,
+    clip: Clip,
+    alpha: u32,
+    scale: (f32, f32),
+    canvas: &BTreeMap<String, Vec<crate::browser::js::CanvasOp>>,
+) {
+    let Some(mut bounds) =
+        subtree_bounds(b, offset_x, offset_y, scale, false)
+    else {
+        return;
+    };
+    let (ox, oy) = transform_origin(b, offset_x, offset_y, scale);
+    // Source pixels that can rotate into the clip lie within the
+    // clip's farthest-corner distance from the origin; cap the
+    // offscreen buffer to that disc's bounding square.
+    let mut radius = 0.0f32;
+    for (px, py) in [
+        (clip.x0 as f32, clip.y0 as f32),
+        (clip.x1 as f32, clip.y0 as f32),
+        (clip.x0 as f32, clip.y1 as f32),
+        (clip.x1 as f32, clip.y1 as f32),
+    ] {
+        let d = sqrt_f32((px - ox) * (px - ox) + (py - oy) * (py - oy));
+        radius = radius.max(d);
+    }
+    bounds.0 = bounds.0.max(ox - radius - 2.0);
+    bounds.1 = bounds.1.max(oy - radius - 2.0);
+    bounds.2 = bounds.2.min(ox + radius + 2.0);
+    bounds.3 = bounds.3.min(oy + radius + 2.0);
+    let src_x0 = bounds.0 as i32 - 1;
+    let src_y0 = bounds.1 as i32 - 1;
+    let src_x1 = bounds.2 as i32 + 2;
+    let src_y1 = bounds.3 as i32 + 2;
+    let src_w = src_x1 - src_x0;
+    let src_h = src_y1 - src_y0;
+    if src_w <= 0 || src_h <= 0 {
+        return;
+    }
+    let pixels = (src_w as usize).saturating_mul(src_h as usize);
+    let mut data: Vec<u32> = Vec::new();
+    if data.try_reserve_exact(pixels).is_err() {
+        // Allocation failure: paint unrotated rather than nothing.
+        render_box_inner(b, fb, offset_x, offset_y, clip, alpha, scale, canvas);
+        return;
+    }
+    data.resize(pixels, 0);
+    let mut offscreen = Framebuffer {
+        width: src_w as u32,
+        height: src_h as u32,
+        data,
+    };
+    let off_clip = Clip { x0: 0, y0: 0, x1: src_w, y1: src_h };
+    render_box_inner(
+        b,
+        &mut offscreen,
+        offset_x - src_x0 as f32,
+        offset_y - src_y0 as f32,
+        off_clip,
+        alpha,
+        scale,
+        canvas,
+    );
+    let angle = b.styles.transform.rotate * core::f32::consts::PI / 180.0;
+    let (sin, cos) = (sin_f32(angle), cos_f32(angle));
+    // Destination bounds: forward-rotate the source corners.
+    let mut dst = (f32::INFINITY, f32::INFINITY, f32::NEG_INFINITY, f32::NEG_INFINITY);
+    for (px, py) in [
+        (src_x0 as f32, src_y0 as f32),
+        (src_x1 as f32, src_y0 as f32),
+        (src_x0 as f32, src_y1 as f32),
+        (src_x1 as f32, src_y1 as f32),
+    ] {
+        let dx = px - ox;
+        let dy = py - oy;
+        let rx = ox + dx * cos - dy * sin;
+        let ry = oy + dx * sin + dy * cos;
+        dst.0 = dst.0.min(rx);
+        dst.1 = dst.1.min(ry);
+        dst.2 = dst.2.max(rx);
+        dst.3 = dst.3.max(ry);
+    }
+    let dst_x0 = (dst.0 as i32 - 1).max(clip.x0).max(0);
+    let dst_y0 = (dst.1 as i32 - 1).max(clip.y0).max(0);
+    let dst_x1 = (dst.2 as i32 + 2).min(clip.x1).min(fb.width as i32);
+    let dst_y1 = (dst.3 as i32 + 2).min(clip.y1).min(fb.height as i32);
+    for py in dst_y0..dst_y1 {
+        for px in dst_x0..dst_x1 {
+            // Inverse rotation (CSS positive angle is clockwise
+            // in screen coordinates, y down).
+            let dx = px as f32 + 0.5 - ox;
+            let dy = py as f32 + 0.5 - oy;
+            let src_x = ox + dx * cos + dy * sin;
+            let src_y = oy - dx * sin + dy * cos;
+            let ix = src_x as i32 - src_x0;
+            let iy = src_y as i32 - src_y0;
+            if ix < 0 || iy < 0 || ix >= src_w || iy >= src_h {
+                continue;
+            }
+            let color =
+                offscreen.data[iy as usize * src_w as usize + ix as usize];
+            if (color >> 24) & 0xFF == 0 {
+                continue;
+            }
+            fb.blend_pixel(px, py, color, 255);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_box(
+    b: &LayoutBox,
+    fb: &mut Framebuffer,
+    offset_x: f32,
+    offset_y: f32,
+    clip: Clip,
+    alpha: u32,
+    scale: (f32, f32),
+    canvas: &BTreeMap<String, Vec<crate::browser::js::CanvasOp>>,
+) {
+    let angle = b.styles.transform.rotate % 360.0;
+    if b.box_type != BoxType::None
+        && alpha > 0
+        && angle.abs() > 0.01
+        && angle.abs() < 359.99
+    {
+        render_rotated_box(b, fb, offset_x, offset_y, clip, alpha, scale, canvas);
+        return;
+    }
+    render_box_inner(b, fb, offset_x, offset_y, clip, alpha, scale, canvas);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_box_inner(
     b: &LayoutBox,
     fb: &mut Framebuffer,
     offset_x: f32,

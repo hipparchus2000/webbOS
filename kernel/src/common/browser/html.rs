@@ -65,6 +65,10 @@ pub struct Element {
     /// attributes set via setAttributeNS/setAttributeNodeNS
     /// appear; plain attributes are in no namespace.
     pub attr_namespaces: Vec<(String, Option<String>, Option<String>)>,
+    /// Fetched <iframe src> content: (body, content type),
+    /// filled by the browser shell after navigation (like
+    /// `image` for <img>). None = not fetched / no src.
+    pub iframe_content: Option<(String, String)>,
 }
 
 impl Element {
@@ -81,6 +85,7 @@ impl Element {
             namespace_null: false,
             prefix: None,
             attr_namespaces: Vec::new(),
+            iframe_content: None,
         }
     }
 
@@ -145,6 +150,8 @@ enum Token {
     EndTag(String),
     Text(String),
     Comment(String),
+    /// Processing instruction: (target, data).
+    ProcessingInstruction(String, String),
     EOF,
 }
 
@@ -253,8 +260,33 @@ impl<'a> Tokenizer<'a> {
                                 let comment = String::from_utf8_lossy(
                                     &self.input[start..end],
                                 )
-                                .into_owned();
+                                .replace('\0', "\u{fffd}");
                                 tokens.push(Token::Comment(comment));
+                            }
+                        } else if self.input[self.pos..]
+                            .starts_with(b"[CDATA[")
+                        {
+                            // CDATA section: literal text.
+                            self.pos += 7;
+                            let start = self.pos;
+                            let mut end = self.input.len();
+                            let mut i = self.pos;
+                            while i + 2 < self.input.len() {
+                                if &self.input[i..i + 3] == b"]]>"
+                                {
+                                    end = i;
+                                    self.pos = i + 3;
+                                    break;
+                                }
+                                i += 1;
+                            }
+                            if end == self.input.len() {
+                                self.pos = self.input.len();
+                            }
+                            let text = String::from_utf8_lossy(
+                                &self.input[start..end]).into_owned();
+                            if !text.is_empty() {
+                                tokens.push(Token::Text(text));
                             }
                         } else {
                             // Doctype (consume the closing '>'
@@ -266,6 +298,52 @@ impl<'a> Tokenizer<'a> {
                             let content = self.consume_until(b'>');
                             self.next();
                             tokens.push(Token::Doctype(content));
+                        }
+                    } else if self.peek() == Some(b'?') {
+                        // Processing instruction <?target data?>
+                        // (HTML spec now parses these as PI nodes;
+                        // the XML declaration <?xml ...?> is not
+                        // a PI and is dropped).
+                        self.next(); // consume '?'
+                        let start = self.pos;
+                        let mut end = self.input.len();
+                        let mut i = self.pos;
+                        while i + 1 < self.input.len() {
+                            if self.input[i] == b'?'
+                                && self.input[i + 1] == b'>'
+                            {
+                                end = i;
+                                self.pos = i + 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                        if end == self.input.len() {
+                            // Unterminated: bogus comment to '>'.
+                            let content = self.consume_until(b'>');
+                            self.next();
+                            tokens.push(Token::Comment(
+                                alloc::format!("?{}", content)));
+                        } else {
+                            let inner = String::from_utf8_lossy(
+                                &self.input[start..end])
+                                .replace('\0', "\u{fffd}");
+                            let inner = inner.trim_start();
+                            let (target, data) = match inner
+                                .find(|c: char| c.is_whitespace())
+                            {
+                                Some(j) => (
+                                    inner[..j].to_string(),
+                                    inner[j..].trim_start().to_string()),
+                                None => (inner.to_string(), String::new()),
+                            };
+                            if !target.eq_ignore_ascii_case("xml")
+                                && !target.is_empty()
+                            {
+                                tokens.push(
+                                    Token::ProcessingInstruction(
+                                        target, data));
+                            }
                         }
                     } else if self.peek() == Some(b'/') {
                         // End tag
@@ -775,6 +853,20 @@ impl DomBuilder {
                     // innerHTML); layout/render skip them.
                     if let Some(parent) = self.stack.last_mut() {
                         parent.children.push(Node::Comment(c.clone()));
+                    } else {
+                        self.orphans.push(Node::Comment(c.clone()));
+                    }
+                }
+                Token::ProcessingInstruction(target, data) => {
+                    let mut elem = Element::new("#pi");
+                    set_attr(&mut elem, "target", target);
+                    if !data.is_empty() {
+                        elem.children.push(Node::Text(data.clone()));
+                    }
+                    if let Some(parent) = self.stack.last_mut() {
+                        parent.children.push(Node::Element(elem));
+                    } else {
+                        self.orphans.push(Node::Element(elem));
                     }
                 }
 
@@ -848,30 +940,76 @@ fn normalize_head_body(root: &mut Element, orphans: &mut Vec<Node>) {
     }
     // Orphans are top-level nodes outside <html>; they came
     // before/after it in the source. Leading head content
-    // still belongs in the head.
+    // still belongs in the head. A top-level <head>/<body> with
+    // no <html> wrapper is the real head/body, not content to
+    // nest inside an implicit one (nesting doubled the body
+    // margin: implicit body > explicit body, 16px instead of 8).
     let mut all_stray = core::mem::take(orphans);
     all_stray.append(&mut stray);
-    let mut head = head.unwrap_or_else(|| Element::new("head"));
-    let mut body = body.unwrap_or_else(|| Element::new("body"));
-    let mut body_started = !body.children.is_empty();
+    let mut body_started = body
+        .as_ref()
+        .map(|b| !b.children.is_empty())
+        .unwrap_or(false);
     for node in all_stray {
-        let is_head_content = matches!(&node,
-            Node::Element(e) if HEAD_CONTENT.contains(&e.tag.as_str()));
-        let is_blank_text = matches!(&node,
-            Node::Text(t) if t.trim().is_empty());
-        if !body_started && is_head_content {
-            head.children.push(node);
-        } else if !body_started && is_blank_text && head.children.is_empty() {
-            // Whitespace before any content: dropped, as in
-            // explicit-structure documents it lands in head.
-            continue;
-        } else {
-            body_started = true;
-            body.children.push(node);
+        match node {
+            Node::Element(e) if e.tag == "head" => {
+                match &mut head {
+                    None => head = Some(e),
+                    Some(existing) => {
+                        for attr in e.attributes {
+                            if existing.get_attr(&attr.0).is_none() {
+                                existing.attributes.push(attr);
+                            }
+                        }
+                        existing.children.extend(e.children);
+                    }
+                }
+            }
+            Node::Element(e) if e.tag == "body" => {
+                body_started = true;
+                match &mut body {
+                    None => body = Some(e),
+                    Some(existing) => {
+                        // Second <body>: attributes merge onto the
+                        // first, children flow into it.
+                        for attr in e.attributes {
+                            if existing.get_attr(&attr.0).is_none() {
+                                existing.attributes.push(attr);
+                            }
+                        }
+                        existing.children.extend(e.children);
+                    }
+                }
+            }
+            node => {
+                let is_head_content = matches!(&node,
+                    Node::Element(e) if HEAD_CONTENT.contains(&e.tag.as_str()));
+                let is_blank_text = matches!(&node,
+                    Node::Text(t) if t.trim().is_empty());
+                if !body_started && is_head_content {
+                    head.get_or_insert_with(|| Element::new("head"))
+                        .children
+                        .push(node);
+                } else if !body_started
+                    && is_blank_text
+                    && head.as_ref().map(|h| h.children.is_empty()).unwrap_or(true)
+                {
+                    // Whitespace before any content: dropped, as in
+                    // explicit-structure documents it lands in head.
+                    continue;
+                } else {
+                    body_started = true;
+                    body.get_or_insert_with(|| Element::new("body"))
+                        .children
+                        .push(node);
+                }
+            }
         }
     }
-    root.children.push(Node::Element(head));
-    root.children.push(Node::Element(body));
+    root.children
+        .push(Node::Element(head.unwrap_or_else(|| Element::new("head"))));
+    root.children
+        .push(Node::Element(body.unwrap_or_else(|| Element::new("body"))));
 }
 
 /// Parse HTML document
@@ -1008,6 +1146,21 @@ pub fn set_text_content(elem: &mut Element, text: &str) {
 
 /// Serialize an element (with its children) to HTML.
 pub fn serialize_element(elem: &Element) -> String {
+    if elem.tag == "#pi" {
+        let target = elem.get_attr("target").unwrap_or("");
+        let data = text_content(elem);
+        return if data.is_empty() {
+            alloc::format!("<?{}?>", target)
+        } else {
+            alloc::format!("<?{} {}?>", target, data)
+        };
+    }
+    if elem.tag == "#comment" {
+        return alloc::format!("<!--{}-->", text_content(elem));
+    }
+    if elem.tag == "#text" {
+        return escape_text(&text_content(elem));
+    }
     let mut out = String::from("<");
     out.push_str(&elem.tag);
     for (k, v) in &elem.attributes {
@@ -1949,7 +2102,14 @@ pub fn clone_element(elem: &Element, deep: bool) -> Element {
     Element {
         tag: elem.tag.clone(),
         attributes: elem.attributes.clone(),
-        children: if deep { elem.children.clone() } else { Vec::new() },
+        // CharacterData clones keep their data even when shallow.
+        children: if deep
+            || matches!(elem.tag.as_str(), "#text" | "#comment" | "#pi")
+        {
+            elem.children.clone()
+        } else {
+            Vec::new()
+        },
         computed_styles: Vec::new(),
         image: None,
         image_src: None,
@@ -1957,5 +2117,6 @@ pub fn clone_element(elem: &Element, deep: bool) -> Element {
         namespace_null: elem.namespace_null,
         prefix: elem.prefix.clone(),
         attr_namespaces: elem.attr_namespaces.clone(),
+        iframe_content: None,
     }
 }
