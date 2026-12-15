@@ -645,10 +645,10 @@ LenaOS is licensed under the MIT License — see the [LICENSE](LICENSE) file for
 from scratch in Rust by LLMs (originally Kimi and Claude, more recently
 Muse).
 
-- **Browser rounds 3-5 (15 Dec 2026, last measured):** CSS2
-  227/416 (54.6%), css-flexbox 587/1013 (57.9%), dom/nodes
-  4966/5624 (88.3%), dom/collections 58/60 (96.7%), dom/lists
-  187/187 (100%). Round 3 was not re-measured at the time;
-  round 4 re-measured it (CSS2 225, flexbox 576, dom 4826)
-  before its own fixes. Detail and clusters:
-  `tests/browser-compliance/CLUSTERS-R3.md` .. `CLUSTERS-R5.md`.
+- **Browser rounds 3-13 + don't-care list (15 Dec 2026, last
+  measured):** CSS2 243/416 (58.4%), css-flexbox 613/1013
+  (60.5%), dom/nodes 5160/5638 (91.5%), dom/collections
+  58/60 (96.7%), dom/lists 187/187 (100%); don't-care probe
+  17/17. Detail and clusters:
+  `tests/browser-compliance/CLUSTERS-R3.md` ..
+  `CLUSTERS-R9-13.md`, `docs/BROWSER-COMPLIANCE.md`.

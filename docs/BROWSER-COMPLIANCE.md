@@ -800,3 +800,56 @@ parser form-pointer association, real fonts (@font-face
 and mismatch reftests are unmeasurable against stub
 metrics), iframe sub-rendering and scrolling in the
 harness. See CLUSTERS-R678.md.
+
+
+## Rounds 9–13 (15 Dec 2026)
+
+Same subsets/clone as rounds 4–8. Detail:
+`tests/browser-compliance/CLUSTERS-R9-13.md`.
+
+| Subset | Round 8 | Round 13 |
+|---|---:|---:|
+| css/CSS2 reftests | 239/416 (57.5%) | **243/416 (58.4%)** |
+| css/css-flexbox reftests | 607/1013 (59.9%) | **613/1013 (60.5%)** |
+| dom/nodes subtests | 5101/5629 (90.6%) | **5150/5629 (91.5%)** |
+| dom/collections | 58/60 (96.7%) | 58/60 (96.7%) |
+| dom/lists | 187/187 (100%) | 187/187 (100%) |
+
+:has/:focus-within cascade, computed-style rgb()
+serialisation, moveBefore focus preservation, form/select
+APIs; definite-height clamp before children, border
+inherit/initial; flex negative-margin intrinsic sizing,
+anonymous-run merging, item blockification;
+MutationObserver options, selector escapes, unscopables;
+spec replaceWith. Remaining buckets are whole subsystems
+or harness edges (see clusters file) — not bug fixes.
+
+## Don't-care list (15 Dec 2026 evening)
+
+The deliberately-deferred web platform surface, implemented
+feasibly in-tree: custom elements + shadow DOM (native registry,
+upgrade, lifecycle, attachShadow; shadow content is queryable
+DOM but layout/render do not traverse it and slots do not
+distribute), WeakMap/WeakSet (strong refs — no ephemeron GC),
+Atomics/SharedArrayBuffer (single-threaded; wait throws on the
+main thread per spec), Intl (en-GB/en-US proper, other locales
+approximate), Temporal (ISO calendar; UTC/fixed-offset zones,
+named IANA zones throw rather than compute wrong offsets),
+IndexedDB (localStorage-persisted JSON), Workers/MessageChannel/
+BroadcastChannel (same-thread scope; message passing real,
+isolation not), service-worker registration (lifecycle only —
+script not executed, fetches not intercepted; this supersedes
+the earlier absent-serviceWorker behaviour), WebRTC same-page
+loopback data channels (no network/media), WebXR presence
+(isSessionSupported false), SVG geometry approximations, and a
+WebAssembly core interpreter (parser + execution, imports,
+memory/table/globals; no SIMD/threads/GC/tail calls).
+Probe: `tests/browser-compliance/dontcare-probe.html`, 17/17.
+Honest remainders are documented in
+`kernel/src/common/browser/prelude.js` header.
+
+Re-measured after: CSS2 **243/416 (58.4%)**, flexbox
+**613/1013 (60.5%)** (unchanged), dom/nodes **5160/5638
+(91.5%)** — pass count up from 5150, denominator up because
+previously-erroring files now run more subtests;
+dom/collections 58/60, dom/lists 187/187.

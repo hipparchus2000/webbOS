@@ -1,17 +1,22 @@
-//! WebAssembly Engine
+//! WebAssembly engine: binary parser + interpreter for the
+//! core spec (numeric i32/i64/f32/f64, structured control,
+//! tables, memories, globals, imports/exports, data/elem
+//! segments, start function). No SIMD, threads, GC, tail
+//! calls, multi-memory or exception handling — modules using
+//! those fail to compile with a WasmError, honestly.
 //!
-//! A minimal WebAssembly interpreter for WebbOS.
-//! Supports the core WebAssembly spec.
+//! Execution is fuel-bounded and call-depth-bounded so a
+//! hostile or buggy module cannot wedge the appliance.
+//! Imported functions are supplied by the host (the JS bridge
+//! in js.rs) through a callback.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
-use alloc::collections::BTreeMap;
 
 use crate::browser::BrowserError;
-use crate::println;
 
-/// WebAssembly value types
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ValueType {
     I32,
@@ -20,7 +25,6 @@ pub enum ValueType {
     F64,
 }
 
-/// WebAssembly values
 #[derive(Debug, Clone, Copy)]
 pub enum Value {
     I32(i32),
@@ -38,49 +42,54 @@ impl Value {
             Value::F64(_) => ValueType::F64,
         }
     }
+    pub fn default_for(t: ValueType) -> Value {
+        match t {
+            ValueType::I32 => Value::I32(0),
+            ValueType::I64 => Value::I64(0),
+            ValueType::F32 => Value::F32(0.0),
+            ValueType::F64 => Value::F64(0.0),
+        }
+    }
+    fn as_i32(&self) -> i32 {
+        match self {
+            Value::I32(v) => *v,
+            Value::I64(v) => *v as i32,
+            Value::F32(v) => *v as i32,
+            Value::F64(v) => *v as i32,
+        }
+    }
+    fn as_i64(&self) -> i64 {
+        match self {
+            Value::I32(v) => *v as i64,
+            Value::I64(v) => *v,
+            Value::F32(v) => *v as i64,
+            Value::F64(v) => *v as i64,
+        }
+    }
+    fn as_f32(&self) -> f32 {
+        match self {
+            Value::I32(v) => *v as f32,
+            Value::I64(v) => *v as f32,
+            Value::F32(v) => *v,
+            Value::F64(v) => *v as f32,
+        }
+    }
+    fn as_f64(&self) -> f64 {
+        match self {
+            Value::I32(v) => *v as f64,
+            Value::I64(v) => *v as f64,
+            Value::F32(v) => *v as f64,
+            Value::F64(v) => *v,
+        }
+    }
 }
 
-/// WebAssembly module
-pub struct Module {
-    /// Module version
-    pub version: u32,
-    /// Types
-    pub types: Vec<FuncType>,
-    /// Functions
-    pub functions: Vec<Function>,
-    /// Exports
-    pub exports: BTreeMap<String, Export>,
-    /// Memory
-    pub memory: Option<Memory>,
-    /// Global variables
-    pub globals: Vec<Global>,
-    /// Data segments
-    pub data: Vec<DataSegment>,
-}
-
-/// Function type
 #[derive(Debug, Clone)]
 pub struct FuncType {
     pub params: Vec<ValueType>,
     pub results: Vec<ValueType>,
 }
 
-/// Function
-#[derive(Debug, Clone)]
-pub struct Function {
-    pub type_idx: u32,
-    pub locals: Vec<ValueType>,
-    pub body: Vec<Instruction>,
-}
-
-/// Export
-#[derive(Debug, Clone)]
-pub struct Export {
-    pub kind: ExportKind,
-    pub idx: u32,
-}
-
-/// Export kind
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportKind {
     Func,
@@ -89,7 +98,86 @@ pub enum ExportKind {
     Global,
 }
 
-/// Memory
+impl ExportKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ExportKind::Func => "function",
+            ExportKind::Table => "table",
+            ExportKind::Mem => "memory",
+            ExportKind::Global => "global",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Export {
+    pub kind: ExportKind,
+    pub idx: u32,
+}
+
+#[derive(Debug, Clone)]
+pub struct Import {
+    pub module: String,
+    pub name: String,
+    pub kind: ExportKind,
+    /// Type index for functions; value type for globals.
+    pub type_idx: u32,
+    pub global_type: Option<(ValueType, bool)>,
+}
+
+#[derive(Debug, Clone)]
+pub enum BlockType {
+    Empty,
+    Val(ValueType),
+    Func(u32),
+}
+
+#[derive(Debug, Clone)]
+pub enum Instr {
+    Unreachable,
+    Nop,
+    Block(BlockType, Vec<Instr>),
+    Loop(BlockType, Vec<Instr>),
+    If(BlockType, Vec<Instr>, Vec<Instr>),
+    Br(u32),
+    BrIf(u32),
+    BrTable(Vec<u32>, u32),
+    Return,
+    Call(u32),
+    CallIndirect(u32),
+    Drop,
+    Select,
+    LocalGet(u32),
+    LocalSet(u32),
+    LocalTee(u32),
+    GlobalGet(u32),
+    GlobalSet(u32),
+    TableGet(u32),
+    TableSet(u32),
+    /// (opcode, offset) — opcode selects width/sign/type.
+    Load(u8, u32),
+    Store(u8, u32),
+    MemorySize,
+    MemoryGrow,
+    Const(Value),
+    /// Numeric opcode 0x45..=0xC4 (comparisons, arithmetic,
+    /// conversions, reinterpret, sign-extend).
+    Numeric(u8),
+    /// 0xFC-prefixed: trunc_sat variants 0..=7, memory.init,
+    /// data.drop, memory.copy, memory.fill.
+    Misc(u32, u32, u32),
+    RefNull,
+    RefFunc(u32),
+    RefIsNull,
+}
+
+#[derive(Debug, Clone)]
+pub struct Function {
+    pub type_idx: u32,
+    pub locals: Vec<ValueType>,
+    pub body: Vec<Instr>,
+}
+
 #[derive(Debug)]
 pub struct Memory {
     pub min: u32,
@@ -99,631 +187,1638 @@ pub struct Memory {
 
 impl Memory {
     pub fn new(min: u32, max: Option<u32>) -> Self {
-        let size = (min as usize) * 64 * 1024; // 64KB pages
-        Self {
-            min,
-            max,
-            data: vec![0u8; size],
+        Self { min, max, data: vec![0u8; (min as usize) * 65536] }
+    }
+    pub fn pages(&self) -> u32 {
+        (self.data.len() / 65536) as u32
+    }
+    pub fn grow(&mut self, delta: u32) -> i32 {
+        let old = self.pages();
+        let new = old.saturating_add(delta);
+        if new > 65536 || self.max.map(|m| new > m).unwrap_or(false) {
+            return -1;
         }
-    }
-
-    pub fn read(&self, addr: usize, len: usize) -> &[u8] {
-        &self.data[addr..(addr + len).min(self.data.len())]
-    }
-
-    pub fn write(&mut self, addr: usize, data: &[u8]) {
-        let end = (addr + data.len()).min(self.data.len());
-        self.data[addr..end].copy_from_slice(&data[..end - addr]);
-    }
-
-    pub fn read_i32(&self, addr: usize) -> i32 {
-        let bytes = self.read(addr, 4);
-        i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
-    }
-
-    pub fn write_i32(&mut self, addr: usize, val: i32) {
-        self.write(addr, &val.to_le_bytes());
+        self.data.resize((new as usize) * 65536, 0);
+        old as i32
     }
 }
 
-/// Global variable
 #[derive(Debug, Clone)]
 pub struct Global {
     pub value_type: ValueType,
     pub mutable: bool,
-    pub value: Value,
+    pub init: Vec<Instr>,
 }
 
-/// Data segment
 #[derive(Debug, Clone)]
 pub struct DataSegment {
     pub memory_idx: u32,
-    pub offset: Vec<Instruction>,
+    pub offset: Option<Vec<Instr>>, // None = passive
     pub data: Vec<u8>,
 }
 
-/// WebAssembly instruction
 #[derive(Debug, Clone)]
-pub enum Instruction {
-    // Control instructions
-    Unreachable,
-    Nop,
-    Block(ValueType, Vec<Instruction>),
-    Loop(ValueType, Vec<Instruction>),
-    If(ValueType, Vec<Instruction>, Option<Vec<Instruction>>),
-    Br(u32),
-    BrIf(u32),
-    BrTable(Vec<u32>, u32),
-    Return,
-    Call(u32),
-    CallIndirect(u32, u32),
-
-    // Parametric instructions
-    Drop,
-    Select,
-
-    // Variable instructions
-    LocalGet(u32),
-    LocalSet(u32),
-    LocalTee(u32),
-    GlobalGet(u32),
-    GlobalSet(u32),
-
-    // Memory instructions
-    I32Load(u32, u32),
-    I64Load(u32, u32),
-    F32Load(u32, u32),
-    F64Load(u32, u32),
-    I32Load8S(u32, u32),
-    I32Load8U(u32, u32),
-    I32Load16S(u32, u32),
-    I32Load16U(u32, u32),
-    I32Store(u32, u32),
-    I64Store(u32, u32),
-    F32Store(u32, u32),
-    F64Store(u32, u32),
-    I32Store8(u32, u32),
-    I32Store16(u32, u32),
-    MemorySize(u32),
-    MemoryGrow(u32),
-
-    // Numeric instructions - constants
-    I32Const(i32),
-    I64Const(i64),
-    F32Const(f32),
-    F64Const(f64),
-
-    // Numeric instructions - i32
-    I32Eqz,
-    I32Eq,
-    I32Ne,
-    I32LtS,
-    I32LtU,
-    I32GtS,
-    I32GtU,
-    I32LeS,
-    I32LeU,
-    I32GeS,
-    I32GeU,
-    I32Clz,
-    I32Ctz,
-    I32Popcnt,
-    I32Add,
-    I32Sub,
-    I32Mul,
-    I32DivS,
-    I32DivU,
-    I32RemS,
-    I32RemU,
-    I32And,
-    I32Or,
-    I32Xor,
-    I32Shl,
-    I32ShrS,
-    I32ShrU,
-    I32Rotl,
-    I32Rotr,
-
-    // Numeric instructions - i64
-    I64Eqz,
-    I64Eq,
-    I64Ne,
-    I64LtS,
-    I64LtU,
-    I64GtS,
-    I64GtU,
-    I64LeS,
-    I64LeU,
-    I64GeS,
-    I64GeU,
-
-    // Numeric instructions - f32
-    F32Eq,
-    F32Ne,
-    F32Lt,
-    F32Gt,
-    F32Le,
-    F32Ge,
-
-    // Numeric instructions - f64
-    F64Eq,
-    F64Ne,
-    F64Lt,
-    F64Gt,
-    F64Le,
-    F64Ge,
-
-    // Conversions
-    I32WrapI64,
-    I64ExtendI32S,
-    I64ExtendI32U,
+pub struct ElemSegment {
+    pub table_idx: u32,
+    pub offset: Option<Vec<Instr>>,
+    pub funcs: Vec<u32>,
 }
 
-/// WebAssembly binary parser
+#[derive(Clone)]
+pub struct Module {
+    pub version: u32,
+    pub types: Vec<FuncType>,
+    pub imports: Vec<Import>,
+    /// Declared (defined) function type indices.
+    pub func_types: Vec<u32>,
+    pub functions: Vec<Function>,
+    pub tables: Vec<(u32, Option<u32>)>,
+    pub memories: Vec<(u32, Option<u32>)>,
+    pub globals: Vec<Global>,
+    pub exports: BTreeMap<String, Export>,
+    pub export_order: Vec<String>,
+    pub start: Option<u32>,
+    pub elems: Vec<ElemSegment>,
+    pub data: Vec<DataSegment>,
+}
+
+impl Module {
+    pub fn import_count(&self, kind: ExportKind) -> usize {
+        self.imports.iter().filter(|i| i.kind == kind).count()
+    }
+    pub fn func_type_of(&self, func_idx: u32) -> Option<&FuncType> {
+        let imported: Vec<&Import> = self.imports.iter()
+            .filter(|i| i.kind == ExportKind::Func).collect();
+        if (func_idx as usize) < imported.len() {
+            self.types.get(imported[func_idx as usize].type_idx as usize)
+        } else {
+            let di = func_idx as usize - imported.len();
+            let ti = *self.func_types.get(di)?;
+            self.types.get(ti as usize)
+        }
+    }
+}
+
+// ------------------------------------------------------------------
+// Parser
+// ------------------------------------------------------------------
+
 struct Parser<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
+type PResult<T> = Result<T, BrowserError>;
+
 impl<'a> Parser<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
-
     fn peek(&self) -> Option<u8> {
         self.data.get(self.pos).copied()
     }
-
-    fn next(&mut self) -> Option<u8> {
-        let b = self.peek()?;
+    fn next(&mut self) -> PResult<u8> {
+        let b = self.peek().ok_or(BrowserError::WasmError)?;
         self.pos += 1;
-        Some(b)
+        Ok(b)
     }
-
-    fn read_u32(&mut self) -> u32 {
-        let mut result = 0u32;
+    fn read_u32(&mut self) -> PResult<u32> {
+        let mut result = 0u64;
         let mut shift = 0;
         loop {
-            let byte = self.next().unwrap_or(0);
-            result |= ((byte & 0x7F) as u32) << shift;
+            let byte = self.next()?;
+            result |= ((byte & 0x7F) as u64) << shift;
             if byte & 0x80 == 0 {
                 break;
             }
             shift += 7;
-        }
-        result
-    }
-
-    fn read_i32(&mut self) -> i32 {
-        let mut result = 0i32;
-        let mut shift = 0;
-        loop {
-            let byte = self.next().unwrap_or(0);
-            result |= ((byte & 0x7F) as i32) << shift;
-            shift += 7;
-            if byte & 0x80 == 0 {
-                if byte & 0x40 != 0 && shift < 32 {
-                    result |= !0 << shift;
-                }
-                break;
-            }
-        }
-        result
-    }
-
-    fn read_f32(&mut self) -> f32 {
-        let bytes = [
-            self.next().unwrap_or(0),
-            self.next().unwrap_or(0),
-            self.next().unwrap_or(0),
-            self.next().unwrap_or(0),
-        ];
-        f32::from_le_bytes(bytes)
-    }
-
-    fn read_f64(&mut self) -> f64 {
-        let bytes = [
-            self.next().unwrap_or(0),
-            self.next().unwrap_or(0),
-            self.next().unwrap_or(0),
-            self.next().unwrap_or(0),
-            self.next().unwrap_or(0),
-            self.next().unwrap_or(0),
-            self.next().unwrap_or(0),
-            self.next().unwrap_or(0),
-        ];
-        f64::from_le_bytes(bytes)
-    }
-
-    fn read_bytes(&mut self, len: usize) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(len);
-        for _ in 0..len {
-            bytes.push(self.next().unwrap_or(0));
-        }
-        bytes
-    }
-
-    fn read_string(&mut self) -> String {
-        let len = self.read_u32() as usize;
-        let bytes = self.read_bytes(len);
-        String::from_utf8_lossy(&bytes).into_owned()
-    }
-
-    fn read_value_type(&mut self) -> Option<ValueType> {
-        match self.next()? {
-            0x7F => Some(ValueType::I32),
-            0x7E => Some(ValueType::I64),
-            0x7D => Some(ValueType::F32),
-            0x7C => Some(ValueType::F64),
-            _ => None,
-        }
-    }
-
-    fn parse(&mut self) -> Result<Module, BrowserError> {
-        // Magic number: 0x00 0x61 0x73 0x6D (\0asm)
-        if self.read_bytes(4) != [0x00, 0x61, 0x73, 0x6D] {
-            return Err(BrowserError::WasmError);
-        }
-
-        // Version: 1
-        let version = self.read_u32();
-        if version != 1 {
-            return Err(BrowserError::WasmError);
-        }
-
-        let mut module = Module {
-            version,
-            types: Vec::new(),
-            functions: Vec::new(),
-            exports: BTreeMap::new(),
-            memory: None,
-            globals: Vec::new(),
-            data: Vec::new(),
-        };
-
-        // Parse sections
-        while self.pos < self.data.len() {
-            let section_id = self.next().unwrap_or(0);
-            let section_size = self.read_u32() as usize;
-            let section_end = self.pos + section_size;
-
-            match section_id {
-                1 => module.types = self.parse_type_section()?,
-                3 => module.functions = self.parse_function_section(&module.types)?,
-                6 => module.globals = self.parse_global_section()?,
-                7 => module.exports = self.parse_export_section()?,
-                11 => module.data = self.parse_data_section()?,
-                _ => {
-                    // Skip unknown section
-                    self.pos = section_end;
-                }
-            }
-        }
-
-        Ok(module)
-    }
-
-    fn parse_type_section(&mut self) -> Result<Vec<FuncType>, BrowserError> {
-        let count = self.read_u32();
-        let mut types = Vec::with_capacity(count as usize);
-
-        for _ in 0..count {
-            let form = self.next().ok_or(BrowserError::WasmError)?;
-            if form != 0x60 {
+            if shift > 35 {
                 return Err(BrowserError::WasmError);
             }
-
-            let param_count = self.read_u32();
-            let mut params = Vec::with_capacity(param_count as usize);
-            for _ in 0..param_count {
-                params.push(self.read_value_type().ok_or(BrowserError::WasmError)?);
-            }
-
-            let result_count = self.read_u32();
-            let mut results = Vec::with_capacity(result_count as usize);
-            for _ in 0..result_count {
-                results.push(self.read_value_type().ok_or(BrowserError::WasmError)?);
-            }
-
-            types.push(FuncType { params, results });
         }
-
-        Ok(types)
+        Ok(result as u32)
     }
-
-    fn parse_function_section(&mut self, _types: &[FuncType]) -> Result<Vec<Function>, BrowserError> {
-        let count = self.read_u32();
-        let mut functions = Vec::with_capacity(count as usize);
-
-        for _ in 0..count {
-            let type_idx = self.read_u32();
-            functions.push(Function {
-                type_idx,
-                locals: Vec::new(),
-                body: Vec::new(),
-            });
-        }
-
-        Ok(functions)
-    }
-
-    fn parse_global_section(&mut self) -> Result<Vec<Global>, BrowserError> {
-        let count = self.read_u32();
-        let mut globals = Vec::with_capacity(count as usize);
-
-        for _ in 0..count {
-            let value_type = self.read_value_type().ok_or(BrowserError::WasmError)?;
-            let mutable = self.next().ok_or(BrowserError::WasmError)? == 1;
-            let value = self.parse_init_expr()?;
-            
-            globals.push(Global {
-                value_type,
-                mutable,
-                value,
-            });
-        }
-
-        Ok(globals)
-    }
-
-    fn parse_export_section(&mut self) -> Result<BTreeMap<String, Export>, BrowserError> {
-        let count = self.read_u32();
-        let mut exports = BTreeMap::new();
-
-        for _ in 0..count {
-            let name = self.read_string();
-            let kind = match self.next().ok_or(BrowserError::WasmError)? {
-                0x00 => ExportKind::Func,
-                0x01 => ExportKind::Table,
-                0x02 => ExportKind::Mem,
-                0x03 => ExportKind::Global,
-                _ => return Err(BrowserError::WasmError),
-            };
-            let idx = self.read_u32();
-
-            exports.insert(name, Export { kind, idx });
-        }
-
-        Ok(exports)
-    }
-
-    fn parse_data_section(&mut self) -> Result<Vec<DataSegment>, BrowserError> {
-        let count = self.read_u32();
-        let mut segments = Vec::with_capacity(count as usize);
-
-        for _ in 0..count {
-            let memory_idx = self.read_u32();
-            let offset = self.parse_instruction_sequence()?;
-            let data_len = self.read_u32() as usize;
-            let data = self.read_bytes(data_len);
-
-            segments.push(DataSegment {
-                memory_idx,
-                offset,
-                data,
-            });
-        }
-
-        Ok(segments)
-    }
-
-    fn parse_init_expr(&mut self) -> Result<Value, BrowserError> {
-        let _insts = self.parse_instruction_sequence()?;
-        // Simplified: just return a default value
-        Ok(Value::I32(0))
-    }
-
-    fn parse_instruction_sequence(&mut self) -> Result<Vec<Instruction>, BrowserError> {
-        let mut insts = Vec::new();
-
+    fn read_i64(&mut self) -> PResult<i64> {
+        let mut result = 0i64;
+        let mut shift = 0;
         loop {
-            match self.peek() {
-                Some(0x0B) => {
-                    self.next(); // end
-                    break;
+            let byte = self.next()?;
+            result |= ((byte & 0x7F) as i64) << shift;
+            shift += 7;
+            if byte & 0x80 == 0 {
+                if byte & 0x40 != 0 && shift < 64 {
+                    result |= !0i64 << shift;
                 }
-                Some(_opcode) => {
-                    let inst = self.parse_instruction()?;
-                    insts.push(inst);
-                }
-                None => break,
+                break;
+            }
+            if shift > 70 {
+                return Err(BrowserError::WasmError);
             }
         }
-
-        Ok(insts)
+        Ok(result)
     }
-
-    fn parse_instruction(&mut self) -> Result<Instruction, BrowserError> {
-        let opcode = self.next().ok_or(BrowserError::WasmError)?;
-
-        match opcode {
-            0x00 => Ok(Instruction::Unreachable),
-            0x01 => Ok(Instruction::Nop),
-            0x0F => Ok(Instruction::Return),
-            0x1A => Ok(Instruction::Drop),
-            0x1B => Ok(Instruction::Select),
-
-            0x20 => Ok(Instruction::LocalGet(self.read_u32())),
-            0x21 => Ok(Instruction::LocalSet(self.read_u32())),
-            0x22 => Ok(Instruction::LocalTee(self.read_u32())),
-            0x23 => Ok(Instruction::GlobalGet(self.read_u32())),
-            0x24 => Ok(Instruction::GlobalSet(self.read_u32())),
-
-            0x28 => {
-                let align = self.read_u32();
-                let offset = self.read_u32();
-                Ok(Instruction::I32Load(align, offset))
-            }
-            0x36 => {
-                let align = self.read_u32();
-                let offset = self.read_u32();
-                Ok(Instruction::I32Store(align, offset))
-            }
-
-            0x41 => Ok(Instruction::I32Const(self.read_i32())),
-            0x42 => Ok(Instruction::I64Const(self.read_i32() as i64)),
-            0x43 => Ok(Instruction::F32Const(self.read_f32())),
-            0x44 => Ok(Instruction::F64Const(self.read_f64())),
-
-            0x45 => Ok(Instruction::I32Eqz),
-            0x46 => Ok(Instruction::I32Eq),
-            0x47 => Ok(Instruction::I32Ne),
-            0x48 => Ok(Instruction::I32LtS),
-            0x49 => Ok(Instruction::I32LtU),
-            0x4A => Ok(Instruction::I32GtS),
-            0x4B => Ok(Instruction::I32GtU),
-            0x4C => Ok(Instruction::I32LeS),
-            0x4D => Ok(Instruction::I32LeU),
-            0x4E => Ok(Instruction::I32GeS),
-            0x4F => Ok(Instruction::I32GeU),
-
-            0x6A => Ok(Instruction::I32Add),
-            0x6B => Ok(Instruction::I32Sub),
-            0x6C => Ok(Instruction::I32Mul),
-            0x6D => Ok(Instruction::I32DivS),
-            0x6E => Ok(Instruction::I32DivU),
-            0x6F => Ok(Instruction::I32RemS),
-            0x70 => Ok(Instruction::I32RemU),
-            0x71 => Ok(Instruction::I32And),
-            0x72 => Ok(Instruction::I32Or),
-            0x73 => Ok(Instruction::I32Xor),
-            0x74 => Ok(Instruction::I32Shl),
-            0x75 => Ok(Instruction::I32ShrS),
-            0x76 => Ok(Instruction::I32ShrU),
-
+    fn read_f32(&mut self) -> PResult<f32> {
+        let mut b = [0u8; 4];
+        for x in b.iter_mut() {
+            *x = self.next()?;
+        }
+        Ok(f32::from_le_bytes(b))
+    }
+    fn read_f64(&mut self) -> PResult<f64> {
+        let mut b = [0u8; 8];
+        for x in b.iter_mut() {
+            *x = self.next()?;
+        }
+        Ok(f64::from_le_bytes(b))
+    }
+    fn read_bytes(&mut self, len: usize) -> PResult<Vec<u8>> {
+        if self.pos + len > self.data.len() {
+            return Err(BrowserError::WasmError);
+        }
+        let out = self.data[self.pos..self.pos + len].to_vec();
+        self.pos += len;
+        Ok(out)
+    }
+    fn read_string(&mut self) -> PResult<String> {
+        let len = self.read_u32()? as usize;
+        let bytes = self.read_bytes(len)?;
+        String::from_utf8(bytes).map_err(|_| BrowserError::WasmError)
+    }
+    fn read_value_type(&mut self) -> PResult<ValueType> {
+        match self.next()? {
+            0x7F => Ok(ValueType::I32),
+            0x7E => Ok(ValueType::I64),
+            0x7D => Ok(ValueType::F32),
+            0x7C => Ok(ValueType::F64),
             _ => Err(BrowserError::WasmError),
         }
     }
+    fn read_limits(&mut self) -> PResult<(u32, Option<u32>)> {
+        let flags = self.read_u32()?;
+        let min = self.read_u32()?;
+        let max = if flags & 1 != 0 {
+            Some(self.read_u32()?)
+        } else {
+            None
+        };
+        Ok((min, max))
+    }
+    fn read_block_type(&mut self) -> PResult<BlockType> {
+        let b = self.peek().ok_or(BrowserError::WasmError)?;
+        match b {
+            0x40 => {
+                self.pos += 1;
+                Ok(BlockType::Empty)
+            }
+            0x7F | 0x7E | 0x7D | 0x7C => {
+                Ok(BlockType::Val(self.read_value_type()?))
+            }
+            _ => Ok(BlockType::Func(self.read_i64()? as u32)),
+        }
+    }
+
+    fn parse(&mut self) -> PResult<Module> {
+        if self.read_bytes(4)? != [0x00, 0x61, 0x73, 0x6D] {
+            return Err(BrowserError::WasmError);
+        }
+        // Version is a fixed 4-byte little-endian word, not LEB.
+        let version_bytes = self.read_bytes(4)?;
+        let version = u32::from_le_bytes([
+            version_bytes[0], version_bytes[1],
+            version_bytes[2], version_bytes[3]]);
+        if version != 1 {
+            return Err(BrowserError::WasmError);
+        }
+        let mut m = Module {
+            version,
+            types: Vec::new(),
+            imports: Vec::new(),
+            func_types: Vec::new(),
+            functions: Vec::new(),
+            tables: Vec::new(),
+            memories: Vec::new(),
+            globals: Vec::new(),
+            exports: BTreeMap::new(),
+            export_order: Vec::new(),
+            start: None,
+            elems: Vec::new(),
+            data: Vec::new(),
+        };
+        while self.pos < self.data.len() {
+            let section_id = self.next()?;
+            let section_size = self.read_u32()? as usize;
+            let section_end = self.pos + section_size;
+            if section_end > self.data.len() {
+                return Err(BrowserError::WasmError);
+            }
+            match section_id {
+                0 => {} // custom
+                1 => {
+                    let count = self.read_u32()?;
+                    for _ in 0..count {
+                        if self.next()? != 0x60 {
+                            return Err(BrowserError::WasmError);
+                        }
+                        let pc = self.read_u32()?;
+                        let mut params = Vec::new();
+                        for _ in 0..pc {
+                            params.push(self.read_value_type()?);
+                        }
+                        let rc = self.read_u32()?;
+                        let mut results = Vec::new();
+                        for _ in 0..rc {
+                            results.push(self.read_value_type()?);
+                        }
+                        m.types.push(FuncType { params, results });
+                    }
+                }
+                2 => {
+                    let count = self.read_u32()?;
+                    for _ in 0..count {
+                        let module = self.read_string()?;
+                        let name = self.read_string()?;
+                        let kind_byte = self.next()?;
+                        let (kind, type_idx, global_type) = match kind_byte {
+                            0 => (ExportKind::Func, self.read_u32()?, None),
+                            1 => {
+                                let _elem_type = self.next()?;
+                                let _limits = self.read_limits()?;
+                                (ExportKind::Table, 0, None)
+                            }
+                            2 => {
+                                let _limits = self.read_limits()?;
+                                (ExportKind::Mem, 0, None)
+                            }
+                            3 => {
+                                let vt = self.read_value_type()?;
+                                let mutable = self.next()? == 1;
+                                (ExportKind::Global, 0, Some((vt, mutable)))
+                            }
+                            _ => return Err(BrowserError::WasmError),
+                        };
+                        m.imports.push(Import {
+                            module, name, kind, type_idx, global_type,
+                        });
+                    }
+                }
+                3 => {
+                    let count = self.read_u32()?;
+                    for _ in 0..count {
+                        m.func_types.push(self.read_u32()?);
+                    }
+                }
+                4 => {
+                    let count = self.read_u32()?;
+                    for _ in 0..count {
+                        let _elem_type = self.next()?;
+                        m.tables.push(self.read_limits()?);
+                    }
+                }
+                5 => {
+                    let count = self.read_u32()?;
+                    for _ in 0..count {
+                        m.memories.push(self.read_limits()?);
+                    }
+                }
+                6 => {
+                    let count = self.read_u32()?;
+                    for _ in 0..count {
+                        let value_type = self.read_value_type()?;
+                        let mutable = self.next()? == 1;
+                        let init = self.parse_expr()?;
+                        m.globals.push(Global { value_type, mutable, init });
+                    }
+                }
+                7 => {
+                    let count = self.read_u32()?;
+                    for _ in 0..count {
+                        let name = self.read_string()?;
+                        let kind = match self.next()? {
+                            0 => ExportKind::Func,
+                            1 => ExportKind::Table,
+                            2 => ExportKind::Mem,
+                            3 => ExportKind::Global,
+                            _ => return Err(BrowserError::WasmError),
+                        };
+                        let idx = self.read_u32()?;
+                        m.export_order.push(name.clone());
+                        m.exports.insert(name, Export { kind, idx });
+                    }
+                }
+                8 => {
+                    m.start = Some(self.read_u32()?);
+                }
+                9 => {
+                    let count = self.read_u32()?;
+                    for _ in 0..count {
+                        let flags = self.read_u32()?;
+                        let seg = match flags {
+                            0 => {
+                                let offset = self.parse_expr()?;
+                                let n = self.read_u32()?;
+                                let mut funcs = Vec::new();
+                                for _ in 0..n {
+                                    funcs.push(self.read_u32()?);
+                                }
+                                ElemSegment {
+                                    table_idx: 0,
+                                    offset: Some(offset),
+                                    funcs,
+                                }
+                            }
+                            1 | 3 => {
+                                let _kind = self.next()?;
+                                let n = self.read_u32()?;
+                                let mut funcs = Vec::new();
+                                for _ in 0..n {
+                                    funcs.push(self.read_u32()?);
+                                }
+                                ElemSegment {
+                                    table_idx: 0, offset: None, funcs,
+                                }
+                            }
+                            2 | 6 => {
+                                let table_idx = self.read_u32()?;
+                                let offset = self.parse_expr()?;
+                                if flags == 2 {
+                                    let _kind = self.next()?;
+                                    let n = self.read_u32()?;
+                                    let mut funcs = Vec::new();
+                                    for _ in 0..n {
+                                        funcs.push(self.read_u32()?);
+                                    }
+                                    ElemSegment {
+                                        table_idx,
+                                        offset: Some(offset),
+                                        funcs,
+                                    }
+                                } else {
+                                    let _reftype = self.next()?;
+                                    let n = self.read_u32()?;
+                                    let mut funcs = Vec::new();
+                                    for _ in 0..n {
+                                        funcs.push(self.read_ref_expr()?);
+                                    }
+                                    ElemSegment {
+                                        table_idx,
+                                        offset: Some(offset),
+                                        funcs,
+                                    }
+                                }
+                            }
+                            4 | 5 | 7 => {
+                                let offset = if flags == 4 {
+                                    Some(self.parse_expr()?)
+                                } else {
+                                    None
+                                };
+                                if flags != 4 {
+                                    let _reftype = self.next()?;
+                                }
+                                let n = self.read_u32()?;
+                                let mut funcs = Vec::new();
+                                for _ in 0..n {
+                                    funcs.push(self.read_ref_expr()?);
+                                }
+                                ElemSegment {
+                                    table_idx: 0, offset, funcs,
+                                }
+                            }
+                            _ => return Err(BrowserError::WasmError),
+                        };
+                        m.elems.push(seg);
+                    }
+                }
+                10 => {
+                    let count = self.read_u32()?;
+                    for i in 0..count {
+                        let body_size = self.read_u32()? as usize;
+                        let body_end = self.pos + body_size;
+                        let local_groups = self.read_u32()?;
+                        let mut locals = Vec::new();
+                        for _ in 0..local_groups {
+                            let n = self.read_u32()?;
+                            let vt = self.read_value_type()?;
+                            for _ in 0..n {
+                                locals.push(vt);
+                            }
+                        }
+                        let body = self.parse_instrs_until_end()?;
+                        if self.pos != body_end {
+                            self.pos = body_end;
+                        }
+                        let type_idx = m.func_types
+                            .get(i as usize).copied().unwrap_or(0);
+                        m.functions.push(Function {
+                            type_idx, locals, body,
+                        });
+                    }
+                }
+                11 => {
+                    let count = self.read_u32()?;
+                    for _ in 0..count {
+                        let flags = self.read_u32()?;
+                        let seg = match flags {
+                            0 => {
+                                let offset = self.parse_expr()?;
+                                let len = self.read_u32()? as usize;
+                                DataSegment {
+                                    memory_idx: 0,
+                                    offset: Some(offset),
+                                    data: self.read_bytes(len)?,
+                                }
+                            }
+                            1 => {
+                                let len = self.read_u32()? as usize;
+                                DataSegment {
+                                    memory_idx: 0,
+                                    offset: None,
+                                    data: self.read_bytes(len)?,
+                                }
+                            }
+                            2 => {
+                                let memory_idx = self.read_u32()?;
+                                let offset = self.parse_expr()?;
+                                let len = self.read_u32()? as usize;
+                                DataSegment {
+                                    memory_idx,
+                                    offset: Some(offset),
+                                    data: self.read_bytes(len)?,
+                                }
+                            }
+                            _ => return Err(BrowserError::WasmError),
+                        };
+                        m.data.push(seg);
+                    }
+                }
+                12 => {
+                    let _data_count = self.read_u32()?;
+                }
+                _ => return Err(BrowserError::WasmError),
+            }
+            self.pos = section_end;
+        }
+        Ok(m)
+    }
+
+    fn read_ref_expr(&mut self) -> PResult<u32> {
+        // (ref.null func) | (ref.func n) as init expr.
+        let op = self.next()?;
+        let v = match op {
+            0xD0 => {
+                let _heap = self.read_i64()?;
+                u32::MAX
+            }
+            0xD2 => self.read_u32()?,
+            _ => return Err(BrowserError::WasmError),
+        };
+        if self.next()? != 0x0B {
+            return Err(BrowserError::WasmError);
+        }
+        Ok(v)
+    }
+
+    fn parse_expr(&mut self) -> PResult<Vec<Instr>> {
+        self.parse_instrs_until_end()
+    }
+
+    fn parse_instrs_until_end(&mut self) -> PResult<Vec<Instr>> {
+        let mut out = Vec::new();
+        loop {
+            match self.peek() {
+                Some(0x0B) => {
+                    self.pos += 1;
+                    break;
+                }
+                Some(_) => out.push(self.parse_instr()?),
+                None => return Err(BrowserError::WasmError),
+            }
+        }
+        Ok(out)
+    }
+
+    fn parse_instr(&mut self) -> PResult<Instr> {
+        let op = self.next()?;
+        Ok(match op {
+            0x00 => Instr::Unreachable,
+            0x01 => Instr::Nop,
+            0x02 => {
+                let bt = self.read_block_type()?;
+                Instr::Block(bt, self.parse_instrs_until_end()?)
+            }
+            0x03 => {
+                let bt = self.read_block_type()?;
+                Instr::Loop(bt, self.parse_instrs_until_end()?)
+            }
+            0x04 => {
+                let bt = self.read_block_type()?;
+                // then-branch until else (0x05) or end (0x0B).
+                let mut then = Vec::new();
+                let mut els = Vec::new();
+                loop {
+                    match self.peek() {
+                        Some(0x0B) => {
+                            self.pos += 1;
+                            break;
+                        }
+                        Some(0x05) => {
+                            self.pos += 1;
+                            els = self.parse_instrs_until_end()?;
+                            break;
+                        }
+                        Some(_) => then.push(self.parse_instr()?),
+                        None => return Err(BrowserError::WasmError),
+                    }
+                }
+                Instr::If(bt, then, els)
+            }
+            0x0C => Instr::Br(self.read_u32()?),
+            0x0D => Instr::BrIf(self.read_u32()?),
+            0x0E => {
+                let n = self.read_u32()?;
+                let mut targets = Vec::new();
+                for _ in 0..n {
+                    targets.push(self.read_u32()?);
+                }
+                Instr::BrTable(targets, self.read_u32()?)
+            }
+            0x0F => Instr::Return,
+            0x10 => Instr::Call(self.read_u32()?),
+            0x11 => {
+                let type_idx = self.read_u32()?;
+                let _table = self.read_u32()?;
+                Instr::CallIndirect(type_idx)
+            }
+            0x1A => Instr::Drop,
+            0x1B => Instr::Select,
+            0x1C => {
+                let n = self.read_u32()?;
+                for _ in 0..n {
+                    let _vt = self.read_value_type()?;
+                }
+                Instr::Select
+            }
+            0x20 => Instr::LocalGet(self.read_u32()?),
+            0x21 => Instr::LocalSet(self.read_u32()?),
+            0x22 => Instr::LocalTee(self.read_u32()?),
+            0x23 => Instr::GlobalGet(self.read_u32()?),
+            0x24 => Instr::GlobalSet(self.read_u32()?),
+            0x25 => Instr::TableGet(self.read_u32()?),
+            0x26 => Instr::TableSet(self.read_u32()?),
+            0x28..=0x35 => {
+                let _align = self.read_u32()?;
+                let offset = self.read_u32()?;
+                Instr::Load(op, offset)
+            }
+            0x36..=0x3E => {
+                let _align = self.read_u32()?;
+                let offset = self.read_u32()?;
+                Instr::Store(op, offset)
+            }
+            0x3F => {
+                let _mem = self.next()?;
+                Instr::MemorySize
+            }
+            0x40 => {
+                let _mem = self.next()?;
+                Instr::MemoryGrow
+            }
+            0x41 => Instr::Const(Value::I32(self.read_i64()? as i32)),
+            0x42 => Instr::Const(Value::I64(self.read_i64()?)),
+            0x43 => Instr::Const(Value::F32(self.read_f32()?)),
+            0x44 => Instr::Const(Value::F64(self.read_f64()?)),
+            0x45..=0xC4 => Instr::Numeric(op),
+            0xD0 => {
+                let _heap = self.read_i64()?;
+                Instr::RefNull
+            }
+            0xD1 => Instr::RefIsNull,
+            0xD2 => Instr::RefFunc(self.read_u32()?),
+            0xFC => {
+                let sub = self.read_u32()?;
+                match sub {
+                    0..=7 => Instr::Misc(sub, 0, 0),
+                    8 => {
+                        let data_idx = self.read_u32()?;
+                        let _mem = self.next()?;
+                        Instr::Misc(sub, data_idx, 0)
+                    }
+                    9 => Instr::Misc(sub, self.read_u32()?, 0),
+                    10 => {
+                        let _dst = self.next()?;
+                        let _src = self.next()?;
+                        Instr::Misc(sub, 0, 0)
+                    }
+                    11 => {
+                        let _mem = self.next()?;
+                        Instr::Misc(sub, 0, 0)
+                    }
+                    12 => {
+                        let elem_idx = self.read_u32()?;
+                        let table_idx = self.read_u32()?;
+                        Instr::Misc(sub, elem_idx, table_idx)
+                    }
+                    13 => Instr::Misc(sub, self.read_u32()?, 0),
+                    14 => {
+                        let dst = self.read_u32()?;
+                        let src = self.read_u32()?;
+                        Instr::Misc(sub, dst, src)
+                    }
+                    15 | 16 | 17 => {
+                        Instr::Misc(sub, self.read_u32()?, 0)
+                    }
+                    _ => return Err(BrowserError::WasmError),
+                }
+            }
+            _ => return Err(BrowserError::WasmError),
+        })
+    }
 }
 
-/// WebAssembly runtime
+pub fn load(data: &[u8]) -> Result<Module, BrowserError> {
+    Parser::new(data).parse()
+}
+
+pub fn init() {
+    crate::println!("[wasm] WebAssembly engine initialized");
+}
+
+// ------------------------------------------------------------------
+// Interpreter
+// ------------------------------------------------------------------
+
+pub type HostFn<'a> =
+    &'a mut dyn FnMut(usize, Vec<Value>) -> Result<Vec<Value>, BrowserError>;
+
+const FUEL: u64 = 200_000_000;
+const MAX_DEPTH: usize = 512;
+
+enum Flow {
+    Normal,
+    Branch(u32),
+    Return,
+}
+
 pub struct Runtime {
-    module: Module,
-    call_stack: Vec<ActivationFrame>,
-    memory: Option<Memory>,
-    globals: Vec<Value>,
-}
-
-/// Activation frame
-struct ActivationFrame {
-    function_idx: u32,
-    locals: Vec<Value>,
-    pc: usize,
+    pub module: Module,
+    pub memories: Vec<Memory>,
+    pub globals: Vec<Value>,
+    pub table: Vec<Option<u32>>,
+    data_dropped: Vec<bool>,
+    elem_dropped: Vec<bool>,
+    fuel: u64,
+    depth: usize,
 }
 
 impl Runtime {
-    pub fn new(module: Module) -> Self {
-        let memory = module.memory.as_ref().map(|m| {
-            Memory::new(m.min, m.max)
-        });
-
-        let globals: Vec<Value> = module.globals.iter()
-            .map(|g| g.value)
-            .collect();
-
-        Self {
+    /// Instantiate: imported globals supplied in import order;
+    /// imported memories/tables are not supported (LinkError
+    /// at the JS layer checks before this).
+    pub fn new(module: Module, imported_globals: Vec<Value>)
+        -> Result<Self, BrowserError>
+    {
+        let mut globals = imported_globals;
+        let mut rt = Runtime {
+            memories: module.memories.iter()
+                .map(|(min, max)| Memory::new(*min, *max)).collect(),
+            globals: Vec::new(),
+            table: Vec::new(),
+            data_dropped: vec![false; module.data.len()],
+            elem_dropped: vec![false; module.elems.len()],
+            fuel: FUEL,
+            depth: 0,
             module,
-            call_stack: Vec::new(),
-            memory,
-            globals,
+        };
+        // Defined globals: evaluate init exprs (const /
+        // global.get of an imported global).
+        let defined: Vec<(ValueType, Vec<Instr>)> = rt.module.globals
+            .iter().map(|g| (g.value_type, g.init.clone())).collect();
+        for (vt, init) in defined {
+            let mut stack = Vec::new();
+            let mut locals = Vec::new();
+            rt.globals = globals.clone();
+            let mut host = |_: usize, _: Vec<Value>|
+                -> Result<Vec<Value>, BrowserError> {
+                Err(BrowserError::WasmError)
+            };
+            rt.exec(&init, &mut locals, &mut stack, &mut host)?;
+            globals.push(stack.pop()
+                .unwrap_or_else(|| Value::default_for(vt)));
         }
+        rt.globals = globals;
+        // Table(s): single-table modules are the norm; extra
+        // tables share the one backing vec (documented limit).
+        if let Some((min, _)) = rt.module.tables.first() {
+            rt.table = vec![None; *min as usize];
+        }
+        // Active elem segments.
+        let elems = rt.module.elems.clone();
+        for seg in &elems {
+            if let Some(offset) = &seg.offset {
+                let base = rt.eval_const(offset)? as usize;
+                if base + seg.funcs.len() > rt.table.len() {
+                    return Err(BrowserError::WasmError);
+                }
+                for (i, f) in seg.funcs.iter().enumerate() {
+                    rt.table[base + i] =
+                        if *f == u32::MAX { None } else { Some(*f) };
+                }
+            }
+        }
+        // Active data segments.
+        let datas = rt.module.data.clone();
+        for seg in &datas {
+            if let Some(offset) = &seg.offset {
+                let base = rt.eval_const(offset)? as usize;
+                let mem = rt.memories
+                    .get_mut(seg.memory_idx as usize)
+                    .ok_or(BrowserError::WasmError)?;
+                if base + seg.data.len() > mem.data.len() {
+                    return Err(BrowserError::WasmError);
+                }
+                mem.data[base..base + seg.data.len()]
+                    .copy_from_slice(&seg.data);
+            }
+        }
+        Ok(rt)
     }
 
-    pub fn call(&mut self, name: &str, args: Vec<Value>) -> Result<Vec<Value>, BrowserError> {
-        let export = self.module.exports.get(name)
-            .ok_or(BrowserError::WasmError)?;
+    fn eval_const(&mut self, expr: &[Instr]) -> Result<i32, BrowserError> {
+        let mut stack = Vec::new();
+        let mut locals = Vec::new();
+        let mut host = |_: usize, _: Vec<Value>|
+            -> Result<Vec<Value>, BrowserError> {
+            Err(BrowserError::WasmError)
+        };
+        self.exec(expr, &mut locals, &mut stack, &mut host)?;
+        Ok(stack.pop().map(|v| v.as_i32()).unwrap_or(0))
+    }
 
+    pub fn run_start(&mut self, host: HostFn) -> Result<(), BrowserError> {
+        if let Some(start) = self.module.start {
+            self.call_func(start, Vec::new(), host)?;
+        }
+        Ok(())
+    }
+
+    pub fn call_export(&mut self, name: &str, args: Vec<Value>,
+                       host: HostFn)
+        -> Result<Vec<Value>, BrowserError>
+    {
+        let export = self.module.exports.get(name)
+            .ok_or(BrowserError::WasmError)?.clone();
         if export.kind != ExportKind::Func {
             return Err(BrowserError::WasmError);
         }
-
-        self.call_function(export.idx, args)?;
-        
-        // Execute until return
-        while !self.call_stack.is_empty() {
-            self.step()?;
-        }
-
-        Ok(Vec::new()) // TODO: return actual results
+        self.fuel = FUEL;
+        self.call_func(export.idx, args, host)
     }
 
-    fn call_function(&mut self, idx: u32, args: Vec<Value>) -> Result<(), BrowserError> {
-        let func = self.module.functions.get(idx as usize)
-            .ok_or(BrowserError::WasmError)?
-            .clone();
-
-        let func_type = self.module.types.get(func.type_idx as usize)
-            .ok_or(BrowserError::WasmError)?;
-
-        // Check argument count
-        if args.len() != func_type.params.len() {
+    pub fn call_func(&mut self, idx: u32, args: Vec<Value>,
+                     host: HostFn)
+        -> Result<Vec<Value>, BrowserError>
+    {
+        let import_funcs = self.module.import_count(ExportKind::Func);
+        if (idx as usize) < import_funcs {
+            return host(idx as usize, args);
+        }
+        let di = idx as usize - import_funcs;
+        let func = self.module.functions.get(di)
+            .ok_or(BrowserError::WasmError)?.clone();
+        let ftype = self.module.types
+            .get(func.type_idx as usize)
+            .ok_or(BrowserError::WasmError)?.clone();
+        if self.depth >= MAX_DEPTH {
             return Err(BrowserError::WasmError);
         }
-
-        // Create locals from params
         let mut locals = args;
-        for local_type in &func.locals {
-            locals.push(match local_type {
-                ValueType::I32 => Value::I32(0),
-                ValueType::I64 => Value::I64(0),
-                ValueType::F32 => Value::F32(0.0),
-                ValueType::F64 => Value::F64(0.0),
-            });
+        while locals.len() < ftype.params.len() {
+            locals.push(Value::default_for(
+                ftype.params[locals.len()]));
         }
-
-        self.call_stack.push(ActivationFrame {
-            function_idx: idx,
-            locals,
-            pc: 0,
-        });
-
-        Ok(())
+        locals.truncate(ftype.params.len());
+        for lt in &func.locals {
+            locals.push(Value::default_for(*lt));
+        }
+        let mut stack: Vec<Value> = Vec::new();
+        self.depth += 1;
+        let result = self.exec(&func.body, &mut locals, &mut stack, host);
+        self.depth -= 1;
+        result?;
+        let n = ftype.results.len();
+        if stack.len() < n {
+            return Err(BrowserError::WasmError);
+        }
+        Ok(stack.split_off(stack.len() - n))
     }
 
-    fn step(&mut self) -> Result<(), BrowserError> {
-        let frame = self.call_stack.last_mut()
-            .ok_or(BrowserError::WasmError)?;
-
-        let func = self.module.functions.get(frame.function_idx as usize)
-            .ok_or(BrowserError::WasmError)?
-            .clone();
-
-        if frame.pc >= func.body.len() {
-            self.call_stack.pop();
-            return Ok(());
+    fn block_arity(&self, bt: &BlockType) -> (usize, usize) {
+        // (params, results)
+        match bt {
+            BlockType::Empty => (0, 0),
+            BlockType::Val(_) => (0, 1),
+            BlockType::Func(ti) => match self.module.types.get(*ti as usize) {
+                Some(t) => (t.params.len(), t.results.len()),
+                None => (0, 0),
+            },
         }
+    }
 
-        let inst = func.body[frame.pc].clone();
-        frame.pc += 1;
-
-        // Execute instruction (simplified)
-        match inst {
-            Instruction::Nop => {}
-            Instruction::Return => {
-                self.call_stack.pop();
+    fn exec(&mut self, instrs: &[Instr], locals: &mut Vec<Value>,
+            stack: &mut Vec<Value>, host: HostFn)
+        -> Result<Flow, BrowserError>
+    {
+        for instr in instrs {
+            if self.fuel == 0 {
+                return Err(BrowserError::WasmError);
             }
-            _ => {}
+            self.fuel -= 1;
+            match instr {
+                Instr::Nop => {}
+                Instr::Unreachable => return Err(BrowserError::WasmError),
+                Instr::Const(v) => stack.push(*v),
+                Instr::Drop => {
+                    stack.pop();
+                }
+                Instr::Select => {
+                    let c = pop_i32(stack)?;
+                    let b = stack.pop().ok_or(BrowserError::WasmError)?;
+                    let a = stack.pop().ok_or(BrowserError::WasmError)?;
+                    stack.push(if c != 0 { a } else { b });
+                }
+                Instr::LocalGet(i) => {
+                    stack.push(*locals.get(*i as usize)
+                        .ok_or(BrowserError::WasmError)?);
+                }
+                Instr::LocalSet(i) => {
+                    let v = stack.pop().ok_or(BrowserError::WasmError)?;
+                    if let Some(slot) = locals.get_mut(*i as usize) {
+                        *slot = v;
+                    }
+                }
+                Instr::LocalTee(i) => {
+                    let v = *stack.last().ok_or(BrowserError::WasmError)?;
+                    if let Some(slot) = locals.get_mut(*i as usize) {
+                        *slot = v;
+                    }
+                }
+                Instr::GlobalGet(i) => {
+                    stack.push(*self.globals.get(*i as usize)
+                        .ok_or(BrowserError::WasmError)?);
+                }
+                Instr::GlobalSet(i) => {
+                    let v = stack.pop().ok_or(BrowserError::WasmError)?;
+                    if let Some(slot) = self.globals.get_mut(*i as usize) {
+                        *slot = v;
+                    }
+                }
+                Instr::TableGet(_) => {
+                    let i = pop_i32(stack)? as u32 as usize;
+                    match self.table.get(i) {
+                        Some(Some(f)) => {
+                            stack.push(Value::I32(*f as i32));
+                        }
+                        _ => return Err(BrowserError::WasmError),
+                    }
+                }
+                Instr::TableSet(_) => {
+                    let f = pop_i32(stack)?;
+                    let i = pop_i32(stack)? as u32 as usize;
+                    if i >= self.table.len() {
+                        return Err(BrowserError::WasmError);
+                    }
+                    self.table[i] = if f < 0 { None } else { Some(f as u32) };
+                }
+                Instr::RefNull => stack.push(Value::I32(-1)),
+                Instr::RefFunc(f) => stack.push(Value::I32(*f as i32)),
+                Instr::RefIsNull => {
+                    let v = pop_i32(stack)?;
+                    stack.push(Value::I32(if v < 0 { 1 } else { 0 }));
+                }
+                Instr::Return => return Ok(Flow::Return),
+                Instr::Br(n) => return Ok(Flow::Branch(*n)),
+                Instr::BrIf(n) => {
+                    if pop_i32(stack)? != 0 {
+                        return Ok(Flow::Branch(*n));
+                    }
+                }
+                Instr::BrTable(targets, default) => {
+                    let i = pop_i32(stack)? as u32 as usize;
+                    let n = targets.get(i).copied().unwrap_or(*default);
+                    return Ok(Flow::Branch(n));
+                }
+                Instr::Block(bt, body) => {
+                    let (_, results) = self.block_arity(bt);
+                    let base = stack.len();
+                    match self.exec(body, locals, stack, host)? {
+                        Flow::Normal => {}
+                        Flow::Branch(0) => {
+                            keep_top(stack, base, results);
+                        }
+                        Flow::Branch(n) => {
+                            return Ok(Flow::Branch(n - 1));
+                        }
+                        Flow::Return => return Ok(Flow::Return),
+                    }
+                }
+                Instr::Loop(bt, body) => {
+                    let (params, _) = self.block_arity(bt);
+                    let base = stack.len().saturating_sub(params);
+                    loop {
+                        if self.fuel == 0 {
+                            return Err(BrowserError::WasmError);
+                        }
+                        match self.exec(body, locals, stack, host)? {
+                            Flow::Normal => break,
+                            Flow::Branch(0) => {
+                                keep_top(stack, base, params);
+                                continue;
+                            }
+                            Flow::Branch(n) => {
+                                return Ok(Flow::Branch(n - 1));
+                            }
+                            Flow::Return => return Ok(Flow::Return),
+                        }
+                    }
+                }
+                Instr::If(bt, then, els) => {
+                    let (_, results) = self.block_arity(bt);
+                    let base = stack.len();
+                    let cond = pop_i32(stack)?;
+                    let body = if cond != 0 { then } else { els };
+                    match self.exec(body, locals, stack, host)? {
+                        Flow::Normal => {}
+                        Flow::Branch(0) => {
+                            keep_top(stack, base, results);
+                        }
+                        Flow::Branch(n) => {
+                            return Ok(Flow::Branch(n - 1));
+                        }
+                        Flow::Return => return Ok(Flow::Return),
+                    }
+                }
+                Instr::Call(idx) => {
+                    let ftype = self.module.func_type_of(*idx)
+                        .ok_or(BrowserError::WasmError)?.clone();
+                    let args = take_args(stack, ftype.params.len())?;
+                    let results = self.call_func(*idx, args, host)?;
+                    stack.extend(results);
+                }
+                Instr::CallIndirect(type_idx) => {
+                    let ftype = self.module.types
+                        .get(*type_idx as usize)
+                        .ok_or(BrowserError::WasmError)?.clone();
+                    let idx = pop_i32(stack)? as u32 as usize;
+                    let func_idx = match self.table.get(idx) {
+                        Some(Some(f)) => *f,
+                        _ => return Err(BrowserError::WasmError),
+                    };
+                    // Type check against the declared signature.
+                    let actual = self.module.func_type_of(func_idx)
+                        .ok_or(BrowserError::WasmError)?;
+                    if actual.params != ftype.params
+                        || actual.results != ftype.results
+                    {
+                        return Err(BrowserError::WasmError);
+                    }
+                    let args = take_args(stack, ftype.params.len())?;
+                    let results = self.call_func(func_idx, args, host)?;
+                    stack.extend(results);
+                }
+                Instr::Load(op, offset) => {
+                    let addr = pop_i32(stack)? as u32 as u64
+                        + *offset as u64;
+                    let v = self.load(*op, addr as usize)?;
+                    stack.push(v);
+                }
+                Instr::Store(op, offset) => {
+                    let v = stack.pop().ok_or(BrowserError::WasmError)?;
+                    let addr = pop_i32(stack)? as u32 as u64
+                        + *offset as u64;
+                    self.store(*op, addr as usize, v)?;
+                }
+                Instr::MemorySize => {
+                    let pages = self.memories.first()
+                        .map(|m| m.pages()).unwrap_or(0);
+                    stack.push(Value::I32(pages as i32));
+                }
+                Instr::MemoryGrow => {
+                    let delta = pop_i32(stack)? as u32;
+                    let old = match self.memories.first_mut() {
+                        Some(m) => m.grow(delta),
+                        None => -1,
+                    };
+                    stack.push(Value::I32(old));
+                }
+                Instr::Numeric(op) => {
+                    numeric(*op, stack)?;
+                }
+                Instr::Misc(sub, a, _b) => {
+                    self.misc(*sub, *a, stack)?;
+                }
+            }
         }
+        Ok(Flow::Normal)
+    }
 
+    fn misc(&mut self, sub: u32, a: u32, stack: &mut Vec<Value>)
+        -> Result<(), BrowserError>
+    {
+        match sub {
+            0..=7 => {
+                // trunc_sat
+                let v = stack.pop().ok_or(BrowserError::WasmError)?;
+                let out = match sub {
+                    0 => Value::I32(sat_i32(v.as_f64(), false)),
+                    1 => Value::I32(sat_i32(v.as_f64(), true)),
+                    2 => Value::I32(sat_i32(v.as_f32() as f64, false)),
+                    3 => Value::I32(sat_i32(v.as_f32() as f64, true)),
+                    4 => Value::I64(sat_i64(v.as_f64(), false)),
+                    5 => Value::I64(sat_i64(v.as_f64(), true)),
+                    6 => Value::I64(sat_i64(v.as_f32() as f64, false)),
+                    _ => Value::I64(sat_i64(v.as_f32() as f64, true)),
+                };
+                stack.push(out);
+            }
+            8 => {
+                // memory.init data_idx
+                let n = pop_i32(stack)? as u32 as usize;
+                let s = pop_i32(stack)? as u32 as usize;
+                let d = pop_i32(stack)? as u32 as usize;
+                let seg = self.module.data.get(a as usize)
+                    .ok_or(BrowserError::WasmError)?.clone();
+                let dropped = self.data_dropped
+                    .get(a as usize).copied().unwrap_or(true);
+                let src: &[u8] = if dropped { &[] } else { &seg.data };
+                if s + n > src.len() {
+                    return Err(BrowserError::WasmError);
+                }
+                let bytes = src[s..s + n].to_vec();
+                let mem = self.memories.first_mut()
+                    .ok_or(BrowserError::WasmError)?;
+                if d + n > mem.data.len() {
+                    return Err(BrowserError::WasmError);
+                }
+                mem.data[d..d + n].copy_from_slice(&bytes);
+            }
+            9 => {
+                if let Some(slot) = self.data_dropped.get_mut(a as usize) {
+                    *slot = true;
+                }
+            }
+            10 => {
+                let n = pop_i32(stack)? as u32 as usize;
+                let s = pop_i32(stack)? as u32 as usize;
+                let d = pop_i32(stack)? as u32 as usize;
+                let mem = self.memories.first_mut()
+                    .ok_or(BrowserError::WasmError)?;
+                if s + n > mem.data.len() || d + n > mem.data.len() {
+                    return Err(BrowserError::WasmError);
+                }
+                mem.data.copy_within(s..s + n, d);
+            }
+            11 => {
+                let n = pop_i32(stack)? as u32 as usize;
+                let val = pop_i32(stack)? as u8;
+                let d = pop_i32(stack)? as u32 as usize;
+                let mem = self.memories.first_mut()
+                    .ok_or(BrowserError::WasmError)?;
+                if d + n > mem.data.len() {
+                    return Err(BrowserError::WasmError);
+                }
+                for b in &mut mem.data[d..d + n] {
+                    *b = val;
+                }
+            }
+            12 => {
+                // table.init elem_idx table_idx
+                let n = pop_i32(stack)? as u32 as usize;
+                let s = pop_i32(stack)? as u32 as usize;
+                let d = pop_i32(stack)? as u32 as usize;
+                let seg = self.module.elems.get(a as usize)
+                    .ok_or(BrowserError::WasmError)?.clone();
+                let dropped = self.elem_dropped
+                    .get(a as usize).copied().unwrap_or(true);
+                let src: &[u32] = if dropped { &[] } else { &seg.funcs };
+                if s + n > src.len() || d + n > self.table.len() {
+                    return Err(BrowserError::WasmError);
+                }
+                for i in 0..n {
+                    let f = src[s + i];
+                    self.table[d + i] =
+                        if f == u32::MAX { None } else { Some(f) };
+                }
+            }
+            13 => {
+                if let Some(slot) = self.elem_dropped.get_mut(a as usize) {
+                    *slot = true;
+                }
+            }
+            14 => {
+                let n = pop_i32(stack)? as u32 as usize;
+                let s = pop_i32(stack)? as u32 as usize;
+                let d = pop_i32(stack)? as u32 as usize;
+                if s + n > self.table.len() || d + n > self.table.len() {
+                    return Err(BrowserError::WasmError);
+                }
+                let tmp: Vec<Option<u32>> =
+                    self.table[s..s + n].to_vec();
+                self.table[d..d + n].copy_from_slice(&tmp);
+            }
+            15 => {
+                stack.push(Value::I32(self.table.len() as i32));
+            }
+            16 => {
+                let init = pop_i32(stack)?;
+                let delta = pop_i32(stack)? as u32 as usize;
+                let old = self.table.len();
+                if old + delta > 10_000_000 {
+                    stack.push(Value::I32(-1));
+                } else {
+                    self.table.resize(old + delta,
+                        if init < 0 { None } else { Some(init as u32) });
+                    stack.push(Value::I32(old as i32));
+                }
+            }
+            17 => {
+                let n = pop_i32(stack)? as u32 as usize;
+                let val = pop_i32(stack)?;
+                let d = pop_i32(stack)? as u32 as usize;
+                if d + n > self.table.len() {
+                    return Err(BrowserError::WasmError);
+                }
+                for slot in &mut self.table[d..d + n] {
+                    *slot = if val < 0 { None } else { Some(val as u32) };
+                }
+            }
+            _ => return Err(BrowserError::WasmError),
+        }
+        Ok(())
+    }
+
+    fn load(&self, op: u8, addr: usize) -> Result<Value, BrowserError> {
+        let mem = self.memories.first()
+            .ok_or(BrowserError::WasmError)?;
+        let read = |n: usize| -> Result<u64, BrowserError> {
+            if addr + n > mem.data.len() {
+                return Err(BrowserError::WasmError);
+            }
+            let mut v = 0u64;
+            for i in 0..n {
+                v |= (mem.data[addr + i] as u64) << (8 * i);
+            }
+            Ok(v)
+        };
+        Ok(match op {
+            0x28 => Value::I32(read(4)? as u32 as i32),
+            0x29 => Value::I64(read(8)? as i64),
+            0x2A => Value::F32(f32::from_bits(read(4)? as u32)),
+            0x2B => Value::F64(f64::from_bits(read(8)?)),
+            0x2C => Value::I32(read(1)? as u8 as i8 as i32),
+            0x2D => Value::I32(read(1)? as i32),
+            0x2E => Value::I32(read(2)? as u16 as i16 as i32),
+            0x2F => Value::I32(read(2)? as i32),
+            0x30 => Value::I64(read(1)? as u8 as i8 as i64),
+            0x31 => Value::I64(read(1)? as i64),
+            0x32 => Value::I64(read(2)? as u16 as i16 as i64),
+            0x33 => Value::I64(read(2)? as i64),
+            0x34 => Value::I64(read(4)? as u32 as i32 as i64),
+            0x35 => Value::I64(read(4)? as i64),
+            _ => return Err(BrowserError::WasmError),
+        })
+    }
+
+    fn store(&mut self, op: u8, addr: usize, v: Value)
+        -> Result<(), BrowserError>
+    {
+        let (bits, n): (u64, usize) = match op {
+            0x36 => (v.as_i32() as u32 as u64, 4),
+            0x37 => (v.as_i64() as u64, 8),
+            0x38 => (v.as_f32().to_bits() as u64, 4),
+            0x39 => (v.as_f64().to_bits(), 8),
+            0x3A => (v.as_i32() as u8 as u64, 1),
+            0x3B => (v.as_i32() as u16 as u64, 2),
+            0x3C => (v.as_i64() as u8 as u64, 1),
+            0x3D => (v.as_i64() as u16 as u64, 2),
+            0x3E => (v.as_i64() as u32 as u64, 4),
+            _ => return Err(BrowserError::WasmError),
+        };
+        let mem = self.memories.first_mut()
+            .ok_or(BrowserError::WasmError)?;
+        if addr + n > mem.data.len() {
+            return Err(BrowserError::WasmError);
+        }
+        for i in 0..n {
+            mem.data[addr + i] = (bits >> (8 * i)) as u8;
+        }
         Ok(())
     }
 }
 
-/// Load WebAssembly module
-pub fn load(data: &[u8]) -> Result<Module, BrowserError> {
-    let mut parser = Parser::new(data);
-    parser.parse()
+fn keep_top(stack: &mut Vec<Value>, base: usize, n: usize) {
+    if stack.len() > base + n {
+        let top: Vec<Value> =
+            stack.split_off(stack.len() - n);
+        stack.truncate(base);
+        stack.extend(top);
+    }
 }
 
-/// Initialize WebAssembly engine
-pub fn init() {
-    println!("[wasm] WebAssembly engine initialized");
+fn pop_i32(stack: &mut Vec<Value>) -> Result<i32, BrowserError> {
+    stack.pop().map(|v| v.as_i32()).ok_or(BrowserError::WasmError)
 }
 
-/// Execute a simple test program
-pub fn test() -> Result<(), BrowserError> {
-    // Simple i32 addition: (i32.add (i32.const 1) (i32.const 2))
-    // This would need a proper wasm binary to test
-    println!("[wasm] WebAssembly test not implemented");
+fn take_args(stack: &mut Vec<Value>, n: usize)
+    -> Result<Vec<Value>, BrowserError>
+{
+    if stack.len() < n {
+        return Err(BrowserError::WasmError);
+    }
+    Ok(stack.split_off(stack.len() - n))
+}
+
+fn sat_i32(v: f64, unsigned: bool) -> i32 {
+    if v.is_nan() {
+        return 0;
+    }
+    if unsigned {
+        if v <= 0.0 { 0 }
+        else if v >= 4294967295.0 { -1 }
+        else { v as u32 as i32 }
+    } else if v <= -2147483648.0 {
+        i32::MIN
+    } else if v >= 2147483647.0 {
+        i32::MAX
+    } else {
+        v as i32
+    }
+}
+
+fn sat_i64(v: f64, unsigned: bool) -> i64 {
+    if v.is_nan() {
+        return 0;
+    }
+    if unsigned {
+        if v <= 0.0 { 0 }
+        else if v >= 18446744073709551615.0 { -1 }
+        else { v as u64 as i64 }
+    } else if v <= -9223372036854775808.0 {
+        i64::MIN
+    } else if v >= 9223372036854775807.0 {
+        i64::MAX
+    } else {
+        v as i64
+    }
+}
+
+fn trunc_i32(v: f64, unsigned: bool) -> Result<i32, BrowserError> {
+    if v.is_nan() {
+        return Err(BrowserError::WasmError);
+    }
+    let t = v.trunc();
+    if unsigned {
+        if t <= -1.0 || t >= 4294967296.0 {
+            return Err(BrowserError::WasmError);
+        }
+        Ok(t as u32 as i32)
+    } else {
+        if t < -2147483648.0 || t >= 2147483648.0 {
+            return Err(BrowserError::WasmError);
+        }
+        Ok(t as i32)
+    }
+}
+
+fn trunc_i64(v: f64, unsigned: bool) -> Result<i64, BrowserError> {
+    if v.is_nan() {
+        return Err(BrowserError::WasmError);
+    }
+    let t = v.trunc();
+    if unsigned {
+        if t <= -1.0 || t >= 18446744073709551616.0 {
+            return Err(BrowserError::WasmError);
+        }
+        Ok(t as u64 as i64)
+    } else {
+        if t < -9223372036854775808.0 || t >= 9223372036854775808.0 {
+            return Err(BrowserError::WasmError);
+        }
+        Ok(t as i64)
+    }
+}
+
+fn fmin64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == b {
+        if a.is_sign_negative() || b.is_sign_negative() {
+            -0.0
+        } else {
+            0.0
+        }
+    } else if a < b { a } else { b }
+}
+
+fn fmax64(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else if a == b {
+        if a.is_sign_positive() || b.is_sign_positive() {
+            0.0
+        } else {
+            -0.0
+        }
+    } else if a > b { a } else { b }
+}
+
+fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
+    macro_rules! pop {
+        () => {
+            stack.pop().ok_or(BrowserError::WasmError)?
+        };
+    }
+    macro_rules! bin_i32 {
+        ($f:expr) => {{
+            let b = pop!().as_i32();
+            let a = pop!().as_i32();
+            let f: &dyn Fn(i32, i32) -> Result<i32, BrowserError> = &$f;
+            stack.push(Value::I32(f(a, b)?));
+        }};
+    }
+    macro_rules! bin_i64 {
+        ($f:expr) => {{
+            let b = pop!().as_i64();
+            let a = pop!().as_i64();
+            let f: &dyn Fn(i64, i64) -> Result<i64, BrowserError> = &$f;
+            stack.push(Value::I64(f(a, b)?));
+        }};
+    }
+    macro_rules! cmp_i32 {
+        ($f:expr) => {{
+            let b = pop!().as_i32();
+            let a = pop!().as_i32();
+            let f: &dyn Fn(i32, i32) -> bool = &$f;
+            stack.push(Value::I32(if f(a, b) { 1 } else { 0 }));
+        }};
+    }
+    macro_rules! cmp_i64 {
+        ($f:expr) => {{
+            let b = pop!().as_i64();
+            let a = pop!().as_i64();
+            let f: &dyn Fn(i64, i64) -> bool = &$f;
+            stack.push(Value::I32(if f(a, b) { 1 } else { 0 }));
+        }};
+    }
+    match op {
+        // i32 comparisons
+        0x45 => { let a = pop!().as_i32();
+            stack.push(Value::I32(if a == 0 { 1 } else { 0 })); }
+        0x46 => cmp_i32!(|a, b| a == b),
+        0x47 => cmp_i32!(|a, b| a != b),
+        0x48 => cmp_i32!(|a, b| a < b),
+        0x49 => cmp_i32!(|a, b| (a as u32) < (b as u32)),
+        0x4A => cmp_i32!(|a, b| a > b),
+        0x4B => cmp_i32!(|a, b| (a as u32) > (b as u32)),
+        0x4C => cmp_i32!(|a, b| a <= b),
+        0x4D => cmp_i32!(|a, b| (a as u32) <= (b as u32)),
+        0x4E => cmp_i32!(|a, b| a >= b),
+        0x4F => cmp_i32!(|a, b| (a as u32) >= (b as u32)),
+        // i64 comparisons
+        0x50 => { let a = pop!().as_i64();
+            stack.push(Value::I32(if a == 0 { 1 } else { 0 })); }
+        0x51 => cmp_i64!(|a, b| a == b),
+        0x52 => cmp_i64!(|a, b| a != b),
+        0x53 => cmp_i64!(|a, b| a < b),
+        0x54 => cmp_i64!(|a, b| (a as u64) < (b as u64)),
+        0x55 => cmp_i64!(|a, b| a > b),
+        0x56 => cmp_i64!(|a, b| (a as u64) > (b as u64)),
+        0x57 => cmp_i64!(|a, b| a <= b),
+        0x58 => cmp_i64!(|a, b| (a as u64) <= (b as u64)),
+        0x59 => cmp_i64!(|a, b| a >= b),
+        0x5A => cmp_i64!(|a, b| (a as u64) >= (b as u64)),
+        // f32 comparisons
+        0x5B..=0x60 => {
+            let b = pop!().as_f32();
+            let a = pop!().as_f32();
+            let r = match op {
+                0x5B => a == b, 0x5C => a != b, 0x5D => a < b,
+                0x5E => a > b, 0x5F => a <= b, _ => a >= b,
+            };
+            stack.push(Value::I32(if r { 1 } else { 0 }));
+        }
+        // f64 comparisons
+        0x61..=0x66 => {
+            let b = pop!().as_f64();
+            let a = pop!().as_f64();
+            let r = match op {
+                0x61 => a == b, 0x62 => a != b, 0x63 => a < b,
+                0x64 => a > b, 0x65 => a <= b, _ => a >= b,
+            };
+            stack.push(Value::I32(if r { 1 } else { 0 }));
+        }
+        // i32 arithmetic
+        0x67 => { let a = pop!().as_i32();
+            stack.push(Value::I32(a.leading_zeros() as i32)); }
+        0x68 => { let a = pop!().as_i32();
+            stack.push(Value::I32(a.trailing_zeros() as i32)); }
+        0x69 => { let a = pop!().as_i32();
+            stack.push(Value::I32(a.count_ones() as i32)); }
+        0x6A => bin_i32!(|a, b| Ok(a.wrapping_add(b))),
+        0x6B => bin_i32!(|a, b| Ok(a.wrapping_sub(b))),
+        0x6C => bin_i32!(|a, b| Ok(a.wrapping_mul(b))),
+        0x6D => bin_i32!(|a, b| {
+            if b == 0 || (a == i32::MIN && b == -1) {
+                Err(BrowserError::WasmError)
+            } else { Ok(a / b) }
+        }),
+        0x6E => bin_i32!(|a, b| {
+            if b == 0 { Err(BrowserError::WasmError) }
+            else { Ok(((a as u32) / (b as u32)) as i32) }
+        }),
+        0x6F => bin_i32!(|a, b| {
+            if b == 0 { Err(BrowserError::WasmError) }
+            else if a == i32::MIN && b == -1 { Ok(0) }
+            else { Ok(a % b) }
+        }),
+        0x70 => bin_i32!(|a, b| {
+            if b == 0 { Err(BrowserError::WasmError) }
+            else { Ok(((a as u32) % (b as u32)) as i32) }
+        }),
+        0x71 => bin_i32!(|a, b| Ok(a & b)),
+        0x72 => bin_i32!(|a, b| Ok(a | b)),
+        0x73 => bin_i32!(|a, b| Ok(a ^ b)),
+        0x74 => bin_i32!(|a, b| Ok(a.wrapping_shl(b as u32))),
+        0x75 => bin_i32!(|a, b| Ok(a.wrapping_shr(b as u32))),
+        0x76 => bin_i32!(|a, b|
+            Ok(((a as u32).wrapping_shr(b as u32)) as i32)),
+        0x77 => bin_i32!(|a, b| Ok(a.rotate_left(b as u32))),
+        0x78 => bin_i32!(|a, b| Ok(a.rotate_right(b as u32))),
+        // i64 arithmetic
+        0x79 => { let a = pop!().as_i64();
+            stack.push(Value::I64(a.leading_zeros() as i64)); }
+        0x7A => { let a = pop!().as_i64();
+            stack.push(Value::I64(a.trailing_zeros() as i64)); }
+        0x7B => { let a = pop!().as_i64();
+            stack.push(Value::I64(a.count_ones() as i64)); }
+        0x7C => bin_i64!(|a, b| Ok(a.wrapping_add(b))),
+        0x7D => bin_i64!(|a, b| Ok(a.wrapping_sub(b))),
+        0x7E => bin_i64!(|a, b| Ok(a.wrapping_mul(b))),
+        0x7F => bin_i64!(|a, b| {
+            if b == 0 || (a == i64::MIN && b == -1) {
+                Err(BrowserError::WasmError)
+            } else { Ok(a / b) }
+        }),
+        0x80 => bin_i64!(|a, b| {
+            if b == 0 { Err(BrowserError::WasmError) }
+            else { Ok(((a as u64) / (b as u64)) as i64) }
+        }),
+        0x81 => bin_i64!(|a, b| {
+            if b == 0 { Err(BrowserError::WasmError) }
+            else if a == i64::MIN && b == -1 { Ok(0) }
+            else { Ok(a % b) }
+        }),
+        0x82 => bin_i64!(|a, b| {
+            if b == 0 { Err(BrowserError::WasmError) }
+            else { Ok(((a as u64) % (b as u64)) as i64) }
+        }),
+        0x83 => bin_i64!(|a, b| Ok(a & b)),
+        0x84 => bin_i64!(|a, b| Ok(a | b)),
+        0x85 => bin_i64!(|a, b| Ok(a ^ b)),
+        0x86 => bin_i64!(|a, b| Ok(a.wrapping_shl(b as u32))),
+        0x87 => bin_i64!(|a, b| Ok(a.wrapping_shr(b as u32))),
+        0x88 => bin_i64!(|a, b|
+            Ok(((a as u64).wrapping_shr(b as u32)) as i64)),
+        0x89 => bin_i64!(|a, b| Ok(a.rotate_left(b as u32))),
+        0x8A => bin_i64!(|a, b| Ok(a.rotate_right(b as u32))),
+        // f32 arithmetic
+        0x8B..=0x98 => {
+            let r: f32 = match op {
+                0x8B => pop!().as_f32().abs(),
+                0x8C => -pop!().as_f32(),
+                0x8D => pop!().as_f32().ceil(),
+                0x8E => pop!().as_f32().floor(),
+                0x8F => pop!().as_f32().trunc(),
+                0x90 => {
+                    let a = pop!().as_f32();
+                    // round half to even
+                    let f = a.floor();
+                    let d = a - f;
+                    if d < 0.5 { f }
+                    else if d > 0.5 { f + 1.0 }
+                    else if (f % 2.0) == 0.0 { f } else { f + 1.0 }
+                }
+                0x91 => pop!().as_f32().sqrt(),
+                _ => {
+                    let b = pop!().as_f32();
+                    let a = pop!().as_f32();
+                    match op {
+                        0x92 => a + b,
+                        0x93 => a - b,
+                        0x94 => a * b,
+                        0x95 => a / b,
+                        0x96 => fmin64(a as f64, b as f64) as f32,
+                        0x97 => fmax64(a as f64, b as f64) as f32,
+                        _ => a.copysign(b),
+                    }
+                }
+            };
+            stack.push(Value::F32(r));
+        }
+        // f64 arithmetic
+        0x99..=0xA6 => {
+            let r: f64 = match op {
+                0x99 => pop!().as_f64().abs(),
+                0x9A => -pop!().as_f64(),
+                0x9B => pop!().as_f64().ceil(),
+                0x9C => pop!().as_f64().floor(),
+                0x9D => pop!().as_f64().trunc(),
+                0x9E => {
+                    let a = pop!().as_f64();
+                    let f = a.floor();
+                    let d = a - f;
+                    if d < 0.5 { f }
+                    else if d > 0.5 { f + 1.0 }
+                    else if (f % 2.0) == 0.0 { f } else { f + 1.0 }
+                }
+                0x9F => pop!().as_f64().sqrt(),
+                _ => {
+                    let b = pop!().as_f64();
+                    let a = pop!().as_f64();
+                    match op {
+                        0xA0 => a + b,
+                        0xA1 => a - b,
+                        0xA2 => a * b,
+                        0xA3 => a / b,
+                        0xA4 => fmin64(a, b),
+                        0xA5 => fmax64(a, b),
+                        _ => a.copysign(b),
+                    }
+                }
+            };
+            stack.push(Value::F64(r));
+        }
+        // conversions
+        0xA7 => { let a = pop!().as_i64();
+            stack.push(Value::I32(a as i32)); }
+        0xA8 => { let a = pop!().as_f32();
+            stack.push(Value::I32(trunc_i32(a as f64, false)?)); }
+        0xA9 => { let a = pop!().as_f32();
+            stack.push(Value::I32(trunc_i32(a as f64, true)?)); }
+        0xAA => { let a = pop!().as_f64();
+            stack.push(Value::I32(trunc_i32(a, false)?)); }
+        0xAB => { let a = pop!().as_f64();
+            stack.push(Value::I32(trunc_i32(a, true)?)); }
+        0xAC => { let a = pop!().as_i32();
+            stack.push(Value::I64(a as i64)); }
+        0xAD => { let a = pop!().as_i32();
+            stack.push(Value::I64((a as u32) as i64)); }
+        0xAE => { let a = pop!().as_f32();
+            stack.push(Value::I64(trunc_i64(a as f64, false)?)); }
+        0xAF => { let a = pop!().as_f32();
+            stack.push(Value::I64(trunc_i64(a as f64, true)?)); }
+        0xB0 => { let a = pop!().as_f64();
+            stack.push(Value::I64(trunc_i64(a, false)?)); }
+        0xB1 => { let a = pop!().as_f64();
+            stack.push(Value::I64(trunc_i64(a, true)?)); }
+        0xB2 => { let a = pop!().as_i32();
+            stack.push(Value::F32(a as f32)); }
+        0xB3 => { let a = pop!().as_i32();
+            stack.push(Value::F32((a as u32) as f32)); }
+        0xB4 => { let a = pop!().as_i64();
+            stack.push(Value::F32(a as f32)); }
+        0xB5 => { let a = pop!().as_i64();
+            stack.push(Value::F32((a as u64) as f32)); }
+        0xB6 => { let a = pop!().as_f64();
+            stack.push(Value::F32(a as f32)); }
+        0xB7 => { let a = pop!().as_i32();
+            stack.push(Value::F64(a as f64)); }
+        0xB8 => { let a = pop!().as_i32();
+            stack.push(Value::F64((a as u32) as f64)); }
+        0xB9 => { let a = pop!().as_i64();
+            stack.push(Value::F64(a as f64)); }
+        0xBA => { let a = pop!().as_i64();
+            stack.push(Value::F64((a as u64) as f64)); }
+        0xBB => { let a = pop!().as_f32();
+            stack.push(Value::F64(a as f64)); }
+        0xBC => { let a = pop!().as_f32();
+            stack.push(Value::I32(a.to_bits() as i32)); }
+        0xBD => { let a = pop!().as_f64();
+            stack.push(Value::I64(a.to_bits() as i64)); }
+        0xBE => { let a = pop!().as_i32();
+            stack.push(Value::F32(f32::from_bits(a as u32))); }
+        0xBF => { let a = pop!().as_i64();
+            stack.push(Value::F64(f64::from_bits(a as u64))); }
+        0xC0 => { let a = pop!().as_i32();
+            stack.push(Value::I32(a as i8 as i32)); }
+        0xC1 => { let a = pop!().as_i32();
+            stack.push(Value::I32(a as i16 as i32)); }
+        0xC2 => { let a = pop!().as_i64();
+            stack.push(Value::I64(a as i8 as i64)); }
+        0xC3 => { let a = pop!().as_i64();
+            stack.push(Value::I64(a as i16 as i64)); }
+        0xC4 => { let a = pop!().as_i64();
+            stack.push(Value::I64(a as i32 as i64)); }
+        _ => return Err(BrowserError::WasmError),
+    }
     Ok(())
 }

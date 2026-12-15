@@ -115,6 +115,7 @@
         <span class="sep"></span>
         <button onclick="defineMacro()" title="Define a macro: inserts a \\newcommand at the top; use it like \\name{arg}">Define macro</button>
         <button onclick="listMacros()" title="List macros defined in this formula">Macros</button>
+        <button onclick="editMacroLibrary()" title="Shared macro library: definitions available in every formula">Macro library</button>
     </div>
 
     <main>
@@ -734,11 +735,29 @@ function readBalanced(src, i, open, close) {
 function extractMacroDefinitions(src, macros) {
     let out = '', i = 0;
     while (i < src.length) {
-        const m = /^\\(newcommand|renewcommand|providecommand|def)(?![A-Za-z])/.exec(src.slice(i));
+        const m = /^\\(newcommand|renewcommand|providecommand|def|let)(?![A-Za-z])/.exec(src.slice(i));
         if (!m) { out += src[i++]; continue; }
         let j = i + m[0].length;
         const skipWs = () => { while (j < src.length && /\s/.test(src[j])) j++; };
         skipWs();
+        if (m[1] === 'let') {
+            // \let\new\old  or  \let\new=\old : alias snapshot.
+            const nm = /^\\([A-Za-z]+)/.exec(src.slice(j));
+            if (!nm) throw new ParseError('\\let needs a name like \\let\\foo\\bar', i);
+            const newName = nm[1]; j += nm[0].length;
+            skipWs();
+            if (src[j] === '=') { j++; skipWs(); }
+            const om = /^\\([A-Za-z]+)/.exec(src.slice(j));
+            if (!om) throw new ParseError('\\let\\' + newName + ' needs a target command', i);
+            const oldName = om[1]; j += om[0].length;
+            macros[newName] = macros[oldName]
+                ? { nargs: macros[oldName].nargs,
+                    body: macros[oldName].body,
+                    deflt: macros[oldName].deflt }
+                : { nargs: 0, body: '\\' + oldName, deflt: null };
+            i = j;
+            continue;
+        }
         let name = null, nargs = 0, deflt = null;
         if (m[1] === 'def') {
             const nm = /^\\([A-Za-z]+)/.exec(src.slice(j));
@@ -782,8 +801,26 @@ function extractMacroDefinitions(src, macros) {
     }
     return out;
 }
-function expandMacros(src) {
+const MACRO_LIBRARY_KEY = 'jmath-macro-library';
+function getMacroLibrary() {
+    try {
+        return (typeof localStorage !== 'undefined' &&
+            localStorage.getItem(MACRO_LIBRARY_KEY)) || '';
+    } catch (e) { return ''; }
+}
+function setMacroLibrary(text) {
+    try {
+        if (typeof localStorage !== 'undefined')
+            localStorage.setItem(MACRO_LIBRARY_KEY, String(text || ''));
+    } catch (e) { /* storage unavailable */ }
+    return getMacroLibrary();
+}
+function expandMacros(src, options) {
     const macros = {};
+    if (!options || options.useLibrary !== false) {
+        const library = getMacroLibrary();
+        if (library) extractMacroDefinitions(library, macros);
+    }
     let text = extractMacroDefinitions(String(src), macros);
     for (let round = 0; round < 100; round++) {
         let changed = false;
@@ -2052,6 +2089,17 @@ function copyHTML() {
     } catch (e) { setStatus('Copy failed: ' + ((e && e.message) || e)); }
 }
 function clearFormula() { setSource('', 'Cleared'); el('source').focus(); }
+function editMacroLibrary() {
+    const current = getMacroLibrary();
+    const text = prompt(
+        'Shared macro library — \\newcommand/\\def/\\let definitions ' +
+        'available in every formula (this formula can override them):',
+        current);
+    if (text === null) return;
+    setMacroLibrary(text);
+    render();
+    setStatus(text.trim() ? 'Macro library saved' : 'Macro library cleared');
+}
 function defineMacro() {
     const name = prompt('Macro name (letters only, no backslash):', 'vect');
     if (!name) return;
@@ -2207,6 +2255,7 @@ const MathApp = {
     buildODF, buildODFEntries, buildODFCompressed, parseODFBuffer,
     sourceToPreviewHTML, nodeToPreviewHTML,
     serializeState, validateJMath, crc32, readZipDirectory, expandMacros,
+    getMacroLibrary, setMacroLibrary,
     extractZipEntry, EXAMPLES, PALETTE, DEFAULT_SOURCE, ODF_MIMETYPE
 };
 if (typeof window !== 'undefined') window.MathApp = MathApp;

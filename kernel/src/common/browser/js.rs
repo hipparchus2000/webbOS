@@ -650,6 +650,8 @@ pub enum MethodKind {
     Static,
     Getter,
     Setter,
+    StaticGetter,
+    StaticSetter,
 }
 
 #[derive(Debug, Clone)]
@@ -1827,6 +1829,19 @@ pub struct JsContext {
     /// Owner document for detached nodes created through a
     /// non-main document (iframe/XML), by detached root path.
     owners: BTreeMap<String, Value>,
+    /// Custom element registry: name -> (constructor, extends).
+    custom_elements: BTreeMap<String, (Value, Option<String>)>,
+    /// customElements.whenDefined resolvers by name.
+    custom_when_defined: BTreeMap<String, Vec<Arc<Mutex<PromiseInner>>>>,
+    /// Element being upgraded: the next custom-element
+    /// construction (super() into HTMLElement) adopts it as
+    /// `this`, mirroring the spec's construction stack.
+    constructing_element: Option<Value>,
+    /// WebAssembly instances by id (export fns encode the id).
+    wasm_instances: Vec<Option<crate::browser::wasm::Runtime>>,
+    wasm_imports: Vec<Vec<Value>>,
+    wasm_modules: Vec<Option<crate::browser::wasm::Module>>,
+    wasm_host_error: Option<Value>,
 }
 
 /// TK2-04: maximum interpreter steps per script block / event
@@ -1903,6 +1918,13 @@ impl JsContext {
             iframe_docs: BTreeMap::new(),
             live_ranges: Vec::new(),
             owners: BTreeMap::new(),
+            custom_elements: BTreeMap::new(),
+            custom_when_defined: BTreeMap::new(),
+            constructing_element: None,
+            wasm_instances: Vec::new(),
+            wasm_imports: Vec::new(),
+            wasm_modules: Vec::new(),
+            wasm_host_error: None,
         };
         ctx.install_builtins();
         ctx
@@ -2300,6 +2322,16 @@ impl JsContext {
         }
         self.install_web_globals();
         self.populate_builtin_prototypes();
+        // Don't-care list prelude (WeakMap, Atomics, Intl,
+        // Temporal, IndexedDB, workers, service workers,
+        // WebRTC/XR surface, WebAssembly API, SVG helpers):
+        // in-tree JS evaluated once per context. Honest
+        // remainders are documented in prelude.js itself.
+        let prelude = include_str!("prelude.js");
+        if let Err(e) = self.eval_code(prelude, false) {
+            self.log(&alloc::format!("[prelude] error: {:?}", e));
+        }
+        self.steps = 0;
     }
 
     /// Fill Array/String/Number/Boolean/Object prototype objects
@@ -2364,6 +2396,32 @@ impl JsContext {
                     }
                 }
             }
+        }
+        // Element.prototype[@@unscopables] (DOM spec) and
+        // Array.prototype[@@unscopables] (ES spec).
+        if let Value::Function(f) = self.get("Element") {
+            let unscopables = make_object(
+                ["before", "after", "replaceWith", "remove",
+                 "prepend", "append"]
+                    .iter()
+                    .map(|n| (String::from(*n), Value::Boolean(true)))
+                    .collect(),
+            );
+            f.prototype.lock().set(
+                "Symbol(Symbol.unscopables)", unscopables);
+        }
+        if let Value::Function(f) = self.get("Array") {
+            let unscopables = make_object(
+                ["at", "copyWithin", "entries", "fill", "find",
+                 "findIndex", "findLast", "findLastIndex", "flat",
+                 "flatMap", "includes", "keys", "toReversed",
+                 "toSorted", "toSpliced", "values", "with"]
+                    .iter()
+                    .map(|n| (String::from(*n), Value::Boolean(true)))
+                    .collect(),
+            );
+            function_prototype(&f).lock().set(
+                "Symbol(Symbol.unscopables)", unscopables);
         }
         fill(self, "String", string_names.iter().map(|n| {
             (*n, native_fn(n, string_method_kind(n).unwrap_or(0),
@@ -2569,7 +2627,26 @@ impl JsContext {
             "CharacterData", "ProcessingInstruction", "DocumentType",
             "CanvasRenderingContext2D", "NamedNodeMap", "DOMStringMap",
             "MutationRecord", "EventTarget",
-            "SVGElement", "MathMLElement",
+            "SVGElement", "MathMLElement", "ShadowRoot",
+            "Selection", "SVGSVGElement", "SVGGraphicsElement",
+            "SVGGeometryElement", "SVGGElement", "SVGDefsElement",
+            "SVGUseElement", "SVGSymbolElement", "SVGPathElement",
+            "SVGRectElement", "SVGCircleElement",
+            "SVGEllipseElement", "SVGLineElement",
+            "SVGPolylineElement", "SVGPolygonElement",
+            "SVGTextElement", "SVGImageElement",
+            "SVGForeignObjectElement", "SVGTitleElement",
+            "SVGDescElement", "SVGMetadataElement",
+            "SVGMarkerElement", "SVGPatternElement",
+            "SVGMaskElement", "SVGClipPathElement",
+            "SVGLinearGradientElement", "SVGRadialGradientElement",
+            "SVGStopElement", "SVGFilterElement",
+            "SVGAnimateElement", "SVGMPathElement",
+            "SVGTextPathElement", "SVGTSpanElement",
+            "SVGViewElement", "SVGAElement", "SVGScriptElement",
+            "SVGStyleElement", "SVGSwitchElement",
+            "MathMLMathElement", "MathMLAnnotationElement",
+            "CustomElementRegistry", "NodeList", "HTMLCollection",
         ] {
             self.define_global(name, native_fn(name, 200, native_ctor));
         }
@@ -2578,6 +2655,43 @@ impl JsContext {
         self.define_global("Comment", native_fn("Comment", 203, native_ctor));
         self.define_global("DocumentFragment",
             native_fn("DocumentFragment", 204, native_ctor));
+        self.define_global("Range",
+            native_fn("Range", 205, native_ctor));
+        self.define_global("__lenaosWasm", make_object(vec![
+            (String::from("compile"),
+             native_fn("compile", 0, native_wasm_prim)),
+            (String::from("instantiate"),
+             native_fn("instantiate", 1, native_wasm_prim)),
+            (String::from("call"),
+             native_fn("call", 2, native_wasm_prim)),
+            (String::from("callIndex"),
+             native_fn("callIndex", 3, native_wasm_prim)),
+            (String::from("memoryBytes"),
+             native_fn("memoryBytes", 4, native_wasm_prim)),
+            (String::from("memoryGrow"),
+             native_fn("memoryGrow", 5, native_wasm_prim)),
+            (String::from("globalGet"),
+             native_fn("globalGet", 6, native_wasm_prim)),
+            (String::from("globalSet"),
+             native_fn("globalSet", 7, native_wasm_prim)),
+            (String::from("validate"),
+             native_fn("validate", 8, native_wasm_prim)),
+            (String::from("tableInfo"),
+             native_fn("tableInfo", 9, native_wasm_prim)),
+        ]));
+        // customElements registry object.
+        self.define_global("customElements", make_object(vec![
+            (String::from("define"),
+             native_fn("define", 0, native_custom_elements)),
+            (String::from("get"),
+             native_fn("get", 1, native_custom_elements)),
+            (String::from("getName"),
+             native_fn("getName", 2, native_custom_elements)),
+            (String::from("whenDefined"),
+             native_fn("whenDefined", 3, native_custom_elements)),
+            (String::from("upgrade"),
+             native_fn("upgrade", 4, native_custom_elements)),
+        ]));
         // Collection/token-list interfaces with prototype methods.
         for (name, methods) in [
             ("HTMLCollection", vec![
@@ -2630,6 +2744,7 @@ impl JsContext {
                 ("lookupNamespaceURI", 106),
                 ("lookupPrefix", 107),
                 ("isDefaultNamespace", 108),
+                ("moveBefore", 105),
                 ("addEventListener", 12),
                 ("removeEventListener", 13),
                 ("dispatchEvent", 60),
@@ -2661,6 +2776,7 @@ impl JsContext {
                 ("hasAttributeNS", 91),
                 ("getBoundingClientRect", 40),
                 ("getClientRects", 41),
+                ("attachShadow", 110),
             ]),
             ("Document", vec![
                 ("createElement", 5), ("createElementNS", 67),
@@ -5346,7 +5462,15 @@ impl Parser {
                 self.expect(Token::LBrace)?;
                 let body = self.parse_block_body()?;
                 let kind = if let Some(a) = accessor.clone() {
-                    a
+                    if is_static {
+                        match a {
+                            MethodKind::Getter =>
+                                MethodKind::StaticGetter,
+                            _ => MethodKind::StaticSetter,
+                        }
+                    } else {
+                        a
+                    }
                 } else if is_static {
                     MethodKind::Static
                 } else {
@@ -8016,6 +8140,14 @@ impl JsContext {
                     // private field.
                     ctor.props.lock().insert(method.name.clone(), fv);
                 }
+                MethodKind::StaticGetter => {
+                    ctor.props.lock().insert(
+                        alloc::format!("__get__{}", method.name), fv);
+                }
+                MethodKind::StaticSetter => {
+                    ctor.props.lock().insert(
+                        alloc::format!("__set__{}", method.name), fv);
+                }
                 MethodKind::Getter => {
                     proto.lock().getters.insert(method.name.clone(), fv);
                 }
@@ -9133,6 +9265,41 @@ impl JsContext {
         if f.is_generator {
             return Err(self.throw_error("TypeError", String::from("generator function is not a constructor")));
         }
+        // Custom elements: construction adopts the element
+        // being upgraded, or (direct `new MyEl()`) creates a
+        // detached element with the registered tag name.
+        let custom_tag = self.custom_elements.iter()
+            .find(|(_, (ctor, _))| match ctor {
+                Value::Function(cf) => Arc::ptr_eq(cf, f),
+                _ => false,
+            })
+            .map(|(name, (_, ext))| (name.clone(), ext.clone()));
+        if custom_tag.is_some() || self.constructing_element.is_some() {
+            let this_val = match self.constructing_element.take() {
+                Some(el) => el,
+                None => {
+                    let (name, ext) = custom_tag.clone().unwrap();
+                    let tag = ext.unwrap_or(name);
+                    let id = self.next_detached;
+                    self.next_detached += 1;
+                    self.detached.insert(id, html::Element::new(&tag));
+                    self.element_wrapper(&alloc::format!("d{}", id))
+                }
+            };
+            if let Value::Object(o) = &this_val {
+                o.lock().proto = Some(function_prototype(f));
+                for name in &f.private_fields {
+                    o.lock().private_fields
+                        .insert(name.clone(), Value::Undefined);
+                }
+            }
+            let ret = self.call_function(f, this_val.clone(), args)?;
+            return Ok(match ret {
+                Value::Object(_) | Value::Array(_)
+                | Value::Function(_) => ret,
+                _ => this_val,
+            });
+        }
         let this_obj = Arc::new(Mutex::new(JsObject::new()));
         this_obj.lock().ctor = Some(f.name.clone());
         // Stage 61 (classes): instances link to the
@@ -9808,8 +9975,42 @@ impl JsContext {
                 // Stage 61 (classes): statics live in props;
                 // `prototype` is the prototype object.
                 "prototype" => Ok(Value::Object(function_prototype(f))),
+                _ if f.props.lock().contains_key(
+                    &alloc::format!("__get__{}", prop)) => {
+                    let getter = f.props.lock()
+                        .get(&alloc::format!("__get__{}", prop))
+                        .cloned().unwrap_or(Value::Undefined);
+                    self.call_value(&getter, obj.clone(), Vec::new())
+                }
                 _ if f.props.lock().contains_key(prop) => {
                     Ok(f.props.lock().get(prop).cloned().unwrap_or(Value::Undefined))
+                }
+                _ if f.parent_ctor.is_some() => {
+                    // Inherited statics (incl. static getters,
+                    // e.g. observedAttributes on a base class).
+                    let mut cur = f.parent_ctor.clone();
+                    let mut found = Value::Undefined;
+                    let mut hops = 0;
+                    while let Some(Value::Function(parent)) = cur {
+                        hops += 1;
+                        if hops > 32 { break; }
+                        let getter = parent.props.lock()
+                            .get(&alloc::format!("__get__{}", prop))
+                            .cloned();
+                        if let Some(getter) = getter {
+                            found = self.call_value(
+                                &getter, obj.clone(), Vec::new())?;
+                            break;
+                        }
+                        if let Some(v) =
+                            parent.props.lock().get(prop).cloned()
+                        {
+                            found = v;
+                            break;
+                        }
+                        cur = parent.parent_ctor.clone();
+                    }
+                    Ok(found)
                 }
                 "call" => Ok(native_fn("call", 0, native_function_method)),
                 "apply" => Ok(native_fn("apply", 1, native_function_method)),
@@ -9818,6 +10019,12 @@ impl JsContext {
                 // (the Symbol function has no property bag, so these
                 // are synthesized here).
                 "iterator" if f.name == "Symbol" => Ok(Value::Symbol(String::from("Symbol.iterator"), 0)),
+                "unscopables" if f.name == "Symbol" => Ok(Value::Symbol(String::from("Symbol.unscopables"), 1)),
+                "asyncIterator" if f.name == "Symbol" => Ok(Value::Symbol(String::from("Symbol.asyncIterator"), 2)),
+                "hasInstance" if f.name == "Symbol" => Ok(Value::Symbol(String::from("Symbol.hasInstance"), 3)),
+                "toPrimitive" if f.name == "Symbol" => Ok(Value::Symbol(String::from("Symbol.toPrimitive"), 4)),
+                "toStringTag" if f.name == "Symbol" => Ok(Value::Symbol(String::from("Symbol.toStringTag"), 5)),
+                "species" if f.name == "Symbol" => Ok(Value::Symbol(String::from("Symbol.species"), 6)),
                 "for" if f.name == "Symbol" => Ok(native_fn("for", 1, native_symbol)),
                 "keyFor" if f.name == "Symbol" => Ok(native_fn("keyFor", 2, native_symbol)),
                 "hasOwnProperty" => Ok(native_fn("hasOwnProperty", 2, native_object_proto)),
@@ -9852,6 +10059,14 @@ impl JsContext {
         }
         match obj {
             Value::Function(f) => {
+                // Static setter, if the class defines one.
+                let setter = f.props.lock()
+                    .get(&alloc::format!("__set__{}", prop)).cloned();
+                if let Some(setter) = setter {
+                    self.call_value(&setter, obj.clone(),
+                        vec![value])?;
+                    return Ok(());
+                }
                 // Stage 61 (classes): `Ctor.staticField = v`.
                 f.props.lock().insert(String::from(prop), value);
                 Ok(())
@@ -10745,7 +10960,7 @@ impl JsContext {
                     Value::String(raw)
                 }
             }
-            "checked" | "selected" | "disabled" | "readOnly" | "required"
+            "checked" | "disabled" | "readOnly" | "required"
             | "hidden" | "multiple" | "autofocus" | "open" | "controls"
             | "autoplay" | "loop" | "muted" | "defaultChecked" => {
                 let name = match prop {
@@ -10933,6 +11148,16 @@ impl JsContext {
             },
             "baseURI" => Value::String(self.base_url.clone()),
             "shadowRoot" | "assignedSlot" => Value::Null,
+            "attachShadow" => native_fn("attachShadow", 110,
+                native_dom_method),
+            "getBBox" => native_fn("getBBox", 111,
+                native_dom_method),
+            "getCTM" | "getScreenCTM" => native_fn(prop, 112,
+                native_dom_method),
+            "getTotalLength" => native_fn("getTotalLength", 113,
+                native_dom_method),
+            "getPointAtLength" => native_fn("getPointAtLength",
+                114, native_dom_method),
             "ELEMENT_NODE" => Value::Number(1.0),
             "ATTRIBUTE_NODE" => Value::Number(2.0),
             "TEXT_NODE" => Value::Number(3.0),
@@ -11026,12 +11251,122 @@ impl JsContext {
                     None => Value::Null,
                 }
             }
+            "selected" if tag == "option" => {
+                Value::Boolean(self.option_selected(path))
+            }
+            "selected" => Value::Boolean(has_attr(self, "selected")),
+            "defaultSelected" if tag == "option" => {
+                Value::Boolean(has_attr(self, "selected"))
+            }
+            "index" if tag == "option" => {
+                let mut cur = parent_path(path);
+                let mut idx = -1.0;
+                while let Some(p) = cur {
+                    let t = self.with_element(&p, |e| e.tag.clone())
+                        .unwrap_or_default();
+                    if t == "select" {
+                        if let Some(pos) = self.option_paths(&p)
+                            .iter().position(|o| o == path)
+                        {
+                            idx = pos as f64;
+                        }
+                        break;
+                    }
+                    cur = parent_path(&p);
+                }
+                Value::Number(idx)
+            }
+            "text" if tag == "option" => Value::String(
+                self.with_element(path, |e| {
+                    html::text_content(e).trim().to_string()
+                }).unwrap_or_default()),
+            "label" if tag == "option" => Value::String({
+                let l = attr(self, "label");
+                if l.is_empty() {
+                    self.with_element(path, |e| {
+                        html::text_content(e).trim().to_string()
+                    }).unwrap_or_default()
+                } else {
+                    l
+                }
+            }),
+            "options" if tag == "select" => {
+                let vals: Vec<Value> = self.option_paths(path)
+                    .iter().map(|p| self.element_wrapper(p)).collect();
+                self.collection_wrapper(CollectionSpec::Snapshot(vals))
+            }
+            "selectedOptions" if tag == "select" => {
+                let chosen: Vec<String> = self.option_paths(path)
+                    .into_iter()
+                    .filter(|p| self.option_selected(p))
+                    .collect();
+                let vals: Vec<Value> = chosen.iter()
+                    .map(|p| self.element_wrapper(p)).collect();
+                self.collection_wrapper(CollectionSpec::Snapshot(vals))
+            }
+            "selectedIndex" if tag == "select" => {
+                let idx = self.option_paths(path)
+                    .iter()
+                    .position(|p| self.option_selected(p))
+                    .map(|i| i as f64)
+                    .unwrap_or(-1.0);
+                Value::Number(idx)
+            }
+            "length" if tag == "select" => {
+                Value::Number(self.option_paths(path).len() as f64)
+            }
+            "elements" if matches!(tag.as_str(), "form" | "fieldset") => {
+                let vals: Vec<Value> = if tag == "form" {
+                    self.listed_form_elements(path)
+                        .iter().map(|p| self.element_wrapper(p)).collect()
+                } else {
+                    self.scoped_descendants(Some(path))
+                        .into_iter()
+                        .filter(|(_, t, _, _)| matches!(t.as_str(),
+                            "button" | "input" | "object" | "output"
+                            | "select" | "textarea" | "img"))
+                        .map(|(p, _, _, _)| self.element_wrapper(&p))
+                        .collect()
+                };
+                self.collection_wrapper(CollectionSpec::Snapshot(vals))
+            }
+            "length" if tag == "form" => {
+                Value::Number(self.listed_form_elements(path).len() as f64)
+            }
             "createElement" if tag == "html" => native_fn("createElement", 5, native_dom_method),
             "createTextNode" if tag == "html" => native_fn("createTextNode", 65, native_dom_method),
             "getElementById" if tag == "html" => native_fn("getElementById", 0, native_dom_method),
             _ => {
                 // Inline on* handler attributes compile on read
                 // (stored property wins — checked before this).
+                // HTMLFormElement named getter: listed elements
+                // (incl. img) by name, then by id.
+                if tag == "form" && !prop.is_empty() {
+                    let listed = self.listed_form_elements(path);
+                    let by_name: Vec<&String> = listed.iter().filter(|p| {
+                        self.with_element(p, |e| {
+                            e.get_attr("name") == Some(prop)
+                        }).unwrap_or(false)
+                    }).collect();
+                    let hits: Vec<&String> = if !by_name.is_empty() {
+                        by_name
+                    } else {
+                        listed.iter().filter(|p| {
+                            self.with_element(p, |e| {
+                                e.get_attr("id") == Some(prop)
+                            }).unwrap_or(false)
+                        }).collect()
+                    };
+                    if hits.len() == 1 {
+                        return Ok(Some(self.element_wrapper(hits[0])));
+                    }
+                    if hits.len() > 1 {
+                        let vals: Vec<Value> = hits.iter()
+                            .map(|p| self.element_wrapper(p)).collect();
+                        return Ok(Some(self.collection_wrapper(
+                            CollectionSpec::Snapshot(vals))));
+                    }
+                }
                 if prop.starts_with("on") && prop.len() > 2 {
                     if let Some(code) = self.with_element(path, |e| {
                         e.get_attr(prop).map(String::from)
@@ -11130,6 +11465,72 @@ impl JsContext {
             walk(e, &mut first).or(first).unwrap_or_default()
         })
         .unwrap_or_default()
+    }
+
+    /// Option descendant paths of a <select>, in tree order.
+    fn option_paths(&self, path: &str) -> Vec<String> {
+        self.scoped_descendants(Some(path))
+            .into_iter()
+            .filter(|(_, t, _, _)| t == "option")
+            .map(|(p, _, _, _)| p)
+            .collect()
+    }
+
+    /// Selectedness of the option at `path` (attr, or the
+    /// default first-option rule for single-selects).
+    fn option_selected(&self, path: &str) -> bool {
+        if self.with_element(path, |e| e.get_attr("selected").is_some())
+            .unwrap_or(false)
+        {
+            return true;
+        }
+        // Find ancestor select.
+        let mut cur = parent_path(path);
+        while let Some(p) = cur {
+            let tag = self.with_element(&p, |e| e.tag.clone())
+                .unwrap_or_default();
+            if tag == "select" {
+                let multiple = self.with_element(&p, |e| {
+                    e.get_attr("multiple").is_some()
+                        || e.get_attr("size")
+                            .and_then(|v| v.parse::<i64>().ok())
+                            .map(|n| n > 1)
+                            .unwrap_or(false)
+                }).unwrap_or(false);
+                if multiple {
+                    return false;
+                }
+                let opts = self.option_paths(&p);
+                let any_selected = opts.iter().any(|o| {
+                    self.with_element(o, |e| e.get_attr("selected").is_some())
+                        .unwrap_or(false)
+                });
+                return !any_selected
+                    && opts.first().map(|f| f == path).unwrap_or(false);
+            }
+            cur = parent_path(&p);
+        }
+        false
+    }
+
+    /// Listed elements whose form owner is the form at `path`
+    /// (button/fieldset/input/object/output/select/textarea/img).
+    fn listed_form_elements(&self, path: &str) -> Vec<String> {
+        let scope: Option<String> = if path.starts_with('d') {
+            Some(path.split('/').next().unwrap_or(path).to_string())
+        } else {
+            None
+        };
+        let mut out = Vec::new();
+        for (p, tag, _, _) in self.scoped_descendants(scope.as_deref()) {
+            if matches!(tag.as_str(), "button" | "fieldset" | "input"
+                | "object" | "output" | "select" | "textarea" | "img")
+                && self.form_owner(&p).as_deref() == Some(path)
+            {
+                out.push(p);
+            }
+        }
+        out
     }
 
     /// Approximate element geometry (x, y, width, height) from a
@@ -11426,6 +11827,18 @@ impl JsContext {
                 let added = self.all_child_wrappers(path);
                 let path = String::from(path);
                 self.queue_child_list_mutation(&path, added, removed, None, None);
+                if !self.custom_elements.is_empty() {
+                    let connected = !path.starts_with('d')
+                        && !path.starts_with('~');
+                    for (child, is_text) in
+                        self.child_entries(&path, false)
+                    {
+                        if !is_text {
+                            custom_subtree(self, &child,
+                                connected, true);
+                        }
+                    }
+                }
                 Ok(true)
             }
             "outerHTML" => {
@@ -12208,11 +12621,12 @@ impl JsContext {
                 path: &paths[depth],
             });
         }
-        let cascade = Cascade::from_document(
+        let mut cascade = Cascade::from_document(
             &doc,
             self.viewport_width as f32,
             self.viewport_height as f32,
         );
+        cascade.state.focus_path = self.active_path.clone();
         let mut vars: Vec<(String, String)> = Vec::new();
         let mut out: Vec<Vec<(String, String)>> = Vec::new();
         for i in 0..chain.len() {
@@ -12287,9 +12701,20 @@ impl JsContext {
         for decls in levels {
             if let Some((_, v)) = decls.iter().rev().find(|(k, _)| k == &css) {
                 if !v.trim().is_empty() {
-                    return Value::String(v.clone());
+                    return Value::String(serialize_computed(&css, v));
                 }
             }
+        }
+        // Initial values browsers always report.
+        match css.as_str() {
+            "color" => return Value::String(String::from("rgb(0, 0, 0)")),
+            "background-color" => {
+                return Value::String(String::from("rgba(0, 0, 0, 0)"))
+            }
+            "opacity" => return Value::String(String::from("1")),
+            "visibility" => return Value::String(String::from("visible")),
+            "position" => return Value::String(String::from("static")),
+            _ => {}
         }
         // Used size for width/height when unspecified/auto.
         if css == "width" || css == "height" {
@@ -12943,6 +13368,34 @@ fn parent_path(path: &str) -> Option<String> {
 
 /// JS camelCase style property -> CSS kebab-case
 /// (`backgroundColor` -> `background-color`).
+/// Serialize a cascaded value the way getComputedStyle does:
+/// colours as rgb()/rgba() (named/hex/hsl all canonicalised),
+/// everything else verbatim.
+fn serialize_computed(css: &str, v: &str) -> String {
+    let is_color = css == "color"
+        || css.ends_with("-color")
+        || matches!(css, "fill" | "stroke" | "stop-color"
+            | "flood-color" | "lighting-color");
+    if is_color {
+        if let Some(c) = crate::browser::css::Color::parse(v.trim()) {
+            return if c.a == 255 {
+                alloc::format!("rgb({}, {}, {})", c.r, c.g, c.b)
+            } else {
+                // Alpha as a trimmed decimal (0.5, not 0.50196...).
+                let a = c.a as f64 / 255.0;
+                let mut txt = alloc::format!("{:.3}", a);
+                while txt.ends_with('0') { txt.pop(); }
+                if txt.ends_with('.') { txt.push('0'); }
+                alloc::format!("rgba({}, {}, {}, {})", c.r, c.g, c.b, txt)
+            };
+        }
+        if v.trim().eq_ignore_ascii_case("currentcolor") && css != "color" {
+            return String::from("currentcolor");
+        }
+    }
+    String::from(v)
+}
+
 fn css_prop_name(prop: &str) -> String {
     let mut out = String::new();
     for c in prop.chars() {
@@ -17381,6 +17834,11 @@ fn dom_remove_child(ctx: &mut JsContext, parent_this: &Value, child_val: &Value)
     }
     rekey_wrappers(ctx, &parked, &new_key);
     ctx.needs_rerender = true;
+    if !ctx.custom_elements.is_empty()
+        && !parent_p.starts_with('d') && !parent_p.starts_with('~')
+    {
+        custom_subtree(ctx, &new_key, false, false);
+    }
     Ok(child_val.clone())
 }
 
@@ -18501,6 +18959,607 @@ fn namespace_lookup(
     }
 }
 
+
+// ---- custom elements / shadow DOM (don't-care list) ----
+
+fn is_valid_custom_name(name: &str) -> bool {
+    // PotentialCustomElementName: lowercase start, hyphen,
+    // [a-z0-9._-] plus a few unicode ranges (approximated),
+    // and not a reserved name.
+    if matches!(name, "annotation-xml" | "color-profile"
+        | "font-face" | "font-face-src" | "font-face-uri"
+        | "font-face-format" | "font-face-name"
+        | "missing-glyph")
+    {
+        return false;
+    }
+    let mut chars = name.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_lowercase() => {}
+        _ => return false,
+    }
+    name.contains('-') && name.chars().all(|c| {
+        c.is_ascii_lowercase() || c.is_ascii_digit()
+            || matches!(c, '-' | '.' | '_' ) || (c as u32) >= 0xB7
+    })
+}
+
+/// Run the registered constructor for `wrapper` (upgrade).
+/// The element adopts the constructor's prototype and the
+/// constructor body runs with the element as `this` (super()
+/// into HTMLElement returns it — see native_ctor kind 200).
+fn upgrade_custom_element(ctx: &mut JsContext, wrapper: &Value,
+                          name: &str) -> Result<(), JsErr> {
+    let Some((ctor, _)) = ctx.custom_elements.get(name).cloned() else {
+        return Ok(());
+    };
+    if let Value::Object(o) = wrapper {
+        if o.lock().properties.contains_key("__customUpgraded") {
+            return Ok(());
+        }
+        o.lock().set("__customUpgraded",
+            Value::String(String::from(name)));
+    }
+    ctx.constructing_element = Some(wrapper.clone());
+    let result = ctx.construct_value(&ctor, Vec::new());
+    ctx.constructing_element = None;
+    result?;
+    // attributeChangedCallback for observed attributes already
+    // present at upgrade time.
+    if let Some(path) = dom_node_path(wrapper) {
+        for attr in observed_attributes(ctx, &ctor) {
+            let v = ctx.with_element(&path, |e| {
+                e.get_attr(&attr).map(String::from)
+            }).flatten();
+            if let Some(v) = v {
+                call_custom_callback(ctx, wrapper,
+                    "attributeChangedCallback",
+                    vec![Value::String(attr), Value::Null,
+                         Value::String(v)]);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn observed_attributes(ctx: &mut JsContext, ctor: &Value) -> Vec<String> {
+    match ctx.get_member(ctor, "observedAttributes") {
+        Ok(Value::Array(items)) => items.lock().iter()
+            .map(|v| v.to_string()).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Invoke a lifecycle callback if present; errors are reported
+/// (logged), not propagated, per spec reaction semantics.
+fn call_custom_callback(ctx: &mut JsContext, wrapper: &Value,
+                        name: &str, args: Vec<Value>) {
+    if let Ok(cb) = ctx.get_member(wrapper, name) {
+        if matches!(cb, Value::Function(_)) {
+            if let Err(e) = ctx.call_value(&cb, wrapper.clone(), args) {
+                ctx.log(&alloc::format!(
+                    "[custom-elements] {} error: {:?}", name, e));
+            }
+        }
+    }
+}
+
+/// Walk the element subtree at `root_path`: upgrade custom
+/// elements, then fire connected/disconnected callbacks.
+fn custom_subtree(ctx: &mut JsContext, root_path: &str,
+                  connected: bool, inserting: bool) {
+    // Collect (path, definition name) in tree order first —
+    // callbacks may mutate the tree.
+    let mut found: Vec<(String, String)> = Vec::new();
+    fn walk(ctx: &JsContext, path: &str,
+            out: &mut Vec<(String, String)>) {
+        let info = ctx.with_element(path, |e| {
+            (e.tag.clone(),
+             e.get_attr("is").map(String::from))
+        });
+        let Some((tag, is_attr)) = info else { return };
+        if tag.starts_with('#') {
+            return;
+        }
+        let def = is_attr.filter(|n| {
+            ctx.custom_elements.contains_key(n)
+        }).or_else(|| {
+            if ctx.custom_elements.contains_key(&tag) {
+                Some(tag.clone())
+            } else { None }
+        });
+        if let Some(def) = def {
+            out.push((String::from(path), def));
+        }
+        for (child, is_text) in ctx.child_entries(path, false) {
+            if !is_text {
+                walk(ctx, &child, out);
+            }
+        }
+    }
+    walk(ctx, root_path, &mut found);
+    for (path, def) in found {
+        let wrapper = ctx.element_wrapper(&path);
+        if let Err(e) = upgrade_custom_element(ctx, &wrapper, &def) {
+            ctx.log(&alloc::format!(
+                "[custom-elements] upgrade {} error: {:?}", def, e));
+            continue;
+        }
+        if inserting && connected {
+            call_custom_callback(ctx, &wrapper,
+                "connectedCallback", Vec::new());
+        } else if !inserting {
+            call_custom_callback(ctx, &wrapper,
+                "disconnectedCallback", Vec::new());
+        }
+    }
+}
+
+impl JsContext {
+    fn attribute_changed(&mut self, path: &str, name: &str,
+                         old: Option<&str>, new: Option<&str>) {
+        if self.custom_elements.is_empty() || old == new {
+            return;
+        }
+        let info = self.with_element(path, |e| {
+            (e.tag.clone(), e.get_attr("is").map(String::from))
+        });
+        let Some((tag, is_attr)) = info else { return };
+        let def = is_attr.filter(|n| {
+            self.custom_elements.contains_key(n)
+        }).or_else(|| {
+            if self.custom_elements.contains_key(&tag) {
+                Some(tag)
+            } else { None }
+        });
+        let Some(def) = def else { return };
+        let Some((ctor, _)) =
+            self.custom_elements.get(&def).cloned() else { return };
+        if !observed_attributes(self, &ctor).iter()
+            .any(|a| a == name)
+        {
+            return;
+        }
+        let wrapper = self.element_wrapper(path);
+        let upgraded = match &wrapper {
+            Value::Object(o) => o.lock().properties
+                .contains_key("__customUpgraded"),
+            _ => false,
+        };
+        if !upgraded {
+            return;
+        }
+        call_custom_callback(self, &wrapper,
+            "attributeChangedCallback",
+            vec![Value::String(String::from(name)),
+                 old.map(|v| Value::String(String::from(v)))
+                    .unwrap_or(Value::Null),
+                 new.map(|v| Value::String(String::from(v)))
+                    .unwrap_or(Value::Null)]);
+    }
+}
+
+
+// ---- WebAssembly JS bridge primitives (prelude wraps these) ----
+
+fn wasm_to_js(v: crate::browser::wasm::Value) -> Value {
+    use crate::browser::wasm::Value as W;
+    match v {
+        W::I32(x) => Value::Number(x as f64),
+        // No BigInt in this engine: i64 crosses as Number
+        // (exact up to 2^53, documented).
+        W::I64(x) => Value::Number(x as f64),
+        W::F32(x) => Value::Number(x as f64),
+        W::F64(x) => Value::Number(x),
+    }
+}
+
+fn js_to_wasm(v: &Value, t: crate::browser::wasm::ValueType)
+    -> crate::browser::wasm::Value
+{
+    use crate::browser::wasm::{Value as W, ValueType as T};
+    let n = v.to_number();
+    match t {
+        T::I32 => W::I32(n as i64 as i32),
+        T::I64 => W::I64(n as i64),
+        T::F32 => W::F32(n as f32),
+        T::F64 => W::F64(n),
+    }
+}
+
+fn native_wasm_prim(ctx: &mut JsContext, kind: u32, _this: Value,
+                    args: Vec<Value>) -> Result<Value, JsErr> {
+    use crate::browser::wasm;
+    match kind {
+        0 => {
+            // compile(bytes) -> {id, exports, imports}
+            let bytes = bytes_of_value(ctx,
+                args.first().unwrap_or(&Value::Undefined));
+            let module = wasm::load(&bytes).map_err(|_| {
+                ctx.throw_error("CompileError",
+                    String::from("WebAssembly compilation failed"))
+            })?;
+            let exports: Vec<Value> = module.export_order.iter()
+                .filter_map(|name| {
+                    module.exports.get(name).map(|e| make_object(vec![
+                        (String::from("name"),
+                         Value::String(name.clone())),
+                        (String::from("kind"),
+                         Value::String(String::from(e.kind.as_str()))),
+                    ]))
+                }).collect();
+            let imports: Vec<Value> = module.imports.iter()
+                .map(|i| make_object(vec![
+                    (String::from("module"),
+                     Value::String(i.module.clone())),
+                    (String::from("name"),
+                     Value::String(i.name.clone())),
+                    (String::from("kind"),
+                     Value::String(String::from(i.kind.as_str()))),
+                ])).collect();
+            let id = ctx.wasm_modules.len();
+            ctx.wasm_modules.push(Some(module));
+            Ok(make_object(vec![
+                (String::from("id"), Value::Number(id as f64)),
+                (String::from("exports"), make_array(exports)),
+                (String::from("imports"), make_array(imports)),
+            ]))
+        }
+        8 => {
+            let bytes = bytes_of_value(ctx,
+                args.first().unwrap_or(&Value::Undefined));
+            Ok(Value::Boolean(wasm::load(&bytes).is_ok()))
+        }
+        1 => {
+            // instantiate(moduleId, importFns[], importGlobals[])
+            let mid = arg_num(&args, 0, -1.0) as usize;
+            let module = ctx.wasm_modules.get(mid)
+                .and_then(|m| m.clone())
+                .ok_or_else(|| ctx.throw_error("LinkError",
+                    String::from("unknown module")))?;
+            let fns: Vec<Value> = match args.get(1) {
+                Some(Value::Array(a)) => a.lock().clone(),
+                _ => Vec::new(),
+            };
+            let global_vals: Vec<Value> = match args.get(2) {
+                Some(Value::Array(a)) => a.lock().clone(),
+                _ => Vec::new(),
+            };
+            let mut imported_globals = Vec::new();
+            let mut gi = 0;
+            for imp in &module.imports {
+                if imp.kind == wasm::ExportKind::Global {
+                    let (vt, _) = imp.global_type
+                        .unwrap_or((wasm::ValueType::I32, false));
+                    let v = global_vals.get(gi)
+                        .cloned().unwrap_or(Value::Number(0.0));
+                    imported_globals.push(js_to_wasm(&v, vt));
+                    gi += 1;
+                }
+            }
+            let mut runtime = wasm::Runtime::new(module, imported_globals)
+                .map_err(|_| ctx.throw_error("LinkError",
+                    String::from("WebAssembly instantiation failed")))?;
+            let id = ctx.wasm_instances.len();
+            ctx.wasm_instances.push(None);
+            ctx.wasm_imports.push(fns);
+            // Run the start function with host imports live.
+            ctx.wasm_host_error = None;
+            let start_result = {
+                let import_fns = ctx.wasm_imports[id].clone();
+                let mut host = |idx: usize,
+                                wargs: Vec<wasm::Value>|
+                    -> Result<Vec<wasm::Value>, BrowserError> {
+                    wasm_host_call(ctx, &import_fns, idx, wargs)
+                };
+                runtime.run_start(&mut host)
+            };
+            ctx.wasm_instances[id] = Some(runtime);
+            if let Err(_) = start_result {
+                if let Some(e) = ctx.wasm_host_error.take() {
+                    return Err(JsErr::Throw(e));
+                }
+                return Err(ctx.throw_error("RuntimeError",
+                    String::from("WebAssembly start function trapped")));
+            }
+            Ok(Value::Number(id as f64))
+        }
+        2 | 3 => {
+            // call(instanceId, name, args[]) /
+            // callIndex(instanceId, funcIdx, args[])
+            let id = arg_num(&args, 0, -1.0) as usize;
+            let js_args: Vec<Value> = match args.get(2) {
+                Some(Value::Array(a)) => a.lock().clone(),
+                _ => Vec::new(),
+            };
+            let mut runtime = ctx.wasm_instances.get_mut(id)
+                .and_then(|r| r.take())
+                .ok_or_else(|| ctx.throw_error("RuntimeError",
+                    String::from("unknown instance")))?;
+            let (func_idx, param_types) = if kind == 2 {
+                let name = arg_str(&args, 1);
+                match runtime.module.exports.get(&name) {
+                    Some(e) if e.kind == wasm::ExportKind::Func => {
+                        let pt = runtime.module.func_type_of(e.idx)
+                            .map(|t| t.params.clone())
+                            .unwrap_or_default();
+                        (e.idx, pt)
+                    }
+                    _ => {
+                        ctx.wasm_instances[id] = Some(runtime);
+                        return Err(ctx.throw_error("TypeError",
+                            alloc::format!("export '{}' is not a function", name)));
+                    }
+                }
+            } else {
+                let idx = arg_num(&args, 1, 0.0) as u32;
+                let pt = runtime.module.func_type_of(idx)
+                    .map(|t| t.params.clone()).unwrap_or_default();
+                (idx, pt)
+            };
+            let wargs: Vec<wasm::Value> = param_types.iter()
+                .enumerate()
+                .map(|(i, t)| js_to_wasm(
+                    js_args.get(i).unwrap_or(&Value::Undefined), *t))
+                .collect();
+            ctx.wasm_host_error = None;
+            let import_fns = ctx.wasm_imports
+                .get(id).cloned().unwrap_or_default();
+            let result = {
+                let mut host = |fidx: usize,
+                                wargs: Vec<wasm::Value>|
+                    -> Result<Vec<wasm::Value>, BrowserError> {
+                    wasm_host_call(ctx, &import_fns, fidx, wargs)
+                };
+                runtime.call_func(func_idx, wargs, &mut host)
+            };
+            ctx.wasm_instances[id] = Some(runtime);
+            match result {
+                Ok(values) => Ok(make_array(
+                    values.into_iter().map(wasm_to_js).collect())),
+                Err(_) => {
+                    if let Some(e) = ctx.wasm_host_error.take() {
+                        Err(JsErr::Throw(e))
+                    } else {
+                        Err(ctx.throw_error("RuntimeError",
+                            String::from("WebAssembly function trapped")))
+                    }
+                }
+            }
+        }
+        4 => {
+            // memoryBytes(instanceId, exportName) -> Uint8Array copy
+            let id = arg_num(&args, 0, -1.0) as usize;
+            let name = arg_str(&args, 1);
+            let bytes = ctx.wasm_instances.get(id)
+                .and_then(|r| r.as_ref())
+                .and_then(|rt| {
+                    let e = rt.module.exports.get(&name)?;
+                    rt.memories.get(e.idx as usize)
+                        .map(|m| m.data.clone())
+                })
+                .unwrap_or_default();
+            let len = bytes.len();
+            Ok(make_typed(1, Arc::new(Mutex::new(bytes)), 0, len))
+        }
+        5 => {
+            let id = arg_num(&args, 0, -1.0) as usize;
+            let name = arg_str(&args, 1);
+            let delta = arg_num(&args, 2, 0.0) as u32;
+            let old = ctx.wasm_instances.get_mut(id)
+                .and_then(|r| r.as_mut())
+                .and_then(|rt| {
+                    let e = rt.module.exports.get(&name)?.clone();
+                    rt.memories.get_mut(e.idx as usize)
+                        .map(|m| m.grow(delta))
+                })
+                .unwrap_or(-1);
+            Ok(Value::Number(old as f64))
+        }
+        6 | 7 => {
+            let id = arg_num(&args, 0, -1.0) as usize;
+            let name = arg_str(&args, 1);
+            if kind == 6 {
+                let v = ctx.wasm_instances.get(id)
+                    .and_then(|r| r.as_ref())
+                    .and_then(|rt| {
+                        let e = rt.module.exports.get(&name)?;
+                        rt.globals.get(e.idx as usize).copied()
+                    });
+                Ok(v.map(wasm_to_js).unwrap_or(Value::Undefined))
+            } else {
+                let new_val = args.get(2).cloned()
+                    .unwrap_or(Value::Undefined);
+                if let Some(rt) = ctx.wasm_instances.get_mut(id)
+                    .and_then(|r| r.as_mut())
+                {
+                    if let Some(e) = rt.module.exports.get(&name).cloned() {
+                        if let Some(slot) =
+                            rt.globals.get_mut(e.idx as usize)
+                        {
+                            let t = slot.value_type();
+                            *slot = js_to_wasm(&new_val, t);
+                        }
+                    }
+                }
+                Ok(Value::Undefined)
+            }
+        }
+        9 => {
+            // tableInfo(instanceId, name) -> {length, funcs[]}
+            let id = arg_num(&args, 0, -1.0) as usize;
+            let rt = ctx.wasm_instances.get(id)
+                .and_then(|r| r.as_ref());
+            let (len, funcs) = match rt {
+                Some(rt) => (rt.table.len(), rt.table.iter()
+                    .map(|f| Value::Number(
+                        f.map(|x| x as f64).unwrap_or(-1.0)))
+                    .collect()),
+                None => (0, Vec::new()),
+            };
+            Ok(make_object(vec![
+                (String::from("length"), Value::Number(len as f64)),
+                (String::from("funcs"), make_array(funcs)),
+            ]))
+        }
+        _ => Ok(Value::Undefined),
+    }
+}
+
+/// Call a JS import function from WASM. Result types are taken
+/// from the value(s) returned: a single value, or an array for
+/// multi-value. Errors are stashed for rethrow at the bridge.
+fn wasm_host_call(ctx: &mut JsContext, import_fns: &[Value],
+                  idx: usize,
+                  wargs: Vec<crate::browser::wasm::Value>)
+    -> Result<Vec<crate::browser::wasm::Value>, BrowserError>
+{
+    use crate::browser::wasm::{Value as W, ValueType as T};
+    let func = import_fns.get(idx).cloned()
+        .unwrap_or(Value::Undefined);
+    if !matches!(func, Value::Function(_)) {
+        return Err(BrowserError::WasmError);
+    }
+    let js_args: Vec<Value> = wargs.into_iter().map(wasm_to_js).collect();
+    match ctx.call_value(&func, Value::Undefined, js_args) {
+        Ok(Value::Array(items)) => Ok(items.lock().iter()
+            .map(|v| js_to_wasm(v, T::I32)).collect()),
+        Ok(Value::Undefined) => Ok(Vec::new()),
+        Ok(v) => {
+            // Preserve float-ness when the JS value is
+            // non-integral; integral values cross as i64 so
+            // i32/i64 params both convert correctly downstream
+            // (call_func locals are typed by position only for
+            // defined functions; host results feed the stack
+            // directly, so keep the widest faithful type).
+            let n = v.to_number();
+            if n.fract() != 0.0 || !n.is_finite() {
+                Ok(vec![W::F64(n)])
+            } else {
+                Ok(vec![W::I64(n as i64)])
+            }
+        }
+        Err(JsErr::Throw(e)) => {
+            ctx.wasm_host_error = Some(e);
+            Err(BrowserError::WasmError)
+        }
+        Err(_) => Err(BrowserError::WasmError),
+    }
+}
+
+fn native_custom_elements(ctx: &mut JsContext, kind: u32,
+                          _this: Value, args: Vec<Value>)
+    -> Result<Value, JsErr>
+{
+    match kind {
+        0 => {
+            // define(name, constructor, options?)
+            let name = arg_str(&args, 0);
+            let ctor = args.get(1).cloned().unwrap_or(Value::Undefined);
+            if !is_valid_custom_name(&name) {
+                return Err(ctx.dom_exception("SyntaxError",
+                    alloc::format!("'{}' is not a valid custom element name", name)));
+            }
+            if !matches!(ctor, Value::Function(_)) {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("constructor is not a function")));
+            }
+            if ctx.custom_elements.contains_key(&name) {
+                return Err(ctx.dom_exception("NotSupportedError",
+                    alloc::format!("'{}' has already been defined", name)));
+            }
+            if ctx.custom_elements.values().any(|(c, _)| {
+                values_same_object(c, &ctor)
+            }) {
+                return Err(ctx.dom_exception("NotSupportedError",
+                    String::from("constructor already used for another element")));
+            }
+            let extends = args.get(2)
+                .and_then(|o| ctx.get_member(o, "extends").ok())
+                .map(|v| v.to_string())
+                .filter(|v| !v.is_empty() && v != "undefined");
+            if let Some(ext) = &extends {
+                if html_interface_for(ext).is_none()
+                    || is_valid_custom_name(ext)
+                {
+                    return Err(ctx.dom_exception("NotSupportedError",
+                        alloc::format!("'{}' is not a valid custom element extension", ext)));
+                }
+            }
+            ctx.custom_elements.insert(name.clone(),
+                (ctor.clone(), extends.clone()));
+            if let Some(waiters) =
+                ctx.custom_when_defined.remove(&name)
+            {
+                for inner in waiters {
+                    ctx.settle_promise(&inner,
+                        PromiseState::Fulfilled, ctor.clone());
+                }
+            }
+            // Upgrade existing elements in the document.
+            let selector = match &extends {
+                Some(_) => alloc::format!("[is=\"{}\"]", name),
+                None => name.clone(),
+            };
+            let paths: Vec<String> = match &ctx.dom {
+                Some(dom) => {
+                    let doc = dom.lock();
+                    html::query_all(&doc, &selector)
+                }
+                None => Vec::new(),
+            };
+            for path in paths {
+                custom_subtree(ctx, &path, true, true);
+            }
+            Ok(Value::Undefined)
+        }
+        1 => {
+            let name = arg_str(&args, 0);
+            Ok(ctx.custom_elements.get(&name)
+                .map(|(c, _)| c.clone())
+                .unwrap_or(Value::Undefined))
+        }
+        2 => {
+            let ctor = args.first().cloned().unwrap_or(Value::Undefined);
+            for (name, (c, _)) in &ctx.custom_elements {
+                if values_same_object(c, &ctor) {
+                    return Ok(Value::String(name.clone()));
+                }
+            }
+            Ok(Value::Null)
+        }
+        3 => {
+            let name = arg_str(&args, 0);
+            let (promise, inner) = ctx.new_promise();
+            if !is_valid_custom_name(&name) {
+                let err = ctx.make_error("SyntaxError",
+                    alloc::format!("'{}' is not a valid custom element name", name));
+                ctx.settle_promise(&inner, PromiseState::Rejected, err);
+            } else if let Some((ctor, _)) =
+                ctx.custom_elements.get(&name).cloned()
+            {
+                ctx.settle_promise(&inner,
+                    PromiseState::Fulfilled, ctor);
+            } else {
+                ctx.custom_when_defined.entry(name)
+                    .or_default().push(inner);
+            }
+            Ok(promise)
+        }
+        4 => {
+            // upgrade(root)
+            if let Some(root) = args.first() {
+                if let Some(path) = dom_node_path(root) {
+                    let connected = !path.starts_with('d');
+                    custom_subtree(ctx, &path, connected, connected);
+                }
+            }
+            Ok(Value::Undefined)
+        }
+        _ => Ok(Value::Undefined),
+    }
+}
+
 fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     match kind {
         0 => {
@@ -18613,11 +19672,28 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let mut elem = html::Element::new(&tag);
             elem.namespace = namespace;
             elem.namespace_null = namespace_null;
+            // Customized built-in: createElement('div',{is:'x-foo'})
+            let is_name = args.get(1)
+                .and_then(|o| ctx.get_member(o, "is").ok())
+                .map(|v| v.to_string())
+                .filter(|v| !v.is_empty() && v != "undefined");
+            if let Some(is_name) = &is_name {
+                html::set_attr(&mut elem, "is", is_name);
+            }
             let id = ctx.next_detached;
             ctx.next_detached += 1;
             ctx.detached.insert(id, elem);
             ctx.record_owner(&this, id);
-            Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
+            let wrapper = ctx.element_wrapper(&alloc::format!("d{}", id));
+            // Autonomous / customized custom element: run the
+            // constructor now (exceptions propagate, per spec).
+            let def_name = is_name.clone().unwrap_or_else(|| tag.clone());
+            if ctx.custom_elements.contains_key(&def_name)
+                && namespace_null == false
+            {
+                upgrade_custom_element(ctx, &wrapper, &def_name)?;
+            }
+            Ok(wrapper)
         }
         6 => {
             let child = args.first().cloned().unwrap_or(Value::Undefined);
@@ -18868,6 +19944,11 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                     }
                     rekey_wrappers(ctx, &parked, &new_key);
                     ctx.needs_rerender = true;
+                    if !ctx.custom_elements.is_empty()
+                        && !p.starts_with('d') && !p.starts_with('~')
+                    {
+                        custom_subtree(ctx, &new_key, false, false);
+                    }
                 }
             }
             Ok(Value::Undefined)
@@ -19167,43 +20248,85 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                     validate_insert(ctx, Some(&parent), &check, true)?;
                 }
                 if let Some((parent, idx)) = split_parent_index(&p) {
-                    let insert_at = if kind == 37 { idx + 1 } else { idx };
-                    let inserted = dom_insert(ctx, &parent, Some(insert_at), &args);
                     if kind == 35 {
-                        // Remove self, now shifted by inserted count.
-                        let self_path = child_path(&parent, idx + inserted);
-                        let self_is_text = ctx.with_element(&parent, |par| {
-                            matches!(par.children.get(idx + inserted),
-                                Some(html::Node::Text(_))
-                                | Some(html::Node::Comment(_)))
-                        }).unwrap_or(false);
-                        if self_is_text {
-                            let at = idx + inserted;
-                            let self_p = child_path(&parent, at);
-                            let is_comment = ctx.is_comment_path(&self_p);
-                            let data = ctx.text_node_text(&self_p);
-                            ctx.with_element_mut(&parent, |par| {
-                                if at < par.children.len() {
-                                    par.children.remove(at);
-                                }
-                            });
-                            shift_sibling_wrappers(
-                                ctx, &parent, at + 1, -1, None);
-                            detach_text_wrapper(
-                                ctx, &this, is_comment, data);
-                            ctx.needs_rerender = true;
-                        } else if let Some((elem, parked)) = take_element_out(ctx, &self_path) {
-                            let id = ctx.next_detached;
-                            ctx.next_detached += 1;
-                            ctx.detached.insert(id, elem);
-            ctx.record_owner(&this, id);
-                            let new_key = alloc::format!("d{}", id);
-                            if let Value::Object(o) = &this {
-                                o.lock().dom = Some(DomRef::Element(new_key.clone()));
+                        // ChildNode.replaceWith per spec: viable
+                        // next sibling = first following sibling
+                        // not among the arguments; convert args
+                        // to a fragment (moving them), then
+                        // replace self before that sibling. Self
+                        // among the args stays (moved).
+                        let self_in_args = args.iter()
+                            .any(|a| values_same_object(a, &this));
+                        let child_count = ctx.with_element(&parent, |par| {
+                            par.children.len()
+                        }).unwrap_or(0);
+                        let mut viable: Option<usize> = None;
+                        for j in (idx + 1)..child_count {
+                            let w = ctx.child_wrapper_at(&parent, j);
+                            let in_args = w.as_ref().map(|w| {
+                                args.iter().any(|a| values_same_object(a, w))
+                            }).unwrap_or(false);
+                            if !in_args {
+                                viable = Some(j);
+                                break;
                             }
-                            rekey_wrappers(ctx, &parked, &new_key);
+                        }
+                        if args.is_empty() {
+                            // Just remove self below.
+                        } else {
+                            dom_insert(ctx, &parent, viable, &args);
+                        }
+                        if !self_in_args {
+                            // Self's current path (wrapper tracks
+                            // shifts from the insertion).
+                            if let Some(self_now) = dom_node_path(&this) {
+                                if let Some((par, at)) =
+                                    split_parent_index(&self_now)
+                                {
+                                    if par == parent {
+                                        let self_is_text = ctx
+                                            .with_element(&parent, |par2| {
+                                                matches!(par2.children.get(at),
+                                                    Some(html::Node::Text(_))
+                                                    | Some(html::Node::Comment(_)))
+                                            }).unwrap_or(false);
+                                        if self_is_text {
+                                            let is_comment =
+                                                ctx.is_comment_path(&self_now);
+                                            let data =
+                                                ctx.text_node_text(&self_now);
+                                            ctx.with_element_mut(&parent, |par2| {
+                                                if at < par2.children.len() {
+                                                    par2.children.remove(at);
+                                                }
+                                            });
+                                            shift_sibling_wrappers(
+                                                ctx, &parent, at + 1, -1, None);
+                                            detach_text_wrapper(
+                                                ctx, &this, is_comment, data);
+                                        } else if let Some((elem, parked)) =
+                                            take_element_out(ctx, &self_now)
+                                        {
+                                            let id = ctx.next_detached;
+                                            ctx.next_detached += 1;
+                                            ctx.detached.insert(id, elem);
+                                            ctx.record_owner(&this, id);
+                                            let new_key =
+                                                alloc::format!("d{}", id);
+                                            if let Value::Object(o) = &this {
+                                                o.lock().dom = Some(
+                                                    DomRef::Element(new_key.clone()));
+                                            }
+                                            rekey_wrappers(ctx, &parked, &new_key);
+                                        }
+                                    }
+                                }
+                            }
                         }
                         ctx.needs_rerender = true;
+                    } else {
+                        let insert_at = if kind == 37 { idx + 1 } else { idx };
+                        dom_insert(ctx, &parent, Some(insert_at), &args);
                     }
                 }
             }
@@ -19522,8 +20645,10 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         }
         54 => {
             let has = match dom_scope_of(&this) {
-                Some(DomScope::Elem(p)) => ctx.with_element(&p, |e| !e.children.is_empty())
-                    .unwrap_or(false),
+                Some(DomScope::Elem(p)) => ctx.with_element(&p, |e| {
+                    !matches!(e.tag.as_str(), "#text" | "#comment" | "#pi" | "#doctype")
+                        && !e.children.is_empty()
+                }).unwrap_or(false),
                 _ => false,
             };
             Ok(Value::Boolean(has))
@@ -19910,6 +21035,124 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let other = args.first().cloned().unwrap_or(Value::Null);
             Ok(Value::Boolean(nodes_equal(ctx, &this, &other)))
         }
+        110 => {
+            // attachShadow({mode}): shadow root is a detached
+            // document fragment owned by the host wrapper.
+            // Honest remainder: shadow content is a real DOM
+            // subtree (queryable, mutable) but layout/render do
+            // not traverse it and slots do not distribute.
+            let mode = args.first()
+                .and_then(|o| ctx.get_member(o, "mode").ok())
+                .map(|v| v.to_string()).unwrap_or_default();
+            if mode != "open" && mode != "closed" {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("attachShadow mode must be 'open' or 'closed'")));
+            }
+            let path = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => p,
+                _ => return Err(ctx.dom_exception("NotSupportedError",
+                    String::from("attachShadow is not supported on this element"))),
+            };
+            let tag = ctx.with_element(&path, |e| e.tag.clone())
+                .unwrap_or_default();
+            let valid_host = is_valid_custom_name(&tag)
+                || matches!(tag.as_str(),
+                    "article" | "aside" | "blockquote" | "body"
+                    | "div" | "footer" | "h1" | "h2" | "h3" | "h4"
+                    | "h5" | "h6" | "header" | "main" | "nav" | "p"
+                    | "section" | "span");
+            if !valid_host {
+                return Err(ctx.dom_exception("NotSupportedError",
+                    String::from("attachShadow is not supported on this element")));
+            }
+            if let Value::Object(o) = &this {
+                let b = o.lock();
+                if b.properties.contains_key("__shadowRoot")
+                    || b.properties.contains_key("shadowRoot")
+                {
+                    return Err(ctx.dom_exception("NotSupportedError",
+                        String::from("Shadow root already attached")));
+                }
+            }
+            let delegates = args.first()
+                .and_then(|o| ctx.get_member(o, "delegatesFocus").ok())
+                .map(|v| v.is_truthy()).unwrap_or(false);
+            let id = ctx.next_detached;
+            ctx.next_detached += 1;
+            ctx.detached.insert(id,
+                html::Element::new("#document-fragment"));
+            let root = ctx.element_wrapper(&alloc::format!("d{}", id));
+            if let Value::Object(o) = &root {
+                let mut b = o.lock();
+                b.ctor = Some(String::from("ShadowRoot"));
+                b.set("host", this.clone());
+                b.set("mode", Value::String(mode.clone()));
+                b.set("delegatesFocus", Value::Boolean(delegates));
+                b.set("slotAssignment",
+                    Value::String(String::from("named")));
+                b.set("activeElement", Value::Null);
+                if let Some(Value::Function(f)) =
+                    ctx.global.get("ShadowRoot")
+                {
+                    b.proto = Some(f.prototype.clone());
+                }
+            }
+            if let Value::Object(o) = &this {
+                let mut b = o.lock();
+                b.set("__shadowRoot", root.clone());
+                if mode == "open" {
+                    b.set("shadowRoot", root.clone());
+                }
+            }
+            Ok(root)
+        }
+        111 => {
+            // SVG getBBox: geometry computed by the prelude.
+            match ctx.global.get("__lenaosSvgBBox") {
+                Some(f) => ctx.call_value(&f, Value::Undefined,
+                    vec![this.clone()]),
+                None => Ok(make_object(vec![
+                    (String::from("x"), Value::Number(0.0)),
+                    (String::from("y"), Value::Number(0.0)),
+                    (String::from("width"), Value::Number(0.0)),
+                    (String::from("height"), Value::Number(0.0)),
+                ])),
+            }
+        }
+        112 => Ok(make_object(vec![
+            (String::from("a"), Value::Number(1.0)),
+            (String::from("b"), Value::Number(0.0)),
+            (String::from("c"), Value::Number(0.0)),
+            (String::from("d"), Value::Number(1.0)),
+            (String::from("e"), Value::Number(0.0)),
+            (String::from("f"), Value::Number(0.0)),
+        ])),
+        113 | 114 => {
+            let f = ctx.global.get("__lenaosSvgBBox");
+            let box_val = match f {
+                Some(f) => ctx.call_value(&f, Value::Undefined,
+                    vec![this.clone()])?,
+                None => Value::Undefined,
+            };
+            let w = ctx.get_member(&box_val, "width")
+                .map(|v| v.to_number()).unwrap_or(0.0);
+            let h = ctx.get_member(&box_val, "height")
+                .map(|v| v.to_number()).unwrap_or(0.0);
+            if kind == 113 {
+                Ok(Value::Number(2.0 * (w + h)))
+            } else {
+                let x = ctx.get_member(&box_val, "x")
+                    .map(|v| v.to_number()).unwrap_or(0.0);
+                let y = ctx.get_member(&box_val, "y")
+                    .map(|v| v.to_number()).unwrap_or(0.0);
+                let dist = arg_num(&args, 0, 0.0);
+                Ok(make_object(vec![
+                    (String::from("x"),
+                     Value::Number(x + dist.min(w))),
+                    (String::from("y"), Value::Number(y)),
+                ]))
+            }
+        }
         109 => {
             // isSameNode(other): reference identity. Wrappers
             // are cached per path, so same-path element/text
@@ -20178,6 +21421,7 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                 "mouseevent" | "mouseevents" => "MouseEvent",
                 "storageevent" => "StorageEvent",
                 "textevent" => "TextEvent",
+                "touchevent" => "TouchEvent",
                 "uievent" | "uievents" => "UIEvent",
                 _ => return Err(ctx.dom_exception("NotSupportedError",
                     alloc::format!(
@@ -20226,20 +21470,30 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let node_path = dom_node_path(&node).unwrap_or_default();
             let node_is_document = matches!(&node, Value::Object(o)
                 if matches!(o.lock().dom, Some(DomRef::Document)));
+            let node_ctor = match &node {
+                Value::Object(o) => o.lock().ctor.clone(),
+                _ => None,
+            };
             let node_tag = if node_is_document {
                 String::from("#document")
+            } else if matches!(node_ctor.as_deref(),
+                Some("DocumentType") | Some("DocumentFragment"))
+            {
+                alloc::format!("#{}", node_ctor.unwrap().to_ascii_lowercase())
             } else {
                 ctx.with_element(&node_path, |e| e.tag.clone())
                     .unwrap_or_else(|| String::from("#text"))
             };
-            // 1. Both connected.
+            // 1. Both connected, or both disconnected in the
+            // same tree (spec pre-move validity as amended:
+            // a disconnected subtree may be rearranged).
             let parent_connected = match &parent_p {
                 None => true,
                 Some(p) => ctx.path_is_connected(p),
             };
             let node_connected = node_is_document
                 || ctx.path_is_connected(&node_path);
-            if !parent_connected || !node_connected {
+            if parent_connected != node_connected {
                 return Err(hierarchy(ctx));
             }
             // 2. Same shadow-including root.
@@ -20302,7 +21556,50 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                         validate_insert(ctx, Some(p),
                             core::slice::from_ref(&node), false)?;
                     }
-                    dom_insert(ctx, p, index, &[node]);
+                    // moveBefore preserves focus/selection:
+                    // remember where they were relative to the
+                    // moved node, then rebase onto its new path.
+                    let old_node_path = node_path.clone();
+                    let focus_rel = ctx.active_path.as_ref().and_then(|f| {
+                        if f == &old_node_path {
+                            Some(String::new())
+                        } else {
+                            f.strip_prefix(&alloc::format!("{}/", old_node_path))
+                                .map(String::from)
+                        }
+                    });
+                    let sel_rel = ctx.selection.clone().map(|sel| {
+                        let rebase = |path: &str| -> Option<String> {
+                            if path == old_node_path {
+                                Some(String::new())
+                            } else {
+                                path.strip_prefix(
+                                    &alloc::format!("{}/", old_node_path))
+                                    .map(String::from)
+                            }
+                        };
+                        (rebase(&sel.0), sel.1, rebase(&sel.2), sel.3, sel.4, sel.5)
+                    });
+                    dom_insert(ctx, p, index, &[node.clone()]);
+                    if let Some(new_path) = dom_node_path(&node) {
+                        let join = |rel: &str| {
+                            if rel.is_empty() {
+                                new_path.clone()
+                            } else {
+                                alloc::format!("{}/{}", new_path, rel)
+                            }
+                        };
+                        if let Some(rel) = focus_rel {
+                            ctx.active_path = Some(join(&rel));
+                        }
+                        if let Some((a, ao, f, fo, at, ft)) = sel_rel {
+                            if let Some(sel) = &mut ctx.selection {
+                                if let Some(rel) = a { sel.0 = join(&rel); }
+                                if let Some(rel) = f { sel.2 = join(&rel); }
+                                let _ = (ao, fo, at, ft);
+                            }
+                        }
+                    }
                 }
                 None => {
                     validate_insert(ctx, None,
@@ -20521,6 +21818,7 @@ fn storage_persist() {
 fn values_same_object(a: &Value, b: &Value) -> bool {
     match (a, b) {
         (Value::Object(x), Value::Object(y)) => Arc::ptr_eq(x, y),
+        (Value::Function(x), Value::Function(y)) => Arc::ptr_eq(x, y),
         _ => false,
     }
 }
@@ -22178,8 +23476,23 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
                 (String::from("getWriter"), native_fn("getWriter", 0, native_noop)),
             ])),
         ])),
-        200 => Err(ctx.throw_error("TypeError",
-            String::from("Illegal constructor"))),
+        200 => {
+            // Illegal to construct directly, but a derived
+            // custom-element constructor's super() call arrives
+            // here with the element being constructed as `this`
+            // (see construct_function / upgrade): return it.
+            match &this {
+                Value::Object(o)
+                    if matches!(o.lock().dom,
+                        Some(DomRef::Element(_))) =>
+                {
+                    Ok(this.clone())
+                }
+                _ => Err(ctx.throw_error("TypeError",
+                    String::from("Illegal constructor"))),
+            }
+        }
+        205 => Ok(ctx.make_range(None)),
         201 => {
             // new Document(): detached empty document backed by
             // a #document detached element.
@@ -23793,6 +25106,7 @@ impl JsContext {
             html::set_attr(e, name, &v);
         });
         self.needs_rerender = true;
+        self.attribute_changed(path, name, old.as_deref(), Some(value));
         old
     }
 
@@ -23809,6 +25123,7 @@ impl JsContext {
             });
             detach_attr(self, path, name);
             self.needs_rerender = true;
+            self.attribute_changed(path, name, old.as_deref(), None);
         }
         old
     }
@@ -24244,8 +25559,17 @@ fn native_mutation_observer_method(ctx: &mut JsContext, kind: u32, this: Value, 
                     String::from("Failed to execute 'observe' on 'MutationObserver': parameter 2 is not of type 'MutationObserverInit'")));
             }
             let flag = |ctx: &mut JsContext, name: &str| -> bool {
-                matches!(ctx.get_member(&options, name), Ok(Value::Boolean(true)))
+                matches!(ctx.get_member(&options, name), Ok(v) if v.is_truthy())
             };
+            let present = |ctx: &mut JsContext, name: &str| -> bool {
+                !matches!(ctx.get_member(&options, name),
+                    Ok(Value::Undefined) | Err(_))
+            };
+            let attrs_present = present(ctx, "attributes");
+            let char_present = present(ctx, "characterData");
+            let attr_old_present = present(ctx, "attributeOldValue");
+            let char_old_present = present(ctx, "characterDataOldValue");
+            let filter_present = present(ctx, "attributeFilter");
             let attribute_filter = match ctx.get_member(&options, "attributeFilter") {
                 Ok(Value::Array(a)) => Some(
                     a.lock().iter().map(|v| v.to_string()).collect::<Vec<String>>()),
@@ -24261,10 +25585,28 @@ fn native_mutation_observer_method(ctx: &mut JsContext, kind: u32, this: Value, 
                 character_data_old_value: flag(ctx, "characterDataOldValue"),
                 attribute_filter,
             };
-            if reg.attribute_old_value || reg.attribute_filter.is_some() {
-                reg.attributes = true;
+            // Presence of attributeOldValue/attributeFilter
+            // implies attributes unless explicitly false (then
+            // it is a TypeError); same for characterData.
+            if (attr_old_present && flag(ctx, "attributeOldValue")
+                || filter_present)
+                && attrs_present && !reg.attributes
+            {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("Failed to execute 'observe' on 'MutationObserver': The options object may only set 'attributeOldValue' or 'attributeFilter' when 'attributes' is true.")));
             }
-            if reg.character_data_old_value {
+            if char_old_present && flag(ctx, "characterDataOldValue")
+                && char_present && !reg.character_data
+            {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("Failed to execute 'observe' on 'MutationObserver': The options object may only set 'characterDataOldValue' when 'characterData' is true.")));
+            }
+            if attr_old_present || filter_present {
+                if !attrs_present {
+                    reg.attributes = true;
+                }
+            }
+            if char_old_present && !char_present {
                 reg.character_data = true;
             }
             if !reg.child_list && !reg.attributes && !reg.character_data {
@@ -24893,6 +26235,17 @@ fn dom_insert(ctx: &mut JsContext, parent_path: &str, index: Option<usize>,
         };
         let next = ctx.child_wrapper_at(parent_path, at + total);
         ctx.queue_child_list_mutation(parent_path, added, Vec::new(), prev, next);
+    }
+    // Custom elements: upgrade + connectedCallback for the
+    // inserted subtree when it lands in the connected document
+    // (or a shadow tree). Detached parents: upgrade only.
+    if !ctx.custom_elements.is_empty() {
+        let connected = !parent_path.starts_with('d')
+            && !parent_path.starts_with('~');
+        for j in 0..total {
+            let child_p = child_path(parent_path, at + j);
+            custom_subtree(ctx, &child_p, connected, true);
+        }
     }
     total
 }
@@ -25550,11 +26903,9 @@ fn native_selection_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
         }
         10 => Ok(Value::Boolean(false)),
         _ => {
-            let text = match &this {
-                Value::Object(o) => o.lock().get("__text").to_string(),
-                _ => String::new(),
-            };
-            Ok(Value::String(text))
+            // toString: live selection text (the snapshot
+            // __text predates addRange/collapse calls).
+            Ok(Value::String(ctx.selection_text()))
         }
     }
 }

@@ -934,7 +934,150 @@ function exprText(e){
     default: return 'expr';
   }
 }
+
+/* DDL + transactions (CREATE/DROP/ALTER TABLE, BEGIN/COMMIT/
+   ROLLBACK). Parsed here rather than in parseSQL: these are
+   schema statements, not row statements. A transaction holds
+   a deep snapshot of db.tables; ROLLBACK restores it. */
+const SQL_TYPE_MAP = {text:'text', varchar:'text', char:'text',
+  integer:'integer', int:'integer', bigint:'integer',
+  smallint:'integer', real:'real', double:'real', float:'real',
+  numeric:'real', decimal:'real', boolean:'boolean',
+  bool:'boolean', date:'date'};
+function ddlResult(kind, message){
+  return {columns:['affected'], rows:[{affected:0}],
+          affected:0, kind, message};
+}
+function splitTopLevelCommas(text){
+  const parts = []; let depth = 0, cur = '', inStr = false;
+  for(let i = 0; i < text.length; i++){
+    const ch = text[i];
+    if(inStr){
+      cur += ch;
+      if(ch === "'") inStr = false;
+      continue;
+    }
+    if(ch === "'") inStr = true;
+    else if(ch === '(') depth++;
+    else if(ch === ')') depth--;
+    if(ch === ',' && depth === 0){ parts.push(cur); cur = ''; }
+    else cur += ch;
+  }
+  if(cur.trim()) parts.push(cur);
+  return parts.map(p=>p.trim()).filter(Boolean);
+}
+function parseColumnDef(def){
+  const m = /^"?([A-Za-z_][A-Za-z0-9_]*)"?\s+([A-Za-z]+)(\s*\(\s*\d+(\s*,\s*\d+)?\s*\))?\s*(.*)$/
+    .exec(def.trim());
+  if(!m) throw new SqlError('Cannot parse column definition "'+def+'"');
+  const type = SQL_TYPE_MAP[m[2].toLowerCase()];
+  if(!type) throw new SqlError('Unknown column type "'+m[2]+
+    '" (use TEXT, INTEGER, REAL, BOOLEAN or DATE)');
+  const rest = (m[5] || '').toUpperCase();
+  const pk = /PRIMARY\s+KEY/.test(rest);
+  const required = pk || /NOT\s+NULL/.test(rest);
+  return {name:m[1], type, pk, required};
+}
+function executeDDL(db, sql){
+  const text = sql.trim().replace(/;\s*$/, '');
+  let m;
+  if(/^(BEGIN|START\s+TRANSACTION)$/i.test(text)){
+    if(db.__tx) throw new SqlError('A transaction is already in progress');
+    db.__tx = clone(db.tables);
+    return ddlResult('begin', 'Transaction started');
+  }
+  if(/^COMMIT$/i.test(text)){
+    if(!db.__tx) throw new SqlError('No transaction in progress');
+    delete db.__tx;
+    return ddlResult('commit', 'Transaction committed');
+  }
+  if(/^ROLLBACK$/i.test(text)){
+    if(!db.__tx) throw new SqlError('No transaction in progress');
+    db.tables = db.__tx;
+    delete db.__tx;
+    return ddlResult('rollback', 'Transaction rolled back');
+  }
+  if((m = /^CREATE\s+TABLE\s+(IF\s+NOT\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?\s*\(([\s\S]*)\)$/i
+      .exec(text))){
+    const ifNotExists = !!m[1], name = m[2];
+    if(db.tables.some(t=>t.name.toLowerCase()===name.toLowerCase())){
+      if(ifNotExists) return ddlResult('create',
+        'Table "'+name+'" already exists (kept)');
+      throw new SqlError('A table named "'+name+'" already exists');
+    }
+    const columns = [];
+    let tablePk = null;
+    for(const part of splitTopLevelCommas(m[3])){
+      const pkMatch = /^PRIMARY\s+KEY\s*\(\s*"?([A-Za-z_][A-Za-z0-9_]*)"?\s*\)$/i
+        .exec(part);
+      if(pkMatch){ tablePk = pkMatch[1]; continue; }
+      if(/^(CONSTRAINT|FOREIGN\s+KEY|UNIQUE|CHECK)\b/i.test(part))
+        throw new SqlError('Unsupported table constraint "'+part+
+          '" (only PRIMARY KEY is supported)');
+      const col = parseColumnDef(part);
+      if(columns.some(c=>c.name.toLowerCase()===col.name.toLowerCase()))
+        throw new SqlError('Column "'+col.name+'" listed twice');
+      columns.push(col);
+    }
+    if(!columns.length)
+      throw new SqlError('CREATE TABLE needs at least one column');
+    if(tablePk){
+      const col = columns.find(c=>c.name.toLowerCase()===tablePk.toLowerCase());
+      if(!col) throw new SqlError('PRIMARY KEY names unknown column "'+tablePk+'"');
+      col.pk = true; col.required = true;
+    }
+    if(columns.filter(c=>c.pk).length > 1)
+      throw new SqlError('Only one primary key column is supported');
+    db.tables.push({name, columns, rows:[]});
+    return ddlResult('create', 'Table "'+name+'" created');
+  }
+  if((m = /^DROP\s+TABLE\s+(IF\s+EXISTS\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?$/i
+      .exec(text))){
+    const ifExists = !!m[1], name = m[2];
+    const table = db.tables.find(t=>t.name.toLowerCase()===name.toLowerCase());
+    if(!table){
+      if(ifExists) return ddlResult('drop',
+        'Table "'+name+'" does not exist (nothing dropped)');
+      throw new SqlError('No table named "'+name+'"');
+    }
+    db.tables = db.tables.filter(t=>t!==table);
+    return ddlResult('drop', 'Table "'+name+'" dropped');
+  }
+  if((m = /^ALTER\s+TABLE\s+"?([A-Za-z_][A-Za-z0-9_]*)"?\s+([\s\S]+)$/i
+      .exec(text))){
+    const tableName = m[1], rest = m[2].trim();
+    const table = db.tables.find(t=>t.name.toLowerCase()===tableName.toLowerCase());
+    if(!table) throw new SqlError('No table named "'+tableName+'"');
+    let a;
+    if((a = /^ADD\s+(?:COLUMN\s+)?([\s\S]+)$/i.exec(rest))){
+      const col = parseColumnDef(a[1]);
+      if(col.pk && table.columns.some(c=>c.pk))
+        throw new SqlError('Table "'+table.name+'" already has a primary key');
+      addColumn(db, table.name, col);
+      return ddlResult('alter', 'Column "'+col.name+'" added to "'+table.name+'"');
+    }
+    if((a = /^DROP\s+(?:COLUMN\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?$/i.exec(rest))){
+      deleteColumn(db, table.name, a[1]);
+      return ddlResult('alter', 'Column "'+a[1]+'" dropped from "'+table.name+'"');
+    }
+    if((a = /^RENAME\s+TO\s+"?([A-Za-z_][A-Za-z0-9_]*)"?$/i.exec(rest))){
+      renameTable(db, table.name, a[1]);
+      return ddlResult('alter', 'Table renamed to "'+a[1]+'"');
+    }
+    if((a = /^RENAME\s+(?:COLUMN\s+)?"?([A-Za-z_][A-Za-z0-9_]*)"?\s+TO\s+"?([A-Za-z_][A-Za-z0-9_]*)"?$/i
+        .exec(rest))){
+      renameColumn(db, table.name, a[1], a[2]);
+      return ddlResult('alter', 'Column "'+a[1]+'" renamed to "'+a[2]+'"');
+    }
+    throw new SqlError('Unsupported ALTER TABLE action "'+rest+
+      '" (use ADD/DROP/RENAME COLUMN or RENAME TO)');
+  }
+  return null;
+}
+
 function runQuery(db, sql){
+  const ddl = executeDDL(db, sql);
+  if(ddl) return ddl;
   return executeStatement(db, parseSQL(sql), null);
 }
 function executeStatement(db, stmt, outer){
@@ -1364,7 +1507,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {JBASE_TYPES, coerceValue, emptyDB, sampleDB, findTable, addTable, renameTable, deleteTable,
     addColumn, renameColumn, deleteColumn, retypeColumn, setColumnFlags, validateRow, validateTable,
     addRow, updateRow, deleteRow, compareValues, filterRows, serializeDB, deserializeDB,
-    parseCSV, rowsToCSV, tableToCSV, inferType, csvToTable, csvAppend, tableToJSON,
+    parseCSV, rowsToCSV, tableToCSV, inferType, csvToTable, csvAppend, tableToJSON, executeDDL,
     tokenizeSQL, parseSQL, runQuery, executeStatement, SqlError, clone};
 }
 </script>

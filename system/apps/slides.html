@@ -68,6 +68,14 @@
   .anim-play-fade { animation:anim-fade 0.6s ease both; }
   .anim-play-fly-in { animation:anim-fly-in 0.6s ease both; }
   .anim-play-zoom { animation:anim-zoom 0.6s ease both; }
+  @keyframes trans-fade { from { opacity:0; } to { opacity:1; } }
+  @keyframes trans-push { from { transform:translateX(100%); } to { transform:none; } }
+  @keyframes trans-wipe { from { clip-path:inset(0 100% 0 0); } to { clip-path:inset(0 0 0 0); } }
+  @keyframes trans-dissolve { from { opacity:0; filter:blur(6px); } to { opacity:1; filter:none; } }
+  .trans-play-fade { animation:trans-fade 0.5s ease both; }
+  .trans-play-push { animation:trans-push 0.5s ease both; }
+  .trans-play-wipe { animation:trans-wipe 0.5s ease both; }
+  .trans-play-dissolve { animation:trans-dissolve 0.5s ease both; }
   .resize-handle { position:absolute; right:-7px; bottom:-7px; width:14px; height:14px; background:#2980b9; border:2px solid #fff; border-radius:3px; cursor:nwse-resize; z-index:50; }
   .status-bar { background:#4a235a; color:#e8daef; padding:5px 12px; font-size:13px; display:flex; gap:20px; flex-wrap:wrap; min-height:28px; align-items:center; }
   #presentOverlay { display:none; position:fixed; inset:0; background:#000; z-index:1000; align-items:center; justify-content:center; cursor:pointer; }
@@ -282,11 +290,20 @@ function createImageElement(src, alt) {
   return { id: uid('el'), type:'image', x: 280, y: 120, w: 400, h: 300,
     src: src, alt: String(alt || '') };
 }
+const TRANSITION_EFFECTS = ['none','fade','push','wipe','dissolve'];
+function normalizeTransition(raw) {
+  if (!raw || typeof raw !== 'object' ||
+      !TRANSITION_EFFECTS.includes(raw.effect) ||
+      raw.effect === 'none') return null;
+  return { effect: raw.effect,
+    duration: clampNum(raw.duration, 0, 10000, 500) };
+}
 function createSlide(theme, titleText, bodyText) {
   const elements = [];
   if (titleText != null) elements.push(createTextElement('title', theme, titleText));
   if (bodyText != null) elements.push(createTextElement('body', theme, bodyText));
-  return { id: uid('slide'), name: '', background: null, notes: '', elements: elements };
+  return { id: uid('slide'), name: '', background: null, notes: '',
+    transition: null, elements: elements };
 }
 function createDeck(title) {
   const theme = THEMES[0];
@@ -350,6 +367,7 @@ function normalizeDeck(raw) {
       name: String(s.name || '').slice(0, 200),
       background: validColor(s.background, null),
       notes: String(s.notes == null ? '' : s.notes).slice(0, 20000),
+      transition: normalizeTransition(s.transition),
       elements: (Array.isArray(s.elements) ? s.elements : [])
         .slice(0, 1000).map(normalizeElement).filter(Boolean) };
   });
@@ -1022,8 +1040,27 @@ function buildODPEntries(d) {
   }
 
   const pages = d.slides.map((slide, i) => {
+    let pageStyle = '';
+    if (slide.transition) {
+      const styleName = 'dpTrans' + i;
+      const smil = { fade: ['fade', 'crossfade'],
+        dissolve: ['fade', 'crossfade'],
+        push: ['slideWipe', 'fromLeft'],
+        wipe: ['barWipe', 'leftToRight'] }[slide.transition.effect];
+      const oldStyle = { fade: 'fade-from-center',
+        dissolve: 'dissolve', push: 'move-from-right',
+        wipe: 'uncover-to-right' }[slide.transition.effect];
+      autoStyles.push('<style:style style:name="' + styleName +
+        '" style:family="drawing-page"><style:drawing-page-properties ' +
+        'presentation:transition-type="manual" ' +
+        'presentation:transition-style="' + oldStyle + '" ' +
+        'presentation:transition-speed="medium" ' +
+        'smil:type="' + smil[0] + '" smil:subtype="' + smil[1] + '"/>' +
+        '</style:style>');
+      pageStyle = ' draw:style-name="' + styleName + '"';
+    }
     let xml = '<draw:page draw:name="' + xmlAttr(slideTitle(slide).slice(0, 80) || ('Slide ' + (i + 1))) +
-      '" draw:master-page-name="Default">';
+      '" draw:master-page-name="Default"' + pageStyle + '>';
     xml += backgroundRect(slide);
     xml += slide.elements.map(elementXML).join('');
     xml += animationsXML(slide);
@@ -1227,7 +1264,6 @@ async function parseODP(bytes) {
       if (t && xmlTextOf(t).trim()) title = xmlTextOf(t).trim();
     } catch (e) { /* title is optional */ }
   }
-  if (xmlFindAll(content, 'transition-filter').length) skip('slide transitions');
 
   const pictureCache = new Map();
   async function imageSrc(href, frameNode) {
@@ -1435,9 +1471,30 @@ async function parseODP(bytes) {
     const layout = pageLayouts.get(masterLayout.get(xmlAttrOf(page, 'master-page-name')));
     pageWCm = layout ? layout.w : ODP_PAGE_W_CM;
     pageHCm = layout ? layout.h : ODP_PAGE_H_CM;
+    const pageStyle = resolveStyle(styleMap,
+      xmlAttrOf(page, 'style-name'));
+    const dp = pageStyle.drawingPage;
+    const smilMap = { 'fade': 'fade', 'slideWipe': 'push',
+      'barWipe': 'wipe' };
+    const styleMap2 = { 'dissolve': 'dissolve' };
+    let transEffect = null;
+    if (dp['type'] && smilMap[dp['type']])
+      transEffect = dp['transition-style'] === 'dissolve'
+        ? 'dissolve' : smilMap[dp['type']];
+    else if (dp['transition-style']) {
+      const st = dp['transition-style'];
+      transEffect = styleMap2[st] ||
+        (st.startsWith('fade') ? 'fade'
+          : st.startsWith('move') ? 'push'
+          : st.startsWith('uncover') ? 'wipe' : null);
+      if (!transEffect && st !== 'none')
+        skip('unsupported slide transition "' + st + '"');
+    }
+    const transition = transEffect
+      ? { effect: transEffect, duration: 500 } : null;
     const slide = { id: uid('slide'), name: xmlAttrOf(page, 'name') || '',
       background: masterBg.get(xmlAttrOf(page, 'master-page-name')) || null,
-      notes: '', elements: [] };
+      notes: '', transition: transition, elements: [] };
     for (const child of xmlChildEls(page)) {
       if (child.local === 'notes') {
         const boxes = xmlFindAll(child, 'text-box');
@@ -1661,6 +1718,26 @@ function renderProps() {
       'Click an element to select it. Drag to move, drag the blue corner to resize. ' +
       'Double-click text to edit it in place. Delete key removes the selection; ' +
       'arrow keys nudge it.'));
+    const slide = current();
+    if (slide) {
+      const r = el('div', 'row'); panel.appendChild(r);
+      r.appendChild(el('label', null, 'Slide transition'));
+      const sel = el('select');
+      for (const fx of TRANSITION_EFFECTS) {
+        const o = el('option', null, fx); o.value = fx;
+        sel.appendChild(o);
+      }
+      sel.value = slide.transition ? slide.transition.effect : 'none';
+      sel.addEventListener('change', () => {
+        pushUndo();
+        slide.transition = sel.value === 'none' ? null
+          : { effect: sel.value,
+              duration: slide.transition
+                ? slide.transition.duration : 500 };
+        markDirty(); renderAll();
+      });
+      r.appendChild(sel);
+    }
     return;
   }
   function row() { const r = el('div', 'row'); panel.appendChild(r); return r; }
@@ -1873,11 +1950,19 @@ function initialAnimStep(slide) {
   const groups = animationGroups(slide);
   return (groups.length && groups[0].auto) ? 1 : 0;
 }
+let lastPresentIndex = -1;
 function renderPresent() {
   const holder = document.getElementById('presentHolder');
   holder.textContent = '';
-  holder.appendChild(renderSlideSurface(deck.slides[presentIndex], false, null,
-    presentAnimState(deck.slides[presentIndex])));
+  const surface = renderSlideSurface(deck.slides[presentIndex], false, null,
+    presentAnimState(deck.slides[presentIndex]));
+  const trans = deck.slides[presentIndex].transition;
+  if (trans && presentIndex !== lastPresentIndex) {
+    surface.classList.add('trans-play-' + trans.effect);
+    surface.style.animationDuration = trans.duration + 'ms';
+  }
+  lastPresentIndex = presentIndex;
+  holder.appendChild(surface);
   document.getElementById('presentCounter').textContent =
     (presentIndex + 1) + ' / ' + deck.slides.length;
   const notes = document.getElementById('presentNotes');
@@ -2094,6 +2179,7 @@ globalThis.SlidesApp = {
   THEMES, SLIDE_W, SLIDE_H, ODP_MIMETYPE,
   createDeck, createSlide, createTextElement, createShapeElement, createImageElement,
   createTableElement, animationGroups, normalizeAnim,
+  TRANSITION_EFFECTS, normalizeTransition,
   normalizeDeck, normalizeElement, serializeDeck, parseDeck, slideTitle,
   setDeck, addSlide, duplicateSlide, deleteSlide, moveSlide,
   addElement, deleteElement, duplicateElement, moveElementZ,

@@ -2077,10 +2077,15 @@ function cleanSheetExtras(raw) {
     if (Array.isArray(raw.condFormats))
         extras.condFormats = raw.condFormats.filter(r =>
             r && cleanBounds(r.range) &&
-            ['>','<','>=','<=','=','<>','between','contains'].includes(r.op))
+            ['>','<','>=','<=','=','<>','between','contains',
+             'colorscale','databar'].includes(r.op))
             .map(r => ({ range: cleanBounds(r.range), op: r.op,
                 value: r.value === undefined ? '' : r.value,
                 value2: r.value2 === undefined ? '' : r.value2,
+                minColor: cleanHexColor(r.minColor, '#f8696b'),
+                midColor: cleanHexColor(r.midColor, ''),
+                maxColor: cleanHexColor(r.maxColor, '#63be7b'),
+                barColor: cleanHexColor(r.barColor, '#638ec6'),
                 style: (r.style && typeof r.style === 'object') ? {
                     backgroundColor: typeof r.style.backgroundColor === 'string' ? r.style.backgroundColor : '',
                     color: typeof r.style.color === 'string' ? r.style.color : '',
@@ -2327,6 +2332,80 @@ function setFreeze(rows, cols, sheet) {
     sheet.freeze = { rows: Math.max(0, Math.min(ROWS - 1, rows | 0)),
                      cols: Math.max(0, Math.min(COLS - 1, cols | 0)) };
     return sheet.freeze;
+}
+function cleanHexColor(v, fallback) {
+    return (typeof v === 'string' && /^#[0-9a-fA-F]{6}$/.test(v))
+        ? v.toLowerCase() : fallback;
+}
+function parseHexColor(v) {
+    const m = /^#([0-9a-fA-F]{6})$/.exec(String(v || ''));
+    if (!m) return null;
+    const n = parseInt(m[1], 16);
+    return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function mixColors(c1, c2, t) {
+    const a = parseHexColor(c1), b = parseHexColor(c2);
+    if (!a || !b) return c1;
+    const ch = i => Math.round(a[i] + (b[i] - a[i]) *
+        Math.max(0, Math.min(1, t))).toString(16).padStart(2, '0');
+    return '#' + ch(0) + ch(1) + ch(2);
+}
+/* Numeric min/max over a conditional-format rule's range. */
+function condRangeStats(rule, sheet) {
+    sheet = sheet || curSheet();
+    let min = Infinity, max = -Infinity;
+    for (let r = rule.range.startRow; r <= rule.range.endRow; r++)
+        for (let c = rule.range.startCol; c <= rule.range.endCol; c++) {
+            const cell = sheet.cells[getCellRef(r, c)];
+            const v = cell ? cell.display : null;
+            if (typeof v === 'number' && isFinite(v)) {
+                if (v < min) min = v;
+                if (v > max) max = v;
+            }
+        }
+    return isFinite(min) ? { min, max } : null;
+}
+function colorScaleColor(rule, value, stats) {
+    if (typeof value !== 'number' || !isFinite(value) || !stats)
+        return null;
+    const span = stats.max - stats.min;
+    const t = span === 0 ? 0.5
+        : Math.max(0, Math.min(1, (value - stats.min) / span));
+    const minC = rule.minColor || '#f8696b';
+    const maxC = rule.maxColor || '#63be7b';
+    if (rule.midColor)
+        return t < 0.5 ? mixColors(minC, rule.midColor, t * 2)
+                       : mixColors(rule.midColor, maxC, (t - 0.5) * 2);
+    return mixColors(minC, maxC, t);
+}
+function dataBarFraction(rule, value, stats) {
+    if (typeof value !== 'number' || !isFinite(value) || !stats)
+        return null;
+    const lo = Math.min(0, stats.min), hi = Math.max(0, stats.max);
+    if (hi === lo) return 0;
+    return Math.max(0, Math.min(1, (value - lo) / (hi - lo)));
+}
+/* Colour-scale background / data-bar for one cell, or null. */
+function condVisualFor(row, col, value, sheet) {
+    const extras = sheetExtras(sheet || curSheet());
+    let visual = null;
+    for (const rule of extras.condFormats) {
+        const r = rule.range;
+        if (row < r.startRow || row > r.endRow ||
+            col < r.startCol || col > r.endCol) continue;
+        if (rule.op === 'colorscale') {
+            const bg = colorScaleColor(rule, value,
+                condRangeStats(rule, sheet || curSheet()));
+            if (bg) visual = { backgroundColor: bg };
+        } else if (rule.op === 'databar') {
+            const frac = dataBarFraction(rule, value,
+                condRangeStats(rule, sheet || curSheet()));
+            if (frac !== null)
+                visual = { barFraction: frac,
+                           barColor: rule.barColor || '#638ec6' };
+        }
+    }
+    return visual;
 }
 function condFormatMatches(rule, value) {
     const num = v => (typeof v === 'number' ? v : parseFloat(v));
@@ -2618,8 +2697,20 @@ function setFilterCriteria() {
 }
 function addConditionalFormat() {
     const b = selectionBounds(); if (!b) return;
-    const cond = prompt('Condition — e.g. >100, <0, between 10 and 20, contains:late, =done:', '>100');
+    const cond = prompt('Condition — e.g. >100, <0, between 10 and 20, contains:late, =done, colorscale, databar:', '>100');
     if (cond === null) return;
+    if (/^\s*colorscale\s*$/i.test(cond) || /^\s*databar\s*$/i.test(cond)) {
+        pushUndo();
+        const isScale = /colorscale/i.test(cond);
+        sheetExtras(curSheet()).condFormats.push(isScale
+            ? { range: Object.assign({}, b), op: 'colorscale',
+                minColor: '#f8696b', midColor: '#ffeb84',
+                maxColor: '#63be7b', style: {} }
+            : { range: Object.assign({}, b), op: 'databar',
+                barColor: '#638ec6', style: {} });
+        afterExtrasChange(isScale ? 'Colour scale added' : 'Data bars added');
+        return;
+    }
     const colour = prompt('Background colour (name or #hex):', '#f9e79f');
     if (colour === null) return;
     let rule = null;
@@ -2703,6 +2794,16 @@ function renderCell(row, col) {
         if (cond.backgroundColor) div.style.backgroundColor = cond.backgroundColor;
         if (cond.color) div.style.color = cond.color;
         if (cond.fontWeight) div.style.fontWeight = cond.fontWeight;
+    }
+    const visual = condVisualFor(row, col, cell.display);
+    if (visual && visual.backgroundColor)
+        div.style.backgroundColor = visual.backgroundColor;
+    if (visual && visual.barFraction !== undefined) {
+        const pct = Math.round(visual.barFraction * 100);
+        div.style.backgroundImage = 'linear-gradient(to right, ' +
+            visual.barColor + ' ' + pct + '%, transparent ' + pct + '%)';
+    } else {
+        div.style.backgroundImage = '';
     }
 }
 function renderAllCells() {
@@ -4103,10 +4204,44 @@ function buildODSEntries() {
                                   format: format || {}, condRules: condRules || [] });
         return cellStyles.get(key).name;
     };
+    // Colour scales / data bars: LibreOffice calcext extension.
+    // The container must be the last child of table:table or
+    // LibreOffice silently drops it.
+    const calcextForSheet = (sheet) => {
+        const rules = [];
+        for (const rule of sheetExtras(sheet).condFormats) {
+            if (rule.op !== 'colorscale' && rule.op !== 'databar') continue;
+            const addr = odfRangeAddress(sheet.name, rule.range.startRow,
+                rule.range.startCol, rule.range.endRow, rule.range.endCol);
+            if (rule.op === 'colorscale') {
+                let entries = '<calcext:color-scale-entry calcext:type="minimum" calcext:value="0" calcext:color="' +
+                    (rule.minColor || '#f8696b') + '"/>';
+                if (rule.midColor)
+                    entries += '<calcext:color-scale-entry calcext:type="percentile" calcext:value="50" calcext:color="' +
+                        rule.midColor + '"/>';
+                entries += '<calcext:color-scale-entry calcext:type="maximum" calcext:value="0" calcext:color="' +
+                    (rule.maxColor || '#63be7b') + '"/>';
+                rules.push('<calcext:conditional-format calcext:target-range-address="' +
+                    xmlAttr(addr) + '"><calcext:color-scale>' + entries +
+                    '</calcext:color-scale></calcext:conditional-format>');
+            } else {
+                rules.push('<calcext:conditional-format calcext:target-range-address="' +
+                    xmlAttr(addr) + '"><calcext:data-bar calcext:min-length="0%" calcext:max-length="100%" calcext:positive-color="' +
+                    (rule.barColor || '#638ec6') + '">' +
+                    '<calcext:data-bar-entry calcext:type="minimum" calcext:value="0"/>' +
+                    '<calcext:data-bar-entry calcext:type="maximum" calcext:value="0"/>' +
+                    '</calcext:data-bar></calcext:conditional-format>');
+            }
+        }
+        return rules.length
+            ? '<calcext:conditional-formats>' + rules.join('') +
+              '</calcext:conditional-formats>' : '';
+    };
     const condRulesFor = (sheet, r, c) => sheetExtras(sheet).condFormats.filter(rule =>
         r >= rule.range.startRow && r <= rule.range.endRow &&
         c >= rule.range.startCol && c <= rule.range.endCol &&
-        rule.op !== 'contains'); // no ODF cell-content() form for contains
+        rule.op !== 'contains' && rule.op !== 'colorscale' &&
+        rule.op !== 'databar'); // visual rules go in calcext below
     const chartObjects = []; // {path, contentXml}
     let tablesXml = '', columnStylesXml = '';
     sheets.forEach((sheet, si) => {
@@ -4240,7 +4375,8 @@ function buildODSEntries() {
                 '</draw:frame></table:table-cell></table:table-row>';
         });
         tablesXml += '<table:table table:name="' + xmlAttr(sheet.name) + '">' +
-            columnsXml + rowsXml + framesXml + '</table:table>';
+            columnsXml + rowsXml + framesXml +
+            calcextForSheet(sheet) + '</table:table>';
     });
     // Named ranges + AutoFilter database ranges.
     let namedXml = '';
@@ -4316,7 +4452,8 @@ function buildODSEntries() {
         'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" ' +
         'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" ' +
         'xmlns:xlink="http://www.w3.org/1999/xlink" ' +
-        'xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2"';
+        'xmlns:of="urn:oasis:names:tc:opendocument:xmlns:of:1.2" ' +
+        'xmlns:calcext="urn:org:documentfoundation:names:experimental:calc:xmlns:calcext:1.0"';
     const contentXml = '<?xml version="1.0" encoding="UTF-8"?>\n' +
         '<office:document-content ' + ns + ' office:version="1.2">' +
         '<office:automatic-styles>' + numStylesXml + columnStylesXml + cellStylesXml +
@@ -4946,6 +5083,31 @@ function parseODSContent(contentXml, stylesXml, chartObjects, settingsXml) {
             backgroundColor: applied.backgroundColor || '',
             color: applied.color || '',
             fontWeight: applied.fontWeight || '' } }, rule));
+    }
+    for (const cf of odsEls(doc, 'conditional-format')) {
+        const addr = parseOdfRangeAddress(
+            odsAttr(cf, 'target-range-address'));
+        if (!addr || addr.sheet !== sheetName) continue;
+        const range = { startRow: addr.r1, startCol: addr.c1,
+                        endRow: addr.r2, endCol: addr.c2 };
+        const scale = odsChildEls(cf, 'color-scale')[0];
+        const bar = odsChildEls(cf, 'data-bar')[0];
+        if (scale) {
+            const entries = odsChildEls(scale, 'color-scale-entry');
+            const byType = t => entries.find(e =>
+                odsAttr(e, 'type') === t);
+            const minE = byType('minimum'), maxE = byType('maximum');
+            const midE = entries.find(e =>
+                ['percentile','percent','value'].includes(odsAttr(e, 'type')));
+            outCond.push({ range, op: 'colorscale', style: {},
+                minColor: cleanHexColor(minE && odsAttr(minE, 'color'), '#f8696b'),
+                midColor: cleanHexColor(midE && odsAttr(midE, 'color'), ''),
+                maxColor: cleanHexColor(maxE && odsAttr(maxE, 'color'), '#63be7b') });
+        } else if (bar) {
+            outCond.push({ range, op: 'databar', style: {},
+                barColor: cleanHexColor(odsAttr(bar, 'positive-color'),
+                    '#638ec6') });
+        }
     }
     sheetsOut.push({ name: sheetName, cells: outCells, charts: sheetCharts,
                      colWidths, merges: outMerges, condFormats: outCond });
@@ -5965,7 +6127,8 @@ window.SheetApp = {
     dateToSerial, serialToParts, parseDateLiteral, formatDateSerial,
     loadStateData, sheetIsEmpty, workbookIsEmpty,
     mergeCells, unmergeCells, mergeAt, setFreeze, condFormatMatches,
-    condStyleFor, filterHiddenRows, defineNamedRange, computePivot,
+    condStyleFor, condVisualFor, colorScaleColor, dataBarFraction,
+    condRangeStats, mixColors, filterHiddenRows, defineNamedRange, computePivot,
     refreshPivot, cleanSheetExtras,
     get namedRanges() { return namedRanges; }
 };

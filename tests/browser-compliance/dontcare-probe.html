@@ -1,0 +1,352 @@
+<!DOCTYPE html><meta charset=utf-8>
+<title>LenaOS don't-care list probe</title>
+<script src="/resources/testharness.js"></script>
+<script src="/resources/testharnessreport.js"></script>
+<body><x-probe id=pre data-x="init"></x-probe>
+<script>
+// Stage-2 don't-care list verification: Temporal, Intl,
+// WeakMap, Atomics, custom elements, shadow DOM, service
+// workers, WebRTC/XR, IndexedDB, WASM, workers, editing,
+// SVG, MathML. Run with the compliance harness wpt mode
+// against a WPT checkout root (for testharness.js).
+test(function () {
+  var k = {}, m = new WeakMap();
+  m.set(k, 42);
+  assert_equals(m.get(k), 42);
+  assert_true(m.has(k));
+  assert_true(m.delete(k));
+  assert_equals(m.get(k), undefined);
+  var s = new WeakSet([k]);
+  assert_true(s.has(k));
+  assert_throws_js(TypeError, function () { m.set(1, 2); });
+}, 'WeakMap/WeakSet');
+
+test(function () {
+  var ta = new Int32Array(new SharedArrayBuffer(16));
+  Atomics.store(ta, 0, 5);
+  assert_equals(Atomics.add(ta, 0, 3), 5);
+  assert_equals(Atomics.load(ta, 0), 8);
+  assert_equals(Atomics.compareExchange(ta, 0, 8, 9), 8);
+  assert_equals(ta[0], 9);
+  assert_equals(Atomics.notify(ta, 0), 0);
+  assert_true(Atomics.isLockFree(4));
+  assert_throws_js(TypeError, function () {
+    Atomics.wait(ta, 0, 9);
+  });
+}, 'Atomics/SharedArrayBuffer');
+
+test(function () {
+  assert_equals(new Intl.NumberFormat('en-GB').format(1234567.891),
+    '1,234,567.891');
+  assert_equals(new Intl.NumberFormat('de-DE').format(1234.5),
+    '1.234,5');
+  assert_equals(new Intl.NumberFormat('en-GB',
+    { style: 'currency', currency: 'GBP' }).format(12.5),
+    '£12.50');
+  assert_equals(new Intl.NumberFormat('en-GB',
+    { style: 'percent' }).format(0.42), '42%');
+  var d = new Date(Date.UTC(2026, 11, 15, 13, 5, 9));
+  assert_equals(new Intl.DateTimeFormat('en-GB',
+    { dateStyle: 'long', timeZone: 'UTC' }).format(d),
+    '15 December 2026');
+  assert_equals(new Intl.DateTimeFormat('en-GB',
+    { day: 'numeric', month: 'numeric', year: 'numeric',
+      timeZone: 'UTC' }).format(d), '15/12/2026');
+  assert_equals(new Intl.ListFormat('en-GB')
+    .format(['a', 'b', 'c']), 'a, b, and c');
+  assert_equals(new Intl.PluralRules('en-GB').select(1), 'one');
+  assert_equals(new Intl.PluralRules('en-GB').select(2), 'other');
+  assert_equals(new Intl.RelativeTimeFormat('en-GB')
+    .format(-3, 'day'), '3 days ago');
+  assert_equals(new Intl.Collator('en-GB').compare('a', 'b'), -1);
+  assert_array_equals(Intl.getCanonicalLocales('en-gb'),
+    ['en-GB']);
+}, 'Intl');
+
+test(function () {
+  var d = Temporal.PlainDate.from('2026-12-15');
+  assert_equals(d.dayOfWeek, 2); // Tuesday
+  assert_equals(d.add({ days: 20 }).toString(), '2027-01-04');
+  assert_equals(d.add({ months: 1 }).toString(), '2027-01-15');
+  assert_equals(Temporal.PlainDate.from('2024-01-31')
+    .add({ months: 1 }).toString(), '2024-02-29');
+  assert_equals(d.until('2027-01-15',
+    { largestUnit: 'month' }).toString(), 'P1M');
+  assert_equals(d.since('2026-12-01').days, 14);
+  var dt = Temporal.PlainDateTime.from('2026-12-15T23:30:00');
+  assert_equals(dt.add({ hours: 2 }).toString(),
+    '2026-12-16T01:30:00');
+  var dur = Temporal.Duration.from('P1DT2H30M');
+  assert_equals(dur.total('hour'), 26.5);
+  assert_equals(dur.toString(), 'P1DT2H30M');
+  var inst = Temporal.Instant.from('2026-12-15T12:00:00Z');
+  assert_equals(inst.add({ hours: 1 }).toString(),
+    '2026-12-15T13:00:00.000Z');
+  var zdt = Temporal.ZonedDateTime.from(
+    '2026-12-15T12:00:00[+01:00]');
+  assert_equals(zdt.offset, '+01:00');
+  assert_equals(zdt.toInstant().toString(),
+    '2026-12-15T11:00:00.000Z');
+  assert_equals(zdt.add({ days: 1 }).day, 16);
+  assert_throws_js(RangeError, function () {
+    Temporal.ZonedDateTime.from(
+      '2026-12-15T12:00:00[Europe/London]');
+  });
+  assert_equals(Temporal.PlainTime.from('13:05:09')
+    .add({ minutes: 55 }).toString(), '14:00:09');
+}, 'Temporal');
+
+var events = [];
+class XProbe extends HTMLElement {
+  static get observedAttributes() { return ['data-x']; }
+  constructor() {
+    super();
+    var root = this.attachShadow({ mode: 'open' });
+    root.innerHTML = '<span>shadow</span>';
+  }
+  connectedCallback() { events.push('connected:' + this.id); }
+  disconnectedCallback() {
+    events.push('disconnected:' + this.id);
+  }
+  attributeChangedCallback(name, oldValue, newValue) {
+    events.push('attr:' + name + ':' + oldValue + '->' +
+      newValue);
+  }
+}
+test(function () {
+  customElements.define('x-probe', XProbe);
+  var pre = document.getElementById('pre');
+  assert_true(pre instanceof XProbe);
+  assert_true(pre instanceof HTMLElement);
+  assert_equals(pre.shadowRoot.querySelector('span')
+    .textContent, 'shadow');
+  assert_equals(pre.shadowRoot.host, pre);
+  assert_true(events.indexOf('connected:pre') !== -1);
+  assert_true(events.indexOf('attr:data-x:null->init') !== -1);
+  var el = document.createElement('x-probe');
+  el.id = 'made';
+  document.body.appendChild(el);
+  el.setAttribute('data-x', '1');
+  el.remove();
+  assert_true(events.indexOf('connected:made') !== -1);
+  assert_true(events.indexOf('attr:data-x:null->1') !== -1);
+  assert_true(events.indexOf('disconnected:made') !== -1);
+  var direct = new XProbe();
+  assert_equals(direct.tagName, 'X-PROBE');
+  assert_equals(customElements.get('x-probe'), XProbe);
+  assert_equals(customElements.getName(XProbe), 'x-probe');
+  var closed = document.createElement('div');
+  var closedRoot = closed.attachShadow({ mode: 'closed' });
+  assert_equals(closed.shadowRoot, null);
+  assert_equals(closedRoot.mode, 'closed');
+  assert_throws_dom('NotSupportedError', function () {
+    document.createElement('input')
+      .attachShadow({ mode: 'open' });
+  });
+}, 'custom elements + shadow DOM');
+
+async_test(function (t) {
+  customElements.whenDefined('x-probe').then(
+    t.step_func_done(function (ctor) {
+      assert_equals(ctor, XProbe);
+    }));
+}, 'customElements.whenDefined');
+
+async_test(function (t) {
+  navigator.serviceWorker.register('/sw.js').then(
+    t.step_func(function (reg) {
+      assert_equals(reg.active.state, 'activated');
+      return navigator.serviceWorker.ready;
+    })).then(t.step_func_done(function (reg) {
+      assert_true(!!reg);
+      assert_equals(navigator.serviceWorker.controller, null);
+    }));
+}, 'service worker registration');
+
+async_test(function (t) {
+  navigator.xr.isSessionSupported('immersive-vr').then(
+    t.step_func_done(function (supported) {
+      assert_false(supported);
+    }));
+}, 'WebXR presence');
+
+async_test(function (t) {
+  var open = indexedDB.open('probe-db', 1);
+  open.onupgradeneeded = function () {
+    var db = open.result;
+    var store = db.createObjectStore('items',
+      { keyPath: 'id', autoIncrement: true });
+    store.createIndex('byName', 'name');
+  };
+  open.onsuccess = t.step_func(function () {
+    var db = open.result;
+    var tx = db.transaction('items', 'readwrite');
+    var store = tx.objectStore('items');
+    store.put({ name: 'alpha' });
+    store.put({ name: 'beta' });
+    tx.oncomplete = t.step_func(function () {
+      var read = db.transaction('items')
+        .objectStore('items');
+      var all = read.getAll();
+      all.onsuccess = t.step_func(function () {
+        assert_equals(all.result.length, 2);
+        assert_equals(all.result[0].name, 'alpha');
+        var byName = read.index('byName').get('beta');
+        byName.onsuccess = t.step_func_done(function () {
+          assert_equals(byName.result.name, 'beta');
+          assert_equals(byName.result.id, 2);
+        });
+      });
+    });
+  });
+  open.onerror = t.unreached_func('indexedDB open failed');
+}, 'IndexedDB');
+
+var ADD = [0,97,115,109,1,0,0,0,1,7,1,96,2,127,127,1,127,3,2,1,0,7,7,1,3,97,100,100,0,0,10,9,1,7,0,32,0,32,1,106,11];
+var FIB = [0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,2,1,0,7,7,1,3,102,105,98,0,0,10,30,1,28,0,32,0,65,2,72,4,127,32,0,5,32,0,65,1,107,16,0,32,0,65,2,107,16,0,106,11,11];
+var MEM = [0,97,115,109,1,0,0,0,1,6,1,96,1,127,1,127,3,3,2,0,0,5,3,1,0,1,7,25,3,6,109,101,109,111,114,121,2,0,6,98,121,116,101,65,116,0,0,3,115,117,109,0,1,10,48,2,7,0,32,0,45,0,0,11,38,1,2,127,2,64,3,64,32,1,32,0,78,13,1,32,2,32,1,45,0,0,106,33,2,32,1,65,1,106,33,1,12,0,11,11,32,2,11,11,11,1,0,65,0,11,5,104,101,108,108,111];
+var IMP = [0,97,115,109,1,0,0,0,1,10,2,96,1,127,1,127,96,0,1,127,2,11,1,3,101,110,118,3,105,110,99,0,0,3,3,2,0,1,6,6,1,127,1,65,42,11,7,28,3,7,99,97,108,108,73,110,99,0,1,4,98,117,109,112,0,2,7,99,111,117,110,116,101,114,3,0,10,23,2,9,0,32,0,16,0,65,1,106,11,11,0,35,0,65,1,106,36,0,35,0,11];
+async_test(function (t) {
+  assert_true(WebAssembly.validate(new Uint8Array(ADD)));
+  assert_false(WebAssembly.validate(new Uint8Array([1, 2, 3])));
+  WebAssembly.instantiate(new Uint8Array(ADD)).then(
+    t.step_func(function (result) {
+      assert_equals(result.instance.exports.add(20, 22), 42);
+      return WebAssembly.instantiate(new Uint8Array(FIB));
+    })).then(t.step_func(function (result) {
+      assert_equals(result.instance.exports.fib(15), 610);
+      return WebAssembly.instantiate(new Uint8Array(MEM));
+    })).then(t.step_func(function (result) {
+      var ex = result.instance.exports;
+      assert_equals(ex.byteAt(0), 104); // 'h'
+      assert_equals(ex.sum(5), 532);    // hello
+      assert_equals(ex.memory.buffer.byteLength, 65536);
+      assert_equals(ex.memory.grow(1), 1);
+      assert_equals(ex.memory.buffer.byteLength, 131072);
+      return WebAssembly.instantiate(new Uint8Array(IMP), {
+        env: { inc: function (x) { return x + 100; } }
+      });
+    })).then(t.step_func_done(function (result) {
+      var ex = result.instance.exports;
+      assert_equals(ex.callInc(1), 102);
+      assert_equals(ex.counter.value, 42);
+      assert_equals(ex.bump(), 43);
+      assert_equals(ex.counter.value, 43);
+    })).catch(t.unreached_func('wasm failed'));
+}, 'WebAssembly');
+
+async_test(function (t) {
+  var code = 'var n = 0;' +
+    'onmessage = function (e) { n += e.data;' +
+    ' postMessage(n); };';
+  var worker = new Worker(URL.createObjectURL(
+    new Blob([code], { type: 'text/javascript' })));
+  var replies = [];
+  worker.onmessage = t.step_func(function (event) {
+    replies.push(event.data);
+    if (replies.length === 1) {
+      worker.postMessage(2);
+    } else {
+      assert_array_equals(replies, [40, 42]);
+      worker.terminate();
+      t.done();
+    }
+  });
+  worker.onerror = t.unreached_func('worker error');
+  worker.postMessage(40);
+}, 'Worker (blob URL)');
+
+async_test(function (t) {
+  var channel = new MessageChannel();
+  channel.port2.onmessage = function (event) {
+    channel.port2.postMessage(event.data + 1);
+  };
+  channel.port1.onmessage = t.step_func_done(function (event) {
+    assert_equals(event.data, 42);
+  });
+  channel.port1.postMessage(41);
+}, 'MessageChannel');
+
+async_test(function (t) {
+  var a = new BroadcastChannel('probe-chan');
+  var b = new BroadcastChannel('probe-chan');
+  b.onmessage = t.step_func_done(function (event) {
+    assert_equals(event.data, 'ping');
+    a.close(); b.close();
+  });
+  a.postMessage('ping');
+}, 'BroadcastChannel');
+
+async_test(function (t) {
+  var pc1 = new RTCPeerConnection();
+  var pc2 = new RTCPeerConnection();
+  var channel = pc1.createDataChannel('chat');
+  pc2.ondatachannel = t.step_func(function (event) {
+    event.channel.onmessage = t.step_func(function (msg) {
+      assert_equals(msg.data, 'hello rtc');
+      event.channel.send('reply');
+    });
+  });
+  channel.onmessage = t.step_func_done(function (msg) {
+    assert_equals(msg.data, 'reply');
+    pc1.close(); pc2.close();
+  });
+  channel.onopen = function () { channel.send('hello rtc'); };
+  pc1.createOffer().then(function (offer) {
+    return pc1.setLocalDescription(offer).then(function () {
+      return pc2.setRemoteDescription(offer);
+    });
+  }).then(function () {
+    return pc2.createAnswer();
+  }).then(function (answer) {
+    return pc2.setLocalDescription(answer).then(function () {
+      return pc1.setRemoteDescription(answer);
+    });
+  }).catch(t.unreached_func('rtc signalling failed'));
+}, 'WebRTC data channel loopback');
+
+test(function () {
+  var div = document.createElement('div');
+  div.innerHTML = '<svg><rect x="10" y="20" width="30" ' +
+    'height="40"></rect><circle cx="100" cy="50" r="25">' +
+    '</circle></svg>';
+  document.body.appendChild(div);
+  var rect = div.querySelector('rect');
+  var box = rect.getBBox();
+  assert_equals(box.x, 10);
+  assert_equals(box.width, 30);
+  assert_equals(box.height, 40);
+  var circleBox = div.querySelector('circle').getBBox();
+  assert_equals(circleBox.x, 75);
+  assert_equals(circleBox.width, 50);
+  assert_true(rect instanceof SVGElement);
+}, 'SVG geometry');
+
+test(function () {
+  var div = document.createElement('div');
+  div.innerHTML = '<math><mi>x</mi><mo>+</mo><mn>1</mn></math>';
+  document.body.appendChild(div);
+  var math = div.querySelector('math');
+  assert_true(!!math);
+  assert_true(math instanceof MathMLElement);
+  assert_equals(math.namespaceURI,
+    'http://www.w3.org/1998/Math/MathML');
+}, 'MathML element');
+
+test(function () {
+  var div = document.createElement('div');
+  div.contentEditable = 'true';
+  div.textContent = 'hello';
+  document.body.appendChild(div);
+  assert_true(document.queryCommandSupported('bold'));
+  assert_true(document.queryCommandSupported('insertText'));
+  var range = new Range();
+  range.selectNodeContents(div);
+  assert_equals(range.toString(), 'hello');
+  var selection = getSelection();
+  selection.removeAllRanges();
+  selection.addRange(range);
+  assert_equals(selection.toString(), 'hello');
+}, 'editing surface');
+</script>
+</body>

@@ -307,6 +307,8 @@
                 <button type="button" onclick="openFind(false)" title="Find and replace (Ctrl/Cmd+F)">Find</button>
                 <button type="button" onclick="insertTOC()" title="Insert/update table of contents from headings">Contents</button>
                 <button type="button" id="trackToggle" onclick="toggleTracking()" title="Track changes: typed text becomes insertions, deletions are marked">Track</button>
+                <button type="button" onclick="resolveNextTracked(true)" title="Accept the next tracked change">Accept next</button>
+                <button type="button" onclick="resolveNextTracked(false)" title="Reject the next tracked change">Reject next</button>
                 <button type="button" onclick="acceptAllTracked()" title="Accept all tracked changes">Accept all</button>
                 <button type="button" onclick="rejectAllTracked()" title="Reject all tracked changes">Reject all</button>
                 <button type="button" onclick="addComment()" title="Comment on the selected text">Comment</button>
@@ -618,8 +620,9 @@
                     keep = /^[\w\s,'-]+$/.test(value);
                 } else if ((tag === 'INS' || tag === 'DEL' || tag === 'SPAN') &&
                            (name === 'data-author' || name === 'data-date' ||
-                            name === 'data-comment' || name === 'data-resolved')) {
-                    keep = value.length <= 2000;
+                            name === 'data-comment' || name === 'data-resolved' ||
+                            name === 'data-replies')) {
+                    keep = value.length <= (name === 'data-replies' ? 8000 : 2000);
                 } else if (name === 'id' && /^(H[1-6]|DIV)$/.test(tag)) {
                     keep = /^toc-[\w-]+$/.test(value);
                 } else if (name === 'contenteditable') {
@@ -683,6 +686,61 @@
             return String(html)
                 .replace(/<ins\b[^>]*>[\s\S]*?<\/ins>/gi, '')
                 .replace(/<del\b[^>]*>([\s\S]*?)<\/del>/gi, '$1');
+        }
+        /* One-by-one review: resolve only the first tracked change
+           in document order, leaving the rest marked. */
+        function countTrackedChanges(html) {
+            var m = String(html).match(/<(ins|del)\b[^>]*>/gi);
+            return m ? m.length : 0;
+        }
+        function resolveNextTrackedChange(html, accept) {
+            var src = String(html);
+            var re = /<(ins|del)\b[^>]*>([\s\S]*?)<\/\1>/i;
+            var m = re.exec(src);
+            if (!m) return { html: src, changed: false, kind: null,
+                             text: '', remaining: 0 };
+            var keepInner = (m[1].toLowerCase() === 'ins') === !!accept;
+            var out = src.slice(0, m.index) + (keepInner ? m[2] : '') +
+                src.slice(m.index + m[0].length);
+            return { html: out, changed: true,
+                     kind: m[1].toLowerCase() === 'ins'
+                         ? 'insertion' : 'deletion',
+                     text: m[2].replace(/<[^>]+>/g, ''),
+                     remaining: countTrackedChanges(out) };
+        }
+        /* Comment replies thread: data-replies holds a JSON array
+           of {author, date, text} on the comment span. */
+        function parseCommentReplies(attr) {
+            try {
+                var v = JSON.parse(attr || '[]');
+                return Array.isArray(v) ? v.filter(function (r) {
+                    return r && typeof r.text === 'string';
+                }) : [];
+            } catch (e) { return []; }
+        }
+        function addCommentReply(html, index, reply) {
+            var src = String(html);
+            var re = /<span\b[^>]*class="[^"]*\bcomment\b[^"]*"[^>]*>/gi;
+            var m, i = 0;
+            while ((m = re.exec(src)) !== null) {
+                if (i++ !== index) continue;
+                var tag = m[0];
+                var existing = /data-replies="([^"]*)"/.exec(tag);
+                var replies = parseCommentReplies(existing
+                    ? existing[1].replace(/&quot;/g, '"')
+                        .replace(/&amp;/g, '&') : '[]');
+                replies.push({ author: String(reply.author || ''),
+                    date: String(reply.date || ''),
+                    text: String(reply.text || '') });
+                var attr = ' data-replies="' +
+                    escapeHTML(JSON.stringify(replies)) + '"';
+                var newTag = existing
+                    ? tag.replace(/\s*data-replies="[^"]*"/, attr)
+                    : tag.replace(/>$/, attr + '>');
+                return src.slice(0, m.index) + newTag +
+                    src.slice(m.index + tag.length);
+            }
+            return src;
         }
         function stripComments(html) {
             return String(html).replace(
@@ -2940,6 +2998,12 @@
                             (child.getAttribute('data-date')
                                 ? '<dc:date>' + escapeXML(child.getAttribute('data-date')) + '</dc:date>' : '') +
                             '<text:p>' + escapeXML(child.getAttribute('data-comment') || '') + '</text:p>' +
+                            parseCommentReplies(child.getAttribute('data-replies'))
+                                .map(function (r) {
+                                    return '<text:p>\u21b3 ' +
+                                        escapeXML(r.author || '') + ': ' +
+                                        escapeXML(r.text) + '</text:p>';
+                                }).join('') +
                             '</office:annotation>';
                         return;
                     }
@@ -3694,11 +3758,22 @@
                 odfDescendants(contentDoc, 'annotation').forEach(function (ann) {
                     var creator = odfDescendants(ann, 'creator')[0];
                     var date = odfDescendants(ann, 'date')[0];
+                    var paras = odfDescendants(ann, 'p')
+                        .map(function (pp) { return pp.textContent; });
+                    var replies = [];
+                    var bodyParas = [];
+                    paras.forEach(function (para, pi) {
+                        var rm = pi > 0 &&
+                            /^\u21b3\s*([^:]*):\s*([\s\S]*)$/.exec(para);
+                        if (rm) replies.push({ author: rm[1], date: '',
+                                               text: rm[2] });
+                        else bodyParas.push(para);
+                    });
                     annotations[odfAttr(ann, 'name') || ''] = {
                         author: creator ? creator.textContent : '',
                         date: date ? date.textContent : '',
-                        text: odfDescendants(ann, 'p')
-                            .map(function (pp) { return pp.textContent; }).join('\n')
+                        replies: replies,
+                        text: bodyParas.join('\n')
                     };
                 });
 
@@ -3782,7 +3857,11 @@
                             out += '<span class="comment" data-author="' +
                                 escapeHTML(ann.author || '') + '" data-date="' +
                                 escapeHTML(ann.date || '') + '" data-comment="' +
-                                escapeHTML(ann.text || '') + '">';
+                                escapeHTML(ann.text || '') + '"' +
+                                (ann.replies && ann.replies.length
+                                    ? ' data-replies="' +
+                                      escapeHTML(JSON.stringify(ann.replies)) + '"'
+                                    : '') + '>';
                         } else if (local === 'annotation-end') {
                             out += '</span>';
                         } else if (local === 'change-start') {
@@ -4069,6 +4148,10 @@
                 parseDocumentFile: parseDocumentFile,
                 acceptTrackedChanges: acceptTrackedChanges,
                 rejectTrackedChanges: rejectTrackedChanges,
+                countTrackedChanges: countTrackedChanges,
+                resolveNextTrackedChange: resolveNextTrackedChange,
+                parseCommentReplies: parseCommentReplies,
+                addCommentReply: addCommentReply,
                 stripComments: stripComments,
                 extractHeadings: extractHeadings,
                 buildTocHTML: buildTocHTML, upsertTOC: upsertTOC
@@ -4369,6 +4452,17 @@
                 saveSelection(); markDirty();
             }
         });
+        function resolveNextTracked(accept) {
+            var result = resolveNextTrackedChange(editor.innerHTML, accept);
+            if (!result.changed) {
+                setStatus('No tracked changes'); return;
+            }
+            editor.innerHTML = result.html;
+            markDirty();
+            setStatus((accept ? 'Accepted' : 'Rejected') + ' ' +
+                result.kind + ' "' + result.text.slice(0, 40) + '" — ' +
+                result.remaining + ' remaining');
+        }
         function acceptAllTracked() {
             editor.innerHTML = acceptTrackedChanges(editor.innerHTML);
             markDirty(); setStatus('All tracked changes accepted');
@@ -4405,20 +4499,36 @@
             var comments = editor.querySelectorAll('.comment');
             if (!comments.length) { setStatus('No comments'); return; }
             var lines = Array.prototype.map.call(comments, function (c, i) {
-                return (i + 1) + '. ' + (c.getAttribute('data-author') || '') +
+                var line = (i + 1) + '. ' + (c.getAttribute('data-author') || '') +
                     ': ' + (c.getAttribute('data-comment') || '') +
                     (c.getAttribute('data-resolved') ? ' (resolved)' : '');
+                parseCommentReplies(c.getAttribute('data-replies'))
+                    .forEach(function (r) {
+                        line += '\n   \u21b3 ' + r.author + ': ' + r.text;
+                    });
+                return line;
             });
             alert(lines.join('\n'));
         }
         editor.addEventListener('click', function (e) {
             var c = e.target.closest ? e.target.closest('.comment') : null;
             if (!c) return;
+            var thread = parseCommentReplies(c.getAttribute('data-replies'))
+                .map(function (r) {
+                    return '\n\u21b3 ' + r.author + ': ' + r.text;
+                }).join('');
             var action = prompt(
                 (c.getAttribute('data-author') || '') + ': ' +
-                (c.getAttribute('data-comment') || '') +
-                '\n\nType "resolve" to resolve, "delete" to remove the comment, or Cancel:', '');
-            if (action === 'resolve') {
+                (c.getAttribute('data-comment') || '') + thread +
+                '\n\nType a reply, "resolve" to resolve, "delete" to remove the comment, or Cancel:', '');
+            if (action && action !== 'resolve' && action !== 'delete') {
+                ensureAuthor();
+                var replies = parseCommentReplies(c.getAttribute('data-replies'));
+                replies.push({ author: trackAuthor, date: nowIso(),
+                               text: action });
+                c.setAttribute('data-replies', JSON.stringify(replies));
+                markDirty(); setStatus('Reply added');
+            } else if (action === 'resolve') {
                 c.setAttribute('data-resolved', '1'); markDirty();
             } else if (action === 'delete') {
                 var parent = c.parentNode;

@@ -92,6 +92,9 @@ pub enum Pseudo {
     Not(Vec<Selector>),
     Is(Vec<Selector>),
     Where(Vec<Selector>),
+    /// :has(relative selector list): (leading combinator, selector).
+    Has(Vec<(Combinator, Selector)>),
+    FocusWithin,
     /// ::before/::after/::placeholder etc — parsed, never matches
     /// (generated content is not implemented).
     PseudoElement(String),
@@ -133,6 +136,12 @@ impl Compound {
                 Pseudo::Where(_) => {}
                 Pseudo::Not(sels) | Pseudo::Is(sels) => {
                     let best = sels.iter().map(|s| s.specificity()).max().unwrap_or((0, 0, 0));
+                    a += best.0;
+                    b += best.1;
+                    c += best.2;
+                }
+                Pseudo::Has(sels) => {
+                    let best = sels.iter().map(|(_, s)| s.specificity()).max().unwrap_or((0, 0, 0));
                     a += best.0;
                     b += best.1;
                     c += best.2;
@@ -461,7 +470,18 @@ pub fn split_top_level(s: &str, sep: char) -> Vec<String> {
     let mut depth = 0i32;
     let mut quote: u8 = 0;
     let mut cur = String::new();
+    let mut escaped = false;
     for ch in s.chars() {
+        if escaped {
+            cur.push(ch);
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote == 0 {
+            cur.push(ch);
+            escaped = true;
+            continue;
+        }
         if quote != 0 {
             cur.push(ch);
             if ch as u32 == quote as u32 {
@@ -1166,18 +1186,40 @@ fn make_pseudo(name: &str, arg: Option<&str>, pseudo_element: bool) -> Pseudo {
         "enabled" => Pseudo::Enabled,
         "link" | "any-link" => Pseudo::Link,
         "hover" => Pseudo::Hover,
-        "focus" | "focus-visible" | "focus-within" => Pseudo::Focus,
+        "focus" | "focus-visible" => Pseudo::Focus,
+        "focus-within" => Pseudo::FocusWithin,
         "active" => Pseudo::Active,
         "not" => Pseudo::Not(parse_selector_list(arg.unwrap_or(""))),
         "is" | "matches" => Pseudo::Is(parse_selector_list(arg.unwrap_or(""))),
         "where" => Pseudo::Where(parse_selector_list(arg.unwrap_or(""))),
-        "has" => Pseudo::Unknown(String::from(name)), // relational: not implemented
+        "has" => Pseudo::Has(parse_relative_selector_list(arg.unwrap_or(""))),
         _ => Pseudo::Unknown(String::from(name)),
     }
 }
 
 fn parse_selector_list(s: &str) -> Vec<Selector> {
     split_top_level(s, ',').iter().filter_map(|p| parse_selector(p.trim())).collect()
+}
+
+/// :has() argument: relative selectors, each optionally led by
+/// >, + or ~ (absent = descendant combinator).
+fn parse_relative_selector_list(s: &str) -> Vec<(Combinator, Selector)> {
+    split_top_level(s, ',')
+        .iter()
+        .filter_map(|p| {
+            let t = p.trim();
+            let (comb, rest) = if let Some(r) = t.strip_prefix('>') {
+                (Combinator::Child, r.trim())
+            } else if let Some(r) = t.strip_prefix('+') {
+                (Combinator::AdjacentSibling, r.trim())
+            } else if let Some(r) = t.strip_prefix('~') {
+                (Combinator::GeneralSibling, r.trim())
+            } else {
+                (Combinator::Descendant, t)
+            };
+            parse_selector(rest).map(|sel| (comb, sel))
+        })
+        .collect()
 }
 
 // ---------------------------------------------------------------------
@@ -1779,6 +1821,18 @@ impl Cascade {
                 self.state.focus_path.as_deref() == Some(ctx.path)
                     || elem.get_attr("autofocus").is_some()
             }
+            Pseudo::FocusWithin => {
+                let focused = self.state.focus_path.as_deref().map(|f| {
+                    f == ctx.path
+                        || (!ctx.path.is_empty()
+                            && f.starts_with(&alloc::format!("{}/", ctx.path)))
+                        || ctx.path.is_empty()
+                }).unwrap_or(false);
+                focused || has_autofocus(elem)
+            }
+            Pseudo::Has(sels) => sels.iter().any(|(comb, sel)| {
+                self.match_has(*comb, sel, ancestors, ctx)
+            }),
             Pseudo::Not(sels) => !sels.iter().any(|s| self.matches(s, ancestors, ctx)),
             Pseudo::Is(sels) | Pseudo::Where(sels) => {
                 sels.iter().any(|s| self.matches(s, ancestors, ctx))
@@ -1786,6 +1840,78 @@ impl Cascade {
             Pseudo::PseudoElement(_) | Pseudo::Unknown(_) => false,
         }
     }
+}
+
+impl Cascade {
+    /// :has() matching: candidate elements are scoped by the
+    /// leading combinator relative to ctx, then the relative
+    /// selector is matched against each candidate with its real
+    /// ancestor chain (so `.a .b` inside :has works).
+    fn match_has(
+        &self,
+        comb: Combinator,
+        sel: &Selector,
+        ancestors: &[ElemCtx],
+        ctx: &ElemCtx,
+    ) -> bool {
+        // (candidate, its ancestor chain)
+        let mut candidates: Vec<(ElemCtx, Vec<ElemCtx>)> = Vec::new();
+        match comb {
+            Combinator::Child => {
+                let mut chain: Vec<ElemCtx> = ancestors.to_vec();
+                chain.push(*ctx);
+                for sib in element_siblings(ctx.element) {
+                    candidates.push((sib, chain.clone()));
+                }
+            }
+            Combinator::Descendant => {
+                fn collect<'a>(
+                    cascade: &Cascade,
+                    sel: &Selector,
+                    parent: &ElemCtx<'a>,
+                    chain: &mut Vec<ElemCtx<'a>>,
+                ) -> bool {
+                    for sib in element_siblings(parent.element) {
+                        chain.push(*parent);
+                        let hit = cascade.matches(sel, chain, &sib)
+                            || collect(cascade, sel, &sib, chain);
+                        chain.pop();
+                        if hit {
+                            return true;
+                        }
+                    }
+                    false
+                }
+                let mut chain: Vec<ElemCtx> = ancestors.to_vec();
+                return collect(self, sel, ctx, &mut chain);
+            }
+            Combinator::AdjacentSibling | Combinator::GeneralSibling => {
+                let Some(parent) = ancestors.last() else {
+                    return false;
+                };
+                let sibs = element_siblings(parent.element);
+                let range: Vec<ElemCtx> = if comb == Combinator::AdjacentSibling {
+                    sibs.get(ctx.index + 1).copied().into_iter().collect()
+                } else {
+                    sibs.into_iter().skip(ctx.index + 1).collect()
+                };
+                for sib in range {
+                    candidates.push((sib, ancestors.to_vec()));
+                }
+            }
+        }
+        candidates
+            .iter()
+            .any(|(cand, chain)| self.matches(sel, chain, cand))
+    }
+}
+
+fn has_autofocus(elem: &Element) -> bool {
+    elem.get_attr("autofocus").is_some()
+        || elem.children.iter().any(|c| match c {
+            Node::Element(e) => has_autofocus(e),
+            _ => false,
+        })
 }
 
 /// HTML "disabled" concept (see html.rs is_disabled):

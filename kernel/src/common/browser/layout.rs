@@ -2167,7 +2167,8 @@ fn apply_declaration(
                                 "style" => styles.border_style[i] =
                                     inherited.border_style[i].clone(),
                                 "color" => styles.border_color[i] =
-                                    inherited.border_color[i],
+                                    inherited.border_color[i]
+                                        .or(inherited.color),
                                 _ => return,
                             }
                             true
@@ -2184,6 +2185,68 @@ fn apply_declaration(
         };
         if handled {
             return;
+        }
+    }
+    if low == "initial" || low == "unset" || low == "revert" {
+        // Reset to initial values for the properties we store
+        // (unset = inherit for inherited props, which already
+        // carry the parent's value in `styles`).
+        let side = match prop {
+            _ if prop.starts_with("border-top-") => Some(0),
+            _ if prop.starts_with("border-right-") => Some(1),
+            _ if prop.starts_with("border-bottom-") => Some(2),
+            _ if prop.starts_with("border-left-") => Some(3),
+            _ => None,
+        };
+        if let Some(i) = side {
+            if prop.ends_with("-width") {
+                styles.border_width[i] = String::from("medium");
+            } else if prop.ends_with("-style") {
+                styles.border_style[i] = String::from("none");
+            } else if prop.ends_with("-color") {
+                styles.border_color[i] = None;
+            }
+            return;
+        }
+        match prop {
+            "width" | "height" | "min-width" | "min-height"
+            | "max-width" | "max-height" | "top" | "right"
+            | "bottom" | "left" => {
+                match prop {
+                    "width" => styles.width = None,
+                    "height" => styles.height = None,
+                    "min-width" => styles.min_width = None,
+                    "min-height" => styles.min_height = None,
+                    "max-width" => styles.max_width = None,
+                    "max-height" => styles.max_height = None,
+                    "top" => styles.top = None,
+                    "right" => styles.right = None,
+                    "bottom" => styles.bottom = None,
+                    _ => styles.left = None,
+                }
+                return;
+            }
+            "background-color" => {
+                styles.background_color = None;
+                return;
+            }
+            "margin-top" => { styles.margin[0] = String::from("0"); return; }
+            "margin-right" => { styles.margin[1] = String::from("0"); return; }
+            "margin-bottom" => { styles.margin[2] = String::from("0"); return; }
+            "margin-left" => { styles.margin[3] = String::from("0"); return; }
+            "padding-top" => { styles.padding[0] = String::from("0"); return; }
+            "padding-right" => { styles.padding[1] = String::from("0"); return; }
+            "padding-bottom" => { styles.padding[2] = String::from("0"); return; }
+            "padding-left" => { styles.padding[3] = String::from("0"); return; }
+            "color" if low == "initial" => {
+                styles.color = Some(Color::black());
+                return;
+            }
+            "opacity" => { styles.opacity = 1.0; return; }
+            "position" => { styles.position = Position::Static; return; }
+            "float" => { styles.float = Float::None; return; }
+            "visibility" => { styles.visibility_hidden = false; return; }
+            _ => {}
         }
     }
     match prop {
@@ -3454,7 +3517,7 @@ fn flex_item_width_contribution_raw(
     let align = resolve_align(item, item.styles.align_self.unwrap_or(container.styles.align_items), row);
     let forced_h = if row && align == Align::Stretch && item.styles.height.is_none() {
         container_content_h.map(|h| {
-            (h - edge_estimate_v(&item.styles.margin, item, ctx)).max(0.0)
+            (h - margin_estimate_v(item, ctx)).max(0.0)
         })
     } else if row && item.styles.height.is_none()
         && item.styles.width.is_none()
@@ -3675,7 +3738,7 @@ fn natural_content_width_hb(
                         let iw = flex_item_width_contribution(item, b, content_h, false, ctx)
                             + margin_estimate(item, ctx);
                         let ih = flex_item_height_contribution(item, b, None, false, ctx)
-                            + edge_estimate_v(&item.styles.margin, item, ctx);
+                            + margin_estimate_v(item, ctx);
                         let added = if col_items == 0 { ih } else { ih + main_gap };
                         if col_items > 0 && col_h + added > ch + 0.5 {
                             total += col_w + cross_gap;
@@ -3771,7 +3834,17 @@ fn natural_content_width_hb(
 }
 
 fn margin_estimate(b: &LayoutBox, ctx: &Ctx) -> f32 {
-    edge_estimate(&b.styles.margin, b, ctx)
+    // Margins may be negative: an item can take up less than
+    // zero space in intrinsic sizing (flexbox negative-margins).
+    let l = eval(&b.styles.margin[3], 0.0, b.styles.font_size, ctx).unwrap_or(0.0);
+    let r = eval(&b.styles.margin[1], 0.0, b.styles.font_size, ctx).unwrap_or(0.0);
+    l + r
+}
+
+fn margin_estimate_v(b: &LayoutBox, ctx: &Ctx) -> f32 {
+    let t = eval(&b.styles.margin[0], 0.0, b.styles.font_size, ctx).unwrap_or(0.0);
+    let bot = eval(&b.styles.margin[2], 0.0, b.styles.font_size, ctx).unwrap_or(0.0);
+    t + bot
 }
 
 fn gap_value(raw: &Option<String>, b: &LayoutBox, basis: f32, ctx: &Ctx) -> f32 {
@@ -4140,6 +4213,13 @@ fn calculate_layout(
         definite_height = Some(
             b.attr("height").and_then(|h| h.parse().ok()).unwrap_or(150.0) + extras_h(b),
         );
+    }
+
+    // A definite height is clamped by min/max-height before
+    // children lay out, so percentage-height descendants resolve
+    // against the used height (CSS2 10.7), not the specified one.
+    if let Some(h) = definite_height {
+        definite_height = Some(clamp_height(b, h, containing, ctx));
     }
 
     // Containing block for absolute descendants: this box's padding
@@ -5412,6 +5492,15 @@ fn layout_flex(
     // Anonymous text runs become flex items: merge consecutive text
     // atoms into one item box so words don't become separate items.
     merge_text_items(b);
+    // Flex items are blockified (inline -> block), including
+    // ::before/::after generated boxes.
+    for child in &mut b.children {
+        if child.box_type == BoxType::Inline && child.text.is_none() {
+            child.box_type = BoxType::Block;
+            child.inline_decorated = false;
+            child.styles.display = BoxType::Block;
+        }
+    }
     let content_x = b.border.left + b.padding.left;
     let content_y = b.border.top + b.padding.top;
     let content_w = b.content_width;
@@ -6017,7 +6106,7 @@ fn main_margins(child: &LayoutBox, row: bool, ctx: &Ctx) -> f32 {
     if row {
         margin_estimate(child, ctx)
     } else {
-        edge_estimate_v(&child.styles.margin, child, ctx)
+        margin_estimate_v(child, ctx)
     }
 }
 
@@ -6267,7 +6356,7 @@ fn flex_automatic_min(
         let align = resolve_align(child, child.styles.align_self.unwrap_or(container.styles.align_items), true);
         let forced_h = if align == Align::Stretch && child.styles.height.is_none() {
             content_h_def.map(|h| {
-                (h - edge_estimate_v(&child.styles.margin, child, ctx)).max(0.0)
+                (h - margin_estimate_v(child, ctx)).max(0.0)
             })
         } else {
             None
@@ -6393,6 +6482,11 @@ fn distribute(kind: Justify, free: f32, count: usize) -> (f32, f32) {
 fn merge_text_items(b: &mut LayoutBox) {
     let mut out: Vec<LayoutBox> = Vec::with_capacity(b.children.len());
     for child in b.children.drain(..) {
+        if child.box_type == BoxType::None {
+            // display:none does not break a contiguous text run
+            // (anonymous flex/grid item generation).
+            continue;
+        }
         if child.text.is_some() {
             if let Some(last) = out.last_mut() {
                 if last.text.is_some() && last.tag == "#text-item" {
@@ -6526,7 +6620,7 @@ fn natural_height_inner(
                             let iw = flex_item_width_contribution(item, b, None, false, ctx)
                                 + margin_estimate(item, ctx);
                             let ih = flex_item_height_contribution(item, b, Some(iw), false, ctx)
-                                + edge_estimate_v(&item.styles.margin, item, ctx);
+                                + margin_estimate_v(item, ctx);
                             let added = if line_items == 0 { iw } else { iw + main_gap };
                             if line_items > 0 && line_w + added > content_w + 0.5 {
                                 total += line_h + cross_gap;
@@ -6545,7 +6639,7 @@ fn natural_height_inner(
                             .iter()
                             .map(|c| {
                                 flex_item_height_contribution(c, b, Some(content_w), false, ctx)
-                                    + edge_estimate_v(&c.styles.margin, c, ctx)
+                                    + margin_estimate_v(c, ctx)
                             })
                             .fold(0.0, f32::max)
                     }
@@ -6554,7 +6648,7 @@ fn natural_height_inner(
                     let mut total = gap * (items.len().saturating_sub(1)) as f32;
                     for item in &items {
                         total += flex_item_height_contribution(item, b, Some(content_w), false, ctx)
-                            + edge_estimate_v(&item.styles.margin, item, ctx);
+                            + margin_estimate_v(item, ctx);
                     }
                     total
                 }
@@ -6606,7 +6700,7 @@ fn natural_height_inner(
                         run_h = 0.0;
                         run_w = 0.0;
                         total += natural_height(child, content_w, ctx)
-                            + edge_estimate_v(&child.styles.margin, child, ctx);
+                            + margin_estimate_v(child, ctx);
                     }
                 }
                 total + run_h

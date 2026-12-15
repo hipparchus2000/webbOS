@@ -1352,7 +1352,18 @@ fn split_top_level(s: &str, sep: char) -> Vec<String> {
     let mut depth = 0i32;
     let mut quote: Option<char> = None;
     let mut cur = String::new();
+    let mut escaped = false;
     for c in s.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        if c == '\\' && quote.is_none() {
+            cur.push(c);
+            escaped = true;
+            continue;
+        }
         match quote {
             Some(q) => {
                 cur.push(c);
@@ -1564,11 +1575,20 @@ fn parse_compound(s: &str) -> Compound {
         let mut name = String::new();
         while *i < chars.len() {
             let c = chars[*i];
-            if c == '\\' && *i + 1 < chars.len() {
-                match read_css_escape(chars, i) {
-                    Some(ch) => name.push(ch),
-                    None => break,
+            if c == '\\' {
+                if *i + 1 >= chars.len() {
+                    // Escape at EOF: U+FFFD (CSS Syntax).
+                    name.push('\u{FFFD}');
+                    *i += 1;
+                } else {
+                    match read_css_escape(chars, i) {
+                        Some(ch) => name.push(ch),
+                        None => break,
+                    }
                 }
+            } else if c == '\0' {
+                name.push('\u{FFFD}');
+                *i += 1;
             } else if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') || (c as u32) >= 0x80 {
                 name.push(c);
                 *i += 1;
@@ -1714,7 +1734,7 @@ fn parse_complex(s: &str) -> Complex {
     let mut quote: Option<char> = None;
     let mut i = 0usize;
     let flush = |cur: &mut String, pending: Combinator, parts: &mut Vec<(Combinator, Compound)>| {
-        let t = cur.trim().to_string();
+        let t = cur.trim_matches(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000C}')).to_string();
         if !t.is_empty() {
             parts.push((pending, parse_compound(&t)));
         }
@@ -1743,9 +1763,16 @@ fn parse_complex(s: &str) -> Complex {
                         digits += 1;
                     }
                     if digits > 0 {
-                        if i < chars.len() && chars[i].is_whitespace() {
-                            cur.push(chars[i]);
+                        if i < chars.len()
+                            && matches!(chars[i], ' ' | '\t' | '\n' | '\r' | '\u{000C}')
+                        {
+                            let ws = chars[i];
+                            cur.push(ws);
                             i += 1;
+                            if ws == '\r' && i < chars.len() && chars[i] == '\n' {
+                                cur.push('\n');
+                                i += 1;
+                            }
                         }
                     } else if i < chars.len() {
                         cur.push(chars[i]);
@@ -1773,8 +1800,10 @@ fn parse_complex(s: &str) -> Complex {
                         _ => Combinator::Sibling,
                     };
                 }
-                c if c.is_whitespace() && depth == 0 => {
-                    if !cur.trim().is_empty() {
+                c if matches!(c, ' ' | '\t' | '\n' | '\r' | '\u{000C}')
+                    && depth == 0 =>
+                {
+                    if !cur.trim_matches(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\u{000C}')).is_empty() {
                         flush(&mut cur, pending, &mut parts);
                         pending = Combinator::Descendant;
                     }

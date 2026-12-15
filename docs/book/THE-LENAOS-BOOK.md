@@ -359,13 +359,19 @@ time — its WPT clone had been wiped and running the fresh
 clone needed explicit go-ahead — so its fixes were verified
 with synthetic probes, and round 4 re-measured it before
 its own fixes (CSS2 223 to 225, flexbox 572 to 576,
-dom/nodes 4809 to 4826). Last measured, round 5:
+dom/nodes 4809 to 4826). Rounds 6–13 (15 December) kept
+going at the ranked clusters, and the deferred "don't-care"
+surface — custom elements, shadow DOM, Temporal, Intl,
+IndexedDB, Workers, WebAssembly and friends — was then
+implemented feasibly in-tree with its remainders stated
+(17/17 on the dedicated probe). Last measured, after
+round 13 plus the don't-care list:
 
-| Subset | Round 2 | Round 5 (last measured) |
+| Subset | Round 2 | Last measured (15 Dec 2026) |
 |---|---:|---:|
-| css/CSS2 reftests | 223/416 (53.6%) | 227/416 (54.6%) |
-| css/css-flexbox reftests | 572/1013 (56.5%) | 587/1013 (57.9%) |
-| dom/nodes subtests | 4809/5622 (85.5%) | 4966/5624 (88.3%) |
+| css/CSS2 reftests | 223/416 (53.6%) | 243/416 (58.4%) |
+| css/css-flexbox reftests | 572/1013 (56.5%) | 613/1013 (60.5%) |
+| dom/nodes subtests | 4809/5622 (85.5%) | 5160/5638 (91.5%) |
 | dom/collections | 54/60 (90.0%) | 58/60 (96.7%) |
 | dom/lists | 145/187 (77.5%) | 187/187 (100%) |
 
@@ -378,9 +384,13 @@ NamedNodeMap, validation order, DOMTokenList beyond
 align-content stretch, tagName casing, foreign-content
 namespaces for SVG/MathML, the full set of HTML element
 interfaces, and a wrapper-aliasing bug that duplicated or
-lost nodes on repeated moves. Cluster detail lives in
+lost nodes on repeated moves; later rounds added :has and
+:focus-within, computed-style colour serialisation,
+moveBefore, form/select APIs, definite-height clamping,
+flex intrinsic sizing, MutationObserver option semantics
+and selector escapes. Cluster detail lives in
 `tests/browser-compliance/CLUSTERS-R1.md` through
-`CLUSTERS-R5.md`. The honest reading: DOM behaviour is
+`CLUSTERS-R9-13.md`. The honest reading: DOM behaviour is
 approaching completeness on the measured subsets; CSS
 layout is a little over half, with floats, multicol,
 writing modes and baseline alignment the known gaps.

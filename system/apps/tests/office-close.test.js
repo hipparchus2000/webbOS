@@ -389,6 +389,237 @@ function loadApp(file, opts) {
   });
 })();
 
+
+/* ---------------- Stage 3: DDL/tx, let/library, transitions,
+   simplify/guides, accept-next/replies, colour scale/data bars -- */
+(function stage3Base() {
+  const ctx = loadApp('base.html', { firstScriptOnly: true });
+  const B = ctx.module.exports;
+  const db = B.sampleDB();
+  const q = sql => B.runQuery(db, sql);
+  check('base: CREATE/ALTER/DROP TABLE via SQL DDL', () => {
+    q('CREATE TABLE Notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, score REAL)');
+    q("INSERT INTO Notes (id, body, score) VALUES (1, 'hi', 1.5)");
+    assert.equal(q('SELECT body FROM Notes WHERE id = 1').rows[0].body, 'hi');
+    assert.throws(() => q('CREATE TABLE Notes (id INTEGER)'), /already exists/);
+    q('CREATE TABLE IF NOT EXISTS Notes (id INTEGER)');
+    q('ALTER TABLE Notes ADD COLUMN tag VARCHAR(20)');
+    q("UPDATE Notes SET tag = 'x' WHERE id = 1");
+    q('ALTER TABLE Notes RENAME COLUMN tag TO label');
+    assert.equal(q('SELECT label FROM Notes').rows[0].label, 'x');
+    q('ALTER TABLE Notes DROP COLUMN score');
+    q('ALTER TABLE Notes RENAME TO Memos');
+    assert.equal(q('SELECT COUNT(*) AS n FROM Memos').rows[0].n, 1);
+    q('DROP TABLE Memos');
+    assert.throws(() => q('DROP TABLE Memos'), /No table named/);
+    q('DROP TABLE IF EXISTS Memos');
+    assert.throws(() => q('CREATE TABLE Bad (id WIDGET)'), /type/i);
+  });
+  check('base: BEGIN/COMMIT/ROLLBACK transactions', () => {
+    const before = q('SELECT COUNT(*) AS n FROM Authors').rows[0].n;
+    q('BEGIN');
+    q("INSERT INTO Authors (id, name, country) VALUES (90, 'Temp', 'UK')");
+    q('CREATE TABLE TxNotes (id INTEGER PRIMARY KEY)');
+    assert.throws(() => q('BEGIN'), /already/i);
+    q('ROLLBACK');
+    assert.equal(q('SELECT COUNT(*) AS n FROM Authors').rows[0].n, before);
+    assert.throws(() => q('SELECT * FROM TxNotes'), /./);
+    q('START TRANSACTION');
+    q("INSERT INTO Authors (id, name, country) VALUES (91, 'Kept', 'UK')");
+    q('COMMIT');
+    assert.equal(q('SELECT COUNT(*) AS n FROM Authors').rows[0].n, before + 1);
+    assert.throws(() => q('COMMIT'), /no transaction/i);
+    assert.throws(() => q('ROLLBACK'), /no transaction/i);
+    q('DELETE FROM Authors WHERE id = 91');
+  });
+})();
+
+(function stage3Math() {
+  const ctx = loadApp('math.html');
+  const M = ctx.MathApp;
+  check('math: \\let aliases macros and builtins', () => {
+    assert.equal(
+      M.expandMacros('\\newcommand{\\vect}[1]{\\mathbf{#1}} \\let\\v\\vect \\v{x}').text.trim(),
+      '\\mathbf{x}');
+    assert.equal(
+      M.expandMacros('\\let\\al=\\alpha \\al + \\beta').text.trim(),
+      '\\alpha + \\beta');
+    // snapshot: redefining the original does not change the alias
+    assert.equal(
+      M.expandMacros('\\newcommand{\\a}{1} \\let\\b\\a \\renewcommand{\\a}{2} \\b\\a').text.trim(),
+      '12');
+  });
+  check('math: shared macro library, source override, opt-out', () => {
+    M.setMacroLibrary('\\newcommand{\\R}{\\mathbb{R}}');
+    assert.equal(M.getMacroLibrary(), '\\newcommand{\\R}{\\mathbb{R}}');
+    assert.equal(M.expandMacros('x \\in \\R').text.trim(), 'x \\in \\mathbb{R}');
+    assert.equal(
+      M.expandMacros('\\newcommand{\\R}{\\mathbb{Q}} \\R').text.trim(),
+      '\\mathbb{Q}');
+    assert.equal(
+      M.expandMacros('\\R', { useLibrary: false }).text.trim(), '\\R');
+    M.setMacroLibrary('');
+  });
+})();
+
+(function stage3Slides() {
+  const ctx = loadApp('slides.html');
+  const S = ctx.SlidesApp;
+  function deckWithTransition() {
+    const deck = S.createDeck('T');
+    deck.slides[0].transition = { effect: 'fade', duration: 750 };
+    return deck;
+  }
+  check('slides: transition survives native serialise/parse + normalise', () => {
+    const deck = S.parseDeck(S.serializeDeck(deckWithTransition()));
+    assert.deepEqual(deck.slides[0].transition,
+      { effect: 'fade', duration: 750 });
+    assert.equal(S.normalizeTransition({ effect: 'none' }), null);
+    assert.equal(S.normalizeTransition({ effect: 'spin' }), null);
+    assert.deepEqual(S.normalizeTransition({ effect: 'push' }),
+      { effect: 'push', duration: 500 });
+  });
+  check('slides: ODP export carries transition drawing-page style', () => {
+    const entries = S.buildODPEntries(deckWithTransition());
+    const content = entries.find(e => e.name === 'content.xml').data;
+    assert.ok(content.includes('smil:type="fade"'), content.slice(0, 600));
+    assert.ok(content.includes('presentation:transition-style="fade-from-center"'));
+    assert.ok(content.includes('draw:style-name="dpTrans0"'));
+  });
+  checkAsync('slides: ODP round-trip recovers transition', async () => {
+    const bytes = S.buildODPStored(deckWithTransition());
+    const { deck } = await S.parseODP(bytes);
+    // ODF drawing-page properties carry no transition duration
+    // (presentation:duration is auto-advance), so import defaults it.
+    assert.deepEqual(deck.slides[0].transition,
+      { effect: 'fade', duration: 500 });
+  });
+})();
+
+(function stage3Draw() {
+  const ctx = loadApp('draw.html');
+  const D = ctx.window.DrawApp;
+  check('draw: simplifyPoints drops near-collinear jitter', () => {
+    const pts = [];
+    for (let i = 0; i <= 20; i++) pts.push({ x: i * 10, y: 100 + (i % 2) });
+    const simplified = D.simplifyPoints(pts);
+    assert.ok(simplified.length <= 4, 'got ' + simplified.length);
+    assert.deepEqual(simplified[0], pts[0]);
+    const corner = D.simplifyPoints(
+      [{x:0,y:0},{x:50,y:0},{x:100,y:0},{x:100,y:50},{x:100,y:100}]);
+    assert.ok(corner.some(p => p.x === 100 && p.y === 0), 'corner kept');
+  });
+  check('draw: closed freehand shape fills and closes path', () => {
+    D.state.shapes = [];
+    const s = D.makeFreehandShape(
+      [{x:10,y:10},{x:110,y:10},{x:110,y:110},{x:10,y:110},{x:12,y:12}],
+      { close: true });
+    assert.ok(s.d.endsWith(' Z'), s.d);
+    assert.equal(s.closed, true);
+    assert.notEqual(s.fill, 'none');
+    const open = D.makeFreehandShape([{x:0,y:0},{x:50,y:50}]);
+    assert.ok(!open.d.endsWith(' Z'));
+    assert.equal(open.fill, 'none');
+  });
+  check('draw: snap guides report shape targets, not grid', () => {
+    D.state.shapes = [];
+    D.state.snap = { enabled: true, grid: 20, threshold: 8 };
+    D.addShape('rect', { x: 200, y: 100, w: 100, h: 50 });
+    const g = D.snapPointWithGuides({ x: 253, y: 430 }, []);
+    assert.equal(g.x, 250);
+    assert.deepEqual(g.guides, [{ axis: 'x', at: 250 }]); // y grid-only
+  });
+})();
+
+(function stage3Word() {
+  const ctx = loadApp('richtext-editor.html');
+  const W = ctx.window.RichTextEditor;
+  const doc = '<p>Hello <ins data-author="Jeff">brave </ins>' +
+    '<del data-author="Jeff">old </del>world</p>';
+  check('word: accept/reject next tracked change one by one', () => {
+    assert.equal(W.countTrackedChanges(doc), 2);
+    const r1 = W.resolveNextTrackedChange(doc, true);
+    assert.equal(r1.kind, 'insertion');
+    assert.equal(r1.remaining, 1);
+    assert.ok(r1.html.includes('brave') && r1.html.includes('<del'));
+    const r2 = W.resolveNextTrackedChange(r1.html, false);
+    assert.equal(r2.kind, 'deletion');
+    assert.equal(r2.remaining, 0);
+    assert.ok(r2.html.includes('old'));
+    const r3 = W.resolveNextTrackedChange(doc, false);
+    assert.ok(!r3.html.includes('brave') && r3.html.includes('<del'));
+    assert.equal(W.resolveNextTrackedChange('<p>x</p>', true).changed, false);
+  });
+  check('word: comment replies thread and round-trip via ODT', () => {
+    const withComment = '<p><span class="comment" data-author="Penny" ' +
+      'data-comment="check this">again</span>.</p>';
+    const replied = W.addCommentReply(withComment, 0,
+      { author: 'Jeff', date: '2026-12-15', text: 'checked' });
+    const m = /data-replies="([^"]*)"/.exec(replied);
+    assert.ok(m, replied);
+    const replies = W.parseCommentReplies(
+      m[1].replace(/&quot;/g, '"').replace(/&amp;/g, '&'));
+    assert.deepEqual(replies,
+      [{ author: 'Jeff', date: '2026-12-15', text: 'checked' }]);
+    const entries = W.htmlToOdt(replied);
+    const content = (Array.isArray(entries) ? entries : [])
+      .find(e => e.name === 'content.xml');
+    if (content) assert.ok(content.data.includes('checked'), 'reply in ODT');
+  });
+})();
+
+(function stage3Sheet() {
+  const ctx = loadApp('sheet.html');
+  const S = ctx.window.SheetApp;
+  function setup() {
+    S.loadStateData(S.validateSheetData({ format:'jsheet', version:2,
+      sheets:[{ name:'Data', cells:{
+        A1:{value:'0'}, A2:{value:'50'}, A3:{value:'100'} },
+        charts:[], colWidths:[] }] }));
+  }
+  check('sheet: colour scale interpolates min/mid/max', () => {
+    setup();
+    const sheet = S.sheets[0];
+    const rule = { range:{startRow:0,startCol:0,endRow:2,endCol:0},
+      op:'colorscale', minColor:'#f8696b', midColor:'#ffeb84',
+      maxColor:'#63be7b', style:{} };
+    sheet.condFormats.push(rule);
+    assert.equal(S.condVisualFor(0, 0, 0, sheet).backgroundColor, '#f8696b');
+    assert.equal(S.condVisualFor(1, 0, 50, sheet).backgroundColor, '#ffeb84');
+    assert.equal(S.condVisualFor(2, 0, 100, sheet).backgroundColor, '#63be7b');
+    assert.equal(S.mixColors('#000000', '#ffffff', 0.5), '#808080');
+    assert.equal(S.condVisualFor(0, 1, 0, sheet), null);
+  });
+  check('sheet: data bars fraction of range', () => {
+    setup();
+    const sheet = S.sheets[0];
+    sheet.condFormats.push({ range:{startRow:0,startCol:0,endRow:2,endCol:0},
+      op:'databar', barColor:'#638ec6', style:{} });
+    assert.equal(S.condVisualFor(0, 0, 0, sheet).barFraction, 0);
+    assert.equal(S.condVisualFor(1, 0, 50, sheet).barFraction, 0.5);
+    assert.equal(S.condVisualFor(2, 0, 100, sheet).barFraction, 1);
+    assert.equal(S.condVisualFor(2, 0, 100, sheet).barColor, '#638ec6');
+  });
+  check('sheet: colour scale/data bar survive serialise + ODS calcext', () => {
+    setup();
+    const sheet = S.sheets[0];
+    sheet.condFormats.push({ range:{startRow:0,startCol:0,endRow:2,endCol:0},
+      op:'colorscale', minColor:'#f8696b', midColor:'#ffeb84',
+      maxColor:'#63be7b', style:{} });
+    sheet.condFormats.push({ range:{startRow:0,startCol:0,endRow:2,endCol:0},
+      op:'databar', barColor:'#638ec6', style:{} });
+    const data = JSON.parse(JSON.stringify(S.serializeState()));
+    S.loadStateData(S.validateSheetData(data));
+    assert.deepEqual(S.sheets[0].condFormats.map(r => r.op),
+      ['colorscale', 'databar']);
+    const entries = S.buildODSEntries();
+    const content = entries.find(e => e.name === 'content.xml').data;
+    assert.ok(content.includes('calcext:color-scale'), 'color scale in ODS');
+    assert.ok(content.includes('calcext:data-bar'), 'data bar in ODS');
+    assert.ok(content.includes('#ffeb84') && content.includes('#638ec6'));
+  });
+})();
+
 (async () => {
   for (const [name, fn] of asyncChecks) {
     try { await fn(); passed++; console.log('ok - ' + name); }

@@ -142,7 +142,8 @@ const state = {
   zoom: 0.8,
   fileName: 'drawing',
   defaults: { fill:'#aed6f1', stroke:'#1a5276', strokeWidth:2, opacity:1, fontSize:20 },
-  snap: { enabled:true, grid:20, threshold:8 }
+  snap: { enabled:true, grid:20, threshold:8 },
+  guides: []
 };
 const SHAPE_TYPES = ['rect','rrect','ellipse','line','arrow','text','connector','path','polygon'];
 
@@ -251,6 +252,29 @@ function snapAxis(value, axis, excludeIds) {
 function snapPoint(p, excludeIds) {
   return { x: snapAxis(p.x, 'x', excludeIds), y: snapAxis(p.y, 'y', excludeIds) };
 }
+/* Snap with guide lines: which target each axis snapped to
+   (shape/page targets only — grid snaps get no guide, matching
+   LibreOffice Draw). Guides render as magenta lines while
+   dragging (state.guides, drawn in render()). */
+function snapAxisGuide(value, axis, excludeIds) {
+  if (!state.snap.enabled) return { value, guide: null };
+  const th = state.snap.threshold;
+  let best = null, bestDist = th + 1;
+  for (const t of snapTargets(axis, excludeIds)) {
+    const d = Math.abs(t - value);
+    if (d <= th && d < bestDist) { best = t; bestDist = d; }
+  }
+  if (best !== null) return { value: best, guide: best };
+  return { value: snapAxis(value, axis, excludeIds), guide: null };
+}
+function snapPointWithGuides(p, excludeIds) {
+  const gx = snapAxisGuide(p.x, 'x', excludeIds);
+  const gy = snapAxisGuide(p.y, 'y', excludeIds);
+  const guides = [];
+  if (gx.guide !== null) guides.push({ axis: 'x', at: gx.guide });
+  if (gy.guide !== null) guides.push({ axis: 'y', at: gy.guide });
+  return { x: gx.value, y: gy.value, guides };
+}
 /* Adjust a move delta so the moving bbox's left/centre/right (and
    top/centre/bottom) snap; smallest adjustment within threshold. */
 function snapMoveDelta(ids, dx, dy) {
@@ -295,9 +319,41 @@ function freehandProps(points) {
   return { x, y, w: Math.max(1, Math.max(...xs) - x),
            h: Math.max(1, Math.max(...ys) - y), d: freehandPathData(points) };
 }
-function makeFreehandShape(points) {
-  return addShape('path', Object.assign(freehandProps(points), {
-    fill: 'none', strokeWidth: Math.max(2, state.defaults.strokeWidth)
+/* Douglas-Peucker simplification: drop points within
+   `tolerance` px of the line between their neighbours, so a
+   shaky hand-drawn stroke becomes a clean path. */
+function simplifyPoints(points, tolerance) {
+  if (points.length < 3) return points.slice();
+  const tol = tolerance === undefined ? 1.5 : tolerance;
+  const keep = new Array(points.length).fill(false);
+  keep[0] = keep[points.length - 1] = true;
+  const stack = [[0, points.length - 1]];
+  while (stack.length) {
+    const [a, b] = stack.pop();
+    let maxDist = 0, maxIndex = -1;
+    for (let i = a + 1; i < b; i++) {
+      const d = distToSegment(points[i], points[a], points[b]);
+      if (d > maxDist) { maxDist = d; maxIndex = i; }
+    }
+    if (maxDist > tol && maxIndex > 0) {
+      keep[maxIndex] = true;
+      stack.push([a, maxIndex], [maxIndex, b]);
+    }
+  }
+  return points.filter((_, i) => keep[i]);
+}
+function makeFreehandShape(points, options) {
+  options = options || {};
+  const simplified = options.simplify === false
+    ? points : simplifyPoints(points, options.tolerance);
+  const props = freehandProps(simplified);
+  if (options.close && simplified.length > 2) {
+    props.d += ' Z';
+    props.closed = true;
+  }
+  return addShape('path', Object.assign(props, {
+    fill: options.close ? state.defaults.fill : 'none',
+    strokeWidth: Math.max(2, state.defaults.strokeWidth)
   }));
 }
 function rotatePoint(p, c, deg) {
@@ -691,6 +747,16 @@ function render() {
     el('path', { d, stroke: '#d6eaf8', 'stroke-width': 1, fill: 'none' }, svgEl);
   }
   for (const s of state.shapes) renderShape(svgEl, s, false);
+  for (const guide of state.guides || []) {
+    if (guide.axis === 'x')
+      el('line', { x1: guide.at, y1: 0, x2: guide.at, y2: PAGE_H,
+        stroke: '#e91e63', 'stroke-width': 1,
+        'stroke-dasharray': '6 4' }, svgEl);
+    else
+      el('line', { x1: 0, y1: guide.at, x2: PAGE_W, y2: guide.at,
+        stroke: '#e91e63', 'stroke-width': 1,
+        'stroke-dasharray': '6 4' }, svgEl);
+  }
   renderSelection();
   renderLayers();
   syncProps();
@@ -849,6 +915,9 @@ svgEl.addEventListener('pointermove', (ev) => {
     state.selection = sel;
     const d = snapMoveDelta(sel, p.x - drag.start.x, p.y - drag.start.y);
     moveShapes(sel, d.dx, d.dy);
+    const bb = bboxOf(selectedShapes());
+    state.guides = bb ? snapPointWithGuides(
+      { x: bb.x, y: bb.y }, sel).guides : [];
     drag.last = p; render();
   } else if (drag.kind === 'freehand') {
     const last = drag.points[drag.points.length - 1];
@@ -908,6 +977,7 @@ svgEl.addEventListener('pointermove', (ev) => {
 function endDrag() {
   if (!drag) return;
   const d = drag; drag = null;
+  state.guides = [];
   if (d.kind === 'draw') {
     const s = d.shape;
     if (s.w < 4 && s.h < 4) { // click: give it a sensible default size
@@ -923,7 +993,18 @@ function endDrag() {
       state.selection = [];
       setStatus('Freehand: drag to draw a line.');
     } else {
-      setStatus('Freehand path with ' + d.points.length + ' points.');
+      const first = d.points[0], last = d.points[d.points.length - 1];
+      const close = d.points.length > 8 &&
+        Math.hypot(last.x - first.x, last.y - first.y) <= 12;
+      const simplified = simplifyPoints(d.points);
+      Object.assign(d.shape, freehandProps(simplified));
+      if (close) {
+        d.shape.d += ' Z';
+        d.shape.closed = true;
+        d.shape.fill = state.defaults.fill;
+      }
+      setStatus('Freehand path with ' + simplified.length +
+        ' points' + (close ? ' (closed)' : '') + '.');
     }
     setTool('select');
   }
@@ -2011,7 +2092,8 @@ window.DrawApp = {
   exportSvgString, importSvgString, exportOdgBytes, importOdgBytes,
   buildOdgContent, connectorEndpoints, syncAllConnectors, hitTest,
   render, PAGE_W, PAGE_H, ODG_MIMETYPE,
-  snapPoint, snapAxis, snapMoveDelta, freehandPathData, makeFreehandShape
+  snapPoint, snapAxis, snapMoveDelta, snapPointWithGuides,
+  freehandPathData, makeFreehandShape, simplifyPoints
 };
 </script>
 </body>

@@ -1,7 +1,7 @@
 # Office-close features (branch `office-close`)
 
 Closer to LibreOffice across the six office apps. Tests:
-`node system/apps/tests/office-close.test.js` (24 checks).
+`node system/apps/tests/office-close.test.js` (39 checks).
 Verified with LibreOffice 24.2 headless: ODS/ODP/ODG/ODT samples
 convert to PDF, and merges, named ranges, AutoFilter, conditional
 formatting (Calc), tables + entrance animations (Impress), and
@@ -9,7 +9,12 @@ tracked changes/comments/TOC (Writer) survive a LibreOffice
 re-export. Math has no LibreOffice component in this environment
 (no libreoffice-math package), so .odf could not be LO-verified;
 macro expansion is Node-verified and the exported MathML contains
-the expanded formula.
+the expanded formula. 15 Dec evening round: ODS colour scale +
+data bar (calcext, last child of table:table) and ODP fade
+transition (smil:type on the drawing-page style) survive a
+LibreOffice 24.2 re-export; Writer comment replies are
+Node-verified (threading helpers) with ODT annotation paragraphs
+exported/imported.
 
 ## sheet.html (Calc)
 - Merge/unmerge, freeze panes (sticky rows/cols; ODS settings.xml
@@ -23,10 +28,13 @@ the expanded formula.
   generated output sheet with stored config; refresh by re-running).
 - All persist in .jsheet + autosave + undo; row/col insert/delete
   shifts merges/filter/cond-format ranges.
+- Colour scales (2/3-entry, min/mid/max interpolation) and data
+  bars: render in-cell, persist in .jsheet, ODS calcext
+  color-scale/data-bar export + import (LO re-export verified).
+  Add via Conditional format prompt: `colorscale` / `databar`.
 - Remaining: pivot is a generated values sheet, not an ODS
-  data-pilot table; no pivot field dragging/filters; conditional
-  formatting has no data bars/colour scales/icon sets; filter has
-  one criterion per column (no value checklist).
+  data-pilot table; no pivot field dragging/filters; no icon
+  sets; filter has one criterion per column (no value checklist).
 
 ## richtext-editor.html (Writer)
 - Tracked changes: Track toggle (typed text = insertion, deletions
@@ -34,8 +42,12 @@ the expanded formula.
   import. Comments on selections (resolve/delete, list), ODT
   office:annotation export/import. Table of contents from headings
   (insert/update, anchor links; ODT text:table-of-content).
-- Remaining: no accept/reject one-by-one navigation, no comment
-  replies/threading, TOC has no page numbers (web editor), tracked
+- Accept next / Reject next resolve one tracked change at a time
+  (document order, remaining count reported). Comment replies
+  thread on the comment (data-replies), shown in Comments list
+  and click prompt; ODT annotation carries replies as extra
+  paragraphs and import splits them back.
+- Remaining: TOC has no page numbers (web editor), tracked
   formatting changes are not recorded.
 
 ## slides.html (Impress)
@@ -44,8 +56,13 @@ the expanded formula.
   (appear/fade/fly-in/zoom; on click/with/after previous; order +
   duration), present mode steps through click groups, ODP
   anim:par timing export/import (preset ids).
-- Remaining: no exit/emphasis/motion-path animations, no slide
-  transitions, table cells have no merge/split or per-cell styling.
+- Slide transitions (fade/push/wipe/dissolve + duration): props
+  panel picker, present-mode animation, ODP drawing-page style
+  (smil:type/subtype + transition-style) export/import; LO
+  re-export keeps it as anim:transitionFilter. ODF carries no
+  transition duration, so import defaults 500ms.
+- Remaining: no exit/emphasis/motion-path animations, table
+  cells have no merge/split or per-cell styling.
 
 ## draw.html (Draw)
 - Snap toggle + grid size: snaps to grid, page edges/centre and
@@ -53,16 +70,20 @@ the expanded formula.
   grid overlay. Freehand tool: smoothed (Catmull-Rom) path shape,
   exports via existing ODG/SVG path support. Snap settings persist
   in .jdraw.
-- Remaining: no snap guide lines shown, no angle/rotation snap
-  beyond existing Shift-15°, freehand has no simplify/close-shape.
+- Snap guide lines (magenta dashed) show shape/page targets
+  while moving. Freehand strokes are Douglas-Peucker simplified
+  on finish and close (filled) when the end lands near the start.
+- Remaining: no angle/rotation snap beyond existing Shift-15°.
 
 ## math.html (Math)
 - Macros: \newcommand/\renewcommand/\providecommand/\def with
   arguments, optional first argument with default, nesting,
   recursion cap; Define macro / Macros toolbar buttons; macros
   travel in the source/annotation, expansion feeds MathML/ODF.
-- Remaining: no \let, no delimited arguments, no macro library
-  shared between formulas.
+- \let aliases macros (snapshot) and builtins. Shared macro
+  library (localStorage, Macro library button) seeds every
+  formula; formula definitions override it.
+- Remaining: no delimited arguments.
 
 ## base.html (Base)
 - Write SQL: INSERT … VALUES (multi-row), INSERT … SELECT,
@@ -72,6 +93,9 @@ the expanded formula.
   EXISTS, scalar (SELECT …), FROM (SELECT …) AS t, correlated
   references. UNION [ALL]/INTERSECT/EXCEPT with trailing
   ORDER BY/LIMIT.
-- Remaining: no DDL in SQL (CREATE/ALTER/DROP TABLE — use Design),
-  no transactions beyond single-statement atomicity, no
-  LATERAL joins, .odb still unsupported (see base.html help).
+- DDL in SQL: CREATE TABLE [IF NOT EXISTS] (types, PRIMARY KEY,
+  NOT NULL), DROP TABLE [IF EXISTS], ALTER TABLE ADD/DROP/RENAME
+  COLUMN, RENAME TO. Transactions: BEGIN/START TRANSACTION,
+  COMMIT, ROLLBACK (snapshot; DDL rolls back too).
+- Remaining: no LATERAL joins, .odb still unsupported (see
+  base.html help).

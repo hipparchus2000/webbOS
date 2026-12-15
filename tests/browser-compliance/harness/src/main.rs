@@ -286,6 +286,8 @@ pub mod browser {
     pub mod video;
     #[path = "../../../../../kernel/src/common/browser/js.rs"]
     pub mod js;
+    #[path = "../../../../../kernel/src/common/browser/wasm.rs"]
+    pub mod wasm;
 }
 
 use browser::js::JsContext;
