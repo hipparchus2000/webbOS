@@ -2,7 +2,7 @@
 // Network-first for HTML/navigations so app updates reach installed
 // users immediately; cache-first for other same-origin assets, with
 // the cache as offline fallback for everything.
-const CACHE_NAME = 'draw-v1';
+const CACHE_NAME = 'draw-v2';
 const urlsToCache = [
   './draw.html',
   './draw.manifest.json'

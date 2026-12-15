@@ -1763,10 +1763,14 @@ impl Cascade {
             Pseudo::Checked => {
                 elem.get_attr("checked").is_some() || elem.get_attr("selected").is_some()
             }
-            Pseudo::Disabled => elem.get_attr("disabled").is_some(),
+            Pseudo::Disabled => is_disabled(elem, ancestors),
             Pseudo::Enabled => {
-                matches!(elem.tag.as_str(), "input" | "button" | "select" | "textarea" | "option" | "fieldset")
-                    && elem.get_attr("disabled").is_none()
+                (matches!(elem.tag.as_str(), "a" | "area" | "link")
+                    && elem.get_attr("href").is_some())
+                    || (matches!(elem.tag.as_str(),
+                            "input" | "button" | "select" | "textarea"
+                            | "optgroup" | "option" | "fieldset")
+                        && !is_disabled(elem, ancestors))
             }
             Pseudo::Link => elem.tag == "a" && elem.get_attr("href").is_some(),
             Pseudo::Hover => self.state.hover_path.as_deref() == Some(ctx.path),
@@ -1782,6 +1786,62 @@ impl Cascade {
             Pseudo::PseudoElement(_) | Pseudo::Unknown(_) => false,
         }
     }
+}
+
+/// HTML "disabled" concept (see html.rs is_disabled):
+/// own attribute, option in disabled optgroup, or form
+/// control under a disabled fieldset outside its first
+/// legend element child.
+fn is_disabled(elem: &Element, ancestors: &[ElemCtx]) -> bool {
+    match elem.tag.as_str() {
+        "button" | "input" | "select" | "textarea" | "fieldset"
+        | "optgroup" => {
+            if elem.get_attr("disabled").is_some() {
+                return true;
+            }
+        }
+        "option" => {
+            if elem.get_attr("disabled").is_some() {
+                return true;
+            }
+            if let Some(parent) = ancestors.last() {
+                if parent.element.tag == "optgroup"
+                    && parent.element.get_attr("disabled").is_some()
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ => return false,
+    }
+    if elem.tag == "fieldset" || elem.tag == "optgroup" {
+        return false;
+    }
+    for (i, anc) in ancestors.iter().enumerate() {
+        if anc.element.tag == "fieldset"
+            && anc.element.get_attr("disabled").is_some()
+        {
+            let child = if i + 1 < ancestors.len() {
+                ancestors[i + 1].element
+            } else {
+                elem
+            };
+            let first_legend = anc.element.children.iter().find_map(|n| {
+                match n {
+                    Node::Element(e) if e.tag == "legend" => Some(e),
+                    _ => None,
+                }
+            });
+            let in_first_legend = first_legend
+                .map(|l| core::ptr::eq(l, child))
+                .unwrap_or(false);
+            if !in_first_legend {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn nth_matches(a: i32, b: i32, pos: i32) -> bool {

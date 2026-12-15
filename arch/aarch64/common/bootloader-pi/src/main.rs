@@ -219,12 +219,14 @@ pub extern "C" fn bootloader_main(dtb_addr: usize) -> ! {
         BOOT_INFO.kernel_size = get_kernel_size() as u64;
         BOOT_INFO.kernel_virt_addr = VirtAddr::new(KERNEL_LOAD_ADDR as u64);
         BOOT_INFO.framebuffer = fb_info;
-        // Physical stack top (identity-mapped; the old value was
-        // an x86 higher-half address, meaningless on Pi) and size.
-        // Stage 66: 0x800000 / 512 KiB — 0x500000 is inside the
-        // full kernel's .text. Must match constants::memory::
-        // PHYS_STACK_TOP in kernel-arch-aarch64.
-        BOOT_INFO.stack_top = VirtAddr::new(0x800000);
+        // Stack: the kernel sets its own SP from its linker
+        // symbol __stack_top (512 KiB reservation after .bss) —
+        // the bootloader does not know that address, and a fixed
+        // value here (Stage 66: 0x800000) went stale when the
+        // image grew across it and the stack corrupted .rodata.
+        // Report 0 (unknown to the bootloader) rather than a
+        // wrong address; size is the linker reservation.
+        BOOT_INFO.stack_top = VirtAddr::new(0);
         BOOT_INFO.stack_size = 512 * 1024;
         BOOT_INFO.bootloader_name = PhysAddr::new(BOOTLOADER_NAME.as_ptr() as u64);
         &BOOT_INFO

@@ -14,7 +14,7 @@
   measured (round 5, 15 Dec 2026): CSS2 54.6%, flexbox 57.9%,
   dom/nodes 88.3%, dom/collections 96.7%, dom/lists 100%
   (docs/BROWSER-COMPLIANCE.md). WebM/VP8 `<video>` with
-  key-frame-only decode (docs/VIDEO-BT.md).
+  key + inter frame decode (docs/VIDEO-BT.md).
 - **Local AI:** Qwen2.5 0.5B/1.5B GGUF inference, Whisper speech-in,
   Piper speech-out, entropy-triggered RAG with honest don't-know
   (docs/KNOWLEDGE.md), 37-case eval gate 37/37 (docs/EVAL.md).

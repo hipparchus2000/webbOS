@@ -4,7 +4,7 @@
 //! Content-Encoding, reusing the PNG inflate) and progressive
 //! JPEG (SOF2: spectral selection + successive approximation).
 //!
-//! Decoded form is `Image { width, height, pixels }` with pixels
+//! Decoded form is `Image { width, height, pixels, .. }` with pixels
 //! as 0xAARRGGBB u32s, matching the render framebuffer.
 //!
 //! PNG: colour types 0 (grey), 2 (RGB), 3 (palette), 4
@@ -34,6 +34,13 @@ pub struct Image {
     pub height: u32,
     /// 0xAARRGGBB, row-major, width*height entries.
     pub pixels: Vec<u32>,
+    /// Intrinsic dimensions/ratio for vector images (SVG):
+    /// each may be absent independently. None across the board
+    /// means a raster image whose intrinsic size is width x
+    /// height with that ratio.
+    pub intrinsic_width: Option<f32>,
+    pub intrinsic_height: Option<f32>,
+    pub intrinsic_ratio: Option<f32>,
 }
 
 impl core::fmt::Debug for Image {
@@ -94,7 +101,7 @@ pub fn decode_animation(data: &[u8]) -> Option<Animation> {
             frames: frames
                 .into_iter()
                 .map(|(pixels, duration_ms)| AnimFrame {
-                    image: Image { width: w, height: h, pixels },
+                    image: Image { width: w, height: h, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None },
                     duration_ms,
                 })
                 .collect(),
@@ -107,7 +114,44 @@ pub fn decode_animation(data: &[u8]) -> Option<Animation> {
     }
 }
 
-/// Decode PNG, JPEG, GIF or WebP by magic bytes.
+fn is_svg(data: &[u8]) -> bool {
+    // Optional BOM / whitespace / XML prolog / doctype / comments
+    // before the <svg root.
+    let mut rest = data;
+    if rest.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        rest = &rest[3..];
+    }
+    loop {
+        while rest.first().map(|b| b.is_ascii_whitespace())
+            .unwrap_or(false)
+        {
+            rest = &rest[1..];
+        }
+        if rest.starts_with(b"<?") {
+            match rest.windows(2).position(|w| w == b"?>") {
+                Some(i) => rest = &rest[i + 2..],
+                None => return false,
+            }
+        } else if rest.starts_with(b"<!--") {
+            match rest.windows(3).position(|w| w == b"-->") {
+                Some(i) => rest = &rest[i + 3..],
+                None => return false,
+            }
+        } else if rest.starts_with(b"<!") {
+            match rest.iter().position(|b| *b == b'>') {
+                Some(i) => rest = &rest[i + 1..],
+                None => return false,
+            }
+        } else {
+            break;
+        }
+    }
+    rest.starts_with(b"<svg")
+        && rest.get(4).map(|b| b.is_ascii_whitespace()
+            || *b == b'>' || *b == b'/').unwrap_or(false)
+}
+
+/// Decode PNG, JPEG, GIF, WebP or SVG by magic bytes.
 pub fn decode(data: &[u8]) -> Result<Image, &'static str> {
     if data.len() >= 8 && &data[..8] == b"\x89PNG\r\n\x1a\n" {
         decode_png(data)
@@ -117,8 +161,10 @@ pub fn decode(data: &[u8]) -> Result<Image, &'static str> {
         decode_gif(data)
     } else if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
         decode_webp(data)
+    } else if is_svg(data) {
+        decode_svg(data)
     } else {
-        Err("unsupported image format (not PNG/JPEG/GIF/WebP)")
+        Err("unsupported image format (not PNG/JPEG/GIF/WebP/SVG)")
     }
 }
 
@@ -676,6 +722,9 @@ pub fn decode_png(data: &[u8]) -> Result<Image, &'static str> {
         width,
         height,
         pixels,
+                        intrinsic_width: None,
+                        intrinsic_height: None,
+                        intrinsic_ratio: None,
     })
 }
 
@@ -1518,6 +1567,9 @@ fn render_planes(
         width,
         height,
         pixels,
+                        intrinsic_width: None,
+                        intrinsic_height: None,
+                        intrinsic_ratio: None,
     })
 }
 
@@ -2105,7 +2157,7 @@ fn parse_gif(
 pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
     let (w, h, mut frames, _) = parse_gif(data)?;
     let (pixels, _) = frames.remove(0);
-    Ok(Image { width: w, height: h, pixels })
+    Ok(Image { width: w, height: h, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None })
 }
 
 /// GIF LZW decompression to exactly `expected` palette
@@ -2760,7 +2812,7 @@ fn decode_vp8l_body(br: &mut Vp8lBits, width: usize, height: usize) -> Result<Im
     if img_w != width {
         return Err("webp: transform width mismatch");
     }
-    Ok(Image { width: width as u32, height: height as u32, pixels })
+    Ok(Image { width: width as u32, height: height as u32, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None })
 }
 
 /// Per-channel wrapping add of two ARGB pixels.
@@ -3065,6 +3117,9 @@ fn parse_webp(data: &[u8]) -> Result<(Image, Option<Animation>), &'static str> {
                         width: cw,
                         height: ch,
                         pixels: anim_canvas.clone(),
+                        intrinsic_width: None,
+                        intrinsic_height: None,
+                        intrinsic_ratio: None,
                     },
                     duration_ms: if duration_ms == 0 { 100 } else { duration_ms },
                 });
@@ -3091,6 +3146,9 @@ fn parse_webp(data: &[u8]) -> Result<(Image, Option<Animation>), &'static str> {
             width: cw,
             height: ch,
             pixels: frames[0].image.pixels.clone(),
+                        intrinsic_width: None,
+                        intrinsic_height: None,
+                        intrinsic_ratio: None,
         };
         let animation = if frames.len() >= 2 {
             Some(Animation { width: cw, height: ch, frames, loop_count })
@@ -3107,4 +3165,377 @@ fn parse_webp(data: &[u8]) -> Result<(Image, Option<Animation>), &'static str> {
 
 pub fn decode_webp(data: &[u8]) -> Result<Image, &'static str> {
     Ok(parse_webp(data)?.0)
+}
+
+// ================= SVG as image =================
+//
+// Bounded rasteriser for SVG used as an <img> source: root
+// width/height/viewBox give the intrinsic dimensions and ratio
+// (each may be absent); rect/circle/ellipse/line/polyline/
+// polygon shapes with fill/stroke are painted. Text, paths,
+// gradients and transforms beyond translate/scale are not
+// rendered — an honest subset, enough for icon-style SVGs and
+// the replaced-element sizing rules to be exercised for real.
+
+fn svg_attr<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
+    // name="value" or name='value', word-boundary before name.
+    let bytes = tag.as_bytes();
+    let mut i = 0;
+    while i + name.len() < bytes.len() {
+        if &tag[i..i + name.len()] == name
+            && (i == 0 || bytes[i - 1].is_ascii_whitespace())
+        {
+            let rest = tag[i + name.len()..].trim_start();
+            if let Some(rest) = rest.strip_prefix('=') {
+                let rest = rest.trim_start();
+                if let Some(q) = rest.chars().next() {
+                    if q == '"' || q == '\'' {
+                        let inner = &rest[1..];
+                        if let Some(end) = inner.find(q) {
+                            return Some(&inner[..end]);
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn svg_length(v: Option<&str>) -> Option<f32> {
+    let v = v?.trim();
+    if v.ends_with('%') {
+        return None;
+    }
+    let num: String = v.chars()
+        .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == '-')
+        .collect();
+    let n: f32 = num.parse().ok()?;
+    let unit = &v[num.len()..];
+    let scale = match unit.trim() {
+        "" | "px" => 1.0,
+        "pt" => 96.0 / 72.0,
+        "pc" => 16.0,
+        "mm" => 96.0 / 25.4,
+        "cm" => 96.0 / 2.54,
+        "in" => 96.0,
+        "em" | "rem" => 16.0,
+        _ => return None,
+    };
+    if n > 0.0 { Some(n * scale) } else { None }
+}
+
+fn svg_color(v: &str) -> Option<u32> {
+    let v = v.trim().to_ascii_lowercase();
+    if v == "none" || v == "transparent" {
+        return None;
+    }
+    if let Some(hex) = v.strip_prefix('#') {
+        let h = |s: &str| u32::from_str_radix(s, 16).ok();
+        return match hex.len() {
+            3 => {
+                let r = h(&hex[0..1])? * 17;
+                let g = h(&hex[1..2])? * 17;
+                let b = h(&hex[2..3])? * 17;
+                Some(0xFF000000 | (r << 16) | (g << 8) | b)
+            }
+            6 => h(hex).map(|n| 0xFF000000 | n),
+            8 => h(hex).map(|n| ((n & 0xFF) << 24) | (n >> 8)),
+            _ => None,
+        };
+    }
+    if let Some(inner) = v.strip_prefix("rgb(").and_then(|s| s.strip_suffix(')')) {
+        let parts: Vec<f32> = inner.split(',')
+            .filter_map(|p| p.trim().trim_end_matches('%').parse().ok())
+            .collect();
+        if parts.len() >= 3 {
+            let c = |x: f32| x.clamp(0.0, 255.0) as u32;
+            return Some(0xFF000000 | (c(parts[0]) << 16)
+                | (c(parts[1]) << 8) | c(parts[2]));
+        }
+        return None;
+    }
+    let rgb = match v.as_str() {
+        "black" => 0x000000, "white" => 0xFFFFFF, "red" => 0xFF0000,
+        "green" => 0x008000, "lime" => 0x00FF00, "blue" => 0x0000FF,
+        "yellow" => 0xFFFF00, "cyan" | "aqua" => 0x00FFFF,
+        "magenta" | "fuchsia" => 0xFF00FF, "gray" | "grey" => 0x808080,
+        "silver" => 0xC0C0C0, "maroon" => 0x800000, "olive" => 0x808000,
+        "purple" => 0x800080, "teal" => 0x008080, "navy" => 0x000080,
+        "orange" => 0xFFA500, "pink" => 0xFFC0CB, "brown" => 0xA52A2A,
+        "gold" => 0xFFD700, "violet" => 0xEE82EE, "indigo" => 0x4B0082,
+        "coral" => 0xFF7F50, "salmon" => 0xFA8072, "khaki" => 0xF0E68C,
+        "beige" => 0xF5F5DC, "ivory" => 0xFFFFF0, "turquoise" => 0x40E0D0,
+        "tan" => 0xD2B48C, "skyblue" => 0x87CEEB, "lavender" => 0xE6E6FA,
+        "darkblue" => 0x00008B, "darkgreen" => 0x006400,
+        "darkred" => 0x8B0000, "lightblue" => 0xADD8E6,
+        "lightgreen" => 0x90EE90, "lightgray" | "lightgrey" => 0xD3D3D3,
+        "dimgray" | "dimgrey" => 0x696969, "slategray" => 0x708090,
+        "crimson" => 0xDC143C, "tomato" => 0xFF6347,
+        "orchid" => 0xDA70D6, "plum" => 0xDDA0DD, "peru" => 0xCD853F,
+        "sienna" => 0xA0522D, "chocolate" => 0xD2691E,
+        "firebrick" => 0xB22222, "forestgreen" => 0x228B22,
+        "royalblue" => 0x4169E1, "steelblue" => 0x4682B4,
+        "seagreen" => 0x2E8B57, "darkorange" => 0xFF8C00,
+        "hotpink" => 0xFF69B4, "deeppink" => 0xFF1493,
+        "mediumblue" => 0x0000CD, "springgreen" => 0x00FF7F,
+        "chartreuse" => 0x7FFF00, "goldenrod" => 0xDAA520,
+        _ => return None,
+    };
+    Some(0xFF000000 | rgb)
+}
+
+// core has no f32::floor/ceil/round (std-only); these also clamp to a
+// sane raster neighbourhood so a hostile SVG cannot spin the loops
+// below over billions of off-screen pixels (put() bounds-checks).
+fn floor_i32(v: f32) -> i32 {
+    let t = v as i32; // truncates toward zero; saturates on inf/NaN
+    let f = if v < 0.0 && (t as f32) != v { t - 1 } else { t };
+    f.clamp(-8192, 8192)
+}
+fn ceil_i32(v: f32) -> i32 {
+    let t = v as i32;
+    let c = if v > 0.0 && (t as f32) != v { t + 1 } else { t };
+    c.clamp(-8192, 8192)
+}
+
+pub fn decode_svg(data: &[u8]) -> Result<Image, &'static str> {
+    let text = core::str::from_utf8(data).map_err(|_| "svg: not utf8")?;
+    let start = text.find("<svg").ok_or("svg: no root")?;
+    let root_end = text[start..].find('>')
+        .map(|i| start + i).ok_or("svg: unclosed root")?;
+    let root = &text[start..root_end];
+    let iw = svg_length(svg_attr(root, "width"));
+    let ih = svg_length(svg_attr(root, "height"));
+    let view_box: Option<(f32, f32, f32, f32)> =
+        svg_attr(root, "viewBox").and_then(|v| {
+            let nums: Vec<f32> = v.split(|c: char| {
+                c.is_whitespace() || c == ','
+            }).filter(|s| !s.is_empty())
+                .filter_map(|s| s.parse().ok()).collect();
+            if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                Some((nums[0], nums[1], nums[2], nums[3]))
+            } else {
+                None
+            }
+        });
+    let ratio = match (iw, ih) {
+        (Some(w), Some(h)) => Some(w / h),
+        _ => view_box.map(|(_, _, w, h)| w / h),
+    };
+    // Raster size: intrinsic dims, else ratio fitted into the
+    // 300x150 default object size, else 300x150.
+    let (rw, rh) = match (iw, ih, ratio) {
+        (Some(w), Some(h), _) => (w, h),
+        (Some(w), None, Some(r)) => (w, w / r),
+        (None, Some(h), Some(r)) => (h * r, h),
+        (Some(w), None, None) => (w, 150.0),
+        (None, Some(h), None) => (300.0, h),
+        (None, None, Some(r)) => {
+            if 300.0 / r <= 150.0 { (300.0, 300.0 / r) }
+            else { (150.0 * r, 150.0) }
+        }
+        (None, None, None) => (300.0, 150.0),
+    };
+    let width = ((rw + 0.5) as u32).clamp(1, MAX_DIM); // no f32::round in core
+    let height = ((rh + 0.5) as u32).clamp(1, MAX_DIM);
+    if width as usize * height as usize > MAX_PIXELS {
+        return Err("svg: too large");
+    }
+    let mut pixels = vec![0u32; width as usize * height as usize];
+    // Coordinate mapping: viewBox -> raster (preserveAspectRatio
+    // none stretches; default meet centres).
+    let (vx, vy, vw, vh) = view_box.unwrap_or((0.0, 0.0, rw, rh));
+    let par_none = svg_attr(root, "preserveAspectRatio")
+        .map(|v| v.trim().starts_with("none")).unwrap_or(false);
+    let (sx, sy, ox, oy) = if par_none || view_box.is_none() {
+        (width as f32 / vw, height as f32 / vh, 0.0, 0.0)
+    } else {
+        let s = (width as f32 / vw).min(height as f32 / vh);
+        (s, s,
+         (width as f32 - vw * s) / 2.0,
+         (height as f32 - vh * s) / 2.0)
+    };
+    let map_x = |x: f32| ox + (x - vx) * sx;
+    let map_y = |y: f32| oy + (y - vy) * sy;
+    let dim = |v: Option<&str>, basis: f32| -> f32 {
+        match v {
+            Some(s) if s.trim().ends_with('%') => {
+                s.trim().trim_end_matches('%').parse::<f32>()
+                    .unwrap_or(0.0) / 100.0 * basis
+            }
+            other => svg_length(other).unwrap_or(0.0),
+        }
+    };
+    let mut put = |pixels: &mut Vec<u32>, x: i32, y: i32, c: u32| {
+        if x >= 0 && y >= 0 && (x as u32) < width && (y as u32) < height {
+            pixels[y as usize * width as usize + x as usize] = c;
+        }
+    };
+    // Walk shape elements in document order.
+    let mut pos = root_end;
+    while let Some(rel) = text[pos..].find('<') {
+        let tag_start = pos + rel;
+        let Some(rel_end) = text[tag_start..].find('>') else { break };
+        let tag = &text[tag_start..tag_start + rel_end];
+        pos = tag_start + rel_end + 1;
+        let name: String = tag[1..].chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if !matches!(name.as_str(),
+            "rect" | "circle" | "ellipse" | "line" | "polygon"
+            | "polyline")
+        {
+            continue;
+        }
+        let style = svg_attr(tag, "style").unwrap_or("");
+        let fill_decl = style.split(';').find_map(|d| {
+            d.split_once(':').and_then(|(k, v)| {
+                if k.trim() == "fill" { Some(v.trim()) } else { None }
+            })
+        });
+        let fill = fill_decl.or_else(|| svg_attr(tag, "fill"))
+            .map(svg_color).unwrap_or(Some(0xFF000000));
+        let opacity: f32 = svg_attr(tag, "fill-opacity")
+            .and_then(|v| v.parse().ok()).unwrap_or(1.0);
+        let fill = fill.map(|c| {
+            let a = ((c >> 24) as f32 * opacity.clamp(0.0, 1.0)) as u32;
+            (a << 24) | (c & 0x00FFFFFF)
+        });
+        let Some(color) = fill else { continue };
+        if color >> 24 == 0 {
+            continue;
+        }
+        match name.as_str() {
+            "rect" => {
+                let x = dim(svg_attr(tag, "x"), vw);
+                let y = dim(svg_attr(tag, "y"), vh);
+                let w = dim(svg_attr(tag, "width"), vw);
+                let h = dim(svg_attr(tag, "height"), vh);
+                let (x0, y0) = (map_x(x), map_y(y));
+                let (x1, y1) = (map_x(x + w), map_y(y + h));
+                for py in floor_i32(y0)..ceil_i32(y1) {
+                    for px in floor_i32(x0)..ceil_i32(x1) {
+                        if (px as f32) + 0.5 >= x0.min(x1)
+                            && (px as f32) + 0.5 < x0.max(x1)
+                            && (py as f32) + 0.5 >= y0.min(y1)
+                            && (py as f32) + 0.5 < y0.max(y1)
+                        {
+                            put(&mut pixels, px, py, color);
+                        }
+                    }
+                }
+            }
+            "circle" | "ellipse" => {
+                let cx = dim(svg_attr(tag, "cx"), vw);
+                let cy = dim(svg_attr(tag, "cy"), vh);
+                let (rx, ry) = if name == "circle" {
+                    let r = dim(svg_attr(tag, "r"), vw);
+                    (r, r)
+                } else {
+                    (dim(svg_attr(tag, "rx"), vw),
+                     dim(svg_attr(tag, "ry"), vh))
+                };
+                if rx <= 0.0 || ry <= 0.0 {
+                    continue;
+                }
+                let (cxp, cyp) = (map_x(cx), map_y(cy));
+                let (rxp, ryp) = (rx * sx.abs(), ry * sy.abs());
+                for py in floor_i32(cyp - ryp)..ceil_i32(cyp + ryp) {
+                    for px in floor_i32(cxp - rxp)..ceil_i32(cxp + rxp) {
+                        let dx = ((px as f32) + 0.5 - cxp) / rxp;
+                        let dy = ((py as f32) + 0.5 - cyp) / ryp;
+                        if dx * dx + dy * dy <= 1.0 {
+                            put(&mut pixels, px, py, color);
+                        }
+                    }
+                }
+            }
+            "polygon" | "polyline" | "line" => {
+                let pts: Vec<(f32, f32)> = if name == "line" {
+                    vec![
+                        (dim(svg_attr(tag, "x1"), vw),
+                         dim(svg_attr(tag, "y1"), vh)),
+                        (dim(svg_attr(tag, "x2"), vw),
+                         dim(svg_attr(tag, "y2"), vh)),
+                    ]
+                } else {
+                    let nums: Vec<f32> = svg_attr(tag, "points")
+                        .unwrap_or("")
+                        .split(|c: char| c.is_whitespace() || c == ',')
+                        .filter(|s| !s.is_empty())
+                        .filter_map(|s| s.parse().ok()).collect();
+                    nums.chunks_exact(2)
+                        .map(|c| (c[0], c[1])).collect()
+                };
+                if pts.len() < 2 {
+                    continue;
+                }
+                let mapped: Vec<(f32, f32)> = pts.iter()
+                    .map(|(x, y)| (map_x(*x), map_y(*y))).collect();
+                if name == "polygon" {
+                    let min_x = mapped.iter().map(|p| p.0)
+                        .fold(f32::INFINITY, f32::min);
+                    let max_x = mapped.iter().map(|p| p.0)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    let min_y = mapped.iter().map(|p| p.1)
+                        .fold(f32::INFINITY, f32::min);
+                    let max_y = mapped.iter().map(|p| p.1)
+                        .fold(f32::NEG_INFINITY, f32::max);
+                    for py in floor_i32(min_y)..ceil_i32(max_y) {
+                        for px in floor_i32(min_x)..ceil_i32(max_x) {
+                            let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
+                            let mut inside = false;
+                            let mut j = mapped.len() - 1;
+                            for i in 0..mapped.len() {
+                                let (xi, yi) = mapped[i];
+                                let (xj, yj) = mapped[j];
+                                if (yi > y) != (yj > y)
+                                    && x < (xj - xi) * (y - yi)
+                                        / (yj - yi) + xi
+                                {
+                                    inside = !inside;
+                                }
+                                j = i;
+                            }
+                            if inside {
+                                put(&mut pixels, px, py, color);
+                            }
+                        }
+                    }
+                } else {
+                    // Stroke the segments (1px).
+                    for seg in mapped.windows(2) {
+                        let (x0, y0) = seg[0];
+                        let (x1, y1) = seg[1];
+                        let steps = ceil_i32((x1 - x0).abs()
+                            .max((y1 - y0).abs())).max(1);
+                        for i in 0..=steps {
+                            let t = i as f32 / steps as f32;
+                            put(&mut pixels,
+                                (x0 + (x1 - x0) * t) as i32,
+                                (y0 + (y1 - y0) * t) as i32, color);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    // No intrinsic dimensions and no ratio: the default
+    // object size 300x150 is a concrete size (no ratio).
+    let (iw, ih) = if iw.is_none() && ih.is_none() && ratio.is_none() {
+        (Some(300.0), Some(150.0))
+    } else {
+        (iw, ih)
+    };
+    Ok(Image {
+        width,
+        height,
+        pixels,
+        intrinsic_width: iw,
+        intrinsic_height: ih,
+        intrinsic_ratio: ratio,
+    })
 }

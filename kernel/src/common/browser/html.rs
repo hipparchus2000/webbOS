@@ -1032,6 +1032,9 @@ fn normalize_head_body(root: &mut Element, orphans: &mut Vec<Node>) {
 
 /// Parse HTML document
 pub fn parse(input: &[u8]) -> Result<Document, BrowserError> {
+    // A UTF-8 BOM is an encoding signature, not content.
+    let input = input.strip_prefix(&[0xEF, 0xBB, 0xBF])
+        .unwrap_or(input);
     let mut tokenizer = Tokenizer::new(input);
     let tokens = tokenizer.tokenize();
     
@@ -1813,7 +1816,7 @@ fn element_siblings<'a>(frame: &Frame<'a>) -> Vec<&'a Element> {
     }
 }
 
-fn matches_compound(frame: &Frame, c: &Compound) -> bool {
+fn matches_compound(frame: &Frame, ancestors: &[Frame], c: &Compound) -> bool {
     let elem = frame.elem;
     if let Some(t) = &c.tag {
         if t != "*" && elem.tag != *t {
@@ -1858,14 +1861,71 @@ fn matches_compound(frame: &Frame, c: &Compound) -> bool {
         }
     }
     for p in &c.pseudos {
-        if !matches_pseudo(frame, p) {
+        if !matches_pseudo(frame, ancestors, p) {
             return false;
         }
     }
     true
 }
 
-fn matches_pseudo(frame: &Frame, p: &Pseudo) -> bool {
+/// HTML "disabled" concept: own disabled attribute on a
+/// disableable element, an option in a disabled optgroup, or
+/// a form control descended from a disabled fieldset without
+/// being inside that fieldset's first legend element child.
+fn is_disabled(elem: &Element, ancestors: &[Frame]) -> bool {
+    match elem.tag.as_str() {
+        "button" | "input" | "select" | "textarea" | "fieldset"
+        | "optgroup" => {
+            if elem.get_attr("disabled").is_some() {
+                return true;
+            }
+        }
+        "option" => {
+            if elem.get_attr("disabled").is_some() {
+                return true;
+            }
+            if let Some(parent) = ancestors.last() {
+                if parent.elem.tag == "optgroup"
+                    && parent.elem.get_attr("disabled").is_some()
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+        _ => return false,
+    }
+    if elem.tag == "fieldset" || elem.tag == "optgroup" {
+        return false;
+    }
+    for (i, anc) in ancestors.iter().enumerate() {
+        if anc.elem.tag == "fieldset"
+            && anc.elem.get_attr("disabled").is_some()
+        {
+            // Child of the fieldset on the path to elem.
+            let child = if i + 1 < ancestors.len() {
+                ancestors[i + 1].elem
+            } else {
+                elem
+            };
+            let first_legend = anc.elem.children.iter().find_map(|n| {
+                match n {
+                    Node::Element(e) if e.tag == "legend" => Some(e),
+                    _ => None,
+                }
+            });
+            let in_first_legend = first_legend
+                .map(|l| core::ptr::eq(l, child))
+                .unwrap_or(false);
+            if !in_first_legend {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn matches_pseudo(frame: &Frame, ancestors: &[Frame], p: &Pseudo) -> bool {
     let elem = frame.elem;
     match p {
         Pseudo::Never => false,
@@ -1876,10 +1936,16 @@ fn matches_pseudo(frame: &Frame, p: &Pseudo) -> bool {
                 || elem.get_attr("selected").is_some()
                 || elem.get_attr("__checked").is_some()
         }
-        Pseudo::Disabled => elem.get_attr("disabled").is_some(),
+        Pseudo::Disabled => is_disabled(elem, ancestors),
         Pseudo::Enabled => {
-            matches!(elem.tag.as_str(), "button" | "input" | "select" | "textarea" | "option")
-                && elem.get_attr("disabled").is_none()
+            // Hyperlinks are :enabled; form controls are
+            // :enabled when not disabled.
+            (matches!(elem.tag.as_str(), "a" | "area" | "link")
+                && elem.get_attr("href").is_some())
+                || (matches!(elem.tag.as_str(),
+                        "button" | "input" | "select" | "textarea"
+                        | "optgroup" | "option" | "fieldset")
+                    && !is_disabled(elem, ancestors))
         }
         Pseudo::Empty => elem.children.iter().all(|n| match n {
             Node::Text(t) => t.is_empty(),
@@ -1919,8 +1985,8 @@ fn matches_pseudo(frame: &Frame, p: &Pseudo) -> bool {
                 _ => unreachable!(),
             }
         }
-        Pseudo::Not(list) => !list.iter().any(|cx| matches_complex(frame, &[], cx)),
-        Pseudo::Is(list) => list.iter().any(|cx| matches_complex(frame, &[], cx)),
+        Pseudo::Not(list) => !list.iter().any(|cx| matches_complex(frame, ancestors, cx)),
+        Pseudo::Is(list) => list.iter().any(|cx| matches_complex(frame, ancestors, cx)),
         Pseudo::Has(list, child_only) => {
             // Any descendant (or direct child) matching the list,
             // with this element as its scope/ancestor.
@@ -1961,7 +2027,7 @@ fn matches_complex(frame: &Frame, ancestors: &[Frame], cx: &Complex) -> bool {
 }
 
 fn match_part(frame: &Frame, ancestors: &[Frame], cx: &Complex, part: usize) -> bool {
-    if !matches_compound(frame, &cx.parts[part].1) {
+    if !matches_compound(frame, ancestors, &cx.parts[part].1) {
         return false;
     }
     if part == 0 {

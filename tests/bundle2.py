@@ -18,7 +18,10 @@ checks, from outside the guest where a wire protocol is involved:
   * podcast RSS add/episodes/download/play from a mock server;
   * Google Drive mirror against a mock Drive/OAuth server:
     default off, sync refused while off, device-code auth,
-    encrypted upload (ciphertext != plaintext), manifest verify;
+    resumable upload (partial-chunk 308 resume, 503 + status
+    query), encrypted upload (ciphertext != plaintext), ranged
+    download, manifest verify, restore, lock/unlock with the
+    vaulted client secret used on token refresh;
   * Settings pane screenshot (Drive toggle row present).
 
 Usage: python3 tests/bundle2.py
@@ -101,7 +104,9 @@ def make_fixtures():
         f.write("#EXTM3U\n/BLUE.MP3\n")
     notes = os.path.join(WORK, "notes.txt")
     with open(notes, "w") as f:
-        f.write("drive mirror secret notes 12345\n")
+        # ~640 KiB: three 256 KiB resumable chunks, several
+        # capped ranged-download responses.
+        f.write("drive mirror secret notes 12345\n" * 20000)
     # Face frames: bright blob moving left across a dark field with
     # a fixed pattern, so template match + centroid travel both hold.
     faces = []
@@ -141,9 +146,16 @@ class Mock:
         self.episode_mp3 = episode_mp3
         self.files = {}          # id -> {name, data, parents}
         self.next_id = 1
-        self.uploads = []        # (name, data)
+        self.uploads = []        # (name, data) completed uploads
         self.auth_headers = []
         self.requests = []
+        self.sessions = {}       # resumable upload sessions
+        self.next_session = 1
+        self.initiations = []    # (method, name, x-upload-length)
+        self.chunk_ranges = []   # Content-Range of every chunk PUT
+        self.status_queries = 0
+        self.download_ranges = []  # Range of every alt=media GET
+        self.token_forms = []    # parsed /token form bodies
 
     def handler(self):
         mock = self
@@ -152,14 +164,17 @@ class Mock:
             def log_message(self, *a):
                 pass
 
-            def _send(self, code, body, ctype="application/json"):
+            def _send(self, code, body, ctype="application/json", extra=None):
                 if isinstance(body, str):
                     body = body.encode()
                 self.send_response(code)
                 self.send_header("Content-Type", ctype)
                 self.send_header("Content-Length", str(len(body)))
+                for k, v in (extra or {}).items():
+                    self.send_header(k, v)
                 self.end_headers()
-                self.wfile.write(body)
+                if body:
+                    self.wfile.write(body)
 
             def do_GET(self):
                 mock.requests.append(("GET", self.path))
@@ -188,8 +203,29 @@ class Mock:
                 m = re.match(r"^/drive/v3/files/([^/]+)$", u.path)
                 if m and q.get("alt") == ["media"]:
                     f = mock.files.get(m.group(1))
+                    if not f:
+                        return self._send(404, "{}")
+                    data = f["data"]
+                    range_hdr = self.headers.get("Range", "")
+                    mock.download_ranges.append(range_hdr)
+                    rm = re.match(r"bytes=(\d+)-(\d+)$", range_hdr)
+                    if rm:
+                        start, end = int(rm.group(1)), int(rm.group(2))
+                        # Cap each response at 100000 bytes so the
+                        # client must resume with further ranges.
+                        end = min(end, start + 99999, len(data) - 1)
+                        return self._send(
+                            206, data[start:end + 1],
+                            "application/octet-stream",
+                            {"Content-Range":
+                             f"bytes {start}-{end}/{len(data)}"})
+                    return self._send(200, data, "application/octet-stream")
+                if m:  # metadata (fields=size,name); size is a string
+                    f = mock.files.get(m.group(1))
                     if f:
-                        return self._send(200, f["data"], "application/octet-stream")
+                        return self._send(200, json.dumps(
+                            {"id": m.group(1), "name": f["name"],
+                             "size": str(len(f["data"]))}))
                     return self._send(404, "{}")
                 return self._send(404, "{}")
 
@@ -206,6 +242,7 @@ class Mock:
                         "expires_in": 600, "interval": 1}))
                 if u.path == "/token":
                     form = urllib.parse.parse_qs(body.decode())
+                    mock.token_forms.append(form)
                     if form.get("grant_type") == ["urn:ietf:params:oauth:grant-type:device_code"]:
                         return self._send(200, json.dumps({
                             "access_token": "mock-access", "expires_in": 3600,
@@ -223,7 +260,7 @@ class Mock:
                                        "parents": meta.get("parents", [])}
                     return self._send(200, json.dumps({"id": fid, "name": meta.get("name", "")}))
                 if u.path == "/upload/drive/v3/files":
-                    return self._upload(None, body)
+                    return self._initiate(None, body)
                 return self._send(404, "{}")
 
             def do_PATCH(self):
@@ -233,35 +270,82 @@ class Mock:
                 body = self.rfile.read(length)
                 m = re.match(r"^/upload/drive/v3/files/([^/]+)$", u.path)
                 if m:
-                    return self._upload(m.group(1), body)
+                    return self._initiate(m.group(1), body)
                 return self._send(404, "{}")
 
-            def _upload(self, existing_id, body):
+            def do_PUT(self):
+                mock.requests.append(("PUT", self.path))
+                u = urllib.parse.urlparse(self.path)
+                length = int(self.headers.get("Content-Length", 0))
+                body = self.rfile.read(length) if length else b""
+                m = re.match(r"^/upload/session/(\d+)$", u.path)
+                if not m or m.group(1) not in mock.sessions:
+                    return self._send(404, "{}")
+                sess = mock.sessions[m.group(1)]
+                crange = self.headers.get("Content-Range", "")
+                if crange.startswith("bytes */"):
+                    mock.status_queries += 1
+                    return self._session_reply(sess)
+                mock.chunk_ranges.append(crange)
+                rm = re.match(r"bytes (\d+)-(\d+)/(\d+)$", crange)
+                if not rm:
+                    return self._send(400, "{}")
+                start, end, total = (int(rm.group(1)), int(rm.group(2)),
+                                     int(rm.group(3)))
+                assert total == sess["total"] and end - start + 1 == len(body)
+                if not sess["partial_done"] and start == 0 and total > 262144:
+                    # Store only half the first chunk: the client
+                    # must resume at 131072, not at 262144.
+                    sess["partial_done"] = True
+                    keep = body[:131072]
+                    sess["data"][0:len(keep)] = keep
+                    sess["filled"][0:len(keep)] = b"\x01" * len(keep)
+                    return self._session_reply(sess)
+                if (sess["partial_done"] and not sess["fail_done"]
+                        and start >= 262144):
+                    # One 503: the client must status-query, then
+                    # resume from the server's offset.
+                    sess["fail_done"] = True
+                    return self._send(503, "{}")
+                sess["data"][start:end + 1] = body
+                sess["filled"][start:end + 1] = b"\x01" * len(body)
+                return self._session_reply(sess)
+
+            def _session_reply(self, sess):
+                filled = sess["filled"]
+                contig = 0
+                while contig < len(filled) and filled[contig]:
+                    contig += 1
+                if contig >= sess["total"]:
+                    fid = sess["existing_id"] or f"file{mock.next_id}"
+                    if not sess["existing_id"]:
+                        mock.next_id += 1
+                    data = bytes(sess["data"][:sess["total"]])
+                    mock.files[fid] = {"name": sess["name"], "data": data,
+                                       "parents": sess["parents"]}
+                    mock.uploads.append((sess["name"], data))
+                    return self._send(200, json.dumps(
+                        {"id": fid, "name": sess["name"]}))
+                extra = {"Range": f"bytes=0-{contig - 1}"} if contig else {}
+                return self._send(308, b"", extra=extra)
+
+            def _initiate(self, existing_id, body):
                 mock.auth_headers.append(self.headers.get("Authorization", ""))
-                # multipart/related: JSON part, then octet-stream part.
-                parts = body.split(b"\r\n\r\n")
-                meta = {}
-                data = b""
-                for part in parts:
-                    if part.strip().startswith(b"{"):
-                        try:
-                            meta = json.loads(part.strip().split(b"\r\n")[0])
-                        except Exception:
-                            pass
-                # Data is between the octet-stream header block and
-                # the closing boundary.
-                marker = b"Content-Type: application/octet-stream\r\n\r\n"
-                if marker in body:
-                    data = body.split(marker, 1)[1]
-                    data = data.rsplit(b"\r\n--", 1)[0]
-                name = meta.get("name", "")
-                fid = existing_id or f"file{mock.next_id}"
-                if not existing_id:
-                    mock.next_id += 1
-                mock.files[fid] = {"name": name, "data": data,
-                                   "parents": meta.get("parents", [])}
-                mock.uploads.append((name, data))
-                return self._send(200, json.dumps({"id": fid, "name": name}))
+                assert "uploadType=resumable" in self.path, self.path
+                meta = json.loads(body or b"{}")
+                total = int(self.headers.get("X-Upload-Content-Length", 0))
+                mock.initiations.append(
+                    (self.command, meta.get("name", ""), total))
+                sid = str(mock.next_session)
+                mock.next_session += 1
+                mock.sessions[sid] = {
+                    "existing_id": existing_id, "name": meta.get("name", ""),
+                    "parents": meta.get("parents", []), "total": total,
+                    "data": bytearray(total), "filled": bytearray(total),
+                    "partial_done": False, "fail_done": False}
+                return self._send(200, "{}", extra={
+                    "Location":
+                    f"http://10.0.2.2:{MOCK_PORT}/upload/session/{sid}"})
 
         return H
 
@@ -817,6 +901,43 @@ def main():
             f"{len(mock.uploads)} uploads")
         leg("drive auth header sent",
             any(h.startswith("Bearer mock-access") for h in mock.auth_headers))
+        leg("drive resumable initiation",
+            len(mock.initiations) >= 2
+            and all(t > 0 for _, _, t in mock.initiations),
+            str(mock.initiations))
+        leg("drive partial chunk resumed at server offset",
+            any(r.startswith("bytes 131072-") for r in mock.chunk_ranges),
+            str(mock.chunk_ranges[:5]))
+        leg("drive 503 status query then resume",
+            mock.status_queries >= 1, f"{mock.status_queries} queries")
+        # Ranged download + restore over the encrypted manifest.
+        ranges_before = len(mock.download_ranges)
+        ok, text = cmd_text(vm, "drive restore /NOTES.TXT",
+                            "SHA-256 verified", timeout=240)
+        leg("drive restore (ranged download, decrypt, verify)", ok)
+        leg("drive download used multiple ranges",
+            len(mock.download_ranges) - ranges_before >= 3,
+            str(mock.download_ranges[ranges_before:][:4]))
+        # Lock drops the key, access token and RAM client secret;
+        # unlock unvaults the secret, so the next sync's token
+        # refresh must present it. Second sync also exercises
+        # resumable PATCH initiation against existing files.
+        cmd_text(vm, "drive lock", "locked")
+        ok, text = cmd_text(vm, "drive sync", "sync refused", timeout=120)
+        leg("drive sync refused while locked", ok)
+        cmd_text(vm, "drive unlock drivepass", "unlocked")
+        forms_before = len(mock.token_forms)
+        ok, text = cmd_text(vm, "drive sync", "sync complete", timeout=240)
+        leg("drive re-sync after lock/unlock (PATCH resumable)", ok)
+        refresh = [f for f in mock.token_forms[forms_before:]
+                   if f.get("grant_type") == ["refresh_token"]]
+        leg("drive refresh used vaulted client secret",
+            bool(refresh)
+            and refresh[-1].get("client_secret") == ["mock-secret"],
+            str([sorted(f) for f in refresh]))
+        leg("drive PATCH initiation for existing files",
+            any(m == "PATCH" for m, _, _ in mock.initiations),
+            str(mock.initiations))
         cmd_text(vm, "drive off", "mirror off")
         ok, text = cmd_text(vm, "drive status", "drive off")
         leg("drive toggle off", ok)

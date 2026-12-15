@@ -3184,7 +3184,7 @@ pub unsafe extern "C" fn _start() -> ! {
 
 // aarch64 _start lives in the shared entry code
 // (arch/aarch64/common/kernel-arch-aarch64/entry.rs, included via
-// arch::entry): AKERNELSX markers, stack top 0x800000, .bss zero,
+// arch::entry): AKERNELSX markers, SP = linker __stack_top, .bss zero,
 // FP/NEON enable, then kernel_entry(boot_info). The Stage 65
 // placeholder _start that lived here (stack 0x500000, inside this
 // kernel's .text) was removed in Stage 66.

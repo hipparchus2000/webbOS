@@ -156,19 +156,21 @@ def main():
         leg("browser shot paused frame", ok,
             text.splitlines()[-1][:120] if text.strip() else "")
 
-        # JS seek to 2s, then play briefly, pause.
+        # JS seek to 2.3s (an inter frame in the GOP-5 sample:
+        # exact seek re-decodes from the 2.0s key frame), then
+        # play briefly, pause.
         ok, text = cmd_text(
-            vm, "browser eval document.getElementById('v').currentTime=2",
+            vm, "browser eval document.getElementById('v').currentTime=2.3",
             "eval =>")
         vm.pump(2)
         ok2, text2 = cmd_text(
             vm, "browser eval document.getElementById('v').currentTime",
             "eval =>")
-        leg("js currentTime seek", ok2 and "2" in text2.split("eval =>")[-1],
+        leg("js currentTime seek to inter frame", ok2 and "2.3" in text2.split("eval =>")[-1],
             text2.split("eval =>")[-1].strip()[:120])
         ok, text = cmd_text(vm, "browser shot /VIDSEEK.PPM", "wrote=")
         leg("browser shot after seek", ok)
-        # Seek back to 0 first: only 1 s remains after the 2 s
+        # Seek back to 0 first: only 0.7 s remains after the 2.3 s
         # seek, so play()+pump would end before the paused check.
         cmd_text(vm, "browser eval document.getElementById('v').currentTime=0",
                  "eval =>")
@@ -211,7 +213,7 @@ def main():
     # they are real, non-blank and different (paused vs seek).
     shots = fat_extract(img, {"VIDPAUSE.PPM", "VIDSEEK.PPM"})
     for name, base in [("VIDPAUSE.PPM", "video-paused"),
-                       ("VIDSEEK.PPM", "video-seek2s")]:
+                       ("VIDSEEK.PPM", "video-seek2p3s")]:
         blob = shots.get(name, b"")
         ok = len(blob) > 10000 and len(set(blob[1000:200000])) > 20
         if ok:

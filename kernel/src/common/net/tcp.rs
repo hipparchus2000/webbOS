@@ -549,38 +549,55 @@ pub fn unlisten(port: Port) {
     LISTENING_SOCKETS.lock().remove(&port);
 }
 
-/// Send data on connection
+/// Send data on connection, segmented to fit a 1500-byte MTU.
+///
+/// This used to emit the whole buffer as one IP packet, so any
+/// send over ~1.4 KiB (a Drive resumable chunk, a large form
+/// POST, a TLS record) was dropped by the NIC/slirp path and the
+/// peer waited forever for bytes that never arrived. Segments of
+/// 1200 bytes stay inside Ethernet MTU with IP+TCP headers and
+/// options headroom. There is no retransmission yet, so the send
+/// loop also polls the RX path periodically to drain ACKs and
+/// avoids bursting a whole chunk into the TX queue at once.
 pub fn send(id: ConnectionId, data: &[u8]) -> Result<usize, ()> {
-    let mut connections = CONNECTIONS.lock();
-    let conn = connections.get_mut(&id).ok_or(())?;
-
-    if conn.state != TcpState::Established {
-        return Err(());
+    const SEGMENT: usize = 1200;
+    let mut sent = 0usize;
+    let mut segments = 0usize;
+    while sent < data.len() {
+        let end = (sent + SEGMENT).min(data.len());
+        let chunk = &data[sent..end];
+        {
+            let mut connections = CONNECTIONS.lock();
+            let conn = connections.get_mut(&id).ok_or(())?;
+            if conn.state != TcpState::Established {
+                return Err(());
+            }
+            let mut header = TcpHeader {
+                src_port: id.local_port.as_u16(),
+                dst_port: id.remote_port.as_u16(),
+                seq: conn.seq_num,
+                ack: conn.ack_num,
+                data_offset: 0x50,
+                flags: TCP_FLAG_ACK | TCP_FLAG_PSH,
+                window: conn.recv_window,
+                checksum: 0,
+                urgent: 0,
+            };
+            header.checksum =
+                header.calculate_checksum(id.local_addr, id.remote_addr, chunk);
+            let mut packet = vec![0u8; 20 + chunk.len()];
+            packet[0..20].copy_from_slice(&header.to_bytes());
+            packet[20..].copy_from_slice(chunk);
+            ip::send_ipv4_packet(IpProtocol::Tcp, id.remote_addr, &packet)?;
+            conn.seq_num = conn.seq_num.wrapping_add(chunk.len() as u32);
+        }
+        sent = end;
+        segments += 1;
+        if segments % 16 == 0 && sent < data.len() {
+            crate::net::poll();
+            crate::drivers::timer::sleep_ms(1);
+        }
     }
-
-    // Send data
-    let mut header = TcpHeader {
-        src_port: id.local_port.as_u16(),
-        dst_port: id.remote_port.as_u16(),
-        seq: conn.seq_num,
-        ack: conn.ack_num,
-        data_offset: 0x50,
-        flags: TCP_FLAG_ACK | TCP_FLAG_PSH,
-        window: conn.recv_window,
-        checksum: 0,
-        urgent: 0,
-    };
-
-    header.checksum = header.calculate_checksum(id.local_addr, id.remote_addr, data);
-
-    let mut packet = vec![0u8; 20 + data.len()];
-    packet[0..20].copy_from_slice(&header.to_bytes());
-    packet[20..].copy_from_slice(data);
-
-    ip::send_ipv4_packet(IpProtocol::Tcp, id.remote_addr, &packet)?;
-
-    conn.seq_num = conn.seq_num.wrapping_add(data.len() as u32);
-
     Ok(data.len())
 }
 

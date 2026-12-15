@@ -16,10 +16,17 @@
 //! OAuth uses Google's device-code flow with the narrow
 //! `drive.file` scope and a user-supplied OAuth client ID (and
 //! secret where Google requires one for that client type). LenaOS
-//! ships no Google credential of its own.
+//! ships no Google credential of its own. Uploads use the Drive
+//! resumable protocol (session initiation, 256 KiB chunks, 308 +
+//! Range resume, status query after a failure, one session restart
+//! on 404); downloads use ranged GETs resumed from the last byte
+//! received, so a dropped connection does not restart a transfer.
+//! `drive restore <path>` downloads via the encrypted manifest,
+//! decrypts, verifies the SHA-256 and writes the file back.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use spin::Mutex;
 
@@ -34,12 +41,19 @@ const MAX_FILE: usize = 8 * 1024 * 1024;
 const ITERATIONS: u32 = 60_000;
 const VERIFIER: &[u8] = b"lenaos-drive-mirror-v1";
 const FOLDER_NAME: &str = "LenaOS Mirror";
+/// Drive resumable-upload chunk size: Google requires a multiple
+/// of 256 KiB for every chunk except the last.
+const CHUNK: usize = 256 * 1024;
+/// Consecutive failed/stalled transfer attempts before giving up.
+/// Progress resets the counter, so a flaky link can still finish.
+const MAX_STALLS: u32 = 10;
 
 #[derive(Clone)]
 struct State {
     enabled: bool,
     client_id: String,
-    client_secret: String,
+    client_secret: String, // RAM only once vaulted (see secret_blob)
+    secret_blob: Option<Vec<u8>>,
     api_base: String, // empty = real Google endpoints; test override only
     salt: Option<[u8; 16]>,
     verifier_blob: Option<Vec<u8>>,
@@ -59,6 +73,7 @@ impl State {
             enabled: false,
             client_id: String::new(),
             client_secret: String::new(),
+            secret_blob: None,
             api_base: String::new(),
             salt: None,
             verifier_blob: None,
@@ -105,6 +120,7 @@ pub fn init() {
     }
     st.verifier_blob = kv_get(&kv, "verifier").and_then(hex_decode);
     st.refresh_blob = kv_get(&kv, "refresh_token").and_then(hex_decode);
+    st.secret_blob = kv_get(&kv, "client_secret_enc").and_then(hex_decode);
     st.mirror.clear();
     for (k, v) in &kv {
         if k.starts_with("mirror") && !v.is_empty() && !st.mirror.contains(v) {
@@ -127,7 +143,14 @@ fn persist() -> bool {
     if !st.client_id.is_empty() {
         kv.push((String::from("client_id"), st.client_id.clone()));
     }
-    if !st.client_secret.is_empty() {
+    if let Some(blob) = &st.secret_blob {
+        // Vaulted: the client secret is only ever persisted as
+        // ciphertext under the passphrase key, like the refresh token.
+        kv.push((String::from("client_secret_enc"), hex_encode(blob)));
+    } else if !st.client_secret.is_empty() {
+        // Pre-unlock setup only: no key exists yet to encrypt under.
+        // The first unlock migrates this to client_secret_enc and
+        // this plaintext entry disappears from the file.
         kv.push((String::from("client_secret"), st.client_secret.clone()));
     }
     if !st.api_base.is_empty() {
@@ -322,6 +345,12 @@ fn form(fields: &[(&str, &str)]) -> Vec<u8> {
         .into_bytes()
 }
 
+struct HttpResp {
+    status: u16,
+    headers: BTreeMap<String, String>, // names lowercased by the parser
+    body: Vec<u8>,
+}
+
 fn http(
     method: Method,
     url: &str,
@@ -329,6 +358,16 @@ fn http(
     body: Vec<u8>,
     content_type: Option<&str>,
 ) -> Option<(u16, Vec<u8>)> {
+    http_full(method, url, headers, body, content_type).map(|r| (r.status, r.body))
+}
+
+fn http_full(
+    method: Method,
+    url: &str,
+    headers: &[(&str, &str)],
+    body: Vec<u8>,
+    content_type: Option<&str>,
+) -> Option<HttpResp> {
     super::ensure_network();
     let mut req = Request::get(url).ok()?;
     req.method = method;
@@ -342,7 +381,11 @@ fn http(
         req.header("Content-Type", ct);
     }
     match crate::net::http::request(&req) {
-        Ok(resp) => Some((resp.status, resp.body)),
+        Ok(resp) => Some(HttpResp {
+            status: resp.status,
+            headers: resp.headers,
+            body: resp.body,
+        }),
         Err(_) => None,
     }
 }
@@ -473,7 +516,274 @@ fn drive_search(token: &str, drive_base: &str, query: &str) -> Option<String> {
     Some(json_string(&text, "id").unwrap_or_default())
 }
 
-fn multipart_upload(
+/// Next byte offset from a resumable-upload `Range: bytes=0-N`
+/// response header (308 Resume Incomplete). Selftest-covered.
+pub fn resume_offset(range: Option<&str>) -> Option<usize> {
+    let range = range?.trim();
+    let (_, last) = range.rsplit_once('-')?;
+    last.trim().parse::<usize>().ok()?.checked_add(1)
+}
+
+/// (start, end_inclusive, total) from a download
+/// `Content-Range: bytes S-E/T` header. Selftest-covered.
+pub fn parse_content_range(value: Option<&str>) -> Option<(usize, usize, usize)> {
+    let value = value?.trim().strip_prefix("bytes ")?.trim();
+    let (span, total) = value.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    Some((
+        start.trim().parse().ok()?,
+        end.trim().parse().ok()?,
+        total.trim().parse().ok()?,
+    ))
+}
+
+/// (sha256 hex, remote name) for `path` in a decrypted manifest.
+/// Selftest-covered.
+pub fn manifest_lookup(manifest: &str, path: &str) -> Option<(String, String)> {
+    let needle = format!("\"path\":\"{}\"", json_escape(path));
+    let at = manifest.find(&needle)? + needle.len();
+    let rest = &manifest[at..];
+    Some((json_string(rest, "sha256")?, json_string(rest, "remote")?))
+}
+
+enum UploadOutcome {
+    Done(String),
+    /// Status query: server holds this many bytes; resume there.
+    Resume(usize),
+    /// Session expired (404): caller may restart the session once.
+    Restart,
+    Failed,
+}
+
+/// One resumable-upload session: initiate, then PUT 256 KiB chunks
+/// to the session URI, honouring 308 + Range (the server may have
+/// stored fewer bytes than were sent) and querying status
+/// (`Content-Range: bytes */total`) after a network/5xx failure
+/// before resuming from the server's offset.
+fn resumable_session(
+    token: &str,
+    upload_base: &str,
+    existing_id: Option<&str>,
+    name: &str,
+    parent: &str,
+    data: &[u8],
+) -> UploadOutcome {
+    let metadata = if existing_id.is_some() {
+        format!(
+            "{{\"name\":\"{}\",\"mimeType\":\"application/octet-stream\"}}",
+            json_escape(name)
+        )
+    } else {
+        format!(
+            "{{\"name\":\"{}\",\"parents\":[\"{}\"],\"mimeType\":\"application/octet-stream\"}}",
+            json_escape(name),
+            json_escape(parent)
+        )
+    };
+    let (method, url) = match existing_id {
+        Some(id) => (
+            Method::Patch,
+            format!("{}/files/{}?uploadType=resumable", upload_base, url_encode(id)),
+        ),
+        None => (
+            Method::Post,
+            format!("{}/files?uploadType=resumable", upload_base),
+        ),
+    };
+    let auth = format!("Bearer {}", token);
+    let total = data.len().to_string();
+    let init = http_full(
+        method,
+        &url,
+        &[
+            ("Authorization", &auth),
+            ("X-Upload-Content-Type", "application/octet-stream"),
+            ("X-Upload-Content-Length", &total),
+        ],
+        metadata.into_bytes(),
+        Some("application/json; charset=UTF-8"),
+    );
+    let session = match init {
+        Some(r) if (200..300).contains(&r.status) => match r.headers.get("location") {
+            Some(loc) if !loc.is_empty() => loc.clone(),
+            _ => {
+                println!("[drive] resumable initiation for {} returned no session URI", name);
+                return UploadOutcome::Failed;
+            }
+        },
+        Some(r) => {
+            println!("[drive] resumable initiation for {} failed: HTTP {}", name, r.status);
+            return UploadOutcome::Failed;
+        }
+        None => {
+            println!("[drive] resumable initiation for {} failed: network", name);
+            return UploadOutcome::Failed;
+        }
+    };
+    // The session URI carries the upload capability: on the real
+    // Google endpoints it must stay HTTPS (a downgrade would leak
+    // ciphertext and the bearer-equivalent session). The mock
+    // override is the only plain-HTTP case.
+    if upload_base.starts_with("https://") && !session.starts_with("https://") {
+        println!("[drive] refusing non-HTTPS resumable session URI for {}", name);
+        return UploadOutcome::Failed;
+    }
+
+    let mut offset = 0usize;
+    let mut stalls = 0u32;
+    // Bounded: at most one iteration per chunk plus the stall cap
+    // per chunk; the 8 MiB file cap keeps this small.
+    for _ in 0..4096 {
+        if offset >= data.len() && !data.is_empty() {
+            // Server acknowledged every byte via 308 but never sent
+            // the final 200/201: query status to collect the result.
+            match upload_status_query(&session, data.len()) {
+                UploadOutcome::Done(id) => return UploadOutcome::Done(id),
+                UploadOutcome::Restart => return UploadOutcome::Restart,
+                UploadOutcome::Resume(next) if next < data.len() => {
+                    offset = next;
+                    stalls = 0;
+                    continue;
+                }
+                _ => {
+                    stalls += 1;
+                    if stalls > MAX_STALLS {
+                        return UploadOutcome::Failed;
+                    }
+                    continue;
+                }
+            }
+        }
+        let end = (offset + CHUNK).min(data.len());
+        let (range, chunk): (String, Vec<u8>) = if data.is_empty() {
+            (String::new(), Vec::new())
+        } else {
+            (
+                format!("bytes {}-{}/{}", offset, end - 1, data.len()),
+                data[offset..end].to_vec(),
+            )
+        };
+        let length = chunk.len().to_string();
+        let mut headers: Vec<(&str, &str)> = alloc::vec![("Content-Length", &length)];
+        if !range.is_empty() {
+            headers.push(("Content-Range", &range));
+        }
+        let resp = http_full(
+            Method::Put,
+            &session,
+            &headers,
+            chunk,
+            Some("application/octet-stream"),
+        );
+        match resp {
+            Some(r) if r.status == 200 || r.status == 201 => {
+                let text = String::from_utf8_lossy(&r.body);
+                return UploadOutcome::Done(
+                    json_string(&text, "id")
+                        .unwrap_or_else(|| existing_id.unwrap_or("").into()),
+                );
+            }
+            Some(r) if r.status == 308 => {
+                // Resume Incomplete: trust the server's Range, which
+                // may lag the chunk we just sent.
+                let next = resume_offset(r.headers.get("range").map(|v| v.as_str()))
+                    .unwrap_or(end);
+                if next > offset {
+                    offset = next.min(data.len());
+                    stalls = 0;
+                } else {
+                    stalls += 1;
+                    if stalls > MAX_STALLS {
+                        println!("[drive] upload of {} stalled at {}/{}", name, offset, data.len());
+                        return UploadOutcome::Failed;
+                    }
+                }
+            }
+            Some(r) if r.status == 404 => return UploadOutcome::Restart,
+            Some(r) if matches!(r.status, 500 | 502 | 503 | 504) => {
+                // Ask the server how much it holds, then resume there.
+                match upload_status_query(&session, data.len()) {
+                    UploadOutcome::Done(id) => return UploadOutcome::Done(id),
+                    UploadOutcome::Restart => return UploadOutcome::Restart,
+                    UploadOutcome::Resume(next) => {
+                        if next > offset {
+                            offset = next.min(data.len());
+                            stalls = 0;
+                        } else {
+                            stalls += 1;
+                        }
+                    }
+                    _ => stalls += 1,
+                }
+                if stalls > MAX_STALLS {
+                    println!("[drive] upload of {} failed: HTTP {}", name, r.status);
+                    return UploadOutcome::Failed;
+                }
+            }
+            Some(r) => {
+                println!("[drive] upload of {} failed: HTTP {}", name, r.status);
+                return UploadOutcome::Failed;
+            }
+            None => {
+                // Network drop mid-chunk: status query, then resume.
+                match upload_status_query(&session, data.len()) {
+                    UploadOutcome::Done(id) => return UploadOutcome::Done(id),
+                    UploadOutcome::Restart => return UploadOutcome::Restart,
+                    UploadOutcome::Resume(next) => {
+                        if next > offset {
+                            offset = next.min(data.len());
+                            stalls = 0;
+                        } else {
+                            stalls += 1;
+                        }
+                    }
+                    _ => stalls += 1,
+                }
+                if stalls > MAX_STALLS {
+                    println!("[drive] upload of {} failed: network", name);
+                    return UploadOutcome::Failed;
+                }
+            }
+        }
+        if data.is_empty() {
+            // Empty upload answered 308 with nothing to send: one
+            // status query decides; do not spin.
+            return upload_status_query(&session, 0);
+        }
+    }
+    println!("[drive] upload of {} exceeded iteration bound", name);
+    UploadOutcome::Failed
+}
+
+/// PUT with `Content-Range: bytes */total` and no body: 308 + Range
+/// means "resume at N", 200/201 means the upload already
+/// completed, 404 means the session is gone.
+fn upload_status_query(session: &str, total: usize) -> UploadOutcome {
+    let range = format!("bytes */{}", total);
+    let resp = http_full(
+        Method::Put,
+        session,
+        &[("Content-Length", "0"), ("Content-Range", &range)],
+        Vec::new(),
+        Some("application/octet-stream"),
+    );
+    match resp {
+        Some(r) if r.status == 200 || r.status == 201 => {
+            let text = String::from_utf8_lossy(&r.body);
+            UploadOutcome::Done(json_string(&text, "id").unwrap_or_default())
+        }
+        Some(r) if r.status == 308 => UploadOutcome::Resume(
+            resume_offset(r.headers.get("range").map(|v| v.as_str())).unwrap_or(0),
+        ),
+        Some(r) if r.status == 404 => UploadOutcome::Restart,
+        _ => UploadOutcome::Failed,
+    }
+}
+
+/// Resumable upload with one fresh-session restart if the session
+/// expires mid-transfer (Google sessions live about a week, but a
+/// 404 is also how an interrupted session presents).
+fn resumable_upload(
     token: &str,
     upload_base: &str,
     existing_id: Option<&str>,
@@ -481,70 +791,134 @@ fn multipart_upload(
     parent: &str,
     data: &[u8],
 ) -> Option<String> {
-    let mut boundary_bytes = [0u8; 12];
-    crate::crypto::rng::fill_bytes(&mut boundary_bytes);
-    let boundary = format!("lenaos-{}", hex_encode(&boundary_bytes));
-    let metadata = if existing_id.is_some() {
-        format!("{{\"name\":\"{}\"}}", json_escape(name))
-    } else {
-        format!(
-            "{{\"name\":\"{}\",\"parents\":[\"{}\"]}}",
-            json_escape(name),
-            json_escape(parent)
-        )
-    };
-    let mut body = Vec::new();
-    body.extend_from_slice(format!("--{}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n{}\r\n", boundary, metadata).as_bytes());
-    body.extend_from_slice(format!("--{}\r\nContent-Type: application/octet-stream\r\n\r\n", boundary).as_bytes());
-    body.extend_from_slice(data);
-    body.extend_from_slice(format!("\r\n--{}--\r\n", boundary).as_bytes());
-    let (method, url) = match existing_id {
-        Some(id) => (
-            Method::Patch,
-            format!("{}/files/{}?uploadType=multipart", upload_base, url_encode(id)),
-        ),
-        None => (
-            Method::Post,
-            format!("{}/files?uploadType=multipart", upload_base),
-        ),
-    };
-    let auth = format!("Bearer {}", token);
-    let ct = format!("multipart/related; boundary={}", boundary);
-    let (status, resp) = match http(method, &url, &[("Authorization", &auth)], body, Some(&ct)) {
-        Some(r) => r,
-        None => {
-            println!("[drive] upload of {} failed: network", name);
-            return None;
+    for attempt in 0..2 {
+        match resumable_session(token, upload_base, existing_id, name, parent, data) {
+            UploadOutcome::Done(id) => return Some(id),
+            UploadOutcome::Restart if attempt == 0 => {
+                println!("[drive] upload session for {} expired; restarting session", name);
+            }
+            _ => return None,
         }
-    };
-    if !(200..300).contains(&status) {
-        println!("[drive] upload of {} failed: HTTP {}", name, status);
-        return None;
     }
-    let text = String::from_utf8_lossy(&resp);
-    Some(json_string(&text, "id").unwrap_or_else(|| existing_id.unwrap_or("").into()))
+    None
 }
 
+/// Ranged download: metadata first for the size, then
+/// `Range: bytes=start-end` GETs, resuming from the last byte
+/// actually received after a short read, a 5xx or a network drop.
+/// A server that ignores Range (200 at offset 0) is accepted once;
+/// a 200 mid-transfer restarts cleanly from that body if complete.
 fn download(token: &str, drive_base: &str, id: &str) -> Option<Vec<u8>> {
     let auth = format!("Bearer {}", token);
-    let (status, body) = match http(
+    let meta = http(
         Method::Get,
-        &format!("{}/files/{}?alt=media", drive_base, url_encode(id)),
+        &format!("{}/files/{}?fields={}", drive_base, url_encode(id), url_encode("size,name")),
         &[("Authorization", &auth)],
         Vec::new(),
         None,
-    ) {
-        Some(r) => r,
-        None => {
-            println!("[drive] download failed: network");
-            return None;
+    )?;
+    if meta.0 != 200 {
+        println!("[drive] download metadata failed: HTTP {}", meta.0);
+        return None;
+    }
+    let text = String::from_utf8_lossy(&meta.1);
+    // Drive reports size as a JSON string; tolerate a bare number too.
+    let total: usize = json_string(&text, "size")
+        .and_then(|v| v.parse().ok())
+        .or_else(|| json_u64(&text, "size").map(|v| v as usize))?;
+    if total > MAX_FILE + 4096 {
+        println!("[drive] download refused: {} bytes over mirror cap", total);
+        return None;
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(total);
+    let mut stalls = 0u32;
+    for _ in 0..4096 {
+        if out.len() >= total {
+            return Some(out);
         }
-    };
-    if status == 200 {
-        Some(body)
-    } else {
-        println!("[drive] download failed: HTTP {}", status);
-        None
+        let start = out.len();
+        let end = (start + CHUNK).min(total) - 1;
+        let range = format!("bytes={}-{}", start, end);
+        let resp = http_full(
+            Method::Get,
+            &format!("{}/files/{}?alt=media", drive_base, url_encode(id)),
+            &[("Authorization", &auth), ("Range", &range)],
+            Vec::new(),
+            None,
+        );
+        match resp {
+            Some(r) if r.status == 206 => {
+                match parse_content_range(r.headers.get("content-range").map(|v| v.as_str())) {
+                    Some((s, e, t)) if s == start && t == total && e >= s => {
+                        let want = (e - s + 1).min(r.body.len());
+                        if want == 0 {
+                            stalls += 1;
+                        } else {
+                            out.extend_from_slice(&r.body[..want]);
+                            stalls = 0;
+                        }
+                    }
+                    _ => {
+                        println!("[drive] download failed: bad Content-Range");
+                        return None;
+                    }
+                }
+            }
+            Some(r) if r.status == 200 => {
+                // Range ignored: only usable as the whole file.
+                if r.body.len() == total {
+                    return Some(r.body);
+                }
+                println!("[drive] download failed: server ignored Range ({} of {})", r.body.len(), total);
+                return None;
+            }
+            Some(r) if matches!(r.status, 500 | 502 | 503 | 504) => {
+                stalls += 1;
+                if stalls > MAX_STALLS {
+                    println!("[drive] download failed: HTTP {}", r.status);
+                    return None;
+                }
+            }
+            Some(r) => {
+                println!("[drive] download failed: HTTP {}", r.status);
+                return None;
+            }
+            None => {
+                stalls += 1;
+                if stalls > MAX_STALLS {
+                    println!("[drive] download failed: network at {}/{}", out.len(), total);
+                    return None;
+                }
+            }
+        }
+    }
+    println!("[drive] download exceeded iteration bound");
+    None
+}
+
+/// With the key in RAM: vault a plaintext client secret left by
+/// pre-unlock setup, or unvault the stored one into RAM. Persists
+/// only when a migration actually changed the file.
+fn vault_secret(key: &[u8; 32]) {
+    let mut migrated = false;
+    {
+        let mut st = STATE.lock();
+        if st.secret_blob.is_none() && !st.client_secret.is_empty() {
+            st.secret_blob = Some(encrypt_blob(key, b"client-secret", st.client_secret.as_bytes()));
+            migrated = true;
+        } else if st.client_secret.is_empty() {
+            if let Some(blob) = st.secret_blob.clone() {
+                if let Some(secret) = decrypt_blob(key, b"client-secret", &blob) {
+                    if let Ok(secret) = String::from_utf8(secret) {
+                        st.client_secret = secret;
+                    }
+                }
+            }
+        }
+    }
+    if migrated {
+        persist();
+        println!("[drive] client secret vaulted (encrypted at rest)");
     }
 }
 
@@ -555,6 +929,7 @@ fn unlock(passphrase: &str) -> bool {
         match decrypt_blob(&key, b"verifier", verifier) {
             Some(v) if v == VERIFIER => {
                 STATE.lock().key = Some(key);
+                vault_secret(&key);
                 true
             }
             _ => false,
@@ -571,7 +946,9 @@ fn unlock(passphrase: &str) -> bool {
             state.verifier_blob = Some(encrypt_blob(&key, b"verifier", VERIFIER));
             state.key = Some(key);
         }
-        persist()
+        let ok = persist();
+        vault_secret(&key);
+        ok
     }
 }
 
@@ -667,7 +1044,7 @@ fn sync() -> bool {
             Some(_) => None,
             None => return false,
         };
-        if multipart_upload(&token, &upload_base, existing.as_deref(), &remote, &folder_id, &blob).is_none() {
+        if resumable_upload(&token, &upload_base, existing.as_deref(), &remote, &folder_id, &blob).is_none() {
             super::notify::post("Drive", "Mirror sync failed", path);
             return false;
         }
@@ -685,7 +1062,7 @@ fn sync() -> bool {
         Some(_) => None,
         None => return false,
     };
-    let Some(manifest_id) = multipart_upload(
+    let Some(manifest_id) = resumable_upload(
         &token,
         &upload_base,
         existing.as_deref(),
@@ -715,6 +1092,88 @@ fn sync() -> bool {
     true
 }
 
+
+/// Download one mirrored file back: encrypted manifest first
+/// (ranged), then the file blob (ranged), decrypt, verify the
+/// manifest SHA-256, and only then write it over the local path.
+fn restore(path: &str) -> bool {
+    let st = STATE.lock().clone();
+    if !st.enabled {
+        println!("[drive] restore refused: mirror is off (drive on or Settings toggle)");
+        return false;
+    }
+    if !st.configured() {
+        println!("[drive] restore refused: run drive setup + drive auth first");
+        return false;
+    }
+    let Some(key) = st.key else {
+        println!("[drive] restore refused: locked (drive unlock <passphrase>)");
+        return false;
+    };
+    let Some(token) = ensure_access_token(&st) else {
+        println!("[drive] restore failed: no access token");
+        return false;
+    };
+    let (_, drive_base, _) = endpoints(&st.api_base);
+    let mut folder_id = st.folder_id.clone();
+    if folder_id.is_empty() {
+        let q = format!(
+            "name = '{}' and mimeType = 'application/vnd.google-apps.folder' and trashed = false",
+            FOLDER_NAME
+        );
+        match drive_search(&token, &drive_base, &q) {
+            Some(id) if !id.is_empty() => folder_id = id,
+            _ => {
+                println!("[drive] restore failed: mirror folder not found");
+                return false;
+            }
+        }
+    }
+    let find = |name: &str| -> Option<String> {
+        let q = format!("name = '{}' and '{}' in parents and trashed = false", name, folder_id);
+        match drive_search(&token, &drive_base, &q) {
+            Some(id) if !id.is_empty() => Some(id),
+            _ => None,
+        }
+    };
+    let Some(manifest_id) = find("manifest.lenaenc") else {
+        println!("[drive] restore failed: no manifest in mirror folder");
+        return false;
+    };
+    let manifest = download(&token, &drive_base, &manifest_id)
+        .and_then(|blob| decrypt_blob(&key, b"manifest", &blob))
+        .and_then(|plain| String::from_utf8(plain).ok());
+    let Some(manifest) = manifest else {
+        println!("[drive] restore failed: manifest download/decrypt failed");
+        return false;
+    };
+    let Some((want_sha, remote)) = manifest_lookup(&manifest, path) else {
+        println!("[drive] restore failed: {} is not in the mirror manifest", path);
+        return false;
+    };
+    let Some(file_id) = find(&remote) else {
+        println!("[drive] restore failed: {} missing from mirror folder", remote);
+        return false;
+    };
+    let plain = download(&token, &drive_base, &file_id)
+        .and_then(|blob| decrypt_blob(&key, path.as_bytes(), &blob));
+    let Some(plain) = plain else {
+        println!("[drive] restore failed: download/decrypt failed for {}", path);
+        return false;
+    };
+    if hex_encode(&sha256::hash(&plain)) != want_sha {
+        println!("[drive] restore failed: SHA-256 mismatch for {} (not written)", path);
+        return false;
+    }
+    if crate::fs::boot_disk::write_file(path, &plain) {
+        println!("[drive] restored {} ({} bytes, SHA-256 verified)", path, plain.len());
+        true
+    } else {
+        println!("[drive] restore failed: cannot write {}", path);
+        false
+    }
+}
+
 pub fn handle_command(rest: &str) {
     let args: Vec<&str> = rest.split_whitespace().collect();
     match args.first().copied() {
@@ -734,12 +1193,17 @@ pub fn handle_command(rest: &str) {
                 println!("[drive] create a Google OAuth client, enable Drive API, scope drive.file");
                 return;
             };
-            {
+            let key = {
                 let mut st = STATE.lock();
                 st.client_id = String::from(*client_id);
                 st.client_secret = args.get(2).copied().unwrap_or("").into();
-            }
+                st.secret_blob = None; // stale vault for the old secret
+                st.key
+            };
             persist();
+            if let Some(key) = key {
+                vault_secret(&key);
+            }
             println!("[drive] OAuth client saved; next: drive auth <passphrase>");
         }
         Some("auth") => {
@@ -852,6 +1316,9 @@ pub fn handle_command(rest: &str) {
         Some("lock") => {
             let mut st = STATE.lock();
             st.key = None;
+            if st.secret_blob.is_some() {
+                st.client_secret.clear(); // re-unvaulted on next unlock
+            }
             st.access_token.clear();
             st.access_expiry_ms = 0;
             println!("[drive] locked");
@@ -938,6 +1405,13 @@ pub fn handle_command(rest: &str) {
             }
             println!("[drive] verify-local {}", if ok { "PASS" } else { "FAIL" });
         }
+        Some("restore") => {
+            let Some(path) = args.get(1) else {
+                println!("Usage: drive restore </path>  (download, decrypt, verify, write back)");
+                return;
+            };
+            restore(path);
+        }
         Some("apibase") => {
             // Test-only override for the mock Drive server. Real use
             // must stay on Google's HTTPS endpoints.
@@ -950,7 +1424,7 @@ pub fn handle_command(rest: &str) {
             }
         }
         _ => println!(
-            "Usage: drive [status|on|off|setup <client-id> [secret]|auth <passphrase>|authpoll|unlock <passphrase>|lock|add </path>|remove </path>|list|sync [passphrase]|verify-local]"
+            "Usage: drive [status|on|off|setup <client-id> [secret]|auth <passphrase>|authpoll|unlock <passphrase>|lock|add </path>|remove </path>|list|sync [passphrase]|restore </path>|verify-local]"
         ),
     }
 }

@@ -56,14 +56,15 @@ pub mod uart {
 
 /// Memory layout constants
 pub mod memory {
-    /// Physical stack top address (8 MiB). Stage 66: was 0x500000,
-    /// which is inside the full kernel's .text (the full kernel
-    /// image runs 0x200000..~0x600000) — the stack would have grown
-    /// down through live code. 0x800000 is above the image and its
-    /// 512 KiB stack reservation, below the heap window at
-    /// 0x1000000, for both kernels (kernel-pi's image is smaller).
-    pub const PHYS_STACK_TOP: u64 = 0x800000;
-    
+    /// There is deliberately no fixed physical stack top here.
+    /// Stage 66 set SP to 0x800000 (above the then ~0x600000
+    /// image end); bundle2 grew .rodata across 0x800000 and the
+    /// stack corrupted it (Notepad/Terminal memchr fault,
+    /// 15 Dec 2026). Entry now loads SP from the linker symbol
+    /// __stack_top — the 512 KiB reservation after .bss — so
+    /// the stack always sits above the image and below the
+    /// heap window at 0x1000000 (asserted in the linker script).
+
     /// Page size (4KB)
     pub const PAGE_SIZE: u64 = 4096;
     
@@ -90,10 +91,3 @@ pub mod bootinfo {
     pub const PAGE_TABLE_OFFSET: usize = BOOTINFO_PAGE_TABLE_OFFSET;
 }
 
-/// Move immediate constants for inline assembly
-pub mod asm {
-    /// movz xN, 0x80, lsl 16 produces 0x800000 (see
-    /// memory::PHYS_STACK_TOP for why it moved in Stage 66)
-    pub const STACK_TOP_IMM: u16 = 0x80;
-    pub const STACK_TOP_SHIFT: u8 = 16;
-}

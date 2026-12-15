@@ -112,6 +112,9 @@
         <button id="btnUndo" onclick="undo()" title="Undo (Ctrl+Z)">Undo</button>
         <button id="btnRedo" onclick="redo()" title="Redo (Ctrl+Shift+Z / Ctrl+Y)">Redo</button>
         <button onclick="clearFormula()" title="Clear the formula">Clear</button>
+        <span class="sep"></span>
+        <button onclick="defineMacro()" title="Define a macro: inserts a \\newcommand at the top; use it like \\name{arg}">Define macro</button>
+        <button onclick="listMacros()" title="List macros defined in this formula">Macros</button>
     </div>
 
     <main>
@@ -705,7 +708,129 @@ class Parser {
         return { t: 'table', env, rows, columnalign };
     }
 }
-function parseFormula(src) { return new Parser(src).parse(); }
+/* ============================================================
+   Macros: \newcommand{\name}[n]{body}, \renewcommand,
+   \providecommand, \def\name#1#2{body}. Definitions may appear
+   anywhere in the source (they are lifted out before parsing)
+   and travel with the .jmath/ODF annotation, so a formula is
+   self-contained. Expansion is textual, like TeX: #1..#9 in the
+   body, ## for a literal #, arguments braced or a single token,
+   optional first argument via [n][default]. A recursion/depth
+   cap turns \newcommand{\a}{\a} into a parse error, not a hang.
+   ============================================================ */
+function readBalanced(src, i, open, close) {
+    // src[i] === open; returns {text, end} with end past close.
+    let depth = 0;
+    for (let j = i; j < src.length; j++) {
+        if (src[j] === '\\') { j++; continue; }
+        if (src[j] === open) depth++;
+        else if (src[j] === close) {
+            depth--;
+            if (depth === 0) return { text: src.slice(i + 1, j), end: j + 1 };
+        }
+    }
+    throw new ParseError('Unbalanced ' + open + close + ' in macro definition', i);
+}
+function extractMacroDefinitions(src, macros) {
+    let out = '', i = 0;
+    while (i < src.length) {
+        const m = /^\\(newcommand|renewcommand|providecommand|def)(?![A-Za-z])/.exec(src.slice(i));
+        if (!m) { out += src[i++]; continue; }
+        let j = i + m[0].length;
+        const skipWs = () => { while (j < src.length && /\s/.test(src[j])) j++; };
+        skipWs();
+        let name = null, nargs = 0, deflt = null;
+        if (m[1] === 'def') {
+            const nm = /^\\([A-Za-z]+)/.exec(src.slice(j));
+            if (!nm) throw new ParseError('\\def needs a macro name like \\def\\foo#1{…}', i);
+            name = nm[1]; j += nm[0].length;
+            while (src[j] === '#' && /[1-9]/.test(src[j + 1] || '')) {
+                nargs = Math.max(nargs, Number(src[j + 1])); j += 2;
+            }
+            skipWs();
+        } else {
+            if (src[j] === '{') {
+                const g = readBalanced(src, j, '{', '}');
+                const nm = /^\\([A-Za-z]+)$/.exec(g.text.trim());
+                if (!nm) throw new ParseError('Macro name must look like {\\name}', i);
+                name = nm[1]; j = g.end;
+            } else {
+                const nm = /^\\([A-Za-z]+)/.exec(src.slice(j));
+                if (!nm) throw new ParseError('\\' + m[1] + ' needs a name like {\\foo}', i);
+                name = nm[1]; j += nm[0].length;
+            }
+            skipWs();
+            if (src[j] === '[') {
+                const g = readBalanced(src, j, '[', ']');
+                nargs = parseInt(g.text.trim(), 10);
+                if (!isFinite(nargs) || nargs < 0 || nargs > 9)
+                    throw new ParseError('Macro argument count must be 0-9', i);
+                j = g.end; skipWs();
+                if (nargs > 0 && src[j] === '[') {
+                    const d = readBalanced(src, j, '[', ']');
+                    deflt = d.text; j = d.end; skipWs();
+                }
+            }
+        }
+        if (src[j] !== '{')
+            throw new ParseError('Macro \\' + name + ' needs a {body}', i);
+        const body = readBalanced(src, j, '{', '}');
+        j = body.end;
+        if (!(m[1] === 'providecommand' && macros[name]))
+            macros[name] = { nargs, body: body.text, deflt };
+        i = j;
+    }
+    return out;
+}
+function expandMacros(src) {
+    const macros = {};
+    let text = extractMacroDefinitions(String(src), macros);
+    for (let round = 0; round < 100; round++) {
+        let changed = false;
+        let out = '', i = 0;
+        while (i < text.length) {
+            const m = /^\\([A-Za-z]+)/.exec(text.slice(i));
+            if (!m || !macros[m[1]]) { out += text[i++]; continue; }
+            const macro = macros[m[1]];
+            let j = i + m[0].length;
+            const args = [];
+            for (let a = 0; a < macro.nargs; a++) {
+                while (j < text.length && /[ \t]/.test(text[j])) j++;
+                if (a === 0 && macro.deflt !== null && text[j] === '[') {
+                    const g = readBalanced(text, j, '[', ']');
+                    args.push(g.text); j = g.end;
+                } else if (a === 0 && macro.deflt !== null) {
+                    args.push(macro.deflt);
+                } else if (text[j] === '{') {
+                    const g = readBalanced(text, j, '{', '}');
+                    args.push(g.text); j = g.end;
+                } else if (text[j] === '\\') {
+                    const t = /^\\[A-Za-z]+|^\\./.exec(text.slice(j));
+                    args.push(t[0]); j += t[0].length;
+                } else if (j < text.length) {
+                    args.push(text[j]); j++;
+                } else {
+                    throw new ParseError('Macro \\' + m[1] + ' needs ' +
+                        macro.nargs + ' argument(s)', i);
+                }
+            }
+            out += macro.body.replace(/#(#|[1-9])/g, (whole, d) =>
+                d === '#' ? '#' : (args[Number(d) - 1] !== undefined
+                    ? args[Number(d) - 1] : whole));
+            i = j;
+            changed = true;
+        }
+        text = out;
+        // A macro body may itself define macros.
+        const before = Object.keys(macros).length;
+        text = extractMacroDefinitions(text, macros);
+        if (!changed && Object.keys(macros).length === before) break;
+        if (round === 99)
+            throw new ParseError('Macro expansion does not terminate (recursive macro?)', 0);
+    }
+    return { text, macros };
+}
+function parseFormula(src) { return new Parser(expandMacros(src).text).parse(); }
 
 /* ============================================================
    AST -> MathML. prefix '' for HTML/.mml, 'math:' for ODF.
@@ -1559,6 +1684,7 @@ const EXAMPLES = [
     ['Greek & sets', '\\alpha + \\beta \\in \\mathbb{R}, \\quad \\forall \\epsilon > 0 \\; \\exists \\delta > 0'],
     ['Derivative', '\\frac{d}{dx} \\left( \\int_{a}^{x} f(t) \\, dt \\right) = f(x)'],
     ['Aligned', '\\begin{aligned} (a+b)^2 &= a^2 + 2ab + b^2 \\\\ (a-b)^2 &= a^2 - 2ab + b^2 \\end{aligned}'],
+    ['Macros', '\\newcommand{\\vect}[1]{\\mathbf{#1}}\\newcommand{\\R}{\\mathbb{R}} \\vect{v} \\in \\R^3, \\quad \\vect{F} = m\\vect{a}'],
     ['Text & fonts', '\\mathbf{F} = m\\mathbf{a} \\quad \\text{(Newton, } \\approx 1687\\text{)}']
 ];
 const PALETTE = [
@@ -1926,6 +2052,35 @@ function copyHTML() {
     } catch (e) { setStatus('Copy failed: ' + ((e && e.message) || e)); }
 }
 function clearFormula() { setSource('', 'Cleared'); el('source').focus(); }
+function defineMacro() {
+    const name = prompt('Macro name (letters only, no backslash):', 'vect');
+    if (!name) return;
+    if (!/^[A-Za-z]+$/.test(name.trim())) { setStatus('Macro name must be letters only'); return; }
+    const nargs = prompt('How many arguments? (0-9)', '1');
+    if (nargs === null) return;
+    const n = Math.max(0, Math.min(9, parseInt(nargs, 10) || 0));
+    const body = prompt('Macro body (use #1' + (n > 1 ? ' … #' + n : '') + ' for arguments):',
+                        n ? '\\mathbf{#1}' : '\\mathbb{R}');
+    if (body === null) return;
+    const def = '\\newcommand{\\' + name.trim() + '}' +
+        (n ? '[' + n + ']' : '') + '{' + body + '}\n';
+    commitNow();
+    const ta = el('source');
+    ta.value = def + ta.value;
+    pushUndoSnapshot(); lastCommitted = ta.value;
+    render(); scheduleAutosave(); updateUndoButtons();
+    setStatus('Defined \\' + name.trim() + ' — use it in the formula');
+    ta.focus();
+}
+function listMacros() {
+    try {
+        const macros = expandMacros(getSource()).macros;
+        const names = Object.keys(macros);
+        if (!names.length) { setStatus('No macros defined — use Define macro'); return; }
+        setStatus('Macros: ' + names.map(n =>
+            '\\' + n + (macros[n].nargs ? '[' + macros[n].nargs + ' arg]' : '')).join(', '));
+    } catch (e) { setStatus('Macro error: ' + e.message); }
+}
 
 function pickFile(accept, handler) {
     const input = document.createElement('input');
@@ -2051,7 +2206,7 @@ const MathApp = {
     nodeToMathML, parseXML, mathMLToSource, parseMathMLText,
     buildODF, buildODFEntries, buildODFCompressed, parseODFBuffer,
     sourceToPreviewHTML, nodeToPreviewHTML,
-    serializeState, validateJMath, crc32, readZipDirectory,
+    serializeState, validateJMath, crc32, readZipDirectory, expandMacros,
     extractZipEntry, EXAMPLES, PALETTE, DEFAULT_SOURCE, ODF_MIMETYPE
 };
 if (typeof window !== 'undefined') window.MathApp = MathApp;

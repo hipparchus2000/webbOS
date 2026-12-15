@@ -750,3 +750,53 @@ What was fixed, genuinely:
   Taken wrappers park at a unique temp path with an
   owned-subtree rekey; text-node takes shift siblings.
 - **Attr.cloneNode**; MathML `a.relList` (lists 100%).
+
+## Rounds 6–8 (15 Dec 2026, branch browser-r678, local only)
+
+Same subsets/clone as rounds 4–5. Baseline re-measured at
+master HEAD reproduced round 5 exactly. Detail:
+`tests/browser-compliance/CLUSTERS-R678.md`.
+
+| Subset | Round 5 | Round 6 | Round 7 | Round 8 |
+|---|---:|---:|---:|---:|
+| css/CSS2 reftests | 227/416 (54.6%) | — | 239/416 (57.5%) | 239/416 (57.5%) |
+| css/css-flexbox reftests | 587/1013 (57.9%) | — | 598/1013 (59.0%) | 607/1013 (59.9%) |
+| dom/nodes subtests | 4966/5624 (88.3%) | 5101/5629 (90.6%) | 5101/5629 | 5101/5629 (90.6%) |
+| dom/collections | 58/60 (96.7%) | 58/60 | 58/60 | 58/60 (96.7%) |
+| dom/lists | 187/187 (100%) | 187/187 | 187/187 | 187/187 (100%) |
+
+Round 6 (DOM): harness repaired (bidi/video modules now
+compiled in; stale-binary check covers kernel sources).
+Wrapper-parking on node takes (removing one of several
+cached siblings corrupted the rest — both
+getElementsByTagName files were NOTRUN); removed subtrees
+detach intact; doctype/PI/text/comment are non-element
+child nodes; insertAdjacent* rewritten on the common insert
+path with spec errors; window named access; Node/Element/
+Document/EventTarget/CharacterData prototype methods;
+insertBefore/replaceChild validation order; :disabled/
+:enabled fieldset semantics in both selector engines;
+NamedNodeMap named properties non-enumerable.
+
+Round 7 (CSS2): SVG-as-image decoding (bounded rasteriser;
+intrinsic width/height/ratio each independently optional)
+with replaced-element default sizing; percent-encoded
+data: URLs; whitespace collapsing across text-node
+boundaries; content attr() ASCII case-insensitive names.
+
+Round 8 (flex): UTF-8 BOM stripped at parse (was rendered
+as content); cross min/max-height clamp transfers through
+aspect ratio to flex main size.
+
+Honest ceiling: 100% is not reachable in this harness or
+this appliance scope. Remaining buckets need whole
+subsystems that are deliberate exclusions or harness
+edges: multicol (not implemented), vertical writing-mode
+incomplete, flex-wrap: balance, shadow DOM/custom
+elements, a second JS realm, MutationObserver transient
+observers, duplicate-qname/different-namespace attributes
+(storage model), lone surrogates in PI data (Rust String),
+parser form-pointer association, real fonts (@font-face
+and mismatch reftests are unmeasurable against stub
+metrics), iframe sub-rendering and scrolling in the
+harness. See CLUSTERS-R678.md.

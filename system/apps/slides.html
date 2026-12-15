@@ -57,6 +57,17 @@
   .el-image { cursor:move; }
   .el-image img { width:100%; height:100%; object-fit:contain; display:block; pointer-events:none; }
   .el.selected { outline:2px solid #2980b9; outline-offset:1px; }
+  .el-table { cursor:move; }
+  .el-table table { width:100%; height:100%; border-collapse:collapse; table-layout:fixed; background:#fff; }
+  .el-table th, .el-table td { border:1px solid #8e7cc3; padding:0.4cqw 0.8cqw; overflow:hidden; word-break:break-word; vertical-align:top; }
+  .el-table th { color:#fff; font-weight:bold; }
+  .anim-hidden { visibility:hidden; }
+  @keyframes anim-fade { from { opacity:0; } to { opacity:1; } }
+  @keyframes anim-fly-in { from { transform:translateY(60px); opacity:0; } to { transform:none; opacity:1; } }
+  @keyframes anim-zoom { from { transform:scale(0.6); opacity:0; } to { transform:scale(1); opacity:1; } }
+  .anim-play-fade { animation:anim-fade 0.6s ease both; }
+  .anim-play-fly-in { animation:anim-fly-in 0.6s ease both; }
+  .anim-play-zoom { animation:anim-zoom 0.6s ease both; }
   .resize-handle { position:absolute; right:-7px; bottom:-7px; width:14px; height:14px; background:#2980b9; border:2px solid #fff; border-radius:3px; cursor:nwse-resize; z-index:50; }
   .status-bar { background:#4a235a; color:#e8daef; padding:5px 12px; font-size:13px; display:flex; gap:20px; flex-wrap:wrap; min-height:28px; align-items:center; }
   #presentOverlay { display:none; position:fixed; inset:0; background:#000; z-index:1000; align-items:center; justify-content:center; cursor:pointer; }
@@ -102,6 +113,7 @@
   <button id="btnAddLine">╱ Line</button>
   <button id="btnAddArrow">➜ Arrow</button>
   <button id="btnAddImage">🖼 Image…</button>
+  <button id="btnAddTable">▦ Table</button>
   <div class="sep"></div>
   <label for="themeSelect">Theme</label>
   <select id="themeSelect"></select>
@@ -227,6 +239,45 @@ function createShapeElement(shape, theme) {
     fill: theme.accent, stroke: theme.accent, strokeWidth: lineLike ? 5 : 3,
     flipX: false, flipY: false };
 }
+const ANIM_EFFECTS = ['none','appear','fade','fly-in','zoom'];
+const ANIM_TRIGGERS = ['click','withPrevious','afterPrevious'];
+function normalizeAnim(raw) {
+  if (!raw || typeof raw !== 'object' || !ANIM_EFFECTS.includes(raw.effect) ||
+      raw.effect === 'none') return null;
+  return { effect: raw.effect,
+    trigger: ANIM_TRIGGERS.includes(raw.trigger) ? raw.trigger : 'click',
+    order: clampNum(raw.order, 0, 999, 0),
+    duration: clampNum(raw.duration, 0, 10000, 600) };
+}
+function createTableElement(theme, rows, cols) {
+  theme = theme || THEMES[0];
+  rows = clampNum(rows, 1, 20, 3); cols = clampNum(cols, 1, 10, 3);
+  const data = [];
+  for (let r = 0; r < rows; r++) {
+    const row = [];
+    for (let c = 0; c < cols; c++)
+      row.push(r === 0 ? 'Heading ' + (c + 1) : '');
+    data.push(row);
+  }
+  return { id: uid('el'), type:'table', x: 130, y: 150, w: 700, h: 260,
+    rows: data, header: true, fontSize: 22,
+    headerFill: theme.accent, fill: '#ffffff', color: '#222222' };
+}
+/* Animation groups for present mode: click-triggered elements
+   start a group; with/after-previous join the current group (or
+   form an auto-playing first group). */
+function animationGroups(slide) {
+  const animated = slide.elements
+    .filter(e => e.anim && e.anim.effect !== 'none')
+    .slice().sort((a, b) => a.anim.order - b.anim.order);
+  const groups = [];
+  for (const e of animated) {
+    if (e.anim.trigger === 'click' || !groups.length)
+      groups.push({ auto: e.anim.trigger !== 'click', elements: [e] });
+    else groups[groups.length - 1].elements.push(e);
+  }
+  return groups;
+}
 function createImageElement(src, alt) {
   return { id: uid('el'), type:'image', x: 280, y: 120, w: 400, h: 300,
     src: src, alt: String(alt || '') };
@@ -249,7 +300,8 @@ function normalizeElement(raw) {
   if (!raw || typeof raw !== 'object') return null;
   const base = { id: typeof raw.id === 'string' && raw.id ? raw.id : uid('el'),
     x: clampNum(raw.x, -SLIDE_W, SLIDE_W * 2, 80), y: clampNum(raw.y, -SLIDE_H, SLIDE_H * 2, 80),
-    w: clampNum(raw.w, 4, SLIDE_W * 2, 300), h: clampNum(raw.h, 4, SLIDE_H * 2, 120) };
+    w: clampNum(raw.w, 4, SLIDE_W * 2, 300), h: clampNum(raw.h, 4, SLIDE_H * 2, 120),
+    anim: normalizeAnim(raw.anim) };
   if (raw.type === 'text') {
     return Object.assign(base, { type:'text',
       role: raw.role === 'title' ? 'title' : 'body',
@@ -265,6 +317,20 @@ function normalizeElement(raw) {
       fill: validColor(raw.fill, '#7d3c98'), stroke: validColor(raw.stroke, '#7d3c98'),
       strokeWidth: clampNum(raw.strokeWidth, 0, 40, 3),
       flipX: !!raw.flipX, flipY: !!raw.flipY });
+  }
+  if (raw.type === 'table') {
+    const rawRows = Array.isArray(raw.rows) ? raw.rows.slice(0, 20) : [];
+    const cols = Math.max(1, Math.min(10,
+      rawRows.reduce((m, r) => Math.max(m, Array.isArray(r) ? r.length : 0), 0) || 1));
+    const rows = (rawRows.length ? rawRows : [['']]).map(r =>
+      Array.from({ length: cols }, (_, c) =>
+        String((Array.isArray(r) && r[c] != null) ? r[c] : '').slice(0, 2000)));
+    return Object.assign(base, { type:'table', rows: rows,
+      header: raw.header !== false,
+      fontSize: clampNum(raw.fontSize, 8, 80, 22),
+      headerFill: validColor(raw.headerFill, '#7d3c98'),
+      fill: validColor(raw.fill, '#ffffff'),
+      color: validColor(raw.color, '#222222') });
   }
   if (raw.type === 'image') {
     if (!validImageSrc(raw.src)) return null;
@@ -746,6 +812,9 @@ const ODF_NS = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" 
   'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" ' +
   'xmlns:xlink="http://www.w3.org/1999/xlink" ' +
   'xmlns:dc="http://purl.org/dc/elements/1.1/" ' +
+  'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" ' +
+  'xmlns:anim="urn:oasis:names:tc:opendocument:xmlns:animation:1.0" ' +
+  'xmlns:smil="urn:oasis:names:tc:opendocument:xmlns:smil-compatible:1.0" ' +
   'xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0"';
 function cm(px) { return (px * ODP_PAGE_W_CM / SLIDE_W).toFixed(3) + 'cm'; }
 function pt(px) { return (px * 72 / 96).toFixed(1) + 'pt'; }  // 960px = 10in
@@ -809,14 +878,94 @@ function buildODPEntries(d) {
       (line ? '<text:span text:style-name="' + styles.t + '">' + xmlEscape(line) + '</text:span>' : '') +
       '</text:p>').join('');
   }
+  function tableXML(el, geom, idAttr) {
+    const cols = el.rows[0].length;
+    const colW = el.w / cols, rowH = el.h / el.rows.length;
+    const colStyle = 'TC' + (++styleSeq);
+    autoStyles.push('<style:style style:name="' + colStyle + '" style:family="table-column">' +
+      '<style:table-column-properties style:column-width="' + cm(colW) + '"/></style:style>');
+    const rowStyle = 'TR' + (++styleSeq);
+    autoStyles.push('<style:style style:name="' + rowStyle + '" style:family="table-row">' +
+      '<style:table-row-properties style:row-height="' + cm(rowH) + '"/></style:style>');
+    const cellStyle = (fill, bold, color) => {
+      const name = 'TD' + (++styleSeq);
+      autoStyles.push('<style:style style:name="' + name + '" style:family="table-cell">' +
+        '<style:table-cell-properties fo:background-color="' + fill +
+        '" fo:border="0.03cm solid #8e7cc3" fo:padding="0.12cm"/>' +
+        '<style:text-properties fo:font-size="' + pt(el.fontSize) + '" fo:color="' + color + '"' +
+        (bold ? ' fo:font-weight="bold"' : '') + '/></style:style>');
+      return name;
+    };
+    const headStyle = cellStyle(el.headerFill, true, '#ffffff');
+    const bodyStyle = cellStyle(el.fill, false, el.color);
+    const paraStyle = 'TP' + (++styleSeq);
+    autoStyles.push('<style:style style:name="' + paraStyle + '" style:family="paragraph">' +
+      '<style:text-properties fo:font-size="' + pt(el.fontSize) + '"/></style:style>');
+    let xml = '<draw:frame' + idAttr + ' ' + geom + '><table:table>' +
+      ('<table:table-column table:style-name="' + colStyle + '"/>').repeat(cols);
+    el.rows.forEach((row, r) => {
+      xml += '<table:table-row table:style-name="' + rowStyle + '">';
+      for (const cell of row) {
+        const st = (el.header && r === 0) ? headStyle : bodyStyle;
+        xml += '<table:table-cell table:style-name="' + st + '">' +
+          String(cell).split('\n').map(line =>
+            '<text:p text:style-name="' + paraStyle + '">' + xmlEscape(line) + '</text:p>').join('') +
+          '</table:table-cell>';
+      }
+      xml += '</table:table-row>';
+    });
+    return xml + '</table:table></draw:frame>';
+  }
+  /* Entrance animations in the form LibreOffice Impress writes:
+     timing-root > main-sequence > click/withPrevious pars, each
+     setting visibility then animating opacity/transform. */
+  function animationsXML(slide) {
+    const groups = animationGroups(slide);
+    if (!groups.length) return '';
+    const preset = { appear:'ooo-entrance-appear', fade:'ooo-entrance-fade-in',
+      'fly-in':'ooo-entrance-fly-in', zoom:'ooo-entrance-expand' };
+    let seq = '';
+    for (const group of groups) {
+      for (const el of group.elements) {
+        const dur = (el.anim.duration / 1000).toFixed(3) + 's';
+        const nodeType = el.anim.trigger === 'click' ? 'click'
+          : el.anim.trigger === 'withPrevious' ? 'withPrevious' : 'afterPrevious';
+        let inner = '<anim:set smil:targetElement="' + xmlAttr(el.id) +
+          '" smil:attributeName="visibility" smil:to="visible" smil:begin="0s" ' +
+          'smil:dur="0.001s" smil:fill="hold"/>';
+        if (el.anim.effect === 'fade' || el.anim.effect === 'fly-in' || el.anim.effect === 'zoom')
+          inner += '<anim:animate smil:targetElement="' + xmlAttr(el.id) +
+            '" smil:attributeName="opacity" smil:from="0" smil:to="1" smil:begin="0s" ' +
+            'smil:dur="' + dur + '" smil:fill="hold"/>';
+        if (el.anim.effect === 'fly-in')
+          inner += '<anim:animateTransform smil:targetElement="' + xmlAttr(el.id) +
+            '" smil:attributeName="transform" smil:type="translate" smil:from="0 0.2" ' +
+            'smil:to="0 0" smil:begin="0s" smil:dur="' + dur + '" smil:fill="hold"/>';
+        if (el.anim.effect === 'zoom')
+          inner += '<anim:animateTransform smil:targetElement="' + xmlAttr(el.id) +
+            '" smil:attributeName="transform" smil:type="scale" smil:from="0.6" ' +
+            'smil:to="1" smil:begin="0s" smil:dur="' + dur + '" smil:fill="hold"/>';
+        seq += '<anim:par smil:begin="' + (el.anim.trigger === 'click' ? 'indefinite' : '0s') + '">' +
+          '<anim:par smil:begin="0s">' +
+          '<anim:par presentation:node-type="' + nodeType + '" presentation:preset-id="' +
+          preset[el.anim.effect] + '" presentation:preset-class="entrance" smil:begin="0s">' +
+          inner + '</anim:par></anim:par></anim:par>';
+      }
+    }
+    return '<anim:par presentation:node-type="timing-root"><anim:seq ' +
+      'presentation:node-type="main-sequence" smil:concurrent="true">' +
+      seq + '</anim:seq></anim:par>';
+  }
   function elementXML(el) {
     const geom = 'svg:x="' + cm(el.x) + '" svg:y="' + cm(el.y) +
       '" svg:width="' + cm(el.w) + '" svg:height="' + cm(el.h) + '"';
+    const idAttr = ' draw:id="' + xmlAttr(el.id) + '"';
+    if (el.type === 'table') return tableXML(el, geom, idAttr);
     if (el.type === 'text') {
       const g = graphicStyle('draw:fill="none" draw:stroke="none" fo:padding="0.15cm"');
       const st = textStyles(el);
       const cls = el.role === 'title' ? 'title' : 'outline';
-      return '<draw:frame draw:style-name="' + g + '" presentation:class="' + cls + '" ' + geom +
+      return '<draw:frame' + idAttr + ' draw:style-name="' + g + '" presentation:class="' + cls + '" ' + geom +
         '><draw:text-box>' + paragraphs(el.text, st) + '</draw:text-box></draw:frame>';
     }
     if (el.type === 'image') {
@@ -826,7 +975,7 @@ function buildODPEntries(d) {
       const path = 'Pictures/image' + (pictures.length + 1) + '.' + ext;
       pictures.push({ path: path, mime: mime, bytes: base64ToBytes(m ? m[2] : '') });
       const g = graphicStyle('draw:fill="none" draw:stroke="none"');
-      return '<draw:frame draw:style-name="' + g + '" ' + geom +
+      return '<draw:frame' + idAttr + ' draw:style-name="' + g + '" ' + geom +
         '><draw:image xlink:href="' + path + '" xlink:type="simple" xlink:show="embed" ' +
         'xlink:actuate="onLoad"/></draw:frame>';
     }
@@ -838,7 +987,7 @@ function buildODPEntries(d) {
         el.stroke + '" svg:stroke-width="' + cm(el.strokeWidth) + '"' + marker);
       const x1 = el.flipX ? el.x + el.w : el.x, x2 = el.flipX ? el.x : el.x + el.w;
       const y1 = el.flipY ? el.y + el.h : el.y, y2 = el.flipY ? el.y : el.y + el.h;
-      let xml = '<draw:line draw:style-name="' + g + '" svg:x1="' + cm(x1) + '" svg:y1="' + cm(y1) +
+      let xml = '<draw:line' + idAttr + ' draw:style-name="' + g + '" svg:x1="' + cm(x1) + '" svg:y1="' + cm(y1) +
         '" svg:x2="' + cm(x2) + '" svg:y2="' + cm(y2) + '"/>';
       if (el.shape === 'arrow') {
         // LibreOffice 24.2 drops draw:marker-end-name on import, so
@@ -869,7 +1018,7 @@ function buildODPEntries(d) {
       '" draw:stroke="solid" svg:stroke-color="' + el.stroke +
       '" svg:stroke-width="' + cm(el.strokeWidth) + '"');
     const tag = el.shape === 'ellipse' ? 'draw:ellipse' : 'draw:rect';
-    return '<' + tag + ' draw:style-name="' + g + '" ' + geom + '/>';
+    return '<' + tag + idAttr + ' draw:style-name="' + g + '" ' + geom + '/>';
   }
 
   const pages = d.slides.map((slide, i) => {
@@ -877,6 +1026,7 @@ function buildODPEntries(d) {
       '" draw:master-page-name="Default">';
     xml += backgroundRect(slide);
     xml += slide.elements.map(elementXML).join('');
+    xml += animationsXML(slide);
     if (slide.notes.trim()) {
       const g = graphicStyle('draw:fill="none" draw:stroke="none"');
       const st = textStyles({ fontSize: 18, color:'#000000', bold:false, italic:false, align:'left' });
@@ -1077,8 +1227,7 @@ async function parseODP(bytes) {
       if (t && xmlTextOf(t).trim()) title = xmlTextOf(t).trim();
     } catch (e) { /* title is optional */ }
   }
-  if (xmlFindAll(content, 'animation').length || xmlFindAll(content, 'animate').length ||
-      xmlFindAll(content, 'transition-filter').length) skip('animations/transitions');
+  if (xmlFindAll(content, 'transition-filter').length) skip('slide transitions');
 
   const pictureCache = new Map();
   async function imageSrc(href, frameNode) {
@@ -1148,22 +1297,35 @@ async function parseODP(bytes) {
       case 'frame': {
         const img = xmlChildEls(node, 'image')[0];
         const box = xmlChildEls(node, 'text-box')[0];
+        const tbl = xmlChildEls(node, 'table')[0] ||
+          (box ? xmlFindAll(box, 'table')[0] : null);
+        if (tbl) {
+          const rows = xmlChildEls(tbl, 'table-row').map(tr =>
+            xmlChildEls(tr, 'table-cell').concat(xmlChildEls(tr, 'covered-table-cell'))
+              .map(td => xmlChildEls(td, 'p').map(pp => xmlTextOf(pp)).join('\n')));
+          if (rows.length)
+            slide.elements.push(normalizeElement({ type:'table',
+              id: xmlAttrOf(node, 'id') || undefined,
+              x: g.x, y: g.y, w: g.w || 700, h: g.h || 260,
+              rows: rows, header: true }));
+          return;
+        }
         if (xmlFindAll(node, 'object').length || xmlFindAll(node, 'object-ole').length) {
           skip('embedded objects/charts'); return;
         }
         if (img) {
           const src = await imageSrc(xmlAttrOf(img, 'href'), img);
           if (src && validImageSrc(src)) {
-            slide.elements.push(normalizeElement({ type:'image', src: src,
+            slide.elements.push(normalizeElement({ type:'image', id: xmlAttrOf(node, 'id') || undefined, src: src,
               alt: '', x: g.x, y: g.y, w: g.w || 300, h: g.h || 200 }));
           } else skip('unreadable/linked images');
           return;
         }
         if (box) {
-          if (xmlFindAll(box, 'table').length) { skip('tables'); return; }
           const t = textFromBox(box, cls);
           if (t.text.trim() || cls === 'title')
             slide.elements.push(normalizeElement(Object.assign({ type:'text',
+              id: xmlAttrOf(node, 'id') || undefined,
               x: g.x, y: g.y, w: g.w || 800, h: g.h || 100 }, t)));
           return;
         }
@@ -1182,6 +1344,7 @@ async function parseODP(bytes) {
         const boxText = xmlChildEls(node, 'text-box')[0] || node;
         const innerText = xmlChildEls(node, 'p').length ? textFromBox(node, cls).text : '';
         slide.elements.push(normalizeElement({ type:'shape',
+          id: xmlAttrOf(node, 'id') || undefined,
           shape: node.local === 'rect' ? 'rect' : 'ellipse',
           x: g.x, y: g.y, w: g.w || 200, h: g.h || 120,
           fill: gp['fill'] === 'none' ? '#ffffff' : fill, stroke: stroke,
@@ -1243,6 +1406,7 @@ async function parseODP(bytes) {
         const isArrow = !!(gp['marker-end-name'] || gp['marker-start-name'] ||
           gp['marker-end'] || gp['marker-start']);
         slide.elements.push(normalizeElement({ type:'shape',
+          id: xmlAttrOf(node, 'id') || undefined,
           shape: isArrow ? 'arrow' : 'line',
           x: Math.min(x1 || 0, x2 || 0), y: Math.min(y1 || 0, y2 || 0),
           w: Math.max(4, Math.abs((x2 || 0) - (x1 || 0))),
@@ -1280,11 +1444,32 @@ async function parseODP(bytes) {
         const texts = boxes.map(b => xmlChildEls(b, 'p').map(p => xmlTextOf(p)).join('\n'))
           .filter(t => t.trim());
         slide.notes = texts.join('\n');
+      } else if (child.local === 'par' || child.local === 'seq') {
+        // animation timing tree, handled below
       } else {
         await convertNode(child, slide, false);
       }
     }
     slide.elements = slide.elements.filter(Boolean);
+    // Entrance animations: preset pars in document order.
+    let animOrder = 0;
+    for (const par of xmlFindAll(page, 'par')) {
+      const preset = xmlAttrOf(par, 'preset-id') || '';
+      if (!preset) continue;
+      const target = xmlFindAll(par, 'set').concat(xmlFindAll(par, 'animate'),
+        xmlFindAll(par, 'animateTransform'))
+        .map(n => xmlAttrOf(n, 'targetElement')).filter(Boolean)[0];
+      const el = slide.elements.find(e => e.id === target);
+      if (!el) { skip('animations on unsupported elements'); continue; }
+      const effect = /fade/.test(preset) ? 'fade'
+        : /fly/.test(preset) ? 'fly-in'
+        : /zoom|expand|grow/.test(preset) ? 'zoom' : 'appear';
+      const nodeType = xmlAttrOf(par, 'node-type') || '';
+      el.anim = { effect,
+        trigger: nodeType === 'withPrevious' ? 'withPrevious'
+          : nodeType === 'afterPrevious' ? 'afterPrevious' : 'click',
+        order: animOrder++, duration: 600 };
+    }
     slides.push(slide);
   }
   const imported = normalizeDeck({ format:'jslides', version:1, title: title,
@@ -1309,7 +1494,7 @@ function slideBackgroundCSS(slide, theme) {
     return 'linear-gradient(' + theme.angle + 'deg,' + theme.bg + ',' + theme.bg2 + ')';
   return theme.bg;
 }
-function renderElement(node, interactive, scale) {
+function renderElement(node, interactive, scale, animState) {
   const wrap = el('div', 'el');
   wrap.dataset.id = node.id;
   wrap.style.left = (node.x / SLIDE_W * 100) + '%';
@@ -1317,7 +1502,28 @@ function renderElement(node, interactive, scale) {
   wrap.style.width = (node.w / SLIDE_W * 100) + '%';
   wrap.style.height = (node.h / SLIDE_H * 100) + '%';
   if (interactive && node.id === selectedId) wrap.classList.add('selected');
-  if (node.type === 'text') {
+  if (animState && node.anim) {
+    if (!animState.revealed.has(node.id)) wrap.classList.add('anim-hidden');
+    else if (animState.justRevealed.has(node.id) && node.anim.effect !== 'appear')
+      wrap.classList.add('anim-play-' + node.anim.effect);
+  }
+  if (node.type === 'table') {
+    wrap.classList.add('el-table');
+    wrap.style.fontSize = Math.max(6, Math.round(node.fontSize * (scale || 0.6))) + 'px';
+    if (!scale) wrap.style.fontSize = (node.fontSize / 9.6) + 'cqw';
+    const table = el('table');
+    node.rows.forEach((row, r) => {
+      const tr = el('tr');
+      for (const cell of row) {
+        const td = el(node.header && r === 0 ? 'th' : 'td', null, cell);
+        td.style.background = (node.header && r === 0) ? node.headerFill : node.fill;
+        td.style.color = (node.header && r === 0) ? '#ffffff' : node.color;
+        tr.appendChild(td);
+      }
+      table.appendChild(tr);
+    });
+    wrap.appendChild(table);
+  } else if (node.type === 'text') {
     wrap.classList.add('el-text');
     /* px first (thumbnail scale, or a stage-sized fallback),
        then cqw for browsers that support container units;
@@ -1385,10 +1591,11 @@ function renderElement(node, interactive, scale) {
   }
   return wrap;
 }
-function renderSlideSurface(slide, interactive, scale) {
+function renderSlideSurface(slide, interactive, scale, animState) {
   const surface = el('div', 'slide-surface');
   surface.style.background = slideBackgroundCSS(slide, themeById(deck.theme));
-  for (const node of slide.elements) surface.appendChild(renderElement(node, interactive, scale));
+  for (const node of slide.elements)
+    surface.appendChild(renderElement(node, interactive, scale, animState));
   return surface;
 }
 function updateChrome() {
@@ -1512,6 +1719,69 @@ function renderProps() {
     alt.addEventListener('change', () => mutate(n => { n.alt = alt.value; }));
     r.appendChild(alt);
   }
+  if (node.type === 'table') {
+    const ta = el('textarea');
+    ta.value = node.rows.map(r2 => r2.join('\t')).join('\n');
+    ta.title = 'Table cells: Tab between columns, Enter for a new row';
+    ta.addEventListener('change', () => mutate(n => {
+      n.rows = ta.value.split('\n').filter(l => l.length || true)
+        .map(l => l.split('\t'));
+      const cols = Math.max(...n.rows.map(r2 => r2.length));
+      n.rows.forEach(r2 => { while (r2.length < cols) r2.push(''); });
+    }));
+    panel.appendChild(ta);
+    let r2 = row();
+    button(r2, node.header ? 'Header row: on' : 'Header row: off',
+      () => mutate(n => { n.header = !n.header; }), node.header);
+    button(r2, '+ Row', () => mutate(n =>
+      n.rows.push(new Array(n.rows[0].length).fill(''))));
+    button(r2, '+ Col', () => mutate(n => n.rows.forEach(r3 => r3.push(''))));
+    r2 = row();
+    r2.appendChild(el('label', null, 'Header colour'));
+    const hc = el('input'); hc.type = 'color'; hc.value = node.headerFill;
+    hc.addEventListener('change', () => mutate(n => { n.headerFill = hc.value; }));
+    r2.appendChild(hc);
+  }
+  // Animation controls for any element.
+  {
+    let r2 = row();
+    r2.appendChild(el('label', null, 'Animate'));
+    const sel = el('select');
+    for (const fx of ANIM_EFFECTS) {
+      const o = el('option', null, fx); o.value = fx; sel.appendChild(o);
+    }
+    sel.value = node.anim ? node.anim.effect : 'none';
+    sel.addEventListener('change', () => mutate(n => {
+      n.anim = sel.value === 'none' ? null : Object.assign(
+        { trigger:'click', order: current().elements.filter(e => e.anim).length, duration:600 },
+        n.anim || {}, { effect: sel.value });
+    }));
+    r2.appendChild(sel);
+    if (node.anim) {
+      const trig = el('select');
+      for (const t of ANIM_TRIGGERS) {
+        const o = el('option', null, t === 'click' ? 'on click'
+          : t === 'withPrevious' ? 'with previous' : 'after previous');
+        o.value = t; trig.appendChild(o);
+      }
+      trig.value = node.anim.trigger;
+      trig.addEventListener('change', () => mutate(n => { n.anim.trigger = trig.value; }));
+      r2.appendChild(trig);
+      r2 = row();
+      r2.appendChild(el('label', null, 'Order'));
+      const ord = el('input'); ord.type = 'number'; ord.min = 0; ord.max = 999;
+      ord.value = node.anim.order;
+      ord.addEventListener('change', () =>
+        mutate(n => { n.anim.order = clampNum(ord.value, 0, 999, 0); }));
+      r2.appendChild(ord);
+      r2.appendChild(el('label', null, 'ms'));
+      const dur = el('input'); dur.type = 'number'; dur.min = 0; dur.max = 10000; dur.step = 100;
+      dur.value = node.anim.duration;
+      dur.addEventListener('change', () =>
+        mutate(n => { n.anim.duration = clampNum(dur.value, 0, 10000, 600); }));
+      r2.appendChild(dur);
+    }
+  }
   let r = row();
   r.appendChild(el('label', null, 'Position ' + Math.round(node.x) + ',' + Math.round(node.y) +
     '  size ' + Math.round(node.w) + '×' + Math.round(node.h)));
@@ -1589,11 +1859,25 @@ function attachStageHandlers(surface) {
 }
 
 /* ---------------- present mode ---------------- */
-let presenting = false, presentIndex = 0, presentNotesShown = false;
+let presenting = false, presentIndex = 0, presentNotesShown = false, presentAnimStep = 0;
+function presentAnimState(slide) {
+  const groups = animationGroups(slide);
+  const revealed = new Set(), justRevealed = new Set();
+  groups.forEach((g, i) => {
+    if (i < presentAnimStep) g.elements.forEach(e => revealed.add(e.id));
+    if (i === presentAnimStep - 1) g.elements.forEach(e => justRevealed.add(e.id));
+  });
+  return { revealed, justRevealed, groups };
+}
+function initialAnimStep(slide) {
+  const groups = animationGroups(slide);
+  return (groups.length && groups[0].auto) ? 1 : 0;
+}
 function renderPresent() {
   const holder = document.getElementById('presentHolder');
   holder.textContent = '';
-  holder.appendChild(renderSlideSurface(deck.slides[presentIndex], false));
+  holder.appendChild(renderSlideSurface(deck.slides[presentIndex], false, null,
+    presentAnimState(deck.slides[presentIndex])));
   document.getElementById('presentCounter').textContent =
     (presentIndex + 1) + ' / ' + deck.slides.length;
   const notes = document.getElementById('presentNotes');
@@ -1602,6 +1886,7 @@ function renderPresent() {
 }
 function startPresent() {
   presenting = true; presentIndex = currentSlide; presentNotesShown = false;
+  presentAnimStep = initialAnimStep(deck.slides[presentIndex]);
   const overlay = document.getElementById('presentOverlay');
   overlay.classList.add('open');
   renderPresent();
@@ -1616,7 +1901,19 @@ function stopPresent() {
   renderAll();
 }
 function presentStep(d) {
-  presentIndex = clampNum(presentIndex + d, 0, deck.slides.length - 1, presentIndex);
+  const groups = animationGroups(deck.slides[presentIndex]);
+  if (d > 0 && presentAnimStep < groups.length) {
+    presentAnimStep++;
+  } else if (d < 0 && presentAnimStep > initialAnimStep(deck.slides[presentIndex])) {
+    presentAnimStep--;
+  } else {
+    const next = clampNum(presentIndex + d, 0, deck.slides.length - 1, presentIndex);
+    if (next !== presentIndex) {
+      presentIndex = next;
+      presentAnimStep = d > 0 ? initialAnimStep(deck.slides[presentIndex])
+        : animationGroups(deck.slides[presentIndex]).length;
+    }
+  }
   renderPresent();
 }
 
@@ -1712,6 +2009,7 @@ function init() {
   on('btnSlideUp', 'click', () => moveSlide(currentSlide, currentSlide - 1));
   on('btnSlideDown', 'click', () => moveSlide(currentSlide, currentSlide + 1));
   on('btnAddTitle', 'click', () => addElement(createTextElement('title', themeById(deck.theme))));
+  on('btnAddTable', 'click', () => addElement(createTableElement(themeById(deck.theme))));
   on('btnAddBody', 'click', () => addElement(createTextElement('body', themeById(deck.theme))));
   for (const [id, shape] of [['btnAddRect','rect'], ['btnAddEllipse','ellipse'],
                              ['btnAddLine','line'], ['btnAddArrow','arrow']])
@@ -1795,6 +2093,7 @@ globalThis.SlidesApp = {
   get dirty() { return dirty; },
   THEMES, SLIDE_W, SLIDE_H, ODP_MIMETYPE,
   createDeck, createSlide, createTextElement, createShapeElement, createImageElement,
+  createTableElement, animationGroups, normalizeAnim,
   normalizeDeck, normalizeElement, serializeDeck, parseDeck, slideTitle,
   setDeck, addSlide, duplicateSlide, deleteSlide, moveSlide,
   addElement, deleteElement, duplicateElement, moveElementZ,

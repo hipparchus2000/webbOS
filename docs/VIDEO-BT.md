@@ -16,11 +16,20 @@ no whole-disk encryption work.
   SimpleBlock and BlockGroup/Block, all four lacing modes.
   Frames are byte ranges into the input (no payload copies).
   Caps: 64 MiB input, 200k frames, 16 tracks.
-- **VP8 key-frame decoding** reuses the existing in-tree VP8
-  decoder (`vp8.rs`, built for lossy WebP). The player's
-  current key frame is mirrored into the element's `image`
+- **VP8 key + inter frame decoding** in the in-tree VP8
+  decoder (`vp8.rs`, built for lossy WebP, extended with a
+  stateful stream decoder): last/golden/altref reference
+  frames with refresh/copy/sign-bias handling, invisible
+  altref frames, intra macroblocks in inter frames,
+  zero/nearest/near/new/split motion vectors with the
+  section 16.3 neighbour census, sixtap (version 0) or
+  bilinear (versions 1-2) sub-pixel interpolation, full-pel
+  version 3, persistent coefficient/MV/mode probability,
+  segmentation and loop-filter-delta state. The player's
+  current frame is mirrored into the element's `image`
   slot, so layout/render treat `<video>` like any replaced
-  element.
+  element. Seek is exact: it re-decodes from the key frame
+  at/before the target through the target frame.
 - **`<video>` element** (`video.rs` + browser integration):
   `src` attribute or `<source>` child, `data:` base64 or
   fetched URL, `controls` / `autoplay` / `loop` / `muted`
@@ -39,13 +48,12 @@ no whole-disk encryption work.
 
 ### Honest limits
 
-- **Inter frames are not decoded yet.** The VP8 decoder is
-  key-frame-only; P-frames are counted (`inter_skipped` in
-  the status line) and the last key frame is held. With a
-  typical 0.5–2 s GOP this is a slideshow at GOP rate, not
-  smooth motion. Seek lands exactly on the key frame at or
-  before the target. VP8 inter-frame motion compensation is
-  the remaining big piece.
+- **Playback rate is decode-bound.** Inter frames decode
+  in software on the browser tick; large frames or long
+  seeks (re-decode from the previous key frame) can drop
+  display frames. The status line counts decoded key /
+  inter / invisible frames (`decoded=`, `inter_decoded=`,
+  `invisible=`).
 - **WebM audio is silent.** Opus/Vorbis tracks are
   inventoried and named in the status/controls label
   ("silent: audio track not decoded yet"); no audio decode
@@ -58,22 +66,27 @@ no whole-disk encryption work.
 
 `python3 tests/video_verify.py` — generates samples with
 ffmpeg, drives the host harness (`tests/video_host_test.rs`:
-load, controls hit-test, play/poll to ended, seek, pause),
-compares decoded key frames against ffmpeg at the same
+load, controls hit-test, play/poll to ended, exact seek,
+pause), compares decoded frames against ffmpeg at the same
 timestamps, checks Opus inventory and VP9 rejection.
 Sample: `testsrc2` 320×240, 10 fps, 3 s, GOP 5
 (`-c:v libvpx -b:v 400k -g 5 -keyint_min 5`): 30 frames,
-6 key frames decoded, 24 inter held over, mean absolute
-pixel difference vs ffmpeg 2.85–3.54 (YUV→RGB conversion
-differences, not wrong frames).
+6 key + 24 inter decoded, every frame compared, mean
+absolute pixel difference vs ffmpeg 2.85–3.55 (YUV→RGB
+conversion differences, not wrong frames). Extra samples:
+long-GOP 2-pass altref (invisible frames decoded, first
+8 displayed frames MAD 2.85–3.20), odd dimensions
+322×242 (MAD 2.79–3.13), realtime 100 kbit/s
+(MAD 2.87–3.28).
 
 QEMU: `tests/video_bt_qemu.py` boots a copied image with
 `VIDEO.HTM` + `SAMPLE.WBM`, navigates, screenshots the
 paused frame (`browser shot`, extracted from the image),
-plays/seeks/pauses via serial browser eval, checks the
-Bluetooth fixtures and honest no-controller state, and
-screenshots the Settings Bluetooth tab. All legs pass
-(15 Dec 2026).
+plays/seeks/pauses via serial browser eval (the seek
+target, 2.3 s in the GOP-5 sample, is an inter frame),
+checks the Bluetooth fixtures and honest no-controller
+state, and screenshots the Settings Bluetooth tab. All
+legs pass (15 Dec 2026, inter-frame decode included).
 
 Boot fix found by that test: this stage grew the kernel
 image past 0x900000, where the UEFI map starts marking
@@ -170,13 +183,12 @@ image range (`[kernel_addr, kernel_size)`, where
 
 ## Remaining work (in order)
 
-1. VP8 inter-frame motion compensation (smooth playback).
-2. Opus (then Vorbis) decode + A/V sync for WebM audio.
-3. Physical dongle + speaker test; fix pairing/negotiation
+1. Opus (then Vorbis) decode + A/V sync for WebM audio.
+2. Physical dongle + speaker test; fix pairing/negotiation
    quirks; persistent link-key store.
-4. Pi onboard BT: UART driver + firmware loading on the
+3. Pi onboard BT: UART driver + firmware loading on the
    H4 parser.
-5. SBC analysis filterbank refinement (prototype filter
+4. SBC analysis filterbank refinement (prototype filter
    closer to the reference) if SNR on real hardware
    disappoints.
 

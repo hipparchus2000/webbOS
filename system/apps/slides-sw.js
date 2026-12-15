@@ -2,7 +2,7 @@
 // Network-first for HTML/navigations so app updates reach installed
 // users immediately; cache-first for other same-origin assets, with
 // the cache as offline fallback for everything.
-const CACHE_NAME = 'slides-v1';
+const CACHE_NAME = 'slides-v2';
 const urlsToCache = [
   './slides.html',
   './slides.manifest.json'

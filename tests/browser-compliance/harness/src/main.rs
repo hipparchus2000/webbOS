@@ -134,6 +134,12 @@ pub mod drivers {
             pub fn embedded_advance(_cp: u32, _px: f32) -> Option<f32> { None }
         }
         pub fn cached_glyph(_ch: char, _px: f32) -> Option<ttf::GlyphBitmap> { None }
+        // Real bidi + Arabic forms (fonts-rtl merge): layout.rs
+        // calls these; they are pure text logic, no platform edge.
+        #[path = "../../../../../../kernel/src/common/drivers/vesa/arabic_forms.rs"]
+        pub mod arabic_forms;
+        #[path = "../../../../../../kernel/src/common/drivers/vesa/bidi.rs"]
+        pub mod bidi;
     }
 }
 
@@ -274,6 +280,10 @@ pub mod browser {
     pub mod regex;
     #[path = "../../../../../kernel/src/common/browser/vp8.rs"]
     pub mod vp8;
+    #[path = "../../../../../kernel/src/common/browser/webm.rs"]
+    pub mod webm;
+    #[path = "../../../../../kernel/src/common/browser/video.rs"]
+    pub mod video;
     #[path = "../../../../../kernel/src/common/browser/js.rs"]
     pub mod js;
 }
@@ -806,7 +816,24 @@ fn read_subresource(root: &str, rel: &str, src: &str) -> Option<Vec<u8>> {
         if meta.contains("base64") {
             return Some(base64_decode(payload));
         }
-        return Some(payload.as_bytes().to_vec());
+        // Percent-encoded payload (data:image/svg+xml,...).
+        let bytes = payload.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                if let Ok(n) = u8::from_str_radix(
+                    &payload[i + 1..i + 3], 16)
+                {
+                    out.push(n);
+                    i += 3;
+                    continue;
+                }
+            }
+            out.push(bytes[i]);
+            i += 1;
+        }
+        return Some(out);
     }
     let target = resolve_rel(rel, src)?;
     std::fs::read(format!("{}/{}", root, target)).ok()

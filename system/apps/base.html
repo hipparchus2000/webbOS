@@ -161,7 +161,7 @@ table.grid .null { color:#aaa; font-style:italic; }
         <input type="text" id="builder-cond-val" placeholder="value (blank = no condition)">
         <label>Order by <select id="builder-order"></select></label>
       </div>
-      <p class="note">SQL supported: SELECT (DISTINCT, aliases, arithmetic, COUNT/SUM/AVG/MIN/MAX), FROM, JOIN / LEFT JOIN … ON, WHERE (= &lt;&gt; &lt; &lt;= &gt; &gt;=, AND/OR/NOT, LIKE, IN, BETWEEN, IS NULL), GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET. Read-only: no INSERT/UPDATE/DELETE — edit data in the grid or form.</p>
+      <p class="note">SQL supported: SELECT (DISTINCT, aliases, arithmetic, COUNT/SUM/AVG/MIN/MAX), FROM, JOIN / LEFT JOIN … ON, WHERE (= &lt;&gt; &lt; &lt;= &gt; &gt;=, AND/OR/NOT, LIKE, IN, BETWEEN, IS NULL), GROUP BY, HAVING, ORDER BY, LIMIT/OFFSET, subqueries (IN / EXISTS / scalar / FROM (SELECT …) AS t, correlated), UNION [ALL] / INTERSECT / EXCEPT, and write statements INSERT … VALUES / INSERT … SELECT, UPDATE … SET … WHERE, DELETE … WHERE (atomic; Undo reverses them).</p>
     </section>
 
     <section class="panel" id="panel-form">
@@ -545,7 +545,7 @@ function tableToJSON(table){
 class SqlError extends Error {
   constructor(msg, pos){ super(pos!==undefined ? msg+' (at character '+(pos+1)+')' : msg); this.pos = pos; }
 }
-const SQL_KEYWORDS = new Set(['SELECT','FROM','WHERE','JOIN','LEFT','INNER','ON','GROUP','BY','HAVING','ORDER','ASC','DESC','LIMIT','OFFSET','AS','AND','OR','NOT','LIKE','IN','IS','NULL','BETWEEN','DISTINCT','TRUE','FALSE']);
+const SQL_KEYWORDS = new Set(['SELECT','FROM','WHERE','JOIN','LEFT','INNER','ON','GROUP','BY','HAVING','ORDER','ASC','DESC','LIMIT','OFFSET','AS','AND','OR','NOT','LIKE','IN','IS','NULL','BETWEEN','DISTINCT','TRUE','FALSE','INSERT','INTO','VALUES','UPDATE','SET','DELETE','UNION','ALL','INTERSECT','EXCEPT','EXISTS']);
 const SQL_AGGS = new Set(['COUNT','SUM','AVG','MIN','MAX']);
 function tokenizeSQL(sql){
   const toks = []; let i = 0;
@@ -631,17 +631,29 @@ function parseSQL(sql){
     if(t.kind==='op' && ['=','<>','!=','<','<=','>','>='].includes(t.value)){
       next(); return {node:'bin', op:t.value, l, r:parseAdditive(), pos:t.pos};
     }
-    if(isKw(t,'LIKE')){ next(); return {node:'bin', op:'LIKE', l, r:parseAdditive(), pos:t.pos}; }
-    if(isKw(t,'IN')){
+    let neg = false;
+    if(isKw(t,'NOT') && (isKw(toks[p+1],'IN') || isKw(toks[p+1],'LIKE') || isKw(toks[p+1],'BETWEEN'))){
+      next(); neg = true;
+    }
+    const t2 = peek();
+    if(isKw(t2,'LIKE')){ next(); const n={node:'bin', op:'LIKE', l, r:parseAdditive(), pos:t2.pos};
+      return neg ? {node:'not', e:n, pos:t.pos} : n; }
+    if(isKw(t2,'IN')){
       next(); expectOp('(');
+      if(isKw(peek(),'SELECT') || isOp(peek(),'(')){
+        const sub = parseSelectStatement();
+        expectOp(')');
+        return {node:'in', l, items:null, subquery:sub, neg, pos:t2.pos};
+      }
       const items = [parseExpr()];
       while(acceptOp(',')) items.push(parseExpr());
       expectOp(')');
-      return {node:'in', l, items, pos:t.pos};
+      return {node:'in', l, items, neg, pos:t2.pos};
     }
-    if(isKw(t,'BETWEEN')){
+    if(isKw(t2,'BETWEEN')){
       next(); const lo = parseAdditive(); expectKw('AND'); const hi = parseAdditive();
-      return {node:'between', l, lo, hi, pos:t.pos};
+      const n = {node:'between', l, lo, hi, pos:t2.pos};
+      return neg ? {node:'not', e:n, pos:t.pos} : n;
     }
     if(isKw(t,'IS')){
       next(); const neg = acceptKw('NOT'); expectKw('NULL');
@@ -670,7 +682,20 @@ function parseSQL(sql){
     if(isKw(t,'TRUE')) return {node:'lit', value:true, pos:t.pos};
     if(isKw(t,'FALSE')) return {node:'lit', value:false, pos:t.pos};
     if(isKw(t,'NULL')) return {node:'lit', value:null, pos:t.pos};
-    if(isOp(t,'(')){ const e = parseExpr(); expectOp(')'); return e; }
+    if(isKw(t,'EXISTS')){
+      expectOp('(');
+      const sub = parseSelectStatement();
+      expectOp(')');
+      return {node:'exists', subquery:sub, pos:t.pos};
+    }
+    if(isOp(t,'(')){
+      if(isKw(peek(),'SELECT')){
+        const sub = parseSelectStatement();
+        expectOp(')');
+        return {node:'subquery', subquery:sub, pos:t.pos};
+      }
+      const e = parseExpr(); expectOp(')'); return e;
+    }
     if(t.kind==='ident'){
       const up = t.value.toUpperCase();
       if(SQL_AGGS.has(up) && isOp(peek(),'(')){
@@ -692,6 +717,16 @@ function parseSQL(sql){
     throw new SqlError('Expected a value or column but found "'+t.value+'"', t.pos);
   }
   function parseTableRef(){
+    if(isOp(peek(),'(')){
+      const open = next();
+      const sub = parseSelectStatement();
+      expectOp(')');
+      let alias = null;
+      if(acceptKw('AS')) alias = parseIdent('a table alias').value;
+      else if(peek().kind==='ident') alias = next().value;
+      if(!alias) throw new SqlError('A subquery in FROM needs an alias, e.g. FROM (SELECT …) AS t', open.pos);
+      return {table:null, subquery:sub, alias, pos:open.pos};
+    }
     const t = parseIdent('a table name');
     let alias = t.value;
     if(acceptKw('AS')) alias = parseIdent('a table alias').value;
@@ -699,10 +734,7 @@ function parseSQL(sql){
     return {table:t.value, alias, pos:t.pos};
   }
   // ---- statement ----
-  if(!isKw(peek(),'SELECT')){
-    const t = peek();
-    throw new SqlError('Only SELECT queries are supported (found "'+t.value+'"); edit data in the grid or form', t.pos);
-  }
+  function parseSelectCore(){
   expectKw('SELECT');
   const distinct = acceptKw('DISTINCT');
   const select = [];
@@ -739,35 +771,153 @@ function parseSQL(sql){
   if(acceptKw('GROUP')){ expectKw('BY'); groupBy.push(parseExpr()); while(acceptOp(',')) groupBy.push(parseExpr()); }
   let having = null;
   if(acceptKw('HAVING')) having = parseExpr();
-  const orderBy = [];
   if(acceptKw('ORDER')){
     expectKw('BY');
     for(;;){
       const e = parseExpr();
       let desc = false;
       if(acceptKw('DESC')) desc = true; else acceptKw('ASC');
-      orderBy.push({expr:e, desc});
+      orderBy0.push({expr:e, desc});
       if(!acceptOp(',')) break;
     }
   }
-  let limit = null, offset = 0;
-  if(acceptKw('LIMIT')){
-    const t = next();
-    if(t.kind!=='number' || !Number.isInteger(t.value) || t.value<0) throw new SqlError('LIMIT needs a non-negative integer', t.pos);
-    limit = t.value;
-    if(acceptKw('OFFSET')){
-      const o = next();
-      if(o.kind!=='number' || !Number.isInteger(o.value) || o.value<0) throw new SqlError('OFFSET needs a non-negative integer', o.pos);
-      offset = o.value;
+  return {kind:'select', distinct, select, from, joins, where, groupBy, having, orderBy:orderBy0};
+  }
+  // ORDER BY / LIMIT belong to the whole statement (or compound), so
+  // they are parsed after any UNION/INTERSECT/EXCEPT chain.
+  let orderBy0 = [];
+  function parseOrderLimit(stmt){
+    if(acceptKw('ORDER')){
+      expectKw('BY');
+      for(;;){
+        const e = parseExpr();
+        let desc = false;
+        if(acceptKw('DESC')) desc = true; else acceptKw('ASC');
+        stmt.orderBy.push({expr:e, desc});
+        if(!acceptOp(',')) break;
+      }
     }
+    stmt.limit = null; stmt.offset = 0;
+    if(acceptKw('LIMIT')){
+      const t = next();
+      if(t.kind!=='number' || !Number.isInteger(t.value) || t.value<0) throw new SqlError('LIMIT needs a non-negative integer', t.pos);
+      stmt.limit = t.value;
+      if(acceptKw('OFFSET')){
+        const o = next();
+        if(o.kind!=='number' || !Number.isInteger(o.value) || o.value<0) throw new SqlError('OFFSET needs a non-negative integer', o.pos);
+        stmt.offset = o.value;
+      }
+    }
+    return stmt;
+  }
+  function parseSelectStatement(){
+    let left;
+    if(isOp(peek(),'(')){
+      next();
+      left = parseSelectStatement();
+      expectOp(')');
+    } else {
+      orderBy0 = [];
+      left = parseSelectCore();
+      // A plain SELECT keeps its ORDER BY (parsed inside the core
+      // positionally before LIMIT); compound operands must not have one.
+      left.orderBy = orderBy0;
+    }
+    for(;;){
+      const t = peek();
+      if(isKw(t,'UNION') || isKw(t,'INTERSECT') || isKw(t,'EXCEPT')){
+        if(left.kind==='select' && left.orderBy.length)
+          throw new SqlError('ORDER BY goes after the whole '+t.value+', not before it', t.pos);
+        next();
+        const all = acceptKw('ALL');
+        if(all && t.value!=='UNION') throw new SqlError(t.value+' ALL is not supported', t.pos);
+        let right;
+        if(isOp(peek(),'(')){ next(); right = parseSelectStatement(); expectOp(')'); }
+        else { orderBy0 = []; right = parseSelectCore(); right.orderBy = orderBy0; }
+        if(right.kind==='select' && right.orderBy.length && !isKw(peek(),'UNION') &&
+           !isKw(peek(),'INTERSECT') && !isKw(peek(),'EXCEPT')){
+          // trailing ORDER BY of the last operand = compound ORDER BY
+          left = {kind:'compound', op:t.value, all, left, right, orderBy:right.orderBy};
+          right.orderBy = [];
+          return parseOrderLimit(left);
+        }
+        left = {kind:'compound', op:t.value, all, left, right, orderBy:[]};
+        continue;
+      }
+      break;
+    }
+    if(left.kind==='compound' || !left.orderBy) left.orderBy = left.orderBy || [];
+    return parseOrderLimit(left);
+  }
+  function parseInsert(){
+    expectKw('INSERT'); expectKw('INTO');
+    const t = parseIdent('a table name');
+    let columns = null;
+    if(acceptOp('(')){
+      columns = [parseIdent('a column name').value];
+      while(acceptOp(',')) columns.push(parseIdent('a column name').value);
+      expectOp(')');
+    }
+    if(acceptKw('VALUES')){
+      const rows = [];
+      for(;;){
+        expectOp('(');
+        const vals = [parseExpr()];
+        while(acceptOp(',')) vals.push(parseExpr());
+        expectOp(')');
+        rows.push(vals);
+        if(!acceptOp(',')) break;
+      }
+      return {kind:'insert', table:t.value, columns, rows, select:null, pos:t.pos};
+    }
+    if(isKw(peek(),'SELECT') || isOp(peek(),'(')){
+      return {kind:'insert', table:t.value, columns, rows:null,
+              select:parseSelectStatement(), pos:t.pos};
+    }
+    throw new SqlError('INSERT needs VALUES (…) or a SELECT', peek().pos);
+  }
+  function parseUpdate(){
+    expectKw('UPDATE');
+    const t = parseIdent('a table name');
+    let alias = t.value;
+    if(acceptKw('AS')) alias = parseIdent('a table alias').value;
+    else if(peek().kind==='ident') alias = next().value;
+    expectKw('SET');
+    const sets = [];
+    for(;;){
+      const c = parseIdent('a column name');
+      expectOp('=');
+      sets.push({column:c.value, expr:parseExpr(), pos:c.pos});
+      if(!acceptOp(',')) break;
+    }
+    let where = null;
+    if(acceptKw('WHERE')) where = parseExpr();
+    return {kind:'update', table:t.value, alias, sets, where, pos:t.pos};
+  }
+  function parseDelete(){
+    expectKw('DELETE'); expectKw('FROM');
+    const t = parseIdent('a table name');
+    let where = null;
+    if(acceptKw('WHERE')) where = parseExpr();
+    return {kind:'delete', table:t.value, where, pos:t.pos};
+  }
+  let stmt;
+  if(isKw(peek(),'SELECT') || isOp(peek(),'(')) stmt = parseSelectStatement();
+  else if(isKw(peek(),'INSERT')) stmt = parseInsert();
+  else if(isKw(peek(),'UPDATE')) stmt = parseUpdate();
+  else if(isKw(peek(),'DELETE')) stmt = parseDelete();
+  else {
+    const t = peek();
+    throw new SqlError('Unsupported statement "'+t.value+'" (supported: SELECT, INSERT, UPDATE, DELETE)', t.pos);
   }
   acceptOp(';');
-  if(peek().kind!=='eof') throw new SqlError('Unexpected "'+peek().value+'" after end of query', peek().pos);
-  return {distinct, select, from, joins, where, groupBy, having, orderBy, limit, offset};
+  if(peek().kind!=='eof') throw new SqlError('Unexpected "'+peek().value+'" after end of statement', peek().pos);
+  return stmt;
 }
 function exprHasAgg(e){
   if(!e || typeof e!=='object') return false;
   if(e.node==='agg') return true;
+  if(e.node==='subquery' || e.node==='exists') return false; // aggregates in there are the subquery's
   return ['l','r','e','lo','hi'].some(k=>exprHasAgg(e[k])) || (e.items||[]).some(exprHasAgg);
 }
 function exprText(e){
@@ -775,6 +925,9 @@ function exprText(e){
     case 'lit': return e.value===null?'NULL':String(e.value);
     case 'col': return e.name;
     case 'agg': return e.fn+'('+(e.arg?exprText(e.arg):'*')+')';
+    case 'subquery': return '(SELECT …)';
+    case 'exists': return 'EXISTS (SELECT …)';
+    case 'in': return exprText(e.l)+(e.neg?' NOT':'')+' IN (…)';
     case 'bin': return exprText(e.l)+' '+e.op+' '+exprText(e.r);
     case 'not': return 'NOT '+exprText(e.e);
     case 'neg': return '-'+exprText(e.e);
@@ -782,12 +935,167 @@ function exprText(e){
   }
 }
 function runQuery(db, sql){
-  const q = parseSQL(sql);
+  return executeStatement(db, parseSQL(sql), null);
+}
+function executeStatement(db, stmt, outer){
+  if(stmt.kind==='select') return executeSelect(db, stmt, outer);
+  if(stmt.kind==='compound') return executeCompound(db, stmt, outer);
+  if(stmt.kind==='insert' || stmt.kind==='update' || stmt.kind==='delete')
+    return executeWrite(db, stmt, outer);
+  throw new SqlError('Unsupported statement');
+}
+function executeCompound(db, stmt, outer){
+  const left = executeStatement(db, stmt.left, outer);
+  const right = executeStatement(db, stmt.right, outer);
+  if(left.columns.length !== right.columns.length)
+    throw new SqlError(stmt.op+' needs the same number of columns on both sides ('+
+      left.columns.length+' vs '+right.columns.length+')');
+  const key = row => JSON.stringify(left.columns.map(c=>row[c]===undefined?null:row[c]));
+  const remap = row => { const o={}; left.columns.forEach((c,i)=>{ o[c]=row[right.columns[i]]; }); return o; };
+  let rows;
+  if(stmt.op==='UNION'){
+    rows = left.rows.concat(right.rows.map(remap));
+    if(!stmt.all){
+      const seen = new Set();
+      rows = rows.filter(r=>{ const k=key(r); if(seen.has(k)) return false; seen.add(k); return true; });
+    }
+  } else if(stmt.op==='INTERSECT'){
+    const rKeys = new Set(right.rows.map(r=>key(remap(r))));
+    const seen = new Set();
+    rows = left.rows.filter(r=>{ const k=key(r);
+      if(!rKeys.has(k) || seen.has(k)) return false; seen.add(k); return true; });
+  } else { // EXCEPT
+    const rKeys = new Set(right.rows.map(r=>key(remap(r))));
+    const seen = new Set();
+    rows = left.rows.filter(r=>{ const k=key(r);
+      if(rKeys.has(k) || seen.has(k)) return false; seen.add(k); return true; });
+  }
+  if(stmt.orderBy && stmt.orderBy.length){
+    const val = (e,row)=>{
+      if(e.node==='col' && !e.table){
+        const c = left.columns.find(c=>c.toLowerCase()===e.name.toLowerCase());
+        if(!c) throw new SqlError('ORDER BY "'+e.name+'" is not an output column of the '+stmt.op, e.pos);
+        return row[c];
+      }
+      if(e.node==='lit') return e.value;
+      throw new SqlError('ORDER BY after '+stmt.op+' can only name output columns', e.pos);
+    };
+    rows = rows.slice().sort((a,b)=>{
+      for(const o of stmt.orderBy){
+        const c = compareValues(val(o.expr,a), val(o.expr,b));
+        if(c) return o.desc ? -c : c;
+      }
+      return 0;
+    });
+  }
+  if(stmt.offset) rows = rows.slice(stmt.offset);
+  if(stmt.limit!==null && stmt.limit!==undefined) rows = rows.slice(0, stmt.limit);
+  return {columns:left.columns, rows};
+}
+/* INSERT / UPDATE / DELETE. Atomic: work happens on a clone (or is
+   fully evaluated against the pre-statement rows first) and only
+   committed when every row validates, so a failed statement leaves
+   the database untouched. Returns {columns:['affected'], rows,
+   affected, kind}. */
+function executeWrite(db, stmt, outer){
+  const table = db.tables.find(t=>t.name.toLowerCase()===stmt.table.toLowerCase());
+  if(!table) throw new SqlError('No table named "'+stmt.table+'"', stmt.pos);
+  const colOf = name => {
+    const c = table.columns.find(c=>c.name.toLowerCase()===String(name).toLowerCase());
+    if(!c) throw new SqlError('Table "'+table.name+'" has no column "'+name+'"', stmt.pos);
+    return c;
+  };
+  // Evaluate an expression against one row of the target table,
+  // reusing the SELECT machinery via a one-row derived context:
+  // resolve columns against the table (plus any outer query), then
+  // evaluate with a minimal evaluator mirroring executeSelect's.
+  function evalOnRow(expr, row){
+    // Reuse the SELECT evaluator with the target row as the single
+    // joined row, so WHERE/SET/VALUES get full expression support
+    // (including correlated subqueries) for free.
+    const alias = stmt.alias || table.name;
+    const fake = {kind:'select', distinct:false,
+      select:[{expr, alias:'v'}],
+      from:{table:table.name, alias, pos:stmt.pos},
+      joins:[], where:null, groupBy:[], having:null, orderBy:[],
+      limit:null, offset:0};
+    const res = executeSelect(db, fake,
+      {ctx:Object.assign({}, outer?outer.ctx:{}, {[alias]:row}),
+       sources:(outer?outer.sources:[]).concat([{alias, table}])},
+      row);
+    return res.rows.length ? res.rows[0].v : null;
+  }
+  let affected = 0;
+  if(stmt.kind==='insert'){
+    const cols = stmt.columns ? stmt.columns.map(colOf) : table.columns.slice();
+    if(new Set(cols.map(c=>c.name)).size !== cols.length)
+      throw new SqlError('INSERT lists a column twice', stmt.pos);
+    let valueRows;
+    if(stmt.select){
+      const res = executeStatement(db, stmt.select, outer);
+      if(res.columns.length !== cols.length)
+        throw new SqlError('INSERT … SELECT gives '+res.columns.length+
+          ' column(s) but '+cols.length+' are expected', stmt.pos);
+      valueRows = res.rows.map(r=>res.columns.map(c=>r[c]));
+    } else {
+      valueRows = stmt.rows.map(vals=>{
+        if(vals.length !== cols.length)
+          throw new SqlError('INSERT row has '+vals.length+' value(s) but '+
+            cols.length+' column(s) are expected', stmt.pos);
+        return vals.map(e=>evalOnRow(e, {}));
+      });
+    }
+    const work = clone(db);
+    for(const vals of valueRows){
+      const raw = {};
+      cols.forEach((c,i)=>{ raw[c.name] = vals[i]; });
+      addRow(work, table.name, raw); // validates types/pk/required
+      affected++;
+    }
+    db.tables = work.tables;
+  } else if(stmt.kind==='update'){
+    const sets = stmt.sets.map(s=>({col:colOf(s.column), expr:s.expr}));
+    if(new Set(sets.map(s=>s.col.name)).size !== sets.length)
+      throw new SqlError('UPDATE sets a column twice', stmt.pos);
+    const newRows = table.rows.map(row=>{
+      if(stmt.where && evalOnRow(stmt.where, row) !== true) return row;
+      const out = Object.assign({}, row);
+      for(const s of sets) out[s.col.name] = evalOnRow(s.expr, row);
+      affected++;
+      return out;
+    });
+    const work = clone(db);
+    const wt = work.tables.find(t=>t.name===table.name);
+    wt.rows = newRows.map((r,i)=>validateRow(Object.assign({}, wt, {rows:newRows}), r, i));
+    db.tables = work.tables;
+  } else { // delete
+    const keep = table.rows.filter(row=>{
+      const hit = !stmt.where || evalOnRow(stmt.where, row) === true;
+      if(hit) affected++;
+      return !hit;
+    });
+    const work = clone(db);
+    work.tables.find(t=>t.name===table.name).rows = keep;
+    db.tables = work.tables;
+  }
+  return {columns:['affected'], rows:[{affected}], affected, kind:stmt.kind};
+}
+function executeSelect(db, q, outer, singleRow){
+  outer = outer || null;
   // Resolve tables/aliases.
   const sources = []; // {alias, table}
   function addSource(ref){
-    const t = db.tables.find(x=>x.name.toLowerCase()===ref.table.toLowerCase());
-    if(!t) throw new SqlError('No table named "'+ref.table+'"', ref.pos);
+    let t;
+    if(ref.subquery){
+      // Derived table: uncorrelated (no LATERAL), materialised once.
+      const res = executeStatement(db, ref.subquery, null);
+      t = {name:ref.alias,
+           columns:res.columns.map(name=>({name, type:'text', pk:false, required:false})),
+           rows:res.rows};
+    } else {
+      t = db.tables.find(x=>x.name.toLowerCase()===ref.table.toLowerCase());
+      if(!t) throw new SqlError('No table named "'+ref.table+'"', ref.pos);
+    }
     if(sources.some(s=>s.alias.toLowerCase()===ref.alias.toLowerCase()))
       throw new SqlError('Duplicate table alias "'+ref.alias+'"', ref.pos);
     sources.push({alias:ref.alias, table:t});
@@ -797,7 +1105,9 @@ function runQuery(db, sql){
   q.joins.forEach(j=>addSource(j.ref));
   function resolveCol(e){
     if(e.table){
-      const s = sources.find(s=>s.alias.toLowerCase()===e.table.toLowerCase() || s.table.name.toLowerCase()===e.table.toLowerCase());
+      const all = sources.concat(outer ? outer.sources.filter(o=>
+        !sources.some(s=>s.alias.toLowerCase()===o.alias.toLowerCase())) : []);
+      const s = all.find(s=>s.alias.toLowerCase()===e.table.toLowerCase() || s.table.name.toLowerCase()===e.table.toLowerCase());
       if(!s) throw new SqlError('Unknown table or alias "'+e.table+'"', e.pos);
       const c = s.table.columns.find(c=>c.name.toLowerCase()===e.name.toLowerCase());
       if(!c) throw new SqlError('Table "'+s.table.name+'" has no column "'+e.name+'"', e.pos);
@@ -808,6 +1118,12 @@ function runQuery(db, sql){
       const c = s.table.columns.find(c=>c.name.toLowerCase()===e.name.toLowerCase());
       if(c) hits.push({alias:s.alias, col:c.name});
     }
+    if(!hits.length && outer){
+      for(const s of outer.sources){
+        const c = s.table.columns.find(c=>c.name.toLowerCase()===e.name.toLowerCase());
+        if(c) hits.push({alias:s.alias, col:c.name});
+      }
+    }
     if(!hits.length) throw new SqlError('Unknown column "'+e.name+'"', e.pos);
     if(hits.length>1) throw new SqlError('Column "'+e.name+'" is ambiguous — qualify it with a table name', e.pos);
     return hits[0];
@@ -815,6 +1131,7 @@ function runQuery(db, sql){
   // Validate/resolve every column ref up front (clear errors even on empty tables).
   function resolveExpr(e){
     if(!e || typeof e!=='object') return;
+    if(e.node==='subquery' || e.node==='exists') return; // resolved when run, with this row as outer
     if(e.node==='col') e.resolved = resolveCol(e);
     ['l','r','e','lo','hi','arg'].forEach(k=>{ if(e[k]) resolveExpr(e[k]); });
     (e.items||[]).forEach(resolveExpr);
@@ -841,7 +1158,10 @@ function runQuery(db, sql){
   if(q.where && exprHasAgg(q.where)) throw new SqlError('Aggregates (COUNT/SUM/…) are not allowed in WHERE — use HAVING');
   // Build joined rows: {alias: rowObject}
   const nullRow = t=>{ const o={}; t.columns.forEach(c=>o[c.name]=null); return o; };
-  let joined = sources[0].table.rows.map(r=>({[sources[0].alias]:r}));
+  const outerCtx = outer ? outer.ctx : {};
+  let joined = singleRow !== undefined
+    ? [Object.assign({}, outerCtx, {[sources[0].alias]:singleRow})]
+    : sources[0].table.rows.map(r=>Object.assign({}, outerCtx, {[sources[0].alias]:r}));
   q.joins.forEach((j,ji)=>{
     const src = sources[ji+1];
     const out = [];
@@ -885,7 +1205,7 @@ function runQuery(db, sql){
     if(q.groupBy.length){
       const groupCols = new Set(q.groupBy.filter(e=>e.node==='col').map(e=>e.resolved.alias+'.'+e.resolved.col));
       const check = e=>{
-        if(!e||typeof e!=='object'||e.node==='agg') return;
+        if(!e||typeof e!=='object'||e.node==='agg'||e.node==='subquery'||e.node==='exists') return;
         if(e.node==='col' && !groupCols.has(e.resolved.alias+'.'+e.resolved.col))
           throw new SqlError('Column "'+e.name+'" must appear in GROUP BY or be inside an aggregate', e.pos);
         ['l','r','e','lo','hi'].forEach(k=>{ if(e[k]) check(e[k]); });
@@ -903,7 +1223,7 @@ function runQuery(db, sql){
       }
     } else groups.set('[]', joined.slice()); // whole-table aggregate: one group even if empty
     for(const rows of groups.values()){
-      const ctx = rows[0] || Object.fromEntries(sources.map(s=>[s.alias, nullRow(s.table)]));
+      const ctx = rows[0] || Object.assign({}, outerCtx, Object.fromEntries(sources.map(s=>[s.alias, nullRow(s.table)])));
       if(q.having && evalExpr(q.having, ctx, rows) !== true) continue;
       records.push(project(ctx, rows));
     }
@@ -956,10 +1276,34 @@ function runQuery(db, sql){
       case 'not': { const v = evalExpr(e.e, ctx, groupRows); return v===null?null:!truthy(v); }
       case 'neg': { const v = evalExpr(e.e, ctx, groupRows); return v===null?null:-num(v,e); }
       case 'isnull': { const v = evalExpr(e.l, ctx, groupRows); const is = (v===null||v===undefined); return e.neg?!is:is; }
+      case 'subquery': {
+        const res = executeStatement(db, e.subquery,
+          {ctx, sources:sources.concat(outer?outer.sources:[])});
+        if(res.columns.length !== 1)
+          throw new SqlError('A scalar subquery must return exactly one column', e.pos);
+        if(res.rows.length > 1)
+          throw new SqlError('A scalar subquery returned '+res.rows.length+' rows (expected at most one)', e.pos);
+        return res.rows.length ? res.rows[0][res.columns[0]] : null;
+      }
+      case 'exists': {
+        const res = executeStatement(db, e.subquery,
+          {ctx, sources:sources.concat(outer?outer.sources:[])});
+        return res.rows.length > 0;
+      }
       case 'in': {
         const v = evalExpr(e.l, ctx, groupRows);
         if(v===null||v===undefined) return null;
-        return e.items.some(it=>valuesEqual(v, evalExpr(it, ctx, groupRows)));
+        let found;
+        if(e.subquery){
+          const res = executeStatement(db, e.subquery,
+            {ctx, sources:sources.concat(outer?outer.sources:[])});
+          if(res.columns.length !== 1)
+            throw new SqlError('IN (SELECT …) must return exactly one column', e.pos);
+          found = res.rows.some(r=>valuesEqual(v, r[res.columns[0]]));
+        } else {
+          found = e.items.some(it=>valuesEqual(v, evalExpr(it, ctx, groupRows)));
+        }
+        return e.neg ? !found : found;
       }
       case 'between': {
         const v = evalExpr(e.l, ctx, groupRows), lo = evalExpr(e.lo, ctx, groupRows), hi = evalExpr(e.hi, ctx, groupRows);
@@ -1021,7 +1365,7 @@ if (typeof module !== 'undefined' && module.exports) {
     addColumn, renameColumn, deleteColumn, retypeColumn, setColumnFlags, validateRow, validateTable,
     addRow, updateRow, deleteRow, compareValues, filterRows, serializeDB, deserializeDB,
     parseCSV, rowsToCSV, tableToCSV, inferType, csvToTable, csvAppend, tableToJSON,
-    tokenizeSQL, parseSQL, runQuery, SqlError, clone};
+    tokenizeSQL, parseSQL, runQuery, executeStatement, SqlError, clone};
 }
 </script>
 <script>
@@ -1234,11 +1578,23 @@ function renderBuilder(){
   $('builder-order').innerHTML = '<option value="">(none)</option>'+colOpts;
 }
 function runCurrentQuery(){
+  const before = snapshot();
   try {
     lastResult = runQuery(db, $('sql').value);
     $('query-result').innerHTML = resultGridHTML(lastResult.columns, lastResult.rows);
-    $('query-count').textContent = lastResult.rows.length+' row(s)';
-    showMsg('','ok');
+    if(lastResult.affected !== undefined){
+      undoStack.push(before);
+      if(undoStack.length>50) undoStack.shift();
+      redoStack = [];
+      autosave(); renderAll(); updateUndoButtons();
+      // renderAll rebuilt the query panel; restore the result grid.
+      $('query-result').innerHTML = resultGridHTML(lastResult.columns, lastResult.rows);
+      $('query-count').textContent = lastResult.affected+' row(s) affected';
+      showMsg(lastResult.kind.toUpperCase()+' done: '+lastResult.affected+' row(s) affected. Undo (Ctrl+Z) reverses it.','ok');
+    } else {
+      $('query-count').textContent = lastResult.rows.length+' row(s)';
+      showMsg('','ok');
+    }
   } catch(e){
     lastResult = null;
     $('query-result').innerHTML = '';

@@ -54,11 +54,24 @@ RUNNER = os.environ.get(
 def build_harness():
     if os.environ.get("LENAOS_RUNNER"):
         return  # caller-supplied binary; their responsibility
-    # Rebuild if the harness source is newer than the binary,
-    # so a stale runner never silently serves old code.
-    src = os.path.join(HERE, "harness/src/main.rs")
-    if os.path.exists(RUNNER) and \
-            os.path.getmtime(RUNNER) >= os.path.getmtime(src):
+    # Rebuild if the harness source OR any kernel browser source
+    # it includes is newer than the binary, so a stale runner
+    # never silently serves old code. (Checking main.rs alone
+    # missed kernel edits entirely.)
+    srcs = [os.path.join(HERE, "harness/src/main.rs")]
+    browser_dir = os.path.join(HERE, "..", "..", "kernel", "src",
+                               "common", "browser")
+    if os.path.isdir(browser_dir):
+        srcs += [os.path.join(browser_dir, f)
+                 for f in os.listdir(browser_dir) if f.endswith(".rs")]
+    vesa_dir = os.path.join(HERE, "..", "..", "kernel", "src",
+                            "common", "drivers", "vesa")
+    if os.path.isdir(vesa_dir):
+        srcs += [os.path.join(vesa_dir, f)
+                 for f in os.listdir(vesa_dir) if f.endswith(".rs")]
+    if os.path.exists(RUNNER) and all(
+            os.path.getmtime(RUNNER) >= os.path.getmtime(s)
+            for s in srcs if os.path.exists(s)):
         return
     env = dict(os.environ)
     env["PATH"] = os.path.expanduser("~/.cargo/bin") + ":" + env["PATH"]

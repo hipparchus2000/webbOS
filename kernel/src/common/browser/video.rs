@@ -1,18 +1,14 @@
 //! <video> playback: WebM/VP8 player state machine.
 //!
-//! Honest scope (see docs/VIDEO-BT.md): the in-tree VP8
-//! decoder (vp8.rs, written for lossy WebP) decodes VP8
-//! *key frames* fully. VP8 inter-frame motion compensation
-//! is not implemented yet, so during playback the player
-//! shows each key frame and holds it until the next key
-//! frame, counting the inter frames it skipped. Files
-//! encoded with a short GOP (the sample, and most
-//! screen-capture / short-clip WebM) play as recognisable
-//! motion; a typical 5-10 s GOP feature film would be a
-//! slideshow of key frames. That limit is reported in the
-//! player state (`inter_skipped`) and in the controls
-//! overlay, never hidden. Seeking lands on the key frame
-//! at or before the target, which is exact.
+//! The in-tree VP8 decoder (vp8.rs) decodes key frames and
+//! inter frames (motion compensation against the last /
+//! golden / altref reference frames), so playback shows
+//! every frame. Frames are decoded in stream order through
+//! a stateful `Vp8Decoder`; seeking re-decodes from the
+//! key frame at or before the target through to the target
+//! frame, which is exact (invisible altref frames update
+//! the references but are not displayed). Decoded frame
+//! counts are reported in the player state.
 //!
 //! Audio tracks in the WebM (Opus/Vorbis) are inventoried
 //! by the demuxer but not decoded yet, so playback is
@@ -48,12 +44,17 @@ pub struct VideoPlayer {
     last_tick: u64,
     /// Index of the frame currently displayed.
     displayed: usize,
+    /// Index of the last frame fed to the decoder
+    /// (usize::MAX = decoder needs a key frame).
+    decoded_upto: usize,
+    decoder: vp8::Vp8Decoder,
     pub current_image: Option<Arc<Image>>,
-    /// Inter frames passed over without decoding (the
-    /// key-frame-only limit, counted honestly).
-    pub inter_skipped: u64,
+    /// Inter frames decoded (motion-compensated).
+    pub inter_decoded: u64,
     /// Key frames actually decoded.
     pub keyframes_decoded: u64,
+    /// Invisible (altref) frames decoded but not shown.
+    pub invisible_decoded: u64,
     pub loop_playback: bool,
     pub muted: bool,
     pub volume: f32,
@@ -71,9 +72,12 @@ impl VideoPlayer {
             position_ms: 0,
             last_tick: 0,
             displayed: usize::MAX,
+            decoded_upto: usize::MAX,
+            decoder: vp8::Vp8Decoder::new(),
             current_image: None,
-            inter_skipped: 0,
+            inter_decoded: 0,
             keyframes_decoded: 0,
+            invisible_decoded: 0,
             loop_playback: false,
             muted: false,
             volume: 1.0,
@@ -111,40 +115,124 @@ impl VideoPlayer {
         self.webm.audio_codec.as_deref()
     }
 
-    /// Decode and display the key frame at or before `ms`.
-    /// Returns true when the displayed image changed.
-    fn show_frame_at(&mut self, ms: i64) -> bool {
-        let idx = self.webm.keyframe_at_or_before(ms);
-        if idx == self.displayed && self.current_image.is_some() {
-            return false;
+    /// Index of the last displayed frame at or before `ms`
+    /// (0 if none). Invisible altref frames carry a future
+    /// timestamp and sit earlier in the file, so the whole
+    /// list is scanned and they are skipped here (they are
+    /// still decoded, in file order, on the way).
+    fn frame_at_or_before(&self, ms: i64) -> usize {
+        let mut best = 0usize;
+        for (i, f) in self.webm.frames.iter().enumerate() {
+            if !f.invisible && f.timestamp_ms <= ms {
+                best = i;
+            }
         }
+        best
+    }
+
+    /// Index of the last key frame at or before frame
+    /// `target` in decode (file) order.
+    fn keyframe_at_or_before_index(&self, target: usize) -> usize {
+        let mut i = target;
+        loop {
+            if self.webm.frames[i].keyframe {
+                return i;
+            }
+            if i == 0 {
+                return 0;
+            }
+            i -= 1;
+        }
+    }
+
+    /// Decode frame `idx` through the stream decoder and,
+    /// if it is a shown frame, display it. Returns true
+    /// when the displayed image changed.
+    fn decode_frame(&mut self, idx: usize) -> bool {
         let frame = self.webm.frames[idx];
-        let bytes = self.webm.frame_bytes(&self.data, &frame);
-        // VP8 frame tag bit 0: 0 = key frame. The demuxer
-        // keyframe flag comes from the container; trust the
-        // bitstream over the container.
-        if bytes.is_empty() || bytes[0] & 1 != 0 {
-            self.error = Some("vp8: frame at seek point is not a key frame");
-            return false;
-        }
-        match vp8::decode_vp8(bytes) {
-            Ok(img) => {
-                self.current_image = Some(Arc::new(img));
-                self.displayed = idx;
-                self.keyframes_decoded += 1;
+        // Copy the payload out so the decoder borrow does
+        // not fight the player borrow.
+        let bytes: Vec<u8> = self.webm.frame_bytes(&self.data, &frame).to_vec();
+        match self.decoder.decode(&bytes) {
+            Ok(decoded) => {
+                self.decoded_upto = idx;
+                if decoded.keyframe {
+                    self.keyframes_decoded += 1;
+                } else {
+                    self.inter_decoded += 1;
+                }
                 self.error = None;
-                true
+                if decoded.show_frame {
+                    self.current_image = Some(Arc::new(decoded.image));
+                    self.displayed = idx;
+                    true
+                } else {
+                    self.invisible_decoded += 1;
+                    false
+                }
             }
             Err(e) => {
                 self.error = Some(e);
+                // Force a restart from a key frame next time.
+                self.decoded_upto = usize::MAX;
                 false
             }
         }
     }
 
+    /// Decode and display the frame at or before `ms`,
+    /// decoding every intervening frame in order (inter
+    /// frames depend on their predecessors). A backward or
+    /// discontinuous jump restarts from the key frame at or
+    /// before the target. Returns true when the displayed
+    /// image changed.
+    fn show_frame_at(&mut self, ms: i64) -> bool {
+        if self.webm.frames.is_empty() {
+            return false;
+        }
+        let target = self.frame_at_or_before(ms);
+        if target == self.displayed && self.current_image.is_some() {
+            return false;
+        }
+        let start = if self.decoded_upto != usize::MAX
+            && self.decoded_upto < target
+            && self.current_image.is_some()
+        {
+            // Continue sequentially from where we are, unless
+            // a key frame between here and the target makes
+            // a restart cheaper and equally exact. (Decoding
+            // through is always correct; restart only when
+            // the key frame is the target itself.)
+            if self.webm.frames[target].keyframe {
+                target
+            } else {
+                self.decoded_upto + 1
+            }
+        } else if self.decoded_upto == target {
+            // Already decoded (e.g. an invisible frame was
+            // the target); nothing new to show.
+            return false;
+        } else {
+            self.keyframe_at_or_before_index(target)
+        };
+        let mut changed = false;
+        for idx in start..=target {
+            if self.decode_frame(idx) {
+                changed = true;
+            }
+            if self.error.is_some() {
+                break;
+            }
+        }
+        changed
+    }
+
     pub fn play(&mut self, now_tick: u64) {
         if self.state == PlayState::Ended {
             self.position_ms = 0;
+            self.displayed = usize::MAX;
+            self.decoded_upto = usize::MAX;
+            self.decoder = vp8::Vp8Decoder::new();
             self.show_frame_at(0);
         }
         self.state = PlayState::Playing;
@@ -165,9 +253,11 @@ impl VideoPlayer {
         }
     }
 
-    /// Seek to an absolute position (ms, clamped). Lands on
-    /// the key frame at or before the target; position
-    /// reports the requested time, as HTMLMediaElement does.
+    /// Seek to an absolute position (ms, clamped). Decodes
+    /// from the key frame at or before the target through
+    /// to the target frame, so the displayed frame is
+    /// exact; position reports the requested time, as
+    /// HTMLMediaElement does.
     pub fn seek_ms(&mut self, ms: i64, now_tick: u64) -> bool {
         let dur = self.duration_ms() as i64;
         self.position_ms = ms.clamp(0, dur.max(0));
@@ -191,23 +281,17 @@ impl VideoPlayer {
         if elapsed <= 0 {
             return false;
         }
-        let old_pos = self.position_ms;
         self.position_ms += elapsed;
         let dur = self.duration_ms() as i64;
         if dur > 0 && self.position_ms >= dur {
             if self.loop_playback {
                 self.position_ms %= dur.max(1);
                 self.displayed = usize::MAX;
+                self.decoded_upto = usize::MAX;
+                self.decoder = vp8::Vp8Decoder::new();
             } else {
                 self.position_ms = dur;
                 self.state = PlayState::Ended;
-            }
-        }
-        // Count inter frames whose timestamps we passed.
-        for f in &self.webm.frames {
-            if f.timestamp_ms > old_pos && f.timestamp_ms <= self.position_ms && !f.keyframe
-            {
-                self.inter_skipped += 1;
             }
         }
         self.show_frame_at(self.position_ms)
@@ -216,7 +300,7 @@ impl VideoPlayer {
     /// One-line status for serial logs / controls overlay.
     pub fn status_line(&self) -> alloc::string::String {
         alloc::format!(
-            "{}x{} {} pos={}ms dur={}ms frames={} keyframes={} decoded={} inter_skipped={} audio={}",
+            "{}x{} {} pos={}ms dur={}ms frames={} keyframes={} decoded={} inter_decoded={} invisible={} audio={}",
             self.width(),
             self.height(),
             match self.state {
@@ -229,7 +313,8 @@ impl VideoPlayer {
             self.frame_count(),
             self.keyframe_count(),
             self.keyframes_decoded,
-            self.inter_skipped,
+            self.inter_decoded,
+            self.invisible_decoded,
             self.audio_codec().unwrap_or("none"),
         )
     }

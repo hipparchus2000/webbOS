@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """Verify the in-tree WebM/VP8 video player against ffmpeg.
 
-Generates sample WebMs (VP8 key-frame GOP, VP8+Opus, VP9),
+Generates sample WebMs (VP8 key+inter GOP, long-GOP altref,
+odd dimensions, realtime low bitrate, VP8+Opus, VP9),
 drives the host harness (tests/video_host_test.rs: demux,
 play/poll/seek/pause, controls hit-test), and compares the
-decoded key frames against ffmpeg's decode of the same
-timestamps (mean absolute pixel difference; the in-tree
-YUV->RGB conversion differs slightly from ffmpeg's, so the
-threshold is loose but far below a wrong-frame difference).
+decoded frames (key and inter) against ffmpeg's decode of
+the same timestamps (mean absolute pixel difference; the
+in-tree YUV->RGB conversion differs slightly from
+ffmpeg's, so the threshold is loose but far below a
+wrong-frame difference).
 
 VP9 must be rejected by name (VP8 only; no H.264 anywhere).
 
@@ -16,6 +18,7 @@ Exit code 0 iff every check passes.
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -83,11 +86,13 @@ def main():
     check("player drives sample", r.returncode == 0 and "ALL PASS" in r.stdout,
           r.stderr[-300:])
     check("6 key frames decoded", "decoded=6" in r.stdout)
-    check("24 inter frames held over (honest limit)",
-          "inter_skipped=24" in r.stdout)
+    check("24 inter frames decoded", "inter_decoded=24" in r.stdout)
+    check("exact seek to inter frame", "seek exact PASS" in r.stdout)
 
-    # Compare key frames at 0, 0.5, ..., 2.5 s with ffmpeg.
-    for i, t in enumerate([0, 0.5, 1.0, 1.5, 2.0, 2.5]):
+    # Compare every frame (key and inter) at 0, 0.1, ...,
+    # 2.9 s with ffmpeg.
+    for i in range(30):
+        t = i / 10
         ours = f"{prefix}-{i}.ppm"
         ref = os.path.join(d, f"ref-{i}.ppm")
         r = run(["ffmpeg", "-v", "error", "-y", "-ss", str(t),
@@ -100,6 +105,67 @@ def main():
         mad = mean_abs_diff(p1, p2) if (w1, h1) == (w2, h2) else 999
         check(f"frame {i} t={t}s matches ffmpeg", mad < 12.0,
               f"mean_abs_diff={mad:.2f}")
+
+
+    # Extra inter-frame coverage: long GOP with invisible
+    # altref frames (2-pass), odd dimensions (excess
+    # macroblock pixels), realtime low bitrate. Each must
+    # play to the end, decode its inter frames, and match
+    # ffmpeg on the first 8 displayed frames.
+    extras = [
+        ("altref", ["-f", "lavfi", "-i",
+                    "testsrc2=size=320x240:rate=10:duration=3",
+                    "-c:v", "libvpx", "-b:v", "400k", "-g", "100",
+                    "-auto-alt-ref", "1", "-lag-in-frames", "16",
+                    "-deadline", "good", "-cpu-used", "2"], True),
+        ("odd", ["-f", "lavfi", "-i",
+                 "testsrc2=size=322x242:rate=10:duration=2",
+                 "-c:v", "libvpx", "-b:v", "400k", "-g", "100",
+                 "-deadline", "good", "-cpu-used", "2"], False),
+        ("realtime", ["-f", "lavfi", "-i",
+                      "testsrc2=size=320x240:rate=10:duration=2",
+                      "-c:v", "libvpx", "-b:v", "100k", "-g", "100",
+                      "-deadline", "realtime", "-cpu-used", "8",
+                      "-error-resilient", "partitions"], False),
+    ]
+    for name, args, two_pass in extras:
+        path = os.path.join(d, name + ".webm")
+        if two_pass:
+            log = os.path.join(d, name + "pass")
+            run(["ffmpeg", "-v", "error", "-y"] + args +
+                ["-pass", "1", "-passlogfile", log, "-f", "null", "-"])
+            r = run(["ffmpeg", "-v", "error", "-y"] + args +
+                    ["-pass", "2", "-passlogfile", log, path])
+        else:
+            r = run(["ffmpeg", "-v", "error", "-y"] + args + [path])
+        check(name + " sample generated", r.returncode == 0, r.stderr[-300:])
+        if r.returncode != 0:
+            continue
+        eprefix = os.path.join(d, name + "frame")
+        r = run([harness, path, eprefix])
+        check(name + " plays to ended", "ALL PASS" in r.stdout,
+              r.stderr[-300:])
+        inter = [int(x) for x in re.findall(r"inter_decoded=(\d+)", r.stdout)]
+        check(name + " inter frames decoded", bool(inter) and max(inter) > 0,
+              f"inter_decoded={max(inter) if inter else None}")
+        if name == "altref":
+            inv = [int(x) for x in re.findall(r"invisible=(\d+)", r.stdout)]
+            check("altref invisible frames decoded",
+                  bool(inv) and max(inv) > 0,
+                  f"invisible={max(inv) if inv else None}")
+        for i in range(8):
+            ours = f"{eprefix}-{i}.ppm"
+            ref = os.path.join(d, f"{name}ref-{i}.ppm")
+            r = run(["ffmpeg", "-v", "error", "-y", "-ss", str(i / 10),
+                     "-i", path, "-frames:v", "1", ref])
+            if r.returncode != 0 or not os.path.exists(ours):
+                check(f"{name} frame {i} exists", False, r.stderr[-200:])
+                continue
+            w1, h1, p1 = read_ppm(ours)
+            w2, h2, p2 = read_ppm(ref)
+            mad = mean_abs_diff(p1, p2) if (w1, h1) == (w2, h2) else 999
+            check(f"{name} frame {i} matches ffmpeg", mad < 12.0,
+                  f"mean_abs_diff={mad:.2f}")
 
     # VP8 + Opus: loads, audio inventoried, silent playback.
     av = os.path.join(d, "sample_av.webm")

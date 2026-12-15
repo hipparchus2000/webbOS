@@ -299,6 +299,28 @@ pub fn run() {
             manifest.contains("\"path\":\"/NOTES.TXT\"") && manifest.contains("\"size\":12"),
         );
         t.check(
+            "drive resumable Range parse",
+            drive::resume_offset(Some("bytes=0-262143")) == Some(262144)
+                && drive::resume_offset(Some("bytes=0-0")) == Some(1)
+                && drive::resume_offset(None).is_none()
+                && drive::resume_offset(Some("garbage")).is_none(),
+        );
+        t.check(
+            "drive download Content-Range parse",
+            drive::parse_content_range(Some("bytes 262144-524287/600000"))
+                == Some((262144, 524287, 600000))
+                && drive::parse_content_range(Some("bytes */600000")).is_none(),
+        );
+        t.check(
+            "drive manifest lookup",
+            drive::manifest_lookup(&manifest, "/NOTES.TXT")
+                == Some((
+                    hex_encode(&sha256::hash(b"secret notes")),
+                    String::from("abc.lenaenc"),
+                ))
+                && drive::manifest_lookup(&manifest, "/OTHER.TXT").is_none(),
+        );
+        t.check(
             "drive JSON field parse",
             drive::json_string("{\"access_token\":\"a\\/b\",\"expires_in\":3600}", "access_token")
                 .as_deref()

@@ -1317,7 +1317,13 @@ fn eval_content(
                             f.trim().trim_matches(|c| c == '"' || c == '\''),
                         )
                     });
-                    match element.get_attr(attr_name) {
+                    // HTML attribute names are ASCII
+                    // case-insensitive in attr().
+                    let found = element.get_attr(attr_name)
+                        .or_else(|| element.attributes.iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(attr_name))
+                            .map(|(_, v)| v.as_str()));
+                    match found {
                         Some(val) => out.push_str(val),
                         None => {
                             if let Some(f) = fallback {
@@ -2923,6 +2929,37 @@ fn sizing_keyword(raw: &str) -> Option<SizingKw> {
     }
 }
 
+/// Intrinsic width of a decoded image under default sizing:
+/// the intrinsic dimension if present, else derived through
+/// the ratio from the intrinsic height, else the 300px default
+/// object width (ratio-only images fit 300x150; layout clamps
+/// to the containing block afterwards).
+fn img_intrinsic_width(img: &crate::browser::image::Image) -> f32 {
+    if let Some(w) = img.intrinsic_width {
+        return w;
+    }
+    if let (Some(h), Some(r)) = (img.intrinsic_height, img.intrinsic_ratio) {
+        return h * r;
+    }
+    if img.intrinsic_height.is_some() || img.intrinsic_ratio.is_some() {
+        return 300.0;
+    }
+    img.width as f32
+}
+
+fn img_intrinsic_height(img: &crate::browser::image::Image) -> f32 {
+    if let Some(h) = img.intrinsic_height {
+        return h;
+    }
+    if let (Some(w), Some(r)) = (img.intrinsic_width, img.intrinsic_ratio) {
+        return w / r;
+    }
+    if img.intrinsic_width.is_some() || img.intrinsic_ratio.is_some() {
+        return 150.0;
+    }
+    img.height as f32
+}
+
 /// Preferred aspect ratio (width/height): explicit aspect-ratio,
 /// else the intrinsic ratio of a replaced element.
 fn intrinsic_ratio(b: &LayoutBox, ctx: &Ctx) -> Option<f32> {
@@ -2934,8 +2971,20 @@ fn intrinsic_ratio(b: &LayoutBox, ctx: &Ctx) -> Option<f32> {
     match b.tag.as_str() {
         "img" => {
             if let Some(img) = &b.image {
-                if img.width > 0 && img.height > 0 {
+                if let Some(r) = img.intrinsic_ratio {
+                    return Some(r);
+                }
+                if img.intrinsic_width.is_none()
+                    && img.intrinsic_height.is_none()
+                    && img.width > 0 && img.height > 0
+                {
                     return Some(img.width as f32 / img.height as f32);
+                }
+                if img.intrinsic_width.is_some()
+                    || img.intrinsic_height.is_some()
+                {
+                    // One intrinsic dimension, no ratio.
+                    return None;
                 }
             }
             let w = b.attr("width").and_then(|v| v.trim_end_matches("px").parse::<f32>().ok());
@@ -3407,6 +3456,30 @@ fn flex_item_width_contribution_raw(
         container_content_h.map(|h| {
             (h - edge_estimate_v(&item.styles.margin, item, ctx)).max(0.0)
         })
+    } else if row && item.styles.height.is_none()
+        && item.styles.width.is_none()
+        && intrinsic_ratio(item, ctx).is_some()
+        && (item.styles.min_height.is_some()
+            || item.styles.max_height.is_some())
+    {
+        // Cross size clamped by min/max-height transfers
+        // through the aspect ratio to the main size.
+        let nat_w = natural_width_hb(item, container_content_h, None, ctx);
+        height_from_width(item, nat_w, ctx).and_then(|h| {
+            let dims = Dimensions {
+                width: 0.0,
+                height: container_content_h,
+                forced_width: None,
+                forced_height: None,
+                shrink: true,
+            };
+            let clamped = clamp_height(item, h, &dims, ctx);
+            if (clamped - h).abs() > 0.01 {
+                Some(clamped)
+            } else {
+                None
+            }
+        })
     } else {
         None
     };
@@ -3530,7 +3603,7 @@ fn natural_content_width_hb(
     }
     if b.image.is_some() {
         if let Some(img) = &b.image {
-            return img.width as f32;
+            return img_intrinsic_width(img);
         }
     }
     if let Some(control) = &b.control {
@@ -3973,12 +4046,24 @@ fn calculate_layout(
     // no definite height to transfer from.
     if b.tag == "img" && spec_height.is_none() {
         if b.styles.width.is_none() && containing.forced_width.is_none() {
-            let intrinsic_w = b.image.as_ref().map(|img| img.width as f32)
+            let intrinsic_w = b.image.as_ref()
+                .map(|img| img_intrinsic_width(img))
                 .or_else(|| b.attr("width")
                     .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok()));
             if let Some(iw) = intrinsic_w {
+                // Replaced auto width is the intrinsic width;
+                // it may overflow the containing block. The
+                // ratio-only case is the exception: default
+                // sizing fits it into the containing block.
                 width = iw + extras_w(b);
-                if width > containing.width && containing.width > 0.0 {
+                let ratio_only = b.image.as_ref().map(|img| {
+                    img.intrinsic_width.is_none()
+                        && img.intrinsic_height.is_none()
+                        && img.intrinsic_ratio.is_some()
+                }).unwrap_or(false);
+                if ratio_only && width > containing.width
+                    && containing.width > 0.0
+                {
                     width = containing.width;
                 }
             }
@@ -4039,7 +4124,8 @@ fn calculate_layout(
     if definite_height.is_none() && b.tag == "img" && b.styles.height.is_none() {
         // Intrinsic height when the width did not transfer
         // (no ratio known): decoded image, else height attr.
-        definite_height = b.image.as_ref().map(|img| img.height as f32 + extras_h(b))
+        definite_height = b.image.as_ref()
+            .map(|img| img_intrinsic_height(img) + extras_h(b))
             .or_else(|| b.attr("height")
                 .and_then(|v| v.trim().trim_end_matches("px").parse::<f32>().ok())
                 .map(|h| h + extras_h(b)));
@@ -4883,7 +4969,26 @@ fn split_text_children(b: &mut LayoutBox) {
             }
         }
     }
-    b.children = out;
+    // Whitespace collapsing spans text-node boundaries: a
+    // comment (or empty inline) between two text nodes must
+    // not turn ", " + "\n  " into two spaces. Collapse runs
+    // of space atoms to one.
+    let mut deduped: Vec<LayoutBox> = Vec::with_capacity(out.len());
+    for atom in out {
+        let is_space = atom.text.as_deref() == Some(" ")
+            && matches!(atom.styles.white_space, WhiteSpace::Normal);
+        if is_space
+            && deduped.last().map(|a: &LayoutBox| {
+                a.text.as_deref() == Some(" ")
+                    && matches!(a.styles.white_space,
+                        WhiteSpace::Normal)
+            }).unwrap_or(false)
+        {
+            continue;
+        }
+        deduped.push(atom);
+    }
+    b.children = deduped;
 }
 
 fn collapse_ws_preserve_edges(text: &str) -> String {

@@ -6,9 +6,10 @@
 //!   /tmp/video_host_test sample.webm [out_prefix]
 //!
 //! Demuxes the file, drives the player (play, poll, seek,
-//! pause, controls hit-test), and writes decoded key frames
-//! as PPMs (<out_prefix>-<n>.ppm) so a driver script can
-//! compare them against ffmpeg's decode of the same file.
+//! pause, controls hit-test), and writes decoded frames
+//! (key and inter, in display order) as PPMs
+//! (<out_prefix>-<n>.ppm) so a driver script can compare
+//! them against ffmpeg's decode of the same file.
 //! Exits 2 with the demuxer's error for unsupported codecs
 //! (VP9/AV1/H.264), which the driver asserts on.
 
@@ -24,6 +25,11 @@ mod browser {
             pub width: u32,
             pub height: u32,
             pub pixels: Vec<u32>,
+            // Browser round 7 (SVG intrinsic sizing) fields; the
+            // VP8 decoder constructs Image with these as None.
+            pub intrinsic_width: Option<f32>,
+            pub intrinsic_height: Option<f32>,
+            pub intrinsic_ratio: Option<f32>,
         }
         impl core::fmt::Debug for Image {
             fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -117,6 +123,7 @@ fn main() {
     assert_eq!(player.state(), PlayState::Playing);
     let mut tick = 1000u64;
     let mut shots = 1;
+    let mut seen: Vec<(i64, u64)> = vec![(0, checksum(&first))];
     while player.state() == PlayState::Playing && tick < 1000 + 60_000 {
         tick += 100;
         if player.poll(tick) {
@@ -126,7 +133,8 @@ fn main() {
                     player.position_ms(),
                     checksum(img)
                 );
-                if shots < 8 {
+                seen.push((player.position_ms(), checksum(img)));
+                if shots < 64 {
                     write_ppm(&format!("{}-{}.ppm", prefix, shots), img);
                     shots += 1;
                 }
@@ -135,21 +143,31 @@ fn main() {
     }
     println!("after play {}", player.status_line());
     assert_eq!(player.state(), PlayState::Ended, "plays to ended");
-    assert!(player.keyframes_decoded >= 2, "decoded multiple key frames");
+    assert!(player.keyframes_decoded >= 1, "decoded a key frame");
 
-    // Seek back to 1 s: lands on a key frame, paused state
+    // Seek back to a third of the duration: re-decodes from
+    // the key frame at/before the target through the exact
+    // (usually inter) frame at the target, paused state
     // after Ended -> seek.
     let dur = player.duration_ms() as i64;
     let target = (dur / 3).max(0);
     player.seek_ms(target, tick);
     assert_eq!(player.position_ms(), target);
     assert!(player.current_image.is_some());
+    let seek_sum = checksum(player.current_image.as_ref().unwrap());
     println!(
         "seek {}ms sum={:016x} {}",
         target,
-        checksum(player.current_image.as_ref().unwrap()),
+        seek_sum,
         player.status_line()
     );
+    // Exact seek: the frame shown after seeking back must be
+    // the same frame that was shown at that position during
+    // forward play (inter frames included).
+    if let Some(&(_, forward_sum)) = seen.iter().find(|&&(pos, _)| pos == target) {
+        assert_eq!(seek_sum, forward_sum, "seek lands on exact frame");
+        println!("seek exact PASS");
+    }
 
     // Pause freezes position.
     player.play(tick);

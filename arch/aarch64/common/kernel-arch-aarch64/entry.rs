@@ -1,10 +1,7 @@
 //! AArch64 kernel entry point
 
 use core::arch::naked_asm;
-use super::constants::{
-    uart::{self, ascii},
-    asm::{STACK_TOP_IMM, STACK_TOP_SHIFT},
-};
+use super::constants::uart::{self, ascii};
 
 /// Kernel entry point from bootloader
 #[naked]
@@ -31,8 +28,19 @@ pub unsafe extern "C" fn _start() -> ! {
         "mov w3, {ascii_e}", "str w3, [x20]",
         "mov w3, {ascii_l}", "str w3, [x20]",
         
-        // Set up stack at physical address - load into temp register first
-        "movz x1, {stack_imm}, lsl {stack_shift}",
+        // Set up the stack from the linker reservation
+        // (__stack_bottom..__stack_top, after .bss in both Pi
+        // linker scripts). This was a fixed top, 0x800000
+        // (Stage 66, when the image ended ~0x600000); bundle2
+        // grew .text+.rodata past it (.rodata 0x7A6000..0x8CE000
+        // in the 15 Dec 2026 Pi 5 build), so the stack grew down
+        // through live .rodata and overwrote &str fat pointers —
+        // opening Notepad/Terminal faulted in memchr on a garbage
+        // pointer (0x1007fc108, a stack address with bit 32 set).
+        // The symbol moves with the image, so growth cannot
+        // silently re-enter the stack; the linker scripts assert
+        // the reservation stays below the heap window.
+        "ldr x1, =__stack_top",
         "mov sp, x1",
 
         // Zero .bss before any Rust code runs. The bootloader used
@@ -90,8 +98,6 @@ pub unsafe extern "C" fn _start() -> ! {
         uart_lo = const uart::UART_LO,
         uart_mid = const uart::UART_MID,
         uart_hi = const uart::UART_HI,
-        stack_imm = const STACK_TOP_IMM,
-        stack_shift = const STACK_TOP_SHIFT,
         ascii_a = const ascii::A,
         ascii_k = const ascii::K,
         ascii_e = const ascii::E,

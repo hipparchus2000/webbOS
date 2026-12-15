@@ -115,7 +115,7 @@ edits.
 ## Google Drive encrypted mirror — `drive` (OFF by default)
 
 Settings → General → **Drive mirror** toggles the persisted
-enabled flag; it defaults off and sync still refuses until
+enabled flag; it defaults off and sync/restore still refuse until
 configured and unlocked. Only files added with `drive add` are
 mirrored, each encrypted locally (XChaCha20-Poly1305, key from
 a passphrase via PBKDF2-HMAC-SHA256, 60k iterations, 8 MiB
@@ -126,15 +126,51 @@ is claimed. Google receives ciphertext only.
 OAuth is the device-code flow with the narrow `drive.file`
 scope and a user-supplied client ID (`drive setup <id> [secret]`,
 `drive auth <passphrase>`, `drive authpoll`). The refresh token
-is stored encrypted under the passphrase key; the key and access
-token are RAM-only, so after reboot the mirror is locked until
+and the client secret are stored encrypted under the passphrase
+key (a secret entered before the first unlock is vaulted at that
+unlock and the plaintext entry removed); the key, access token
+and unvaulted secret are RAM-only, so after reboot — or
+`drive lock` — the mirror is locked until
 `drive unlock <passphrase>`. Sync is explicit (`drive sync`),
 never background. Passphrases typed at the serial console are
 visible there — treat the console as trusted.
 
-**Remainder:** verified against a local mock Drive server
-(`tests/bundle2.py`); no real Google account was available in
-the build environment, so the live Google leg is untested.
+Transfers are resumable both ways. Uploads use the Drive
+resumable protocol: session initiation
+(`uploadType=resumable`, `X-Upload-Content-Length`), 256 KiB
+chunks, `308` + `Range` resume from the server's offset (which
+may lag the chunk sent), a status query
+(`Content-Range: bytes */total`) after a network/5xx failure,
+and one fresh-session restart if the session 404s. Downloads
+fetch the size from metadata, then ranged GETs resumed from the
+last byte received. `drive restore <path>` downloads the
+encrypted manifest, then the file, decrypts, verifies the
+manifest SHA-256 and only then writes it back.
+
+**Remainder:** verified against a local mock Drive/OAuth server
+(`tests/bundle2.py`: partial-chunk resume, 503 + status query,
+capped ranged downloads, restore, lock/unlock refresh with the
+vaulted secret); no real Google account was available in the
+build environment, so the live Google leg — real OAuth consent
+with Jeff's own client ID — is still untested.
+
+## Writer native PDF export
+
+Export → **PDF (.pdf)** in Writer (`system/apps/richtext-editor.html`)
+is own code, no library and no print dialog: a small HTML parser
+and serif layout engine (Times base-14 fonts) writing PDF 1.4
+directly. Headings, bold/italic/code, lists, tables (header row
+repeats across pages), `pre`, page size/orientation/margins and
+headers/footers with `{page}`/`{pages}` (including
+different-first-page) come from the document's page setup.
+JPEG embeds as DCTDecode; 8-bit grayscale/RGB PNG embeds by
+passing its IDAT zlib stream through as FlateDecode with PNG
+predictors. Alpha/palette/interlaced PNG, GIF and WebP become a
+labelled placeholder box rather than failing the export. Text
+is WinAnsi — box-drawing and arrows are transliterated to ASCII
+so diagrams stay readable. Verified by `tests/pdf_export.py`
+(synthetic document plus The LenaOS Book `.jdoc`: 20 pages A4,
+12 screenshot images, native Producer string).
 
 ## WireGuard inbound VPN — `wg` (off by default)
 

@@ -71,6 +71,11 @@ body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#dfe3
   <span class="sep"></span>
   <button id="btnZoomOut">−</button><span id="zoomLabel">80%</span><button id="btnZoomIn">+</button>
   <button id="btnPrint">Print</button>
+  <span class="sep"></span>
+  <button id="btnSnap" class="active" title="Snap to grid and to other shapes' edges/centres while drawing, moving and resizing">Snap</button>
+  <label>Grid <select id="snapGrid" title="Snap grid size (px)">
+    <option value="10">10</option><option value="20" selected>20</option>
+    <option value="25">25</option><option value="50">50</option></select></label>
 </div>
 <div class="toolbar" id="propBar">
   <label>Fill <input type="color" id="propFill" value="#aed6f1"></label>
@@ -93,6 +98,7 @@ body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#dfe3
     <button data-tool="arrow">➜ Arrow</button>
     <button data-tool="text">T Text</button>
     <button data-tool="connector">⌁ Connector</button>
+    <button data-tool="freehand">✎ Freehand</button>
   </div>
   <div class="canvas-wrap" id="canvasWrap">
     <div class="page" id="page">
@@ -135,7 +141,8 @@ const state = {
   tool: 'select',
   zoom: 0.8,
   fileName: 'drawing',
-  defaults: { fill:'#aed6f1', stroke:'#1a5276', strokeWidth:2, opacity:1, fontSize:20 }
+  defaults: { fill:'#aed6f1', stroke:'#1a5276', strokeWidth:2, opacity:1, fontSize:20 },
+  snap: { enabled:true, grid:20, threshold:8 }
 };
 const SHAPE_TYPES = ['rect','rrect','ellipse','line','arrow','text','connector','path','polygon'];
 
@@ -210,6 +217,88 @@ function bboxOf(shapes) {
     x2 = Math.max(x2, s.x + s.w); y2 = Math.max(y2, s.y + s.h);
   }
   return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
+}
+/* ---------- snapping + freehand ---------- */
+/* Snap targets on one axis: grid lines, page edges/centre, and
+   other shapes' edges/centres. Shape/page targets win over grid
+   when both are within threshold (LibreOffice Draw behaviour). */
+function snapTargets(axis, excludeIds) {
+  const excl = new Set(expandGroup(excludeIds || []));
+  const targets = axis === 'x' ? [0, PAGE_W / 2, PAGE_W] : [0, PAGE_H / 2, PAGE_H];
+  for (const s of state.shapes) {
+    if (excl.has(s.id)) continue;
+    if (axis === 'x') targets.push(s.x, s.x + s.w / 2, s.x + s.w);
+    else targets.push(s.y, s.y + s.h / 2, s.y + s.h);
+  }
+  return targets;
+}
+function snapAxis(value, axis, excludeIds) {
+  if (!state.snap.enabled) return value;
+  const th = state.snap.threshold;
+  let best = null, bestDist = th + 1;
+  for (const t of snapTargets(axis, excludeIds)) {
+    const d = Math.abs(t - value);
+    if (d <= th && d < bestDist) { best = t; bestDist = d; }
+  }
+  if (best !== null) return best;
+  const g = state.snap.grid;
+  if (g > 0) {
+    const snapped = Math.round(value / g) * g;
+    if (Math.abs(snapped - value) <= th) return snapped;
+  }
+  return value;
+}
+function snapPoint(p, excludeIds) {
+  return { x: snapAxis(p.x, 'x', excludeIds), y: snapAxis(p.y, 'y', excludeIds) };
+}
+/* Adjust a move delta so the moving bbox's left/centre/right (and
+   top/centre/bottom) snap; smallest adjustment within threshold. */
+function snapMoveDelta(ids, dx, dy) {
+  if (!state.snap.enabled) return { dx, dy };
+  const shapes = expandGroup(ids).map(shapeById).filter(Boolean);
+  const bb = bboxOf(shapes);
+  if (!bb) return { dx, dy };
+  const adjust = (edges, delta, axis) => {
+    let best = 0, bestDist = state.snap.threshold + 1;
+    for (const e of edges) {
+      const snapped = snapAxis(e + delta, axis, ids);
+      const adj = snapped - (e + delta);
+      if (adj !== 0 && Math.abs(adj) < bestDist) { best = adj; bestDist = Math.abs(adj); }
+    }
+    return delta + best;
+  };
+  return {
+    dx: adjust([bb.x, bb.x + bb.w / 2, bb.x + bb.w], dx, 'x'),
+    dy: adjust([bb.y, bb.y + bb.h / 2, bb.y + bb.h], dy, 'y')
+  };
+}
+/* Freehand points -> smooth path (Catmull-Rom spline as cubic
+   beziers, the usual Draw/Illustrator pencil smoothing). */
+function freehandPathData(points) {
+  if (!points.length) return '';
+  const pt = p => round2(p.x) + ' ' + round2(p.y);
+  if (points.length === 1) return 'M ' + pt(points[0]) + ' L ' + pt(points[0]);
+  if (points.length === 2) return 'M ' + pt(points[0]) + ' L ' + pt(points[1]);
+  let d = 'M ' + pt(points[0]);
+  for (let i = 0; i < points.length - 1; i++) {
+    const p0 = points[Math.max(0, i - 1)], p1 = points[i],
+          p2 = points[i + 1], p3 = points[Math.min(points.length - 1, i + 2)];
+    const c1 = { x: p1.x + (p2.x - p0.x) / 6, y: p1.y + (p2.y - p0.y) / 6 };
+    const c2 = { x: p2.x - (p3.x - p1.x) / 6, y: p2.y - (p3.y - p1.y) / 6 };
+    d += ' C ' + pt(c1) + ', ' + pt(c2) + ', ' + pt(p2);
+  }
+  return d;
+}
+function freehandProps(points) {
+  const xs = points.map(p => p.x), ys = points.map(p => p.y);
+  const x = Math.min(...xs), y = Math.min(...ys);
+  return { x, y, w: Math.max(1, Math.max(...xs) - x),
+           h: Math.max(1, Math.max(...ys) - y), d: freehandPathData(points) };
+}
+function makeFreehandShape(points) {
+  return addShape('path', Object.assign(freehandProps(points), {
+    fill: 'none', strokeWidth: Math.max(2, state.defaults.strokeWidth)
+  }));
 }
 function rotatePoint(p, c, deg) {
   const r = deg * Math.PI / 180, cos = Math.cos(r), sin = Math.sin(r);
@@ -437,6 +526,7 @@ function scalePoints(points, oldBox, newBox) {
 function serialize() {
   return {
     format: 'jdraw', version: 1, pageWidth: PAGE_W, pageHeight: PAGE_H,
+    snap: Object.assign({}, state.snap),
     shapes: JSON.parse(JSON.stringify(state.shapes))
   };
 }
@@ -460,6 +550,12 @@ function deserialize(data) {
   }
   state.shapes = shapes;
   state.selection = [];
+  if (data.snap && typeof data.snap === 'object') {
+    state.snap = { enabled: data.snap.enabled !== false,
+      grid: clamp(num(data.snap.grid, 20), 1, 200),
+      threshold: clamp(num(data.snap.threshold, 8), 0, 50) };
+  }
+  syncSnapUI();
   syncAllConnectors();
   return shapes.length;
 }
@@ -586,6 +682,14 @@ function render() {
   arrowDefs(svgEl);
   // page background (not a shape)
   el('rect', { x: 0, y: 0, width: PAGE_W, height: PAGE_H, fill: '#ffffff' }, svgEl);
+  if (state.snap.enabled && state.snap.grid > 0) {
+    let d = '';
+    for (let x = state.snap.grid; x < PAGE_W; x += state.snap.grid)
+      d += 'M' + x + ' 0V' + PAGE_H;
+    for (let y = state.snap.grid; y < PAGE_H; y += state.snap.grid)
+      d += 'M0 ' + y + 'H' + PAGE_W;
+    el('path', { d, stroke: '#d6eaf8', 'stroke-width': 1, fill: 'none' }, svgEl);
+  }
   for (const s of state.shapes) renderShape(svgEl, s, false);
   renderSelection();
   renderLayers();
@@ -692,7 +796,8 @@ svgEl.addEventListener('pointerdown', (ev) => {
     if (hit) {
       if (ev.shiftKey) { select([hit.id], true); drag = null; return; }
       if (state.selection.indexOf(hit.id) === -1) select([hit.id], false);
-      drag = { kind: 'move', start: p, last: p, moved: false };
+      drag = { kind: 'move', start: p, last: p, moved: false,
+               orig: JSON.parse(JSON.stringify(state.shapes)) };
     } else {
       if (!ev.shiftKey) select([], false);
       drag = null;
@@ -705,6 +810,13 @@ svgEl.addEventListener('pointerdown', (ev) => {
     state.selection = [s.id];
     recordHistory(); render(); setTool('select');
     showTextEdit(s);
+    return;
+  }
+  if (state.tool === 'freehand') {
+    const s = makeFreehandShape([p]);
+    state.selection = [s.id];
+    drag = { kind: 'freehand', shape: s, points: [p], moved: false };
+    render();
     return;
   }
   if (state.tool === 'connector') {
@@ -720,10 +832,11 @@ svgEl.addEventListener('pointerdown', (ev) => {
     render();
     return;
   }
-  // shape-drawing tools
-  const s = addShape(state.tool, { x: p.x, y: p.y, w: 1, h: 1 });
+  // shape-drawing tools (start point snapped)
+  const sp = snapPoint(p, []);
+  const s = addShape(state.tool, { x: sp.x, y: sp.y, w: 1, h: 1 });
   state.selection = [s.id];
-  drag = { kind: 'draw', shape: s, start: p, moved: false };
+  drag = { kind: 'draw', shape: s, start: sp, moved: false };
   render();
 });
 svgEl.addEventListener('pointermove', (ev) => {
@@ -731,13 +844,25 @@ svgEl.addEventListener('pointermove', (ev) => {
   const p = svgPoint(ev);
   drag.moved = true;
   if (drag.kind === 'move') {
-    moveShapes(state.selection, p.x - drag.last.x, p.y - drag.last.y);
+    const sel = state.selection.slice();
+    state.shapes = JSON.parse(JSON.stringify(drag.orig));
+    state.selection = sel;
+    const d = snapMoveDelta(sel, p.x - drag.start.x, p.y - drag.start.y);
+    moveShapes(sel, d.dx, d.dy);
     drag.last = p; render();
+  } else if (drag.kind === 'freehand') {
+    const last = drag.points[drag.points.length - 1];
+    if (Math.hypot(p.x - last.x, p.y - last.y) >= 2) {
+      drag.points.push(p);
+      Object.assign(drag.shape, freehandProps(drag.points));
+      render();
+    }
   } else if (drag.kind === 'draw') {
     const s = drag.shape, a = drag.start;
-    s.x = Math.min(a.x, p.x); s.y = Math.min(a.y, p.y);
-    s.w = Math.max(1, Math.abs(p.x - a.x)); s.h = Math.max(1, Math.abs(p.y - a.y));
-    s.flipX = p.x < a.x; s.flipY = p.y < a.y;
+    const q = snapPoint(p, [s.id]);
+    s.x = Math.min(a.x, q.x); s.y = Math.min(a.y, q.y);
+    s.w = Math.max(1, Math.abs(q.x - a.x)); s.h = Math.max(1, Math.abs(q.y - a.y));
+    s.flipX = q.x < a.x; s.flipY = q.y < a.y;
     render();
   } else if (drag.kind === 'connector') {
     const hit = hitTest(p);
@@ -760,6 +885,7 @@ svgEl.addEventListener('pointermove', (ev) => {
     const single = sel.length === 1 ? shapeById(sel[0]) : null;
     let q = p;
     if (single && single.rotation) q = rotatePoint(p, centre(single), -single.rotation);
+    else q = snapPoint(p, sel);
     if (drag.handle.indexOf('w') !== -1) x1 = Math.min(q.x, x2 - 4);
     if (drag.handle.indexOf('e') !== -1) x2 = Math.max(q.x, x1 + 4);
     if (drag.handle.indexOf('n') !== -1) y1 = Math.min(q.y, y2 - 4);
@@ -788,6 +914,16 @@ function endDrag() {
       s.w = 160; s.h = (s.type === 'line' || s.type === 'arrow') ? 0 : 100;
       if (s.type === 'line' || s.type === 'arrow') { s.h = 60; }
       s.flipX = false; s.flipY = false;
+    }
+    setTool('select');
+  }
+  if (d.kind === 'freehand') {
+    if (d.points.length < 2) {
+      state.shapes = state.shapes.filter(s => s.id !== d.shape.id);
+      state.selection = [];
+      setStatus('Freehand: drag to draw a line.');
+    } else {
+      setStatus('Freehand path with ' + d.points.length + ' points.');
     }
     setTool('select');
   }
@@ -908,6 +1044,20 @@ $('btnBackward').addEventListener('click', act(() => zOrder(state.selection, 'ba
 $('btnZoomIn').addEventListener('click', () => { state.zoom = clamp(state.zoom * 1.2, 0.2, 4); applyZoom(); render(); });
 $('btnZoomOut').addEventListener('click', () => { state.zoom = clamp(state.zoom / 1.2, 0.2, 4); applyZoom(); render(); });
 $('btnPrint').addEventListener('click', () => window.print());
+function syncSnapUI() {
+  const b = $('btnSnap'), g = $('snapGrid');
+  if (b) b.classList.toggle('active', state.snap.enabled);
+  if (g) g.value = String(state.snap.grid);
+}
+$('btnSnap').addEventListener('click', () => {
+  state.snap.enabled = !state.snap.enabled;
+  syncSnapUI(); render();
+  setStatus('Snap ' + (state.snap.enabled ? 'on (grid ' + state.snap.grid + 'px + shape edges)' : 'off') + '.');
+});
+$('snapGrid').addEventListener('change', (ev) => {
+  state.snap.grid = clamp(num(ev.target.value, 20), 1, 200);
+  render();
+});
 $('btnNew').addEventListener('click', () => {
   if (state.shapes.length && !window.confirm('Start a new drawing? Unsaved work will be lost (autosave is replaced).')) return;
   state.shapes = []; state.selection = []; state.fileName = 'drawing';
@@ -1860,7 +2010,8 @@ window.DrawApp = {
   serialize, deserialize, undo, redo, recordHistory,
   exportSvgString, importSvgString, exportOdgBytes, importOdgBytes,
   buildOdgContent, connectorEndpoints, syncAllConnectors, hitTest,
-  render, PAGE_W, PAGE_H, ODG_MIMETYPE
+  render, PAGE_W, PAGE_H, ODG_MIMETYPE,
+  snapPoint, snapAxis, snapMoveDelta, freehandPathData, makeFreehandShape
 };
 </script>
 </body>

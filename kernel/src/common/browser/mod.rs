@@ -728,6 +728,9 @@ impl Browser {
                     Some((meta, payload)) if meta.contains("base64") => {
                         Some(base64_decode(payload))
                     }
+                    Some((_, payload)) => {
+                        Some(percent_decode_bytes(payload))
+                    }
                     _ => None,
                 }
             } else {
@@ -955,6 +958,9 @@ impl Browser {
                 match rest.split_once(',') {
                     Some((meta, payload)) if meta.contains("base64") => {
                         Some(base64_decode(payload))
+                    }
+                    Some((_, payload)) => {
+                        Some(percent_decode_bytes(payload))
                     }
                     _ => None,
                 }
@@ -1916,6 +1922,36 @@ pub fn print_stats() {
     } else {
         println!("  Browser not initialized");
     }
+}
+
+/// Percent-decode a non-base64 data: URL payload
+/// (data:image/svg+xml,%3Csvg...%3E).
+fn percent_decode_bytes(s: &str) -> Vec<u8> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |c: u8| -> Option<u8> {
+                match c {
+                    b'0'..=b'9' => Some(c - b'0'),
+                    b'a'..=b'f' => Some(c - b'a' + 10),
+                    b'A'..=b'F' => Some(c - b'A' + 10),
+                    _ => None,
+                }
+            };
+            if let (Some(h), Some(l)) =
+                (hex(bytes[i + 1]), hex(bytes[i + 2]))
+            {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
 }
 
 /// Minimal base64 decoder for data: image URLs (Stage 72).

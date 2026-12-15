@@ -1,15 +1,21 @@
-//! Lossy WebP: VP8 key-frame decoding (Stage 76), in-tree,
-//! no external crates. A WebP lossy image is a single VP8
-//! intra (key) frame (RFC 6386): boolean entropy decoder,
-//! segmentation / loop-filter / quantiser header, per-
-//! macroblock intra prediction modes (16x16 and 4x4 B_PRED),
-//! DCT coefficient tokens in 1/2/4/8 token partitions,
-//! dequantisation, inverse WHT (Y2) + inverse DCT, intra
-//! prediction, normal/simple loop filter, and YUV 4:2:0 to
-//! RGB with libwebp-style fancy chroma upsampling. The ALPH
-//! chunk (raw or VP8L-compressed alpha with horizontal /
-//! vertical / gradient unfiltering) is applied by the caller
-//! in image.rs via `decode_alpha`.
+//! VP8 decoding (RFC 6386), in-tree, no external crates:
+//! key frames (lossy WebP, Stage 76) and inter frames
+//! (WebM video). Boolean entropy decoder, segmentation /
+//! loop-filter / quantiser header, per-macroblock intra
+//! prediction modes (16x16 and 4x4 B_PRED), inter prediction
+//! against the last / golden / altref reference frames
+//! (nearest / near / zero / new / split motion vectors,
+//! sign bias, sixtap or bilinear sub-pixel interpolation by
+//! bitstream version), DCT coefficient tokens in 1/2/4/8
+//! token partitions, dequantisation, inverse WHT (Y2) +
+//! inverse DCT, normal/simple loop filter, and YUV 4:2:0 to
+//! RGB with libwebp-style fancy chroma upsampling.
+//! `decode_vp8` decodes a single key frame (WebP); the
+//! stateful `Vp8Decoder` decodes a whole stream, holding
+//! the reference frames and the persistent probability /
+//! segmentation / loop-filter-delta state between frames.
+//! The ALPH chunk (raw or VP8L-compressed alpha) is applied
+//! by the caller in image.rs via `decode_alpha`.
 //!
 //! Probability tables are the RFC 6386 constants: coefficient
 //! update probabilities (13.4), default coefficient
@@ -164,6 +170,86 @@ const H_PRED: u8 = 2;
 const TM_PRED: u8 = 3;
 const B_PRED: u8 = 4;
 
+// Reference frames (RFC 6386 section 16): 0 = intra (no
+// reference), then last / golden / altref.
+const REF_INTRA: u8 = 0;
+const REF_LAST: u8 = 1;
+const REF_GOLDEN: u8 = 2;
+const REF_ALTREF: u8 = 3;
+
+// Inter macroblock modes (section 16.2), in mv_ref tree
+// leaf order for our tree walker (leaf = -mode).
+const MV_ZERO: u8 = 0;
+const MV_NEAREST: u8 = 1;
+const MV_NEAR: u8 = 2;
+const MV_NEW: u8 = 3;
+const MV_SPLIT: u8 = 4;
+const MV_NONE: u8 = 255; // intra macroblock
+
+// Section 16.3: mv_ref tree probabilities by census count
+// (zero / nearest / near / split), counts 0..=5.
+static MODE_CONTEXTS: [[u8; 4]; 6] = [
+    [7, 1, 1, 143],
+    [14, 18, 14, 107],
+    [135, 64, 57, 68],
+    [60, 56, 128, 65],
+    [159, 134, 128, 34],
+    [234, 188, 128, 28],
+];
+// Section 16.4: split partition / subblock mode probs.
+static MV_PARTITION_PROBS: [u8; 3] = [110, 111, 150];
+static SUB_MV_REF_PROBS: [[u8; 3]; 5] = [
+    [147, 136, 18],
+    [106, 145, 1],
+    [179, 121, 1],
+    [223, 1, 34],
+    [208, 1, 1],
+];
+// Section 16.1: intra mode probs in inter frames (defaults;
+// ymode / uv_mode are updatable and persistent), and the
+// fixed B_PRED subblock mode probs for inter frames.
+static DEFAULT_YMODE_PROBS: [u8; 4] = [112, 86, 140, 37];
+static DEFAULT_UV_MODE_PROBS: [u8; 3] = [162, 101, 204];
+static INTER_BMODE_PROBS: [u8; 9] = [120, 90, 79, 133, 87, 85, 80, 111, 151];
+
+// Section 17.2: motion-vector probability defaults and
+// update probabilities, [row, column][19].
+static DEFAULT_MV_PROBS: [[u8; 19]; 2] = [
+    [162, 128, 225, 146, 172, 147, 214, 39, 156, 128, 129, 132, 75, 145, 178, 206, 239, 254, 254],
+    [164, 128, 204, 170, 119, 235, 140, 230, 228, 128, 130, 130, 74, 148, 180, 203, 236, 254, 254],
+];
+static MV_UPDATE_PROBS: [[u8; 19]; 2] = [
+    [237, 246, 253, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 250, 250, 252, 254, 254],
+    [231, 243, 245, 253, 254, 254, 254, 254, 254, 254, 254, 254, 254, 254, 251, 251, 254, 254, 254],
+];
+
+// Section 18.3: sub-pixel interpolation filters, indexed by
+// fractional displacement in eighths. Version 0 uses the
+// sixtap (bicubic) set, versions 1-2 the bilinear set,
+// version 3 has no sub-pixel filter (full-pel vectors).
+#[rustfmt::skip]
+static SIXTAP_FILTERS: [[i32; 6]; 8] = [
+    [0, 0, 128, 0, 0, 0],
+    [0, -6, 123, 12, -1, 0],
+    [2, -11, 108, 36, -8, 1],
+    [0, -9, 93, 50, -6, 0],
+    [3, -16, 77, 77, -16, 3],
+    [0, -6, 50, 93, -9, 0],
+    [1, -8, 36, 108, -11, 2],
+    [0, -1, 12, 123, -6, 0],
+];
+#[rustfmt::skip]
+static BILINEAR_FILTERS: [[i32; 6]; 8] = [
+    [0, 0, 128, 0, 0, 0],
+    [0, 0, 112, 16, 0, 0],
+    [0, 0, 96, 32, 0, 0],
+    [0, 0, 80, 48, 0, 0],
+    [0, 0, 64, 64, 0, 0],
+    [0, 0, 48, 80, 0, 0],
+    [0, 0, 32, 96, 0, 0],
+    [0, 0, 16, 112, 0, 0],
+];
+
 /// Boolean arithmetic decoder (RFC 6386 section 7). Running
 /// out of bytes reads zeros, as in libwebp.
 struct BoolDec<'a> {
@@ -232,12 +318,60 @@ impl<'a> BoolDec<'a> {
     }
 }
 
+/// Motion vector in eighths of a luma pixel (the stored
+/// form: coded quarter-pel values doubled, section 18.1).
+type Mv = (i32, i32); // (row, col)
+
+#[derive(Clone, Copy)]
 struct MbInfo {
     segment: u8,
     skip: bool,
+    /// Intra luma mode (DC..B_PRED); B_PRED value is also
+    /// used as a placeholder for inter macroblocks.
     y_mode: u8,
     b_modes: [u8; 16],
     uv_mode: u8,
+    /// REF_INTRA / REF_LAST / REF_GOLDEN / REF_ALTREF.
+    ref_frame: u8,
+    /// MV_ZERO..MV_SPLIT for inter, MV_NONE for intra.
+    inter_mode: u8,
+    /// Macroblock motion vector (for SPLITMV, the last
+    /// subblock's vector, as the census of later macroblocks
+    /// expects).
+    mv: Mv,
+    /// Per-subblock motion vectors (all equal unless split).
+    sub_mvs: [Mv; 16],
+}
+
+impl MbInfo {
+    fn intra() -> Self {
+        MbInfo {
+            segment: 0,
+            skip: false,
+            y_mode: DC_PRED,
+            b_modes: [0; 16],
+            uv_mode: DC_PRED,
+            ref_frame: REF_INTRA,
+            inter_mode: MV_NONE,
+            mv: (0, 0),
+            sub_mvs: [(0, 0); 16],
+        }
+    }
+    /// The 1-macroblock border above / left of the frame:
+    /// zero motion vector, but counted as intra in the
+    /// section 16.3 census (so it contributes no weight).
+    fn border() -> Self {
+        Self::intra()
+    }
+    /// Whether this macroblock has a Y2 block (all modes
+    /// except B_PRED and SPLITMV).
+    fn has_y2(&self) -> bool {
+        if self.ref_frame == REF_INTRA {
+            self.y_mode != B_PRED
+        } else {
+            self.inter_mode != MV_SPLIT
+        }
+    }
 }
 
 /// Effective 4x4 sub-block modes of a macroblock (for the
@@ -256,22 +390,88 @@ fn eff_b_modes(mb: &MbInfo) -> [u8; 16] {
     }
 }
 
+/// Probability state carried between frames (reset to the
+/// defaults on a key frame; a frame's updates are discarded
+/// afterwards when refresh_entropy_probs is 0).
+#[derive(Clone)]
+struct EntropyState {
+    coeff_probs: [[[u8; 11]; 3]; 32],
+    mv_probs: [[u8; 19]; 2],
+    ymode_probs: [u8; 4],
+    uv_mode_probs: [u8; 3],
+}
+
+impl EntropyState {
+    fn defaults() -> Self {
+        EntropyState {
+            coeff_probs: DEFAULT_COEFF_PROBS,
+            mv_probs: DEFAULT_MV_PROBS,
+            ymode_probs: DEFAULT_YMODE_PROBS,
+            uv_mode_probs: DEFAULT_UV_MODE_PROBS,
+        }
+    }
+}
+
+/// Segmentation / loop-filter-delta state carried between
+/// frames (values persist until explicitly updated, even
+/// across frames where the feature is disabled).
+#[derive(Clone)]
+struct PersistentState {
+    seg_feature_abs: bool,
+    seg_quant: [i32; 4],
+    seg_lf: [i32; 4],
+    ref_delta: [i32; 4],
+    mode_delta: [i32; 4],
+    segment_map: Vec<u8>,
+}
+
+impl PersistentState {
+    fn new() -> Self {
+        PersistentState {
+            seg_feature_abs: false,
+            seg_quant: [0; 4],
+            seg_lf: [0; 4],
+            // Section 9.4 defaults, used until a frame
+            // updates them.
+            ref_delta: [2, 0, -2, -2],
+            mode_delta: [4, -2, 2, 4],
+            segment_map: Vec::new(),
+        }
+    }
+}
+
 struct FrameHeader {
+    keyframe: bool,
+    version: u32,
+    show_frame: bool,
     filter_type: u32, // 0 normal, 1 simple
     filter_level: i32,
     sharpness: i32,
+    seg_enabled: bool,
     seg_feature_abs: bool,
-    seg_quant: [Option<i32>; 4],
-    seg_lf: [Option<i32>; 4],
+    seg_quant: [i32; 4],
+    seg_lf: [i32; 4],
     lf_adj_enable: bool,
     ref_delta: [i32; 4],
     mode_delta: [i32; 4],
     log2_partitions: u32,
     y_ac_qi: i32,
     quant_deltas: [i32; 5], // y_dc, y2_dc, y2_ac, uv_dc, uv_ac
-    coeff_probs: [[[u8; 11]; 3]; 32],
+    // Reference-buffer management (inter frames; a key
+    // frame refreshes all three).
+    refresh_last: bool,
+    refresh_golden: bool,
+    refresh_altref: bool,
+    copy_to_golden: u32, // 0 none, 1 last, 2 altref
+    copy_to_altref: u32, // 0 none, 1 last, 2 golden
+    sign_bias: [bool; 4], // by ref_frame; intra/last false
+    refresh_entropy_probs: bool,
+    entropy: EntropyState,
     mb_no_skip: bool,
     prob_skip_false: u8,
+    prob_intra: u8,
+    prob_last: u8,
+    prob_gf: u8,
     update_map: bool,
     seg_probs: [u8; 3],
 }
@@ -279,13 +479,16 @@ struct FrameHeader {
 /// Dequantisation factors for one segment:
 /// [y_dc, y_ac, y2_dc, y2_ac, uv_dc, uv_ac].
 fn dequant_factors(h: &FrameHeader, segment: u8) -> [i32; 6] {
-    // In absolute mode an absent segment feature is 0, not
-    // the frame base value (libwebp segment defaults).
-    let q = match h.seg_quant[segment as usize] {
-        Some(v) if h.seg_feature_abs => v,
-        Some(v) => h.y_ac_qi + v,
-        None if h.seg_feature_abs => 0,
-        None => h.y_ac_qi,
+    // With segmentation disabled the frame base quantiser
+    // applies. In absolute mode the segment value replaces
+    // it (an unflagged feature was reset to 0 when the
+    // feature data was updated); in delta mode it offsets it.
+    let q = if !h.seg_enabled {
+        h.y_ac_qi
+    } else if h.seg_feature_abs {
+        h.seg_quant[segment as usize]
+    } else {
+        h.y_ac_qi + h.seg_quant[segment as usize]
     }
     .clamp(0, 127);
     let idx = |d: i32| (q + d).clamp(0, 127) as usize;
@@ -301,16 +504,28 @@ fn dequant_factors(h: &FrameHeader, segment: u8) -> [i32; 6] {
 }
 
 fn mb_filter_level(h: &FrameHeader, mb: &MbInfo) -> i32 {
-    let mut level = match h.seg_lf[mb.segment as usize] {
-        Some(v) if h.seg_feature_abs => v,
-        Some(v) => h.filter_level + v,
-        None if h.seg_feature_abs => 0,
-        None => h.filter_level,
+    let mut level = if !h.seg_enabled {
+        h.filter_level
+    } else if h.seg_feature_abs {
+        h.seg_lf[mb.segment as usize]
+    } else {
+        h.filter_level + h.seg_lf[mb.segment as usize]
     };
     if h.lf_adj_enable {
-        level += h.ref_delta[0];
-        if mb.y_mode == B_PRED {
-            level += h.mode_delta[0];
+        level += h.ref_delta[mb.ref_frame as usize];
+        // Mode deltas: [B_PRED, ZEROMV, other inter, SPLITMV];
+        // 16x16 intra modes have no adjustment.
+        let mode_idx = if mb.ref_frame == REF_INTRA {
+            if mb.y_mode == B_PRED { Some(0) } else { None }
+        } else {
+            Some(match mb.inter_mode {
+                MV_ZERO => 1,
+                MV_SPLIT => 3,
+                _ => 2,
+            })
+        };
+        if let Some(i) = mode_idx {
+            level += h.mode_delta[i];
         }
     }
     level.clamp(0, 63)
@@ -814,17 +1029,25 @@ fn loop_filter(
             interior = interior.max(1);
             let limit_mb = (level + 2) * 2 + interior;
             let limit_inner = level * 2 + interior;
-            let hev = if level >= 40 {
+            // High-edge-variance threshold (section 15.4;
+            // inter frames use one step higher at level >= 20).
+            let hev = if h.keyframe {
+                if level >= 40 { 2 } else if level >= 15 { 1 } else { 0 }
+            } else if level >= 40 {
+                3
+            } else if level >= 20 {
                 2
             } else if level >= 15 {
                 1
             } else {
                 0
             };
-            // Inner edges are skipped for a non-B_PRED
-            // macroblock with no coded coefficients (whether
-            // via the skip flag or all-zero blocks).
-            let do_inner = mb.y_mode == B_PRED || mb_has_coeffs[mb_y * mb_w + mb_x];
+            // Inner edges are skipped for a macroblock that is
+            // neither B_PRED nor SPLITMV and has no coded
+            // coefficients (skip flag or all-zero blocks).
+            let do_inner = (mb.ref_frame == REF_INTRA && mb.y_mode == B_PRED)
+                || mb.inter_mode == MV_SPLIT
+                || mb_has_coeffs[mb_y * mb_w + mb_x];
             let (x0, y0) = (mb_x * 16, mb_y * 16);
             let (cx0, cy0) = (mb_x * 8, mb_y * 8);
             // Left edge, then inner vertical edges.
@@ -865,30 +1088,319 @@ fn loop_filter(
     }
 }
 
+// ================= Inter prediction =================
+
+/// Clamp a motion vector (eighths) so the macroblock it
+/// points at stays within a 16-pixel margin around the
+/// frame (section 16.3, LEFT_TOP/RIGHT_BOTTOM_MARGIN).
+fn clamp_mv(mv: Mv, mb_x: usize, mb_y: usize, mb_w: usize, mb_h: usize) -> Mv {
+    let min_col = -((mb_x as i32 * 16 + 16) << 3);
+    let max_col = ((mb_w - mb_x) as i32 * 16) << 3;
+    let min_row = -((mb_y as i32 * 16 + 16) << 3);
+    let max_row = ((mb_h - mb_y) as i32 * 16) << 3;
+    (mv.0.clamp(min_row, max_row), mv.1.clamp(min_col, max_col))
+}
+
+/// Decode one motion-vector component (section 17.1):
+/// quarter-pel units, short tree-coded or long bit-coded.
+fn read_mv_component(dec: &mut BoolDec, probs: &[u8; 19]) -> i32 {
+    let mut a: i32;
+    if dec.bool(probs[0]) != 0 {
+        // Long form: bits 0,1,2 then 9 down to 4, then bit 3
+        // (implicitly 1 when no higher bit is set).
+        a = 0;
+        for i in 0..3 {
+            a += (dec.bool(probs[9 + i]) as i32) << i;
+        }
+        for i in (4..=9).rev() {
+            a += (dec.bool(probs[9 + i]) as i32) << i;
+        }
+        if a & 0xFF0 == 0 || dec.bool(probs[9 + 3]) != 0 {
+            a += 8;
+        }
+    } else {
+        a = dec.tree(
+            &[2, 8, 4, 6, 0, -1, -2, -3, 10, 12, -4, -5, -6, -7],
+            &probs[2..9],
+        );
+    }
+    if a != 0 && dec.bool(probs[1]) != 0 {
+        -a
+    } else {
+        a
+    }
+}
+
+/// Decode a differential motion vector (row, then column),
+/// returned in stored eighths (quarter-pel value doubled).
+fn read_mv(dec: &mut BoolDec, mv_probs: &[[u8; 19]; 2]) -> Mv {
+    let row = read_mv_component(dec, &mv_probs[0]);
+    let col = read_mv_component(dec, &mv_probs[1]);
+    (row * 2, col * 2)
+}
+
+/// Neighbour macroblock for the census / split contexts:
+/// the 1-macroblock border outside the top / left edges.
+fn neighbour(mbs: &[MbInfo], mb_w: usize, x: i32, y: i32) -> MbInfo {
+    if x < 0 || y < 0 {
+        MbInfo::border()
+    } else {
+        mbs[y as usize * mb_w + x as usize]
+    }
+}
+
+/// Section 16.3 census of the above / left / above-left
+/// macroblocks: returns (nearest, near, best, counts) with
+/// the vectors clamped to the frame margin. Neighbour
+/// vectors are sign-flipped when their reference frame's
+/// sign bias differs from the current macroblock's.
+fn find_near_mvs(
+    mbs: &[MbInfo],
+    mb_x: usize,
+    mb_y: usize,
+    mb_w: usize,
+    mb_h: usize,
+    ref_frame: u8,
+    sign_bias: &[bool; 4],
+) -> (Mv, Mv, Mv, [usize; 4]) {
+    let (x, y) = (mb_x as i32, mb_y as i32);
+    let above = neighbour(mbs, mb_w, x, y - 1);
+    let left = neighbour(mbs, mb_w, x - 1, y);
+    let above_left = neighbour(mbs, mb_w, x - 1, y - 1);
+    let bias = |nb: &MbInfo| -> Mv {
+        if sign_bias[nb.ref_frame as usize] != sign_bias[ref_frame as usize] {
+            (-nb.mv.0, -nb.mv.1)
+        } else {
+            nb.mv
+        }
+    };
+    // near_mvs[0] is the zero slot (later reused for best),
+    // [1] nearest, [2] near, [3] a third distinct vector.
+    let mut near_mvs: [Mv; 4] = [(0, 0); 4];
+    let mut cnt = [0usize; 4];
+    let mut mv_i = 0usize; // last distinct vector slot
+    let mut cnt_i = 0usize; // its count slot
+    // Above (weight 2).
+    if above.ref_frame != REF_INTRA {
+        if above.mv != (0, 0) {
+            mv_i += 1;
+            near_mvs[mv_i] = bias(&above);
+            cnt_i += 1;
+        }
+        cnt[cnt_i] += 2;
+    }
+    // Left (weight 2).
+    if left.ref_frame != REF_INTRA {
+        if left.mv != (0, 0) {
+            let this = bias(&left);
+            if this != near_mvs[mv_i] {
+                mv_i += 1;
+                near_mvs[mv_i] = this;
+                cnt_i += 1;
+            }
+            cnt[cnt_i] += 2;
+        } else {
+            cnt[0] += 2;
+        }
+    }
+    // Above-left (weight 1).
+    if above_left.ref_frame != REF_INTRA {
+        if above_left.mv != (0, 0) {
+            let this = bias(&above_left);
+            if this != near_mvs[mv_i] {
+                mv_i += 1;
+                near_mvs[mv_i] = this;
+                cnt_i += 1;
+            }
+            cnt[cnt_i] += 1;
+        } else {
+            cnt[0] += 1;
+        }
+    }
+    // Three distinct vectors: merge the third into nearest
+    // if it equals it (its count slot is then reused for
+    // the split census below).
+    if cnt[3] != 0 && near_mvs[mv_i] == near_mvs[1] {
+        cnt[1] += 1;
+    }
+    cnt[3] = ((above.inter_mode == MV_SPLIT) as usize
+        + (left.inter_mode == MV_SPLIT) as usize)
+        * 2
+        + (above_left.inter_mode == MV_SPLIT) as usize;
+    // Swap near and nearest if near scored higher.
+    if cnt[2] > cnt[1] {
+        cnt.swap(1, 2);
+        near_mvs.swap(1, 2);
+    }
+    // Best is nearest when it at least ties zero.
+    if cnt[1] >= cnt[0] {
+        near_mvs[0] = near_mvs[1];
+    }
+    let clamp = |mv: Mv| clamp_mv(mv, mb_x, mb_y, mb_w, mb_h);
+    (clamp(near_mvs[1]), clamp(near_mvs[2]), clamp(near_mvs[0]), cnt)
+}
+
+/// Subblock motion vector of a neighbour macroblock, for
+/// SPLITMV left/above contexts. Outside the frame and in
+/// intra macroblocks the vector is zero.
+fn neighbour_sub_mv(mbs: &[MbInfo], mb_w: usize, mb_x: i32, mb_y: i32, sub: usize) -> Mv {
+    if mb_x < 0 || mb_y < 0 {
+        (0, 0)
+    } else {
+        mbs[mb_y as usize * mb_w + mb_x as usize].sub_mvs[sub]
+    }
+}
+
+/// One reconstructed reference frame: Y/U/V planes padded
+/// to whole macroblocks (excess pixels are maintained, as
+/// section 9.1 requires, for later prediction).
+#[derive(Clone)]
+struct RefFrame {
+    y: Vec<u8>,
+    u: Vec<u8>,
+    v: Vec<u8>,
+}
+
+/// Sample a reference plane with edge replication outside
+/// the (macroblock-padded) plane.
+fn ref_px(plane: &[u8], stride: usize, height: usize, x: i32, y: i32) -> i32 {
+    let cx = x.clamp(0, stride as i32 - 1) as usize;
+    let cy = y.clamp(0, height as i32 - 1) as usize;
+    plane[cy * stride + cx] as i32
+}
+
+/// Motion-compensate one 4x4 block: copy / interpolate from
+/// the reference plane at (x0, y0) displaced by `mv`
+/// (eighths), writing the prediction into `dst`.
+/// `version` selects the filter set (0 sixtap, 1-2
+/// bilinear, 3 full-pel only).
+#[allow(clippy::too_many_arguments)]
+fn predict_inter_block(
+    dst: &mut [u8],
+    dst_stride: usize,
+    x0: usize,
+    y0: usize,
+    ref_plane: &[u8],
+    ref_stride: usize,
+    ref_height: usize,
+    mv: Mv,
+    version: u32,
+) {
+    let (mut mv_row, mut mv_col) = mv;
+    if version >= 3 {
+        // No reconstruction filter: fractional parts are
+        // truncated (the encoder guarantees full-pel luma
+        // vectors; derived chroma vectors are truncated).
+        mv_row &= !7;
+        mv_col &= !7;
+    }
+    let src_x = x0 as i32 + (mv_col >> 3);
+    let src_y = y0 as i32 + (mv_row >> 3);
+    let x_frac = (mv_col & 7) as usize;
+    let y_frac = (mv_row & 7) as usize;
+    if x_frac == 0 && y_frac == 0 {
+        for yy in 0..4 {
+            for xx in 0..4 {
+                dst[(y0 + yy) * dst_stride + x0 + xx] =
+                    ref_px(ref_plane, ref_stride, ref_height, src_x + xx as i32, src_y + yy as i32)
+                        as u8;
+            }
+        }
+        return;
+    }
+    let filters = if version == 0 { &SIXTAP_FILTERS } else { &BILINEAR_FILTERS };
+    // Horizontal pass: 9 rows (2 above, 4 block, 3 below)
+    // of 4 samples, each a 6-tap convolution clamped to
+    // 0..255, then the vertical pass over those rows.
+    let hfil = &filters[x_frac];
+    let mut temp = [[0i32; 4]; 9];
+    for (r, row) in temp.iter_mut().enumerate() {
+        let sy = src_y + r as i32 - 2;
+        for (c, out) in row.iter_mut().enumerate() {
+            let sx = src_x + c as i32;
+            let mut acc = 0i32;
+            for (k, &tap) in hfil.iter().enumerate() {
+                acc += tap
+                    * ref_px(ref_plane, ref_stride, ref_height, sx + k as i32 - 2, sy);
+            }
+            *out = ((acc + 64) >> 7).clamp(0, 255);
+        }
+    }
+    let vfil = &filters[y_frac];
+    for yy in 0..4 {
+        for xx in 0..4 {
+            let mut acc = 0i32;
+            for (k, &tap) in vfil.iter().enumerate() {
+                acc += tap * temp[yy + k][xx];
+            }
+            dst[(y0 + yy) * dst_stride + x0 + xx] = ((acc + 64) >> 7).clamp(0, 255) as u8;
+        }
+    }
+}
+
+/// Chroma motion vector for one 4x4 chroma block: the
+/// section 18.1 average of the four corresponding luma
+/// subblock vectors (eighths of a chroma pixel).
+fn chroma_mv(sub_mvs: &[Mv; 16], block: usize) -> Mv {
+    let base = [0usize, 2, 8, 10][block];
+    let avg = |c: [i32; 4]| {
+        let s: i32 = c.iter().sum();
+        if s >= 0 { (s + 4) >> 3 } else { -((-s + 4) >> 3) }
+    };
+    let rows = [
+        sub_mvs[base].0,
+        sub_mvs[base + 1].0,
+        sub_mvs[base + 4].0,
+        sub_mvs[base + 5].0,
+    ];
+    let cols = [
+        sub_mvs[base].1,
+        sub_mvs[base + 1].1,
+        sub_mvs[base + 4].1,
+        sub_mvs[base + 5].1,
+    ];
+    (avg(rows), avg(cols))
+}
+
 // ================= Frame decode =================
 
-fn parse_header(dec: &mut BoolDec) -> FrameHeader {
-    let _color_space = dec.literal(1);
-    let _clamping = dec.literal(1);
-    let mut seg_feature_abs = false;
-    let mut seg_quant = [None; 4];
-    let mut seg_lf = [None; 4];
+/// Parse the boolean-coded frame header (section 19.2).
+/// `entropy` is the working probability state (defaults on
+/// a key frame, carried state otherwise); `persistent` is
+/// updated in place with any segmentation / loop-filter
+/// delta changes. The caller commits or discards the
+/// entropy updates per refresh_entropy_probs.
+fn parse_header(
+    dec: &mut BoolDec,
+    keyframe: bool,
+    version: u32,
+    show_frame: bool,
+    mut entropy: EntropyState,
+    persistent: &mut PersistentState,
+) -> FrameHeader {
+    if keyframe {
+        let _color_space = dec.literal(1);
+        let _clamping = dec.literal(1);
+    }
+    let seg_enabled = dec.literal(1) != 0;
     let mut update_map = false;
     let mut seg_probs = [255u8; 3];
-    if dec.literal(1) != 0 {
-        // segmentation_enabled
+    if seg_enabled {
         update_map = dec.literal(1) != 0;
         if dec.literal(1) != 0 {
-            // update_segment_feature_data
-            seg_feature_abs = dec.literal(1) != 0;
-            for s in seg_quant.iter_mut() {
+            // update_segment_feature_data: unflagged features
+            // reset to 0.
+            persistent.seg_feature_abs = dec.literal(1) != 0;
+            persistent.seg_quant = [0; 4];
+            for s in persistent.seg_quant.iter_mut() {
                 if dec.literal(1) != 0 {
-                    *s = Some(dec.signed(7));
+                    *s = dec.signed(7);
                 }
             }
-            for s in seg_lf.iter_mut() {
+            persistent.seg_lf = [0; 4];
+            for s in persistent.seg_lf.iter_mut() {
                 if dec.literal(1) != 0 {
-                    *s = Some(dec.signed(6));
+                    *s = dec.signed(6);
                 }
             }
         }
@@ -904,17 +1416,16 @@ fn parse_header(dec: &mut BoolDec) -> FrameHeader {
     let filter_level = dec.literal(6) as i32;
     let sharpness = dec.literal(3) as i32;
     let mut lf_adj_enable = false;
-    let mut ref_delta = [0i32; 4];
-    let mut mode_delta = [0i32; 4];
     if dec.literal(1) != 0 {
         lf_adj_enable = true;
         if dec.literal(1) != 0 {
-            for d in ref_delta.iter_mut() {
+            // Flagged deltas replace, unflagged persist.
+            for d in persistent.ref_delta.iter_mut() {
                 if dec.literal(1) != 0 {
                     *d = dec.signed(6);
                 }
             }
-            for d in mode_delta.iter_mut() {
+            for d in persistent.mode_delta.iter_mut() {
                 if dec.literal(1) != 0 {
                     *d = dec.signed(6);
                 }
@@ -929,37 +1440,773 @@ fn parse_header(dec: &mut BoolDec) -> FrameHeader {
             *d = dec.signed(4);
         }
     }
-    let _refresh_entropy_probs = dec.literal(1);
-    let mut coeff_probs = DEFAULT_COEFF_PROBS;
+    // Reference-buffer management (section 9.7/9.8). A key
+    // frame refreshes last, golden and altref.
+    let (mut refresh_last, mut refresh_golden, mut refresh_altref) = (true, true, true);
+    let (mut copy_to_golden, mut copy_to_altref) = (0u32, 0u32);
+    let mut sign_bias = [false; 4];
+    let refresh_entropy_probs;
+    if keyframe {
+        refresh_entropy_probs = dec.literal(1) != 0;
+    } else {
+        refresh_golden = dec.literal(1) != 0;
+        refresh_altref = dec.literal(1) != 0;
+        if !refresh_golden {
+            copy_to_golden = dec.literal(2);
+        }
+        if !refresh_altref {
+            copy_to_altref = dec.literal(2);
+        }
+        sign_bias[REF_GOLDEN as usize] = dec.literal(1) != 0;
+        sign_bias[REF_ALTREF as usize] = dec.literal(1) != 0;
+        refresh_entropy_probs = dec.literal(1) != 0;
+        refresh_last = dec.literal(1) != 0;
+    }
+    // Coefficient probability updates (section 13.4).
     for i in 0..32 {
         for j in 0..3 {
             for k in 0..11 {
                 if dec.bool(COEFF_UPDATE_PROBS[i][j][k]) != 0 {
-                    coeff_probs[i][j][k] = dec.literal(8) as u8;
+                    entropy.coeff_probs[i][j][k] = dec.literal(8) as u8;
                 }
             }
         }
     }
     let mb_no_skip = dec.literal(1) != 0;
     let prob_skip_false = if mb_no_skip { dec.literal(8) as u8 } else { 0 };
+    let (mut prob_intra, mut prob_last, mut prob_gf) = (0u8, 0u8, 0u8);
+    if !keyframe {
+        prob_intra = dec.literal(8) as u8;
+        prob_last = dec.literal(8) as u8;
+        prob_gf = dec.literal(8) as u8;
+        if dec.literal(1) != 0 {
+            for p in entropy.ymode_probs.iter_mut() {
+                *p = dec.literal(8) as u8;
+            }
+        }
+        if dec.literal(1) != 0 {
+            for p in entropy.uv_mode_probs.iter_mut() {
+                *p = dec.literal(8) as u8;
+            }
+        }
+        // Motion-vector probability updates (section 17.2):
+        // a 7-bit value, stored doubled (0 becomes 1).
+        for comp in 0..2 {
+            for i in 0..19 {
+                if dec.bool(MV_UPDATE_PROBS[comp][i]) != 0 {
+                    let x = dec.literal(7) as u8;
+                    entropy.mv_probs[comp][i] = if x == 0 { 1 } else { x << 1 };
+                }
+            }
+        }
+    }
     FrameHeader {
+        keyframe,
+        version,
+        show_frame,
         filter_type,
         filter_level,
         sharpness,
-        seg_feature_abs,
-        seg_quant,
-        seg_lf,
+        seg_enabled,
+        seg_feature_abs: persistent.seg_feature_abs,
+        seg_quant: persistent.seg_quant,
+        seg_lf: persistent.seg_lf,
         lf_adj_enable,
-        ref_delta,
-        mode_delta,
+        ref_delta: persistent.ref_delta,
+        mode_delta: persistent.mode_delta,
         log2_partitions,
         y_ac_qi,
         quant_deltas,
-        coeff_probs,
+        refresh_last,
+        refresh_golden,
+        refresh_altref,
+        copy_to_golden,
+        copy_to_altref,
+        sign_bias,
+        refresh_entropy_probs,
+        entropy,
         mb_no_skip,
         prob_skip_false,
+        prob_intra,
+        prob_last,
+        prob_gf,
         update_map,
         seg_probs,
+    }
+}
+
+/// One decoded frame from a `Vp8Decoder`.
+pub struct DecodedFrame {
+    pub image: Image,
+    /// False for invisible (altref) frames, which update
+    /// reference buffers but are not displayed.
+    pub show_frame: bool,
+    pub keyframe: bool,
+}
+
+/// Stateful VP8 stream decoder: holds the last / golden /
+/// altref reference frames and the persistent probability,
+/// segmentation and loop-filter-delta state. Feed frames in
+/// decode order, starting from a key frame.
+pub struct Vp8Decoder {
+    width: u32,
+    height: u32,
+    /// [last, golden, altref]
+    refs: [Option<RefFrame>; 3],
+    entropy: EntropyState,
+    persistent: PersistentState,
+}
+
+impl Default for Vp8Decoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Vp8Decoder {
+    pub fn new() -> Self {
+        Vp8Decoder {
+            width: 0,
+            height: 0,
+            refs: [None, None, None],
+            entropy: EntropyState::defaults(),
+            persistent: PersistentState::new(),
+        }
+    }
+
+    /// Decode one VP8 frame (key or inter). On error the
+    /// reference frames are left unchanged; the stream
+    /// should be restarted from a key frame.
+    pub fn decode(&mut self, data: &[u8]) -> Result<DecodedFrame, &'static str> {
+        if data.len() < 3 {
+            return Err("vp8: truncated frame");
+        }
+        let tag = data[0] as u32 | ((data[1] as u32) << 8) | ((data[2] as u32) << 16);
+        let keyframe = tag & 1 == 0;
+        let version = (tag >> 1) & 7;
+        let show_frame = (tag >> 4) & 1 != 0;
+        let first_part_size = (tag >> 5) as usize;
+        let first_start;
+        if keyframe {
+            if data.len() < 10 {
+                return Err("vp8: truncated frame");
+            }
+            if &data[3..6] != b"\x9d\x01\x2a" {
+                return Err("vp8: bad start code");
+            }
+            let width = (data[6] as u32 | ((data[7] as u32) << 8)) & 0x3FFF;
+            let height = (data[8] as u32 | ((data[9] as u32) << 8)) & 0x3FFF;
+            check_dims(width, height)?;
+            self.width = width;
+            self.height = height;
+            first_start = 10;
+        } else {
+            if self.width == 0 || self.refs[0].is_none() {
+                return Err("vp8: inter frame before key frame");
+            }
+            first_start = 3;
+        }
+        let (width, height) = (self.width, self.height);
+        let (mb_w, mb_h) = ((width as usize + 15) / 16, (height as usize + 15) / 16);
+
+        // Entropy state: reset on a key frame; a frame's
+        // updates are discarded afterwards when
+        // refresh_entropy_probs is 0.
+        let saved_entropy = if keyframe {
+            EntropyState::defaults()
+        } else {
+            self.entropy.clone()
+        };
+        // Segmentation / loop-filter-delta state resets on
+        // a key frame (segment map back to segment 0).
+        let mut persistent = if keyframe {
+            PersistentState::new()
+        } else {
+            self.persistent.clone()
+        };
+        if persistent.segment_map.len() != mb_w * mb_h {
+            persistent.segment_map = vec![0; mb_w * mb_h];
+        }
+
+        let first_end = (first_start + first_part_size).min(data.len());
+        let mut dec = BoolDec::new(&data[first_start..first_end]);
+        let header = parse_header(
+            &mut dec,
+            keyframe,
+            version,
+            show_frame,
+            saved_entropy.clone(),
+            &mut persistent,
+        );
+
+        // Token partitions follow the first partition,
+        // preceded by (n-1) 24-bit sizes.
+        let n_parts = 1usize << header.log2_partitions;
+        let mut pos = first_end;
+        let mut part_sizes: Vec<usize> = Vec::new();
+        for _ in 0..n_parts - 1 {
+            if pos + 3 > data.len() {
+                return Err("vp8: truncated partition sizes");
+            }
+            part_sizes.push(
+                data[pos] as usize
+                    | ((data[pos + 1] as usize) << 8)
+                    | ((data[pos + 2] as usize) << 16),
+            );
+            pos += 3;
+        }
+        let mut token_decs: Vec<BoolDec> = Vec::new();
+        for i in 0..n_parts {
+            let end = if i + 1 < n_parts {
+                (pos + part_sizes[i]).min(data.len())
+            } else {
+                data.len()
+            };
+            token_decs.push(BoolDec::new(&data[pos.min(end)..end]));
+            pos = end;
+        }
+
+        // Macroblock prediction records from the first
+        // partition.
+        let mut mbs: Vec<MbInfo> = Vec::with_capacity(mb_w * mb_h);
+        let mut above_eff: Vec<[u8; 16]> = vec![[0; 16]; mb_w];
+        let mut new_segment_map = persistent.segment_map.clone();
+        for mb_y in 0..mb_h {
+            let mut left_eff = [0u8; 16];
+            for mb_x in 0..mb_w {
+                let segment = if header.seg_enabled && header.update_map {
+                    let s = dec.tree(&[2, 4, 0, -1, -2, -3], &header.seg_probs) as u8;
+                    new_segment_map[mb_y * mb_w + mb_x] = s;
+                    s
+                } else if header.seg_enabled {
+                    persistent.segment_map[mb_y * mb_w + mb_x]
+                } else {
+                    0
+                };
+                let skip = header.mb_no_skip && dec.bool(header.prob_skip_false) != 0;
+                let mut mb = MbInfo::intra();
+                mb.segment = segment;
+                mb.skip = skip;
+                let intra = keyframe || dec.bool(header.prob_intra) == 0;
+                if intra {
+                    if keyframe {
+                        mb.y_mode =
+                            dec.tree(&[-4, 2, 4, 6, 0, -1, -2, -3], &[145, 156, 163, 128]) as u8;
+                    } else {
+                        mb.y_mode =
+                            dec.tree(&[0, 2, 4, 6, -1, -2, -3, -4], &header.entropy.ymode_probs)
+                                as u8;
+                    }
+                    if mb.y_mode == B_PRED {
+                        for by in 0..4 {
+                            for bx in 0..4 {
+                                if keyframe {
+                                    let above = if by > 0 {
+                                        mb.b_modes[(by - 1) * 4 + bx]
+                                    } else {
+                                        above_eff[mb_x][12 + bx]
+                                    };
+                                    let left = if bx > 0 {
+                                        mb.b_modes[by * 4 + bx - 1]
+                                    } else {
+                                        left_eff[by * 4 + 3]
+                                    };
+                                    let probs =
+                                        &KF_BMODE_PROB[above as usize][left as usize];
+                                    mb.b_modes[by * 4 + bx] = dec.tree(
+                                        &[
+                                            0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14,
+                                            -7, 16, -8, -9,
+                                        ],
+                                        probs,
+                                    ) as u8;
+                                } else {
+                                    mb.b_modes[by * 4 + bx] = dec.tree(
+                                        &[
+                                            0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14,
+                                            -7, 16, -8, -9,
+                                        ],
+                                        &INTER_BMODE_PROBS,
+                                    ) as u8;
+                                }
+                            }
+                        }
+                    }
+                    mb.uv_mode = if keyframe {
+                        dec.tree(&[0, 2, -1, 4, -2, -3], &[142, 114, 183]) as u8
+                    } else {
+                        dec.tree(&[0, 2, -1, 4, -2, -3], &header.entropy.uv_mode_probs) as u8
+                    };
+                } else {
+                    // Inter macroblock: reference frame, then
+                    // the motion-vector mode (section 16.2).
+                    mb.y_mode = B_PRED; // placeholder; not intra
+                    mb.ref_frame = if dec.bool(header.prob_last) == 0 {
+                        REF_LAST
+                    } else if dec.bool(header.prob_gf) == 0 {
+                        REF_GOLDEN
+                    } else {
+                        REF_ALTREF
+                    };
+                    let (nearest, near, best, cnt) = find_near_mvs(
+                        &mbs,
+                        mb_x,
+                        mb_y,
+                        mb_w,
+                        mb_h,
+                        mb.ref_frame,
+                        &header.sign_bias,
+                    );
+                    let probs = [
+                        MODE_CONTEXTS[cnt[0]][0],
+                        MODE_CONTEXTS[cnt[1]][1],
+                        MODE_CONTEXTS[cnt[2]][2],
+                        MODE_CONTEXTS[cnt[3]][3],
+                    ];
+                    mb.inter_mode =
+                        dec.tree(&[0, 2, -1, 4, -2, 6, -3, -4], &probs) as u8;
+                    match mb.inter_mode {
+                        MV_ZERO => mb.mv = (0, 0),
+                        MV_NEAREST => mb.mv = nearest,
+                        MV_NEAR => mb.mv = near,
+                        MV_NEW => {
+                            let diff = read_mv(&mut dec, &header.entropy.mv_probs);
+                            mb.mv = clamp_mv(
+                                (best.0 + diff.0, best.1 + diff.1),
+                                mb_x,
+                                mb_y,
+                                mb_w,
+                                mb_h,
+                            );
+                        }
+                        _ => {
+                            // SPLITMV: partition, then a mode
+                            // per subset (section 16.4).
+                            // Partition leaves: 0 top/bottom,
+                            // 1 left/right, 2 quarters, 3 4x4.
+                            let part = dec.tree(
+                                &[-3, 2, -2, 4, 0, -1],
+                                &MV_PARTITION_PROBS,
+                            );
+                            let subsets: &[&[usize]] = match part {
+                                0 => &[
+                                    &[0, 1, 2, 3, 4, 5, 6, 7],
+                                    &[8, 9, 10, 11, 12, 13, 14, 15],
+                                ],
+                                1 => &[
+                                    &[0, 1, 4, 5, 8, 9, 12, 13],
+                                    &[2, 3, 6, 7, 10, 11, 14, 15],
+                                ],
+                                2 => &[
+                                    &[0, 1, 4, 5],
+                                    &[2, 3, 6, 7],
+                                    &[8, 9, 12, 13],
+                                    &[10, 11, 14, 15],
+                                ],
+                                _ => &[
+                                    &[0], &[1], &[2], &[3], &[4], &[5], &[6], &[7], &[8],
+                                    &[9], &[10], &[11], &[12], &[13], &[14], &[15],
+                                ],
+                            };
+                            for subset in subsets {
+                                let origin = subset[0];
+                                let (ox, oy) = ((origin % 4) as i32, (origin / 4) as i32);
+                                // Left / above subblock vectors,
+                                // crossing into neighbour
+                                // macroblocks at the edges.
+                                let left_mv = if ox > 0 {
+                                    mb.sub_mvs[origin - 1]
+                                } else {
+                                    neighbour_sub_mv(
+                                        &mbs,
+                                        mb_w,
+                                        mb_x as i32 - 1,
+                                        mb_y as i32,
+                                        (oy * 4 + 3) as usize,
+                                    )
+                                };
+                                let above_mv = if oy > 0 {
+                                    mb.sub_mvs[origin - 4]
+                                } else {
+                                    neighbour_sub_mv(
+                                        &mbs,
+                                        mb_w,
+                                        mb_x as i32,
+                                        mb_y as i32 - 1,
+                                        (12 + ox) as usize,
+                                    )
+                                };
+                                let lez = left_mv == (0, 0);
+                                let aez = above_mv == (0, 0);
+                                let lea = left_mv == above_mv;
+                                let ctx = if lea && lez {
+                                    4
+                                } else if lea {
+                                    3
+                                } else if aez {
+                                    2
+                                } else if lez {
+                                    1
+                                } else {
+                                    0
+                                };
+                                // Leaves: 0 left, 1 above,
+                                // 2 zero, 3 new.
+                                let sub_mode = dec.tree(
+                                    &[0, 2, -1, 4, -2, -3],
+                                    &SUB_MV_REF_PROBS[ctx],
+                                );
+                                let mv = match sub_mode {
+                                    0 => left_mv,
+                                    1 => above_mv,
+                                    2 => (0, 0),
+                                    _ => {
+                                        let diff =
+                                            read_mv(&mut dec, &header.entropy.mv_probs);
+                                        (best.0 + diff.0, best.1 + diff.1)
+                                    }
+                                };
+                                for &sub in subset.iter() {
+                                    mb.sub_mvs[sub] = mv;
+                                }
+                            }
+                            mb.mv = mb.sub_mvs[15];
+                        }
+                    }
+                    if mb.inter_mode != MV_SPLIT {
+                        mb.sub_mvs = [mb.mv; 16];
+                    }
+                }
+                left_eff = eff_b_modes(&mb);
+                above_eff[mb_x] = left_eff;
+                mbs.push(mb);
+            }
+        }
+
+        // Coefficient decode + reconstruction, macroblock by
+        // macroblock in raster order.
+        let (y_stride, c_stride) = (mb_w * 16, mb_w * 8);
+        let mut y_plane = vec![0u8; y_stride * mb_h * 16];
+        let mut u_plane = vec![0u8; c_stride * mb_h * 8];
+        let mut v_plane = vec![0u8; c_stride * mb_h * 8];
+        // Above context flags (has-coefficient) per column.
+        let mut y_top = vec![0u8; mb_w * 4];
+        let mut u_top = vec![0u8; mb_w * 2];
+        let mut v_top = vec![0u8; mb_w * 2];
+        let mut y2_top = vec![0u8; mb_w];
+
+        let mut mb_has_coeffs = vec![false; mb_w * mb_h];
+        for mb_y in 0..mb_h {
+            let (mut y_left, mut u_left, mut v_left, mut y2_left) =
+                ([0u8; 4], [0u8; 2], [0u8; 2], 0u8);
+            for mb_x in 0..mb_w {
+                let mb = &mbs[mb_y * mb_w + mb_x];
+                let dq = dequant_factors(&header, mb.segment);
+                let mut y_coeffs = [[0i32; 16]; 16];
+                let mut u_coeffs = [[0i32; 16]; 4];
+                let mut v_coeffs = [[0i32; 16]; 4];
+                if mb.skip {
+                    for bx in 0..4 {
+                        y_top[mb_x * 4 + bx] = 0;
+                    }
+                    y_left = [0; 4];
+                    for bx in 0..2 {
+                        u_top[mb_x * 2 + bx] = 0;
+                        v_top[mb_x * 2 + bx] = 0;
+                    }
+                    u_left = [0; 2];
+                    v_left = [0; 2];
+                    if mb.has_y2() {
+                        y2_top[mb_x] = 0;
+                        y2_left = 0;
+                    }
+                } else {
+                    let dec = &mut token_decs[mb_y % n_parts];
+                    let probs = &header.entropy.coeff_probs;
+                    if mb.has_y2() {
+                        let mut y2 = [0i32; 16];
+                        let ctx = (y2_top[mb_x] + y2_left) as usize;
+                        let has = decode_block(dec, probs, 1, 0, ctx, dq[2], dq[3], &mut y2);
+                        mb_has_coeffs[mb_y * mb_w + mb_x] |= has;
+                        y2_top[mb_x] = has as u8;
+                        y2_left = has as u8;
+                        let dcs = inverse_wht(&y2);
+                        for i in 0..16 {
+                            y_coeffs[i][0] = dcs[i];
+                        }
+                    }
+                    let (btype, first) = if mb.has_y2() { (0, 1) } else { (3, 0) };
+                    let mut y_has = [0u8; 16];
+                    for by in 0..4 {
+                        for bx in 0..4 {
+                            let above = if by == 0 {
+                                y_top[mb_x * 4 + bx]
+                            } else {
+                                y_has[(by - 1) * 4 + bx]
+                            };
+                            let left =
+                                if bx == 0 { y_left[by] } else { y_has[by * 4 + bx - 1] };
+                            let has = decode_block(
+                                dec,
+                                probs,
+                                btype,
+                                first,
+                                (above + left) as usize,
+                                dq[0],
+                                dq[1],
+                                &mut y_coeffs[by * 4 + bx],
+                            );
+                            y_has[by * 4 + bx] = has as u8;
+                            mb_has_coeffs[mb_y * mb_w + mb_x] |= has;
+                        }
+                    }
+                    for bx in 0..4 {
+                        y_top[mb_x * 4 + bx] = y_has[12 + bx];
+                    }
+                    for by in 0..4 {
+                        y_left[by] = y_has[by * 4 + 3];
+                    }
+                    for (coeffs, top, left_flags) in [
+                        (&mut u_coeffs, &mut u_top, &mut u_left),
+                        (&mut v_coeffs, &mut v_top, &mut v_left),
+                    ] {
+                        let mut has = [0u8; 4];
+                        for by in 0..2 {
+                            for bx in 0..2 {
+                                let above = if by == 0 {
+                                    top[mb_x * 2 + bx]
+                                } else {
+                                    has[(by - 1) * 2 + bx]
+                                };
+                                let left = if bx == 0 {
+                                    left_flags[by]
+                                } else {
+                                    has[by * 2 + bx - 1]
+                                };
+                                let h = decode_block(
+                                    dec,
+                                    probs,
+                                    2,
+                                    0,
+                                    (above + left) as usize,
+                                    dq[4],
+                                    dq[5],
+                                    &mut coeffs[by * 2 + bx],
+                                );
+                                has[by * 2 + bx] = h as u8;
+                                mb_has_coeffs[mb_y * mb_w + mb_x] |= h;
+                            }
+                        }
+                        top[mb_x * 2] = has[2];
+                        top[mb_x * 2 + 1] = has[3];
+                        left_flags[0] = has[1];
+                        left_flags[1] = has[3];
+                    }
+                }
+
+                // Prediction + residual.
+                let (x0, y0) = (mb_x * 16, mb_y * 16);
+                if mb.ref_frame != REF_INTRA {
+                    let ref_idx = (mb.ref_frame - 1) as usize;
+                    let reference = match &self.refs[ref_idx] {
+                        Some(r) => r,
+                        None => return Err("vp8: reference frame not available"),
+                    };
+                    for by in 0..4 {
+                        for bx in 0..4 {
+                            let (sx, sy) = (x0 + bx * 4, y0 + by * 4);
+                            predict_inter_block(
+                                &mut y_plane,
+                                y_stride,
+                                sx,
+                                sy,
+                                &reference.y,
+                                y_stride,
+                                mb_h * 16,
+                                mb.sub_mvs[by * 4 + bx],
+                                header.version,
+                            );
+                            add_residual(
+                                &mut y_plane,
+                                y_stride,
+                                sx,
+                                sy,
+                                &y_coeffs[by * 4 + bx],
+                            );
+                        }
+                    }
+                    for (plane, ref_plane, coeffs) in [
+                        (&mut u_plane, &reference.u, &u_coeffs),
+                        (&mut v_plane, &reference.v, &v_coeffs),
+                    ] {
+                        for by in 0..2 {
+                            for bx in 0..2 {
+                                let block = by * 2 + bx;
+                                let (sx, sy) = (mb_x * 8 + bx * 4, mb_y * 8 + by * 4);
+                                predict_inter_block(
+                                    plane,
+                                    c_stride,
+                                    sx,
+                                    sy,
+                                    ref_plane,
+                                    c_stride,
+                                    mb_h * 8,
+                                    chroma_mv(&mb.sub_mvs, block),
+                                    header.version,
+                                );
+                                add_residual(plane, c_stride, sx, sy, &coeffs[block]);
+                            }
+                        }
+                    }
+                } else if mb.y_mode == B_PRED {
+                    for by in 0..4 {
+                        for bx in 0..4 {
+                            let (sx, sy) = (x0 + bx * 4, y0 + by * 4);
+                            let mut above = [0i32; 8];
+                            for (k, a) in above.iter_mut().enumerate() {
+                                *a = if bx == 3 && by > 0 && k >= 4 {
+                                    // Top-right samples of the
+                                    // right column come from the
+                                    // row above the macroblock.
+                                    get_px(
+                                        &y_plane,
+                                        y_stride,
+                                        (x0 + 16 + (k - 4)) as i32,
+                                        y0 as i32 - 1,
+                                    )
+                                } else {
+                                    get_px(
+                                        &y_plane,
+                                        y_stride,
+                                        (sx + k) as i32,
+                                        sy as i32 - 1,
+                                    )
+                                };
+                            }
+                            let mut left = [0i32; 4];
+                            for (k, l) in left.iter_mut().enumerate() {
+                                *l = get_px(
+                                    &y_plane,
+                                    y_stride,
+                                    sx as i32 - 1,
+                                    (sy + k) as i32,
+                                );
+                            }
+                            let x =
+                                get_px(&y_plane, y_stride, sx as i32 - 1, sy as i32 - 1);
+                            let pred = predict_b(mb.b_modes[by * 4 + bx], &above, &left, x);
+                            for yy in 0..4 {
+                                for xx in 0..4 {
+                                    y_plane[(sy + yy) * y_stride + sx + xx] =
+                                        pred[yy * 4 + xx];
+                                }
+                            }
+                            add_residual(
+                                &mut y_plane,
+                                y_stride,
+                                sx,
+                                sy,
+                                &y_coeffs[by * 4 + bx],
+                            );
+                        }
+                    }
+                    for (plane, coeffs) in [(&mut u_plane, &u_coeffs), (&mut v_plane, &v_coeffs)]
+                    {
+                        predict_mb(plane, c_stride, mb_x, mb_y, 8, mb.uv_mode);
+                        for by in 0..2 {
+                            for bx in 0..2 {
+                                add_residual(
+                                    plane,
+                                    c_stride,
+                                    mb_x * 8 + bx * 4,
+                                    mb_y * 8 + by * 4,
+                                    &coeffs[by * 2 + bx],
+                                );
+                            }
+                        }
+                    }
+                } else {
+                    predict_mb(&mut y_plane, y_stride, mb_x, mb_y, 16, mb.y_mode);
+                    for by in 0..4 {
+                        for bx in 0..4 {
+                            add_residual(
+                                &mut y_plane,
+                                y_stride,
+                                x0 + bx * 4,
+                                y0 + by * 4,
+                                &y_coeffs[by * 4 + bx],
+                            );
+                        }
+                    }
+                    for (plane, coeffs) in [(&mut u_plane, &u_coeffs), (&mut v_plane, &v_coeffs)]
+                    {
+                        predict_mb(plane, c_stride, mb_x, mb_y, 8, mb.uv_mode);
+                        for by in 0..2 {
+                            for bx in 0..2 {
+                                add_residual(
+                                    plane,
+                                    c_stride,
+                                    mb_x * 8 + bx * 4,
+                                    mb_y * 8 + by * 4,
+                                    &coeffs[by * 2 + bx],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        loop_filter(
+            &header,
+            &mbs,
+            &mb_has_coeffs,
+            mb_w,
+            mb_h,
+            &mut y_plane,
+            &mut u_plane,
+            &mut v_plane,
+        );
+
+        let image = yuv_to_rgb(&y_plane, y_stride, &u_plane, &v_plane, c_stride, width, height);
+        let current = RefFrame { y: y_plane, u: u_plane, v: v_plane };
+
+        // Reference-buffer updates (sections 9.7/9.8).
+        // Copies are taken from the pre-frame buffers.
+        let old_last = self.refs[0].clone();
+        let old_golden = self.refs[1].clone();
+        let old_altref = self.refs[2].clone();
+        if header.refresh_golden {
+            self.refs[1] = Some(current.clone());
+        } else if header.copy_to_golden == 1 {
+            self.refs[1] = old_last.clone();
+        } else if header.copy_to_golden == 2 {
+            self.refs[1] = old_altref.clone();
+        }
+        if header.refresh_altref {
+            self.refs[2] = Some(current.clone());
+        } else if header.copy_to_altref == 1 {
+            self.refs[2] = old_last.clone();
+        } else if header.copy_to_altref == 2 {
+            self.refs[2] = old_golden.clone();
+        }
+        if header.refresh_last {
+            self.refs[0] = Some(current);
+        }
+
+        // Commit persistent state; entropy updates only when
+        // refresh_entropy_probs says so.
+        if header.seg_enabled && header.update_map {
+            persistent.segment_map = new_segment_map;
+        }
+        self.persistent = persistent;
+        self.entropy = if header.refresh_entropy_probs {
+            header.entropy.clone()
+        } else {
+            saved_entropy
+        };
+
+        Ok(DecodedFrame { image, show_frame: header.show_frame, keyframe })
     }
 }
 
@@ -967,279 +2214,10 @@ fn parse_header(dec: &mut BoolDec) -> FrameHeader {
 /// to an opaque Image; alpha from ALPH is applied by the
 /// caller.
 pub fn decode_vp8(data: &[u8]) -> Result<Image, &'static str> {
-    if data.len() < 10 {
-        return Err("vp8: truncated frame");
-    }
-    let tag = data[0] as u32 | ((data[1] as u32) << 8) | ((data[2] as u32) << 16);
-    if tag & 1 != 0 {
+    if data.len() < 3 || data[0] & 1 != 0 {
         return Err("vp8: not a key frame");
     }
-    let first_part_size = (tag >> 5) as usize;
-    if &data[3..6] != b"\x9d\x01\x2a" {
-        return Err("vp8: bad start code");
-    }
-    let width = (data[6] as u32 | ((data[7] as u32) << 8)) & 0x3FFF;
-    let height = (data[8] as u32 | ((data[9] as u32) << 8)) & 0x3FFF;
-    check_dims(width, height)?;
-    let (mb_w, mb_h) = ((width as usize + 15) / 16, (height as usize + 15) / 16);
-
-    let first_start = 10usize;
-    let first_end = (first_start + first_part_size).min(data.len());
-    let mut dec = BoolDec::new(&data[first_start..first_end]);
-    let header = parse_header(&mut dec);
-
-    // Token partitions follow the first partition, preceded
-    // by (n-1) 24-bit sizes.
-    let n_parts = 1usize << header.log2_partitions;
-    let mut pos = first_end;
-    let mut part_sizes: Vec<usize> = Vec::new();
-    for _ in 0..n_parts - 1 {
-        if pos + 3 > data.len() {
-            return Err("vp8: truncated partition sizes");
-        }
-        part_sizes.push(
-            data[pos] as usize | ((data[pos + 1] as usize) << 8) | ((data[pos + 2] as usize) << 16),
-        );
-        pos += 3;
-    }
-    let mut token_decs: Vec<BoolDec> = Vec::new();
-    for i in 0..n_parts {
-        let end = if i + 1 < n_parts {
-            (pos + part_sizes[i]).min(data.len())
-        } else {
-            data.len()
-        };
-        token_decs.push(BoolDec::new(&data[pos.min(end)..end]));
-        pos = end;
-    }
-
-    // Macroblock headers from the first partition.
-    let mut mbs: Vec<MbInfo> = Vec::with_capacity(mb_w * mb_h);
-    let mut above_eff: Vec<[u8; 16]> = vec![[0; 16]; mb_w];
-    for _mb_y in 0..mb_h {
-        let mut left_eff = [0u8; 16];
-        for mb_x in 0..mb_w {
-            let segment = if header.update_map {
-                dec.tree(&[2, 4, 0, -1, -2, -3], &header.seg_probs) as u8
-            } else {
-                0
-            };
-            let skip = header.mb_no_skip && dec.bool(header.prob_skip_false) != 0;
-            let y_mode = dec.tree(&[-4, 2, 4, 6, 0, -1, -2, -3], &[145, 156, 163, 128]) as u8;
-            let mut b_modes = [0u8; 16];
-            if y_mode == B_PRED {
-                for by in 0..4 {
-                    for bx in 0..4 {
-                        let above = if by > 0 {
-                            b_modes[(by - 1) * 4 + bx]
-                        } else {
-                            above_eff[mb_x][12 + bx]
-                        };
-                        let left = if bx > 0 {
-                            b_modes[by * 4 + bx - 1]
-                        } else {
-                            left_eff[by * 4 + 3]
-                        };
-                        let probs = &KF_BMODE_PROB[above as usize][left as usize];
-                        b_modes[by * 4 + bx] = dec.tree(
-                            &[0, 2, -1, 4, -2, 6, 8, 12, -3, 10, -5, -6, -4, 14, -7, 16, -8, -9],
-                            probs,
-                        ) as u8;
-                    }
-                }
-            }
-            let uv_mode = dec.tree(&[0, 2, -1, 4, -2, -3], &[142, 114, 183]) as u8;
-            let mb = MbInfo { segment, skip, y_mode, b_modes, uv_mode };
-            left_eff = eff_b_modes(&mb);
-            above_eff[mb_x] = left_eff;
-            mbs.push(mb);
-        }
-    }
-
-    // Coefficient decode + reconstruction, macroblock by
-    // macroblock in raster order.
-    let (y_stride, c_stride) = (mb_w * 16, mb_w * 8);
-    let mut y_plane = vec![0u8; y_stride * mb_h * 16];
-    let mut u_plane = vec![0u8; c_stride * mb_h * 8];
-    let mut v_plane = vec![0u8; c_stride * mb_h * 8];
-    // Above context flags (has-coefficient) per block column.
-    let mut y_top = vec![0u8; mb_w * 4];
-    let mut u_top = vec![0u8; mb_w * 2];
-    let mut v_top = vec![0u8; mb_w * 2];
-    let mut y2_top = vec![0u8; mb_w];
-
-    let mut mb_has_coeffs = vec![false; mb_w * mb_h];
-    for mb_y in 0..mb_h {
-        let (mut y_left, mut u_left, mut v_left, mut y2_left) =
-            ([0u8; 4], [0u8; 2], [0u8; 2], 0u8);
-        for mb_x in 0..mb_w {
-            let mb = &mbs[mb_y * mb_w + mb_x];
-            let dq = dequant_factors(&header, mb.segment);
-            let mut y_coeffs = [[0i32; 16]; 16];
-            let mut u_coeffs = [[0i32; 16]; 4];
-            let mut v_coeffs = [[0i32; 16]; 4];
-            if mb.skip {
-                for bx in 0..4 {
-                    y_top[mb_x * 4 + bx] = 0;
-                }
-                y_left = [0; 4];
-                for bx in 0..2 {
-                    u_top[mb_x * 2 + bx] = 0;
-                    v_top[mb_x * 2 + bx] = 0;
-                }
-                u_left = [0; 2];
-                v_left = [0; 2];
-                if mb.y_mode != B_PRED {
-                    y2_top[mb_x] = 0;
-                    y2_left = 0;
-                }
-            } else {
-                let dec = &mut token_decs[mb_y % n_parts];
-                let probs = &header.coeff_probs;
-                if mb.y_mode != B_PRED {
-                    let mut y2 = [0i32; 16];
-                    let ctx = (y2_top[mb_x] + y2_left) as usize;
-                    let has = decode_block(dec, probs, 1, 0, ctx, dq[2], dq[3], &mut y2);
-                    mb_has_coeffs[mb_y * mb_w + mb_x] |= has;
-                    y2_top[mb_x] = has as u8;
-                    y2_left = has as u8;
-                    let dcs = inverse_wht(&y2);
-                    for i in 0..16 {
-                        y_coeffs[i][0] = dcs[i];
-                    }
-                }
-                let (btype, first) = if mb.y_mode == B_PRED { (3, 0) } else { (0, 1) };
-                let mut y_has = [0u8; 16];
-                for by in 0..4 {
-                    for bx in 0..4 {
-                        let above = if by == 0 {
-                            y_top[mb_x * 4 + bx]
-                        } else {
-                            y_has[(by - 1) * 4 + bx]
-                        };
-                        let left = if bx == 0 { y_left[by] } else { y_has[by * 4 + bx - 1] };
-                        let has = decode_block(
-                            dec,
-                            probs,
-                            btype,
-                            first,
-                            (above + left) as usize,
-                            dq[0],
-                            dq[1],
-                            &mut y_coeffs[by * 4 + bx],
-                        );
-                        y_has[by * 4 + bx] = has as u8;
-                        mb_has_coeffs[mb_y * mb_w + mb_x] |= has;
-                    }
-                }
-                for bx in 0..4 {
-                    y_top[mb_x * 4 + bx] = y_has[12 + bx];
-                }
-                for by in 0..4 {
-                    y_left[by] = y_has[by * 4 + 3];
-                }
-                for (coeffs, top, left_flags) in [
-                    (&mut u_coeffs, &mut u_top, &mut u_left),
-                    (&mut v_coeffs, &mut v_top, &mut v_left),
-                ] {
-                    let mut has = [0u8; 4];
-                    for by in 0..2 {
-                        for bx in 0..2 {
-                            let above = if by == 0 {
-                                top[mb_x * 2 + bx]
-                            } else {
-                                has[(by - 1) * 2 + bx]
-                            };
-                            let left = if bx == 0 { left_flags[by] } else { has[by * 2 + bx - 1] };
-                            let h = decode_block(
-                                dec,
-                                probs,
-                                2,
-                                0,
-                                (above + left) as usize,
-                                dq[4],
-                                dq[5],
-                                &mut coeffs[by * 2 + bx],
-                            );
-                            has[by * 2 + bx] = h as u8;
-                            mb_has_coeffs[mb_y * mb_w + mb_x] |= h;
-                        }
-                    }
-                    top[mb_x * 2] = has[2];
-                    top[mb_x * 2 + 1] = has[3];
-                    left_flags[0] = has[1];
-                    left_flags[1] = has[3];
-                }
-            }
-
-            // Prediction + residual.
-            let (x0, y0) = (mb_x * 16, mb_y * 16);
-            if mb.y_mode == B_PRED {
-                for by in 0..4 {
-                    for bx in 0..4 {
-                        let (sx, sy) = (x0 + bx * 4, y0 + by * 4);
-                        let mut above = [0i32; 8];
-                        for (k, a) in above.iter_mut().enumerate() {
-                            *a = if bx == 3 && by > 0 && k >= 4 {
-                                // Top-right samples of the right
-                                // column come from the row above
-                                // the macroblock (same four as
-                                // the top sub-block).
-                                get_px(&y_plane, y_stride, (x0 + 16 + (k - 4)) as i32, y0 as i32 - 1)
-                            } else {
-                                get_px(&y_plane, y_stride, (sx + k) as i32, sy as i32 - 1)
-                            };
-                        }
-                        let mut left = [0i32; 4];
-                        for (k, l) in left.iter_mut().enumerate() {
-                            *l = get_px(&y_plane, y_stride, sx as i32 - 1, (sy + k) as i32);
-                        }
-                        let x = get_px(&y_plane, y_stride, sx as i32 - 1, sy as i32 - 1);
-                        let pred = predict_b(mb.b_modes[by * 4 + bx], &above, &left, x);
-                        for yy in 0..4 {
-                            for xx in 0..4 {
-                                y_plane[(sy + yy) * y_stride + sx + xx] = pred[yy * 4 + xx];
-                            }
-                        }
-                        add_residual(&mut y_plane, y_stride, sx, sy, &y_coeffs[by * 4 + bx]);
-                    }
-                }
-            } else {
-                predict_mb(&mut y_plane, y_stride, mb_x, mb_y, 16, mb.y_mode);
-                for by in 0..4 {
-                    for bx in 0..4 {
-                        add_residual(
-                            &mut y_plane,
-                            y_stride,
-                            x0 + bx * 4,
-                            y0 + by * 4,
-                            &y_coeffs[by * 4 + bx],
-                        );
-                    }
-                }
-            }
-            for (plane, coeffs) in [(&mut u_plane, &u_coeffs), (&mut v_plane, &v_coeffs)] {
-                predict_mb(plane, c_stride, mb_x, mb_y, 8, mb.uv_mode);
-                for by in 0..2 {
-                    for bx in 0..2 {
-                        add_residual(
-                            plane,
-                            c_stride,
-                            mb_x * 8 + bx * 4,
-                            mb_y * 8 + by * 4,
-                            &coeffs[by * 2 + bx],
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    loop_filter(&header, &mbs, &mb_has_coeffs, mb_w, mb_h, &mut y_plane, &mut u_plane, &mut v_plane);
-
-    Ok(yuv_to_rgb(
-        &y_plane, y_stride, &u_plane, &v_plane, c_stride, width, height,
-    ))
+    Ok(Vp8Decoder::new().decode(data)?.image)
 }
 
 /// YUV 4:2:0 to RGB, BT.601 studio range, libwebp fixed
@@ -1288,7 +2266,7 @@ fn yuv_to_rgb(
             pixels[y * w + x] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
         }
     }
-    Image { width, height, pixels }
+    Image { width, height, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None }
 }
 
 /// Decode an ALPH chunk to width*height alpha bytes.

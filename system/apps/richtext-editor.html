@@ -103,6 +103,15 @@
         .find-bar input[type="text"] { min-width: 150px; }
         .find-bar .find-count { font-size: 12px; color: var(--muted); min-width: 70px; }
         .find-bar label { font-size: 12px; color: var(--muted); display: flex; gap: 3px; align-items: center; }
+        #editor ins.track-ins { background:#d5f5e3; text-decoration:underline; }
+        #editor del.track-del { background:#fadbd8; text-decoration:line-through; }
+        #editor .comment { background:#fef9e7; border-bottom:2px dotted #b7950b; }
+        #editor .comment::after { content:" \1F4AC"; font-size:0.8em; }
+        #editor .comment[data-resolved="1"] { background:transparent; border-bottom:none; opacity:0.6; }
+        #editor .toc { border:1px solid #bdc3c7; padding:12px 18px; margin:12px 0; background:#f8f9fa; }
+        #editor .toc-title { font-weight:bold; font-size:1.2em; margin:0 0 8px; }
+        #editor .toc-1 { margin:2px 0; } #editor .toc-2 { margin:2px 0 2px 20px; }
+        #editor .toc-3 { margin:2px 0 2px 40px; }
         #editor {
             min-height: 500px;
             padding: var(--page-margin-top) var(--page-margin-right)
@@ -229,6 +238,7 @@
                     <option value="md">Markdown (.md)</option>
                     <option value="txt">Plain text (.txt)</option>
                     <option value="odt">OpenDocument (.odt)</option>
+                    <option value="pdf">PDF (.pdf)</option>
                 </select>
                 <button type="button" onclick="printDocument()" title="Print document (Ctrl/Cmd+P)">Print</button>
                 <button type="button" onclick="openPageSetup()" title="Page size, orientation, margins, header and footer">Page setup</button>
@@ -295,6 +305,12 @@
                 <button type="button" onclick="document.getElementById('imageInput').click()" title="Insert image from file">Image</button>
                 <button type="button" onclick="openTableModal()" title="Insert table">Table</button>
                 <button type="button" onclick="openFind(false)" title="Find and replace (Ctrl/Cmd+F)">Find</button>
+                <button type="button" onclick="insertTOC()" title="Insert/update table of contents from headings">Contents</button>
+                <button type="button" id="trackToggle" onclick="toggleTracking()" title="Track changes: typed text becomes insertions, deletions are marked">Track</button>
+                <button type="button" onclick="acceptAllTracked()" title="Accept all tracked changes">Accept all</button>
+                <button type="button" onclick="rejectAllTracked()" title="Reject all tracked changes">Reject all</button>
+                <button type="button" onclick="addComment()" title="Comment on the selected text">Comment</button>
+                <button type="button" onclick="listComments()" title="List comments; click one in the text to resolve/delete">Comments</button>
             </div>
 
             <div class="toolbar-group">
@@ -534,7 +550,7 @@
         var ALLOWED_TAGS = {
             P:1, DIV:1, BR:1, SPAN:1, B:1, STRONG:1, I:1, EM:1, U:1, S:1, STRIKE:1,
             SUB:1, SUP:1, H1:1, H2:1, H3:1, H4:1, H5:1, H6:1, BLOCKQUOTE:1, PRE:1,
-            CODE:1, UL:1, OL:1, LI:1, A:1, IMG:1, TABLE:1, THEAD:1, TBODY:1,
+            CODE:1, UL:1, OL:1, LI:1, A:1, IMG:1, TABLE:1, THEAD:1, TBODY:1, INS:1, DEL:1,
             TFOOT:1, TR:1, TD:1, TH:1, HR:1, FONT:1, MARK:1, SMALL:1
         };
         // Dropped together with their contents.
@@ -544,7 +560,9 @@
             SVG:1, MATH:1, VIDEO:1, AUDIO:1, SOURCE:1, CANVAS:1, FRAME:1,
             FRAMESET:1, BASE:1, APPLET:1, TEMPLATE:1
         };
-        var ALLOWED_CLASSES = { 'checklist':1, 'checked':1, 'check-box':1 };
+        var ALLOWED_CLASSES = { 'checklist':1, 'checked':1, 'check-box':1,
+            'track-ins':1, 'track-del':1, 'comment':1,
+            'toc':1, 'toc-title':1, 'toc-1':1, 'toc-2':1, 'toc-3':1 };
         var ALLOWED_STYLE_PROPS = {
             'color':1, 'background-color':1, 'font-family':1, 'font-size':1,
             'font-weight':1, 'font-style':1, 'text-decoration':1,
@@ -598,6 +616,12 @@
                     keep = /^#[0-9a-f]{3,8}$/i.test(value.trim()) || /^[a-z]+$/i.test(value.trim());
                 } else if (tag === 'FONT' && name === 'face') {
                     keep = /^[\w\s,'-]+$/.test(value);
+                } else if ((tag === 'INS' || tag === 'DEL' || tag === 'SPAN') &&
+                           (name === 'data-author' || name === 'data-date' ||
+                            name === 'data-comment' || name === 'data-resolved')) {
+                    keep = value.length <= 2000;
+                } else if (name === 'id' && /^(H[1-6]|DIV)$/.test(tag)) {
+                    keep = /^toc-[\w-]+$/.test(value);
                 } else if (name === 'contenteditable') {
                     keep = value === 'false';
                 } else if (tag === 'FONT' && name === 'size') {
@@ -647,6 +671,63 @@
                     : minutes < 1 ? '<1 min read'
                     : Math.ceil(minutes) + ' min read'
             };
+        }
+
+        /* ---- Tracked changes, comments, TOC (pure string helpers) ---- */
+        function acceptTrackedChanges(html) {
+            return String(html)
+                .replace(/<del\b[^>]*>[\s\S]*?<\/del>/gi, '')
+                .replace(/<ins\b[^>]*>([\s\S]*?)<\/ins>/gi, '$1');
+        }
+        function rejectTrackedChanges(html) {
+            return String(html)
+                .replace(/<ins\b[^>]*>[\s\S]*?<\/ins>/gi, '')
+                .replace(/<del\b[^>]*>([\s\S]*?)<\/del>/gi, '$1');
+        }
+        function stripComments(html) {
+            return String(html).replace(
+                /<span\b[^>]*class="[^"]*\bcomment\b[^"]*"[^>]*>([\s\S]*?)<\/span>/gi, '$1');
+        }
+        function extractHeadings(html) {
+            var out = [], m;
+            var re = /<h([1-6])\b([^>]*)>([\s\S]*?)<\/h\1>/gi;
+            while ((m = re.exec(String(html))) !== null) {
+                var text = m[3].replace(/<[^>]+>/g, '')
+                    .replace(/&nbsp;/g, ' ').replace(/&amp;/g, '&')
+                    .replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
+                if (text) out.push({ level: Number(m[1]), text: text,
+                                     id: 'toc-h-' + (out.length + 1) });
+            }
+            return out;
+        }
+        function buildTocHTML(headings) {
+            var items = headings.filter(function (h) { return h.level <= 3; })
+                .map(function (h) {
+                    return '<p class="toc-' + h.level + '"><a href="#' + h.id + '">' +
+                        escapeHTML(h.text) + '</a></p>';
+                }).join('');
+            return '<div class="toc" id="toc" contenteditable="false">' +
+                '<p class="toc-title">Contents</p>' + items + '</div>';
+        }
+        /* Assign toc-h-N ids to headings (in order) and insert or
+           replace the TOC block at the top of the document. */
+        function upsertTOC(html) {
+            var headings = extractHeadings(html);
+            var i = 0;
+            var withIds = String(html).replace(/<h([1-6])\b([^>]*)>([\s\S]*?)<\/h\1>/gi,
+                function (whole, level, attrs, inner) {
+                    var text = inner.replace(/<[^>]+>/g, '').trim();
+                    if (!text) return whole;
+                    i++;
+                    var clean = attrs.replace(/\s+id="[^"]*"/i, '');
+                    return '<h' + level + clean + ' id="toc-h-' + i + '">' +
+                        inner + '</h' + level + '>';
+                });
+            var toc = buildTocHTML(headings);
+            if (/<div\b[^>]*class="[^"]*\btoc\b[^"]*"[^>]*>[\s\S]*?<\/div>/i.test(withIds))
+                return withIds.replace(
+                    /<div\b[^>]*class="[^"]*\btoc\b[^"]*"[^>]*>[\s\S]*?<\/div>/i, toc);
+            return toc + withIds;
         }
 
         /* ---- HTML -> plain text ---- */
@@ -1099,6 +1180,1058 @@
         function parseLoadedDocument(filename, text) {
             return parseDocumentFile(filename, text).html;
         }
+
+        /* ---- Native PDF export (own code, no library) ----
+           .jdoc content (HTML subset) -> PDF 1.4, written from
+           scratch: a small HTML parser, a serif layout engine
+           (Times base-14 fonts, metric widths below), pagination
+           with headers/footers/page numbers from the page setup,
+           tables, lists, pre, and embedded images. JPEG is embedded
+           as DCTDecode; 8-bit grayscale/RGB PNG is embedded by
+           passing its IDAT zlib stream through as FlateDecode with
+           PNG predictors (no decode/re-encode). Other image kinds
+           (alpha/palette/interlaced PNG, GIF, WebP) become a labelled
+           placeholder box rather than failing the export. Text is
+           WinAnsi: box-drawing and arrows are transliterated to
+           ASCII so diagrams stay readable; anything else unmappable
+           becomes '?'. Deliberately DOM-free so the same code runs
+           in LenaOS's browser and under Node for tests
+           (tests/pdf_export.py extracts this marked section). */
+        /*PDF-EXPORT-BEGIN*/
+        var PDF_PAGE_MM = { A4: [210, 297], A5: [148, 210],
+                            Letter: [215.9, 279.4], Legal: [215.9, 355.6] };
+        // Times advance widths (1/1000 em), ASCII 32..126, for
+        // regular/bold/italic/bold-italic. Liberation Serif metrics
+        // (metric-compatible with Times) extracted 15 Dec 2026.
+        var PDF_WIDTHS = {
+            r: [250, 333, 408, 500, 500, 833, 778, 180, 333, 333, 500, 564, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 278, 278, 564, 564, 564, 444, 921, 722, 667, 667, 722, 611, 556, 722, 722, 333, 389, 722, 611, 889, 722, 722, 556, 722, 667, 556, 611, 722, 722, 944, 722, 722, 611, 333, 278, 333, 469, 500, 333, 444, 500, 444, 500, 444, 333, 500, 500, 278, 278, 500, 278, 778, 500, 500, 500, 500, 333, 389, 278, 500, 500, 722, 500, 500, 444, 480, 200, 480, 541], b: [250, 333, 555, 500, 500, 1000, 833, 278, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 930, 722, 667, 722, 722, 667, 611, 778, 778, 389, 500, 778, 667, 944, 722, 778, 611, 778, 722, 556, 667, 722, 722, 1000, 722, 722, 667, 333, 278, 333, 581, 500, 333, 500, 556, 444, 556, 444, 333, 500, 556, 278, 333, 556, 278, 833, 556, 500, 556, 556, 444, 389, 333, 556, 500, 722, 500, 500, 444, 394, 220, 394, 520], i: [250, 333, 420, 500, 500, 833, 778, 214, 333, 333, 500, 675, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 675, 675, 675, 500, 920, 611, 611, 667, 722, 611, 611, 722, 722, 333, 444, 667, 556, 833, 667, 722, 611, 722, 611, 500, 556, 722, 611, 833, 611, 556, 556, 389, 278, 389, 422, 500, 333, 500, 500, 444, 500, 444, 278, 500, 500, 278, 278, 444, 278, 722, 500, 500, 500, 500, 389, 389, 278, 500, 444, 667, 444, 444, 389, 400, 275, 400, 541], bi: [250, 389, 555, 500, 500, 833, 778, 278, 333, 333, 500, 570, 250, 333, 250, 278, 500, 500, 500, 500, 500, 500, 500, 500, 500, 500, 333, 333, 570, 570, 570, 500, 832, 667, 667, 667, 722, 667, 667, 722, 778, 389, 500, 667, 611, 889, 722, 722, 611, 722, 667, 556, 611, 722, 667, 889, 667, 611, 611, 333, 278, 333, 570, 500, 333, 500, 500, 444, 500, 444, 333, 500, 556, 278, 278, 500, 278, 778, 556, 500, 500, 500, 389, 389, 278, 556, 444, 667, 500, 444, 389, 348, 220, 348, 570]
+        };
+        var PDF_WIDTHS_X = {
+            r: {160: 250, 163: 500, 169: 760, 174: 760, 176: 400, 183: 333, 215: 564, 223: 500, 224: 444, 225: 444, 226: 444, 228: 444, 231: 444, 232: 444, 233: 444, 234: 444, 241: 500, 246: 500, 247: 549, 252: 500, 8211: 500, 8212: 1000, 8216: 333, 8217: 333, 8220: 444, 8221: 444, 8226: 350, 8230: 1000, 8364: 500}, b: {160: 250, 163: 500, 169: 747, 174: 747, 176: 400, 183: 333, 215: 570, 223: 556, 224: 500, 225: 500, 226: 500, 228: 500, 231: 444, 232: 444, 233: 444, 234: 444, 241: 556, 246: 500, 247: 549, 252: 556, 8211: 500, 8212: 1000, 8216: 333, 8217: 333, 8220: 500, 8221: 500, 8226: 350, 8230: 1000, 8364: 500}, i: {160: 250, 163: 500, 169: 760, 174: 760, 176: 400, 183: 250, 215: 675, 223: 500, 224: 500, 225: 500, 226: 500, 228: 500, 231: 444, 232: 444, 233: 444, 234: 444, 241: 500, 246: 500, 247: 549, 252: 500, 8211: 500, 8212: 889, 8216: 333, 8217: 333, 8220: 556, 8221: 556, 8226: 350, 8230: 889, 8364: 500}, bi: {160: 250, 163: 500, 169: 747, 174: 747, 176: 400, 183: 250, 215: 570, 223: 500, 224: 500, 225: 500, 226: 500, 228: 500, 231: 444, 232: 444, 233: 444, 234: 444, 241: 556, 246: 500, 247: 549, 252: 556, 8211: 500, 8212: 1000, 8216: 333, 8217: 333, 8220: 500, 8221: 500, 8226: 350, 8230: 1000, 8364: 500}
+        };
+        var PDF_WINANSI = { 8364: 0x80, 8218: 0x82, 402: 0x83, 8222: 0x84,
+            8230: 0x85, 8224: 0x86, 8225: 0x87, 710: 0x88, 8240: 0x89,
+            352: 0x8A, 8249: 0x8B, 338: 0x8C, 381: 0x8E, 8216: 0x91,
+            8217: 0x92, 8220: 0x93, 8221: 0x94, 8226: 0x95, 8211: 0x96,
+            8212: 0x97, 732: 0x98, 8482: 0x99, 353: 0x9A, 8250: 0x9B,
+            339: 0x9C, 382: 0x9E, 376: 0x9F };
+        var PDF_TRANSLIT = { 0x2500: '-', 0x2502: '|', 0x251C: '+',
+            0x2524: '+', 0x250C: '+', 0x2510: '+', 0x2514: '+', 0x2518: '+',
+            0x252C: '+', 0x2534: '+', 0x253C: '+', 0x2550: '=', 0x2551: '|',
+            0x2192: '->', 0x2190: '<-', 0x2194: '<->', 0x21D2: '=>',
+            0x2264: '<=', 0x2265: '>=', 0x2260: '!=', 0x2248: '~=',
+            0x2713: '[x]', 0x2714: '[x]', 0x2717: '[ ]', 0x2610: '[ ]',
+            0x2611: '[x]', 0x00D7: '\u00d7', 0x2212: '-', 0x2010: '-',
+            0x2011: '-', 0x00AD: '', 0x200B: '', 0xFEFF: '' };
+        function pdfCleanText(text) {
+            var out = '';
+            for (var i = 0; i < text.length; i++) {
+                var cp = text.charCodeAt(i);
+                if (cp === 0xD83D || (cp >= 0xD800 && cp <= 0xDFFF)) {
+                    if (cp >= 0xD800 && cp <= 0xDBFF) i++; // surrogate pair
+                    out += '?';
+                } else if (cp < 0x20) {
+                    out += (cp === 9 ? '    ' : ' ');
+                } else if (PDF_TRANSLIT[cp] !== undefined &&
+                           !(cp >= 0xA0 && cp <= 0xFF)) {
+                    out += PDF_TRANSLIT[cp];
+                } else if (cp <= 0xFF || PDF_WINANSI[cp] !== undefined) {
+                    out += text[i];
+                } else if (PDF_TRANSLIT[cp] !== undefined) {
+                    out += PDF_TRANSLIT[cp];
+                } else {
+                    out += '?';
+                }
+            }
+            return out;
+        }
+        function pdfFontKey(fmt) {
+            if (fmt.code) return fmt.bold ? 'cb' : 'c';
+            return fmt.bold ? (fmt.italic ? 'bi' : 'b')
+                            : (fmt.italic ? 'i' : 'r');
+        }
+        function pdfTextWidth(text, fmt, size) {
+            var key = pdfFontKey(fmt);
+            if (key === 'c' || key === 'cb') return text.length * 0.6 * size;
+            var table = PDF_WIDTHS[key], extra = PDF_WIDTHS_X[key], w = 0;
+            for (var i = 0; i < text.length; i++) {
+                var cp = text.charCodeAt(i);
+                w += (cp >= 32 && cp <= 126) ? table[cp - 32]
+                     : (extra[cp] !== undefined ? extra[cp] : 500);
+            }
+            return w * size / 1000;
+        }
+        function pdfEscapeString(text) {
+            var out = '';
+            for (var i = 0; i < text.length; i++) {
+                var cp = text.charCodeAt(i);
+                var byte = cp <= 0xFF ? cp : (PDF_WINANSI[cp] || 0x3F);
+                if (byte === 0x28 || byte === 0x29 || byte === 0x5C) {
+                    out += '\\' + String.fromCharCode(byte);
+                } else if (byte < 0x20 || byte > 0x7E) {
+                    var oct = byte.toString(8);
+                    out += '\\' + ('000' + oct).slice(-3);
+                } else {
+                    out += String.fromCharCode(byte);
+                }
+            }
+            return out;
+        }
+        /* -- tiny HTML parser for the editor's subset -- */
+        var PDF_ENTITIES = { amp: '&', lt: '<', gt: '>', quot: '"',
+            apos: "'", nbsp: '\u00a0', mdash: '\u2014', ndash: '\u2013',
+            hellip: '\u2026', lsquo: '\u2018', rsquo: '\u2019',
+            ldquo: '\u201c', rdquo: '\u201d', bull: '\u2022',
+            middot: '\u00b7', copy: '\u00a9', reg: '\u00ae',
+            deg: '\u00b0', times: '\u00d7', divide: '\u00f7',
+            pound: '\u00a3', euro: '\u20ac', laquo: '\u00ab',
+            raquo: '\u00bb', eacute: '\u00e9', egrave: '\u00e8' };
+        function pdfDecodeEntities(text) {
+            return String(text).replace(/&(#x?[0-9a-fA-F]+|[a-zA-Z]+);/g,
+                function (whole, body) {
+                    if (body[0] === '#') {
+                        var cp = body[1] === 'x' || body[1] === 'X'
+                            ? parseInt(body.slice(2), 16)
+                            : parseInt(body.slice(1), 10);
+                        return isFinite(cp) && cp > 0 && cp < 0x110000
+                            ? String.fromCodePoint(cp) : whole;
+                    }
+                    return PDF_ENTITIES[body] !== undefined
+                        ? PDF_ENTITIES[body] : whole;
+                });
+        }
+        function pdfParseHtml(html) {
+            var root = { tag: '#root', attrs: {}, children: [] };
+            var stack = [root];
+            var voidTags = { img: 1, br: 1, hr: 1, meta: 1, link: 1,
+                             input: 1, col: 1 };
+            var re = /<!--[\s\S]*?-->|<!DOCTYPE[^>]*>|<\/?[a-zA-Z][^>]*>|[^<]+/g;
+            var m;
+            while ((m = re.exec(String(html || ''))) !== null) {
+                var tok = m[0];
+                if (tok[0] !== '<') {
+                    stack[stack.length - 1].children.push(
+                        { tag: '#text', text: pdfDecodeEntities(tok) });
+                    continue;
+                }
+                if (tok[1] === '!') continue;
+                var close = /^<\/\s*([a-zA-Z0-9]+)/.exec(tok);
+                if (close) {
+                    var name = close[1].toLowerCase();
+                    for (var i = stack.length - 1; i > 0; i--) {
+                        if (stack[i].tag === name) { stack.length = i; break; }
+                    }
+                    continue;
+                }
+                var open = /^<\s*([a-zA-Z0-9]+)([\s\S]*?)\/?>$/.exec(tok);
+                if (!open) continue;
+                var tag = open[1].toLowerCase();
+                var attrs = {};
+                var attrRe = /([a-zA-Z-]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/g;
+                var am;
+                while ((am = attrRe.exec(open[2])) !== null) {
+                    attrs[am[1].toLowerCase()] = pdfDecodeEntities(
+                        am[2] !== undefined ? am[2]
+                        : am[3] !== undefined ? am[3] : am[4]);
+                }
+                // Implicit closes the editor's HTML can rely on.
+                var top = stack[stack.length - 1].tag;
+                if ((tag === 'p' || tag === 'div' || /^h[1-6]$/.test(tag) ||
+                     tag === 'ul' || tag === 'ol' || tag === 'table' ||
+                     tag === 'blockquote' || tag === 'pre') && top === 'p') {
+                    stack.pop();
+                } else if (tag === 'li' && top === 'li') {
+                    stack.pop();
+                } else if ((tag === 'td' || tag === 'th') &&
+                           (top === 'td' || top === 'th')) {
+                    stack.pop();
+                } else if (tag === 'tr') {
+                    while (stack.length > 1 &&
+                           /^(td|th|tr)$/.test(stack[stack.length - 1].tag)) {
+                        stack.pop();
+                    }
+                }
+                var node = { tag: tag, attrs: attrs, children: [] };
+                stack[stack.length - 1].children.push(node);
+                if (!voidTags[tag] && !/\/>$/.test(tok)) stack.push(node);
+            }
+            return root;
+        }
+        function pdfParseStyle(style) {
+            var out = {};
+            String(style || '').split(';').forEach(function (decl) {
+                var at = decl.indexOf(':');
+                if (at > 0) {
+                    out[decl.slice(0, at).trim().toLowerCase()] =
+                        decl.slice(at + 1).trim().toLowerCase();
+                }
+            });
+            return out;
+        }
+        function pdfStyleSize(style, fallback) {
+            var v = style['font-size'];
+            if (!v) return fallback;
+            var n = parseFloat(v);
+            if (!isFinite(n) || n <= 0) return fallback;
+            if (/px$/.test(v)) n *= 0.75;
+            else if (/em$/.test(v)) n *= fallback;
+            else if (/%$/.test(v)) n = fallback * n / 100;
+            return Math.min(72, Math.max(6, n));
+        }
+        function pdfStyleColor(style) {
+            var v = style.color;
+            if (!v) return null;
+            var m = /^#([0-9a-f]{6})$/.exec(v) || /^#([0-9a-f]{3})$/.exec(v);
+            if (m) {
+                var h = m[1];
+                if (h.length === 3) h = h[0] + h[0] + h[1] + h[1] + h[2] + h[2];
+                return [parseInt(h.slice(0, 2), 16) / 255,
+                        parseInt(h.slice(2, 4), 16) / 255,
+                        parseInt(h.slice(4, 6), 16) / 255];
+            }
+            m = /^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/.exec(v);
+            if (m) return [+m[1] / 255, +m[2] / 255, +m[3] / 255];
+            return null;
+        }
+        /* -- flatten the tree into layout blocks -- */
+        function pdfBase64Decode(text) {
+            var table = {};
+            var chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ' +
+                        'abcdefghijklmnopqrstuvwxyz0123456789+/';
+            for (var i = 0; i < chars.length; i++) table[chars[i]] = i;
+            var clean = String(text).replace(/[^A-Za-z0-9+/=]/g, '');
+            var bytes = [];
+            for (var j = 0; j < clean.length; j += 4) {
+                var a = table[clean[j]], b = table[clean[j + 1]];
+                var c = clean[j + 2] === '=' ? 0 : table[clean[j + 2]];
+                var d = clean[j + 3] === '=' ? 0 : table[clean[j + 3]];
+                if (a === undefined || b === undefined) break;
+                bytes.push((a << 2) | (b >> 4));
+                if (clean[j + 2] !== '=' && c !== undefined) {
+                    bytes.push(((b & 15) << 4) | (c >> 2));
+                }
+                if (clean[j + 3] !== '=' && d !== undefined) {
+                    bytes.push(((c & 3) << 6) | d);
+                }
+            }
+            return new Uint8Array(bytes);
+        }
+        // Image XObject description, or null (placeholder) when the
+        // encoding cannot be embedded without a decoder.
+        function pdfImageInfo(src) {
+            var m = /^data:image\/(png|jpe?g);base64,([\s\S]+)$/i
+                .exec(String(src || ''));
+            if (!m) return null;
+            var data = pdfBase64Decode(m[2]);
+            if (/^jpe?g$/i.test(m[1])) {
+                var i = 2;
+                while (i + 9 < data.length) {
+                    if (data[i] !== 0xFF) { i++; continue; }
+                    var marker = data[i + 1];
+                    if (marker === 0xC0 || marker === 0xC1 || marker === 0xC2) {
+                        var comps = data[i + 9];
+                        return { width: (data[i + 7] << 8) | data[i + 8],
+                                 height: (data[i + 5] << 8) | data[i + 6],
+                                 bits: data[i + 4], stream: data,
+                                 filter: 'DCTDecode',
+                                 colorSpace: comps === 1 ? 'DeviceGray'
+                                     : comps === 4 ? 'DeviceCMYK' : 'DeviceRGB',
+                                 decode: comps === 4
+                                     ? ' /Decode [1 0 1 0 1 0 1 0]' : '' };
+                    }
+                    if (marker === 0xD8 || marker === 0x01 ||
+                        (marker >= 0xD0 && marker <= 0xD7)) { i += 2; continue; }
+                    i += 2 + ((data[i + 2] << 8) | data[i + 3]);
+                }
+                return null;
+            }
+            // PNG: 8-bit gray/RGB, non-interlaced. IDAT is a zlib
+            // stream; PDF FlateDecode with PNG predictors reads it
+            // as-is, so pixels are never decoded here.
+            if (data.length < 33 || data[0] !== 0x89 || data[1] !== 0x50) {
+                return null;
+            }
+            var width = 0, height = 0, depth = 0, colour = -1, interlace = 1;
+            var idat = [], pos = 8;
+            while (pos + 12 <= data.length) {
+                var len = (data[pos] << 24 | data[pos + 1] << 16 |
+                           data[pos + 2] << 8 | data[pos + 3]) >>> 0;
+                var type = String.fromCharCode(data[pos + 4], data[pos + 5],
+                                               data[pos + 6], data[pos + 7]);
+                if (type === 'IHDR' && len >= 13) {
+                    width = (data[pos + 8] << 24 | data[pos + 9] << 16 |
+                             data[pos + 10] << 8 | data[pos + 11]) >>> 0;
+                    height = (data[pos + 12] << 24 | data[pos + 13] << 16 |
+                              data[pos + 14] << 8 | data[pos + 15]) >>> 0;
+                    depth = data[pos + 16]; colour = data[pos + 17];
+                    interlace = data[pos + 20];
+                } else if (type === 'IDAT') {
+                    idat.push(data.subarray(pos + 8, pos + 8 + len));
+                } else if (type === 'IEND') break;
+                pos += 12 + len;
+            }
+            if (!width || !height || depth !== 8 || interlace !== 0 ||
+                (colour !== 0 && colour !== 2) || !idat.length) return null;
+            var total = idat.reduce(function (n, c) { return n + c.length; }, 0);
+            var stream = new Uint8Array(total), at = 0;
+            idat.forEach(function (c) { stream.set(c, at); at += c.length; });
+            var colours = colour === 0 ? 1 : 3;
+            return { width: width, height: height, bits: 8, stream: stream,
+                     filter: 'FlateDecode',
+                     colorSpace: colours === 1 ? 'DeviceGray' : 'DeviceRGB',
+                     decode: ' /DecodeParms << /Predictor 15 /Colors ' +
+                         colours + ' /BitsPerComponent 8 /Columns ' +
+                         width + ' >>' };
+        }
+        function pdfFlatten(root) {
+            var blocks = [];
+            var HEADINGS = { h1: 22, h2: 16, h3: 13.5, h4: 12, h5: 11, h6: 10.5 };
+            function inlineRuns(node, fmt, runs) {
+                node.children.forEach(function (child) {
+                    if (child.tag === '#text') {
+                        runs.push({ text: pdfCleanText(child.text), fmt: fmt });
+                        return;
+                    }
+                    var style = pdfParseStyle(child.attrs.style);
+                    var next = { bold: fmt.bold, italic: fmt.italic,
+                                 code: fmt.code, underline: fmt.underline,
+                                 strike: fmt.strike, size: fmt.size,
+                                 color: fmt.color, leading: fmt.leading };
+                    if (child.tag === 'strong' || child.tag === 'b') next.bold = true;
+                    if (child.tag === 'em' || child.tag === 'i') next.italic = true;
+                    if (child.tag === 'code' || child.tag === 'kbd' ||
+                        child.tag === 'samp') next.code = true;
+                    if (child.tag === 'u') next.underline = true;
+                    if (child.tag === 's' || child.tag === 'del' ||
+                        child.tag === 'strike') next.strike = true;
+                    if (child.tag === 'small') next.size = fmt.size * 0.85;
+                    if (child.tag === 'big') next.size = fmt.size * 1.2;
+                    if (child.tag === 'sub' || child.tag === 'sup') {
+                        next.size = fmt.size * 0.75;
+                    }
+                    if (/bold|[6-9]00/.test(style['font-weight'] || '')) next.bold = true;
+                    if (/italic|oblique/.test(style['font-style'] || '')) next.italic = true;
+                    if (/underline/.test(style['text-decoration'] || '')) next.underline = true;
+                    if (/line-through/.test(style['text-decoration'] || '')) next.strike = true;
+                    if (/mono|courier|consolas/.test(style['font-family'] || '')) next.code = true;
+                    next.size = pdfStyleSize(style, next.size);
+                    var colour = pdfStyleColor(style);
+                    if (colour) next.color = colour;
+                    if (child.tag === 'br') {
+                        runs.push({ br: true, fmt: next });
+                    } else if (child.tag === 'img') {
+                        runs.push({ img: child, fmt: next });
+                    } else if (child.tag !== 'script' && child.tag !== 'style') {
+                        inlineRuns(child, next, runs);
+                    }
+                });
+                return runs;
+            }
+            function runsText(runs) {
+                return runs.map(function (r) { return r.text || ''; }).join('');
+            }
+            function emitPara(node, fmt, opts) {
+                opts = opts || {};
+                var runs = inlineRuns(node, fmt, []);
+                // An image alone (or among images) is its own block.
+                var images = runs.filter(function (r) { return r.img; });
+                if (images.length &&
+                    !runsText(runs).trim()) {
+                    images.forEach(function (r) {
+                        blocks.push({ type: 'image', node: r.img });
+                    });
+                    return;
+                }
+                runs = runs.filter(function (r) { return !r.img; });
+                images.forEach(function (r) {
+                    blocks.push({ type: 'image', node: r.img });
+                });
+                if (!runsText(runs).trim() &&
+                    !runs.some(function (r) { return r.br; })) return;
+                var style = pdfParseStyle(node.attrs.style);
+                blocks.push({ type: 'para', runs: runs,
+                    size: fmt.size, leading: fmt.leading,
+                    align: opts.align || style['text-align'] || 'left',
+                    indent: opts.indent || 0, bullet: opts.bullet || '',
+                    spaceBefore: opts.spaceBefore || 0,
+                    spaceAfter: opts.spaceAfter !== undefined
+                        ? opts.spaceAfter : fmt.size * 0.55,
+                    keepNext: !!opts.keepNext });
+            }
+            function walk(node, fmt, indent) {
+                var inline = { tag: '#inline', attrs: {}, children: [] };
+                function flush() {
+                    if (inline.children.length) {
+                        emitPara(inline, fmt, { indent: indent });
+                        inline.children = [];
+                    }
+                }
+                node.children.forEach(function (child) {
+                    if (child.tag === '#text') {
+                        inline.children.push(child);
+                        return;
+                    }
+                    var style = pdfParseStyle(child.attrs.style);
+                    var next = { bold: fmt.bold, italic: fmt.italic,
+                                 code: fmt.code, underline: fmt.underline,
+                                 strike: fmt.strike, color: fmt.color,
+                                 size: pdfStyleSize(style, fmt.size),
+                                 leading: fmt.leading };
+                    var lh = parseFloat(style['line-height']);
+                    if (isFinite(lh) && lh > 0) {
+                        next.leading = lh < 4 ? lh : lh / next.size;
+                    }
+                    if (/mono|courier|consolas/.test(style['font-family'] || '')) next.code = true;
+                    var colour = pdfStyleColor(style);
+                    if (colour) next.color = colour;
+                    if (HEADINGS[child.tag]) {
+                        flush();
+                        var hfmt = { bold: true, italic: next.italic,
+                            code: false, underline: false, strike: false,
+                            color: next.color,
+                            size: pdfStyleSize(style, HEADINGS[child.tag]),
+                            leading: 1.25 };
+                        emitPara(child, hfmt, { indent: indent, keepNext: true,
+                            spaceBefore: HEADINGS[child.tag] * 0.9,
+                            spaceAfter: HEADINGS[child.tag] * 0.45,
+                            align: style['text-align'] });
+                    } else if (child.tag === 'p') {
+                        flush();
+                        emitPara(child, next, { indent: indent });
+                    } else if (child.tag === 'pre') {
+                        flush();
+                        var text = '';
+                        (function collect(n) {
+                            n.children.forEach(function (c) {
+                                if (c.tag === '#text') text += c.text;
+                                else if (c.tag === 'br') text += '\n';
+                                else collect(c);
+                            });
+                        })(child);
+                        blocks.push({ type: 'pre',
+                            lines: text.replace(/\n$/, '').split('\n')
+                                .map(function (line) {
+                                    return pdfCleanText(line);
+                                }),
+                            indent: indent });
+                    } else if (child.tag === 'hr') {
+                        flush();
+                        blocks.push({ type: 'hr', indent: indent });
+                    } else if (child.tag === 'blockquote') {
+                        flush();
+                        walk(child, { bold: next.bold, italic: true,
+                            code: next.code, underline: false, strike: false,
+                            color: next.color, size: next.size,
+                            leading: next.leading }, indent + 18);
+                    } else if (child.tag === 'ul' || child.tag === 'ol') {
+                        flush();
+                        var n = 0;
+                        child.children.forEach(function (li) {
+                            if (li.tag !== 'li') return;
+                            n++;
+                            var bullet = child.tag === 'ol'
+                                ? n + '.' : '\u2022';
+                            var sublists = li.children.filter(function (c) {
+                                return c.tag === 'ul' || c.tag === 'ol';
+                            });
+                            var own = { tag: 'li', attrs: li.attrs,
+                                children: li.children.filter(function (c) {
+                                    return c.tag !== 'ul' && c.tag !== 'ol';
+                                }) };
+                            emitPara(own, next, { indent: indent + 18,
+                                bullet: bullet, spaceAfter: next.size * 0.3 });
+                            sublists.forEach(function (sub) {
+                                walk({ children: [sub] }, next, indent + 18);
+                            });
+                        });
+                    } else if (child.tag === 'table') {
+                        flush();
+                        var rows = [];
+                        (function collectRows(n, inHead) {
+                            n.children.forEach(function (c) {
+                                if (c.tag === 'tr') {
+                                    var cells = c.children.filter(function (x) {
+                                        return x.tag === 'td' || x.tag === 'th';
+                                    }).map(function (cell) {
+                                        return { runs: inlineRuns(cell,
+                                                { bold: inHead ||
+                                                        cell.tag === 'th',
+                                                  italic: false, code: false,
+                                                  underline: false,
+                                                  strike: false,
+                                                  color: next.color,
+                                                  size: Math.min(next.size, 10.5),
+                                                  leading: 1.3 }, []),
+                                            header: inHead || cell.tag === 'th',
+                                            colspan: Math.max(1,
+                                                parseInt(cell.attrs.colspan, 10) || 1) };
+                                    });
+                                    if (cells.length) {
+                                        rows.push({ cells: cells,
+                                            header: cells.every(function (x) {
+                                                return x.header;
+                                            }) });
+                                    }
+                                } else if (c.tag === 'thead') {
+                                    collectRows(c, true);
+                                } else if (c.tag === 'tbody' || c.tag === 'tfoot') {
+                                    collectRows(c, false);
+                                }
+                            });
+                        })(child, false);
+                        if (rows.length) {
+                            blocks.push({ type: 'table', rows: rows,
+                                          indent: indent });
+                        }
+                    } else if (child.tag === 'img') {
+                        flush();
+                        blocks.push({ type: 'image', node: child });
+                    } else if (child.tag === 'div' || child.tag === 'section' ||
+                               child.tag === 'article' || child.tag === 'main' ||
+                               child.tag === 'figure' || child.tag === 'body' ||
+                               child.tag === 'html' || child.tag === 'figcaption' ||
+                               child.tag === 'header' || child.tag === 'footer') {
+                        flush();
+                        walk(child, next, indent);
+                    } else if (child.tag !== 'script' && child.tag !== 'style' &&
+                               child.tag !== 'head') {
+                        inline.children.push(child);
+                    }
+                });
+                flush();
+            }
+            walk(root, { bold: false, italic: false, code: false,
+                         underline: false, strike: false, color: null,
+                         size: 11, leading: 1.45 }, 0);
+            return blocks;
+        }
+        /* Wrap runs into lines of positioned segments. */
+        function pdfWrapRuns(runs, width, baseSize) {
+            var words = []; // {text, fmt, spaceBefore}
+            runs.forEach(function (run) {
+                if (run.br) { words.push({ br: true, fmt: run.fmt }); return; }
+                var parts = String(run.text || '').split(/(\s+)/);
+                parts.forEach(function (part) {
+                    if (!part) return;
+                    if (/^\s+$/.test(part)) {
+                        if (words.length && !words[words.length - 1].br) {
+                            words[words.length - 1].trailingSpace = true;
+                        }
+                    } else {
+                        words.push({ text: part, fmt: run.fmt });
+                    }
+                });
+            });
+            var lines = [], line = [], lineWidth = 0;
+            function spaceWidth(fmt) {
+                return pdfTextWidth(' ', fmt, fmt.size || baseSize);
+            }
+            function pushLine() {
+                lines.push({ items: line, width: lineWidth });
+                line = []; lineWidth = 0;
+            }
+            words.forEach(function (word) {
+                if (word.br) { pushLine(); return; }
+                var size = word.fmt.size || baseSize;
+                var w = pdfTextWidth(word.text, word.fmt, size);
+                var gap = line.length ? spaceWidth(word.fmt) : 0;
+                if (line.length && lineWidth + gap + w > width) {
+                    pushLine(); gap = 0;
+                }
+                if (w > width) {
+                    // Split an over-long word by characters.
+                    var rest = word.text;
+                    while (rest) {
+                        var room = width - lineWidth - gap;
+                        var take = 0, tw = 0;
+                        while (take < rest.length) {
+                            var cw = pdfTextWidth(rest[take], word.fmt, size);
+                            if (tw + cw > room && take > 0) break;
+                            tw += cw; take++;
+                        }
+                        if (!take) take = 1;
+                        line.push({ text: rest.slice(0, take), fmt: word.fmt,
+                                    gap: gap, width: tw });
+                        lineWidth += gap + tw;
+                        rest = rest.slice(take);
+                        gap = 0;
+                        if (rest) pushLine();
+                    }
+                    return;
+                }
+                line.push({ text: word.text, fmt: word.fmt, gap: gap, width: w });
+                lineWidth += gap + w;
+            });
+            if (line.length || !lines.length) pushLine();
+            return lines;
+        }
+        function pdfNormaliseSetup(input) {
+            var out = { size: 'A4', orientation: 'portrait',
+                        margins: { top: 20, bottom: 20, left: 15, right: 15 },
+                        header: { text: '', align: 'center' },
+                        footer: { text: 'Page {page} of {pages}', align: 'center' },
+                        differentFirstPage: false,
+                        firstHeader: { text: '', align: 'center' },
+                        firstFooter: { text: '', align: 'center' } };
+            if (!input || typeof input !== 'object') return out;
+            var layout = input.layout || {};
+            Object.keys(PDF_PAGE_MM).forEach(function (name) {
+                if (String(layout.size || '').toLowerCase() ===
+                    name.toLowerCase()) out.size = name;
+            });
+            if (layout.orientation === 'landscape') out.orientation = 'landscape';
+            var margins = layout.margins || {};
+            ['top', 'bottom', 'left', 'right'].forEach(function (side) {
+                var v = Number(margins[side]);
+                if (isFinite(v)) out.margins[side] = Math.min(60, Math.max(5, v));
+            });
+            function hf(value, fallback) {
+                if (!value || typeof value.text !== 'string') return fallback;
+                var align = String(value.align || '').toLowerCase();
+                if (align === 'centre') align = 'center';
+                return { text: value.text.slice(0, 500),
+                         align: /^(left|center|right)$/.test(align)
+                             ? align : fallback.align };
+            }
+            out.header = hf(input.header, out.header);
+            out.footer = hf(input.footer, out.footer);
+            out.differentFirstPage = input.differentFirstPage === true;
+            out.firstHeader = hf(input.firstHeader, out.firstHeader);
+            out.firstFooter = hf(input.firstFooter, out.firstFooter);
+            return out;
+        }
+        var PDF_FONT_NAMES = { r: 'F1', b: 'F2', i: 'F3', bi: 'F4',
+                               c: 'F5', cb: 'F6' };
+        function pdfNum(n) {
+            return String(Math.round(n * 100) / 100);
+        }
+        /* Layout blocks into pages of content-stream operators. */
+        function pdfLayout(blocks, setup) {
+            var dims = PDF_PAGE_MM[setup.size];
+            var pageWmm = setup.orientation === 'landscape' ? dims[1] : dims[0];
+            var pageHmm = setup.orientation === 'landscape' ? dims[0] : dims[1];
+            var mm = 72 / 25.4;
+            var pageW = pageWmm * mm, pageH = pageHmm * mm;
+            var left = setup.margins.left * mm;
+            var right = pageW - setup.margins.right * mm;
+            var top = setup.margins.top * mm;
+            var bottom = pageH - setup.margins.bottom * mm;
+            var contentW = right - left;
+            var pages = [[]], images = [];
+            var y = top; // cursor, points from the top of the page
+            function ops() { return pages[pages.length - 1]; }
+            function newPage() { pages.push([]); y = top; }
+            function ensure(height) {
+                if (y > top && y + height > bottom) newPage();
+            }
+            function textOp(x, baselineFromTop, segments) {
+                var out = '';
+                segments.forEach(function (seg) {
+                    var colour = seg.fmt.color
+                        ? seg.fmt.color.map(pdfNum).join(' ') + ' rg '
+                        : '0 g ';
+                    out += 'BT ' + colour + '/' +
+                        PDF_FONT_NAMES[pdfFontKey(seg.fmt)] + ' ' +
+                        pdfNum(seg.fmt.size) + ' Tf 1 0 0 1 ' + pdfNum(x) +
+                        ' ' + pdfNum(pageH - baselineFromTop) + ' Tm (' +
+                        pdfEscapeString(seg.text) + ') Tj ET\n';
+                    if (seg.fmt.underline || seg.fmt.strike) {
+                        var ly = pageH - baselineFromTop +
+                            (seg.fmt.underline ? -seg.fmt.size * 0.12
+                                               : seg.fmt.size * 0.28);
+                        out += '0.6 w ' + pdfNum(x) + ' ' + pdfNum(ly) +
+                            ' m ' + pdfNum(x + seg.width) + ' ' + pdfNum(ly) +
+                            ' l S\n';
+                    }
+                    x += seg.width;
+                });
+                ops().push(out);
+            }
+            function drawLine(line, x, width, align, baselineFromTop) {
+                var startX = x;
+                if (align === 'center') startX = x + (width - line.width) / 2;
+                else if (align === 'right') startX = x + width - line.width;
+                // Merge adjacent same-format words (with their space)
+                // into one Tj so text extraction sees whole runs.
+                var segments = [], cursor = startX;
+                line.items.forEach(function (item, index) {
+                    var fmt = { bold: item.fmt.bold, italic: item.fmt.italic,
+                                code: item.fmt.code,
+                                underline: item.fmt.underline,
+                                strike: item.fmt.strike,
+                                color: item.fmt.color,
+                                size: item.fmt.size };
+                    var last = segments[segments.length - 1];
+                    var sameFmt = last &&
+                        pdfFontKey(last.fmt) === pdfFontKey(fmt) &&
+                        last.fmt.size === fmt.size &&
+                        last.fmt.underline === fmt.underline &&
+                        last.fmt.strike === fmt.strike &&
+                        String(last.fmt.color) === String(fmt.color);
+                    if (index > 0 && sameFmt && item.gap > 0) {
+                        last.text += ' ' + item.text;
+                        last.width += item.gap + item.width;
+                    } else {
+                        if (index > 0) cursor += item.gap;
+                        segments.push({ text: item.text, fmt: fmt,
+                                        width: item.width, x: cursor });
+                        cursor += item.width;
+                    }
+                    if (index > 0 && sameFmt && item.gap > 0) {
+                        cursor += item.gap + item.width;
+                    }
+                });
+                segments.forEach(function (seg) {
+                    textOp(seg.x, baselineFromTop, [seg]);
+                });
+            }
+            function layoutPara(block) {
+                var x = left + block.indent + (block.bullet ? 24 : 0);
+                var width = contentW - block.indent - (block.bullet ? 24 : 0);
+                var lines = pdfWrapRuns(block.runs, width, block.size);
+                var leading = block.size * (block.leading || 1.45);
+                if (block.spaceBefore && y > top) y += block.spaceBefore;
+                // Keep a heading with the line after it; avoid a
+                // lone first line at the foot of a page.
+                var need = leading * (block.keepNext ? 3.4
+                                      : lines.length > 1 ? 2 : 1);
+                ensure(Math.min(need, bottom - top));
+                lines.forEach(function (line, index) {
+                    ensure(leading);
+                    var baseline = y + block.size;
+                    if (index === 0 && block.bullet) {
+                        textOp(left + block.indent, baseline, [{
+                            text: pdfCleanText(block.bullet),
+                            fmt: { bold: false, italic: false, code: false,
+                                   size: block.size, color: null },
+                            width: 24 }]);
+                    }
+                    drawLine(line, x, width, block.align, baseline);
+                    y += leading;
+                });
+                y += block.spaceAfter || 0;
+            }
+            function layoutPre(block) {
+                var longest = block.lines.reduce(function (n, l) {
+                    return Math.max(n, l.length);
+                }, 1);
+                var width = contentW - block.indent;
+                var size = Math.min(9.5, width / (longest * 0.6));
+                size = Math.max(5.5, size);
+                var leading = size * 1.35;
+                if (y > top) y += 6;
+                block.lines.forEach(function (line) {
+                    var rest = line;
+                    do {
+                        ensure(leading);
+                        var take = Math.max(1,
+                            Math.floor(width / (size * 0.6)));
+                        var part = rest.slice(0, take);
+                        rest = rest.slice(take);
+                        textOp(left + block.indent, y + size, [{
+                            text: part,
+                            fmt: { bold: false, italic: false, code: true,
+                                   size: size, color: null },
+                            width: part.length * size * 0.6 }]);
+                        y += leading;
+                    } while (rest);
+                });
+                y += 6;
+            }
+            function layoutImage(block) {
+                var info = pdfImageInfo(block.node.attrs.src);
+                var alt = pdfCleanText(block.node.attrs.alt || 'Image');
+                if (!info) {
+                    ensure(54);
+                    var by = pageH - (y + 48);
+                    ops().push('0.7 g 0.8 w ' + pdfNum(left) + ' ' +
+                        pdfNum(by) + ' ' + pdfNum(contentW) + ' 48 re S\n');
+                    var lines = pdfWrapRuns([{ text: '[Image: ' + alt + ']',
+                        fmt: { italic: true, size: 9.5 } }], contentW - 16, 9.5);
+                    lines.slice(0, 3).forEach(function (line, i) {
+                        drawLine(line, left + 8, contentW - 16, 'left',
+                                 y + 16 + i * 13);
+                    });
+                    y += 56;
+                    return;
+                }
+                var w = contentW;
+                var attrW = parseFloat(block.node.attrs.width);
+                if (isFinite(attrW) && attrW > 0) {
+                    w = Math.min(contentW, attrW * 0.75);
+                }
+                var h = w * info.height / info.width;
+                var maxH = bottom - top;
+                if (h > maxH) { h = maxH; w = h * info.width / info.height; }
+                ensure(h + 8);
+                var index = images.length;
+                images.push(info);
+                var x = left + (contentW - w) / 2;
+                ops().push('q ' + pdfNum(w) + ' 0 0 ' + pdfNum(h) + ' ' +
+                    pdfNum(x) + ' ' + pdfNum(pageH - y - h) +
+                    ' cm /Im' + index + ' Do Q\n');
+                y += h + 8;
+            }
+            function layoutTable(block) {
+                var cols = block.rows.reduce(function (n, row) {
+                    return Math.max(n, row.cells.reduce(function (m, c) {
+                        return m + c.colspan;
+                    }, 0));
+                }, 1);
+                var width = contentW - block.indent;
+                // Column widths by longest cell content, bounded.
+                var weights = [];
+                for (var i = 0; i < cols; i++) weights.push(1);
+                block.rows.forEach(function (row) {
+                    var col = 0;
+                    row.cells.forEach(function (cell) {
+                        var text = cell.runs.map(function (r) {
+                            return r.text || '';
+                        }).join('');
+                        var w = Math.min(60, Math.max(4, text.length));
+                        for (var k = 0; k < cell.colspan; k++) {
+                            weights[col + k] = Math.max(weights[col + k],
+                                w / cell.colspan);
+                        }
+                        col += cell.colspan;
+                    });
+                });
+                var totalWeight = weights.reduce(function (a, b) {
+                    return a + b;
+                }, 0);
+                var colW = weights.map(function (w) {
+                    return width * w / totalWeight;
+                });
+                var headerRows = block.rows.filter(function (r) {
+                    return r.header;
+                });
+                function rowHeight(row) {
+                    var maxLines = 1;
+                    var col = 0;
+                    row.cells.forEach(function (cell) {
+                        var w = 0;
+                        for (var k = 0; k < cell.colspan; k++) w += colW[col + k];
+                        col += cell.colspan;
+                        cell._lines = pdfWrapRuns(cell.runs, w - 10, 10.5);
+                        maxLines = Math.max(maxLines, cell._lines.length);
+                    });
+                    return maxLines * 13.5 + 7;
+                }
+                function drawRow(row, height) {
+                    var x = left + block.indent;
+                    var col = 0;
+                    row.cells.forEach(function (cell) {
+                        var w = 0;
+                        for (var k = 0; k < cell.colspan; k++) w += colW[col + k];
+                        col += cell.colspan;
+                        var ry = pageH - y - height;
+                        if (cell.header) {
+                            ops().push('0.93 g ' + pdfNum(x) + ' ' +
+                                pdfNum(ry) + ' ' + pdfNum(w) + ' ' +
+                                pdfNum(height) + ' re f\n');
+                        }
+                        ops().push('0.55 g 0.6 w ' + pdfNum(x) + ' ' +
+                            pdfNum(ry) + ' ' + pdfNum(w) + ' ' +
+                            pdfNum(height) + ' re S\n0 g\n');
+                        cell._lines.forEach(function (line, li) {
+                            drawLine(line, x + 5, w - 10, 'left',
+                                     y + 13 + li * 13.5);
+                        });
+                        x += w;
+                    });
+                    y += height;
+                }
+                if (y > top) y += 6;
+                block.rows.forEach(function (row, rowIndex) {
+                    var height = rowHeight(row);
+                    if (y > top && y + height > bottom) {
+                        newPage();
+                        if (!row.header) {
+                            headerRows.forEach(function (hr) {
+                                drawRow(hr, rowHeight(hr));
+                            });
+                        }
+                    }
+                    drawRow(row, height);
+                    void rowIndex;
+                });
+                y += 8;
+            }
+            blocks.forEach(function (block) {
+                if (block.type === 'para') layoutPara(block);
+                else if (block.type === 'pre') layoutPre(block);
+                else if (block.type === 'image') layoutImage(block);
+                else if (block.type === 'table') layoutTable(block);
+                else if (block.type === 'hr') {
+                    ensure(14);
+                    y += 6;
+                    ops().push('0.6 g 0.8 w ' + pdfNum(left + block.indent) +
+                        ' ' + pdfNum(pageH - y) + ' m ' + pdfNum(right) +
+                        ' ' + pdfNum(pageH - y) + ' l S\n0 g\n');
+                    y += 8;
+                }
+            });
+            // Headers/footers last, when the page count is known.
+            pages.forEach(function (pageOps, index) {
+                var first = index === 0 && setup.differentFirstPage;
+                [['header', first ? setup.firstHeader : setup.header,
+                  Math.max(24, top - 16)],
+                 ['footer', first ? setup.firstFooter : setup.footer,
+                  pageH - Math.max(24, setup.margins.bottom * mm - 16)]]
+                .forEach(function (pair) {
+                    var hf = pair[1];
+                    if (!hf.text.trim()) return;
+                    var text = pdfCleanText(hf.text
+                        .replace(/\{page\}/g, String(index + 1))
+                        .replace(/\{pages\}/g, String(pages.length)));
+                    var fmt = { bold: false, italic: false, code: false,
+                                size: 9, color: [0.27, 0.27, 0.27] };
+                    var w = pdfTextWidth(text, fmt, 9);
+                    var x = hf.align === 'left' ? left
+                        : hf.align === 'right' ? right - w
+                        : (pageW - w) / 2;
+                    var saved = pages;
+                    void saved;
+                    pageOps.push('BT 0.27 g /F1 9 Tf 1 0 0 1 ' + pdfNum(x) +
+                        ' ' + pdfNum(pageH - pair[2]) + ' Tm (' +
+                        pdfEscapeString(text) + ') Tj ET\n0 g\n');
+                });
+            });
+            return { pages: pages, images: images,
+                     pageW: pageW, pageH: pageH };
+        }
+        /* Assemble the PDF file (xref table, no compression of the
+           text streams; images keep their own compression). */
+        function pdfAssemble(layout, title) {
+            var objects = []; // Uint8Array or latin1 string per object
+            function addObject(body) {
+                objects.push(body);
+                return objects.length; // 1-based object number
+            }
+            function streamObject(dict, bytes) {
+                var head = '<< ' + dict + ' /Length ' + bytes.length +
+                           ' >>\nstream\n';
+                var tail = '\nendstream';
+                var out = new Uint8Array(head.length + bytes.length +
+                                         tail.length);
+                for (var i = 0; i < head.length; i++) {
+                    out[i] = head.charCodeAt(i) & 0xFF;
+                }
+                out.set(bytes, head.length);
+                for (var j = 0; j < tail.length; j++) {
+                    out[head.length + bytes.length + j] =
+                        tail.charCodeAt(j) & 0xFF;
+                }
+                return addObject(out);
+            }
+            var fontIds = {};
+            [['r', 'Times-Roman'], ['b', 'Times-Bold'],
+             ['i', 'Times-Italic'], ['bi', 'Times-BoldItalic'],
+             ['c', 'Courier'], ['cb', 'Courier-Bold']].forEach(function (f) {
+                fontIds[f[0]] = addObject('<< /Type /Font /Subtype /Type1 ' +
+                    '/BaseFont /' + f[1] + ' /Encoding /WinAnsiEncoding >>');
+            });
+            var imageIds = layout.images.map(function (info) {
+                return streamObject('/Type /XObject /Subtype /Image' +
+                    ' /Width ' + info.width + ' /Height ' + info.height +
+                    ' /ColorSpace /' + info.colorSpace +
+                    ' /BitsPerComponent ' + info.bits +
+                    ' /Filter /' + info.filter + info.decode, info.stream);
+            });
+            var resources = '<< /Font << ' +
+                Object.keys(PDF_FONT_NAMES).map(function (key) {
+                    return '/' + PDF_FONT_NAMES[key] + ' ' +
+                        fontIds[key] + ' 0 R';
+                }).join(' ') + ' >>' +
+                (imageIds.length ? ' /XObject << ' + imageIds.map(
+                    function (id, i) { return '/Im' + i + ' ' + id + ' 0 R'; }
+                ).join(' ') + ' >>' : '') + ' /ProcSet [/PDF /Text /ImageB' +
+                ' /ImageC /ImageI] >>';
+            // Reserve the Pages object number, then page objects.
+            var pagesId = objects.length + 1;
+            objects.push(null);
+            var pageIds = layout.pages.map(function (pageOps) {
+                var content = pageOps.join('');
+                var bytes = new Uint8Array(content.length);
+                for (var i = 0; i < content.length; i++) {
+                    bytes[i] = content.charCodeAt(i) & 0xFF;
+                }
+                var contentId = streamObject('', bytes);
+                return addObject('<< /Type /Page /Parent ' + pagesId +
+                    ' 0 R /MediaBox [0 0 ' + pdfNum(layout.pageW) + ' ' +
+                    pdfNum(layout.pageH) + '] /Resources ' + resources +
+                    ' /Contents ' + contentId + ' 0 R >>');
+            });
+            objects[pagesId - 1] = '<< /Type /Pages /Kids [' +
+                pageIds.map(function (id) { return id + ' 0 R'; }).join(' ') +
+                '] /Count ' + pageIds.length + ' >>';
+            var catalogId = addObject('<< /Type /Catalog /Pages ' +
+                                      pagesId + ' 0 R >>');
+            var now = new Date();
+            function pad(n) { return ('0' + n).slice(-2); }
+            var stamp = 'D:' + now.getFullYear() + pad(now.getMonth() + 1) +
+                pad(now.getDate()) + pad(now.getHours()) +
+                pad(now.getMinutes()) + pad(now.getSeconds());
+            var infoId = addObject('<< /Title (' +
+                pdfEscapeString(pdfCleanText(title || 'Document')) +
+                ') /Producer (LenaOS Writer native PDF exporter) ' +
+                '/Creator (LenaOS Writer) /CreationDate (' + stamp +
+                ') /ModDate (' + stamp + ') >>');
+            var chunks = [], offsets = [0], length = 0;
+            function push(bytes) { chunks.push(bytes); length += bytes.length; }
+            function pushText(text) {
+                var bytes = new Uint8Array(text.length);
+                for (var i = 0; i < text.length; i++) {
+                    bytes[i] = text.charCodeAt(i) & 0xFF;
+                }
+                push(bytes);
+            }
+            pushText('%PDF-1.4\n%\xE2\xE3\xCF\xD3\n');
+            objects.forEach(function (body, index) {
+                offsets.push(length);
+                pushText((index + 1) + ' 0 obj\n');
+                if (typeof body === 'string') pushText(body);
+                else push(body);
+                pushText('\nendobj\n');
+            });
+            var xrefAt = length;
+            var xref = 'xref\n0 ' + (objects.length + 1) +
+                '\n0000000000 65535 f \n';
+            for (var i = 1; i <= objects.length; i++) {
+                xref += ('0000000000' + offsets[i]).slice(-10) +
+                        ' 00000 n \n';
+            }
+            xref += 'trailer\n<< /Size ' + (objects.length + 1) +
+                ' /Root ' + catalogId + ' 0 R /Info ' + infoId +
+                ' 0 R >>\nstartxref\n' + xrefAt + '\n%%EOF\n';
+            pushText(xref);
+            var out = new Uint8Array(length), at = 0;
+            chunks.forEach(function (chunk) {
+                out.set(chunk, at); at += chunk.length;
+            });
+            return out;
+        }
+        function pdfExportHtml(html, pageSetup, title) {
+            var setup = pdfNormaliseSetup(pageSetup);
+            var blocks = pdfFlatten(pdfParseHtml(html));
+            if (!title) {
+                var heading = blocks.filter(function (b) {
+                    return b.type === 'para' && b.keepNext;
+                })[0];
+                title = heading ? heading.runs.map(function (r) {
+                    return r.text || '';
+                }).join('').trim() : 'Document';
+            }
+            return pdfAssemble(pdfLayout(blocks, setup), title);
+        }
+        function pdfExportJdoc(jdoc, title) {
+            var data = typeof jdoc === 'string' ? JSON.parse(jdoc) : jdoc;
+            if (!data || typeof data.content !== 'string') {
+                throw new Error('Document file has no string "content" field');
+            }
+            return pdfExportHtml(data.content, data.pageSetup, title);
+        }
+        /*PDF-EXPORT-END*/
 
         /* ---- ODT (OpenDocument Text) export / import ----
            Hand-rolled, no library: a zip writer that deflates entries with
@@ -1629,7 +2762,8 @@
                 textStyles: {}, textStyleXml: [],
                 paraStyles: {}, paraStyleXml: [],
                 listStyleXml: [], tableStyleXml: [], cellStyles: {}, cellStyleXml: [],
-                pictures: [], counters: { T: 0, P: 0, L: 0, Table: 0, Cell: 0, Image: 0 }
+                pictures: [], counters: { T: 0, P: 0, L: 0, Table: 0, Cell: 0, Image: 0 },
+                tracked: [], commentSeq: 0
             };
 
             function textStyleName(fmt) {
@@ -1780,6 +2914,35 @@
                     if (child.nodeType !== 1) return;
                     if (child.classList && child.classList.contains('check-box')) return;
                     var tag = child.tagName;
+                    if (tag === 'INS' || tag === 'DEL') {
+                        var cid = 'ct' + (ctx.tracked.length + 1);
+                        ctx.tracked.push({ id: cid,
+                            kind: tag === 'INS' ? 'insertion' : 'deletion',
+                            author: child.getAttribute('data-author') || 'Unknown',
+                            date: child.getAttribute('data-date') || '',
+                            deletedHtml: tag === 'DEL' ? inlineToOdf(child, fmt) : '' });
+                        if (tag === 'INS')
+                            out += '<text:change-start text:change-id="' + cid + '"/>' +
+                                inlineToOdf(child, fmt) +
+                                '<text:change-end text:change-id="' + cid + '"/>';
+                        else
+                            out += '<text:change text:change-id="' + cid + '"/>';
+                        return;
+                    }
+                    if (tag === 'SPAN' && child.classList &&
+                        child.classList.contains('comment')) {
+                        var cname = 'comment' + (++ctx.commentSeq);
+                        out += '<office:annotation-start office:name="' + cname + '"/>' +
+                            inlineToOdf(child, fmt) +
+                            '<office:annotation-end office:name="' + cname + '"/>' +
+                            '<office:annotation office:name="' + cname + '">' +
+                            '<dc:creator>' + escapeXML(child.getAttribute('data-author') || 'Unknown') + '</dc:creator>' +
+                            (child.getAttribute('data-date')
+                                ? '<dc:date>' + escapeXML(child.getAttribute('data-date')) + '</dc:date>' : '') +
+                            '<text:p>' + escapeXML(child.getAttribute('data-comment') || '') + '</text:p>' +
+                            '</office:annotation>';
+                        return;
+                    }
                     if (tag === 'BR') { out += '<text:line-break/>'; return; }
                     if (tag === 'IMG') { out += pictureXml(child); return; }
                     var childFmt = deriveFmt(fmt, child);
@@ -1824,8 +2987,11 @@
                 if (opts.pre) fmt.preserve = true; // Preformatted Text style carries the font
                 var inner = (opts.prefix || '') + inlineToOdf(el, fmt);
                 if (heading) {
+                    var bid = el.getAttribute && el.getAttribute('id');
+                    var bookmark = bid && /^toc-/.test(bid)
+                        ? '<text:bookmark text:name="' + escapeXML(bid) + '"/>' : '';
                     return '<text:h text:outline-level="' + heading + '" text:style-name="' +
-                        styleName + '">' + inner + '</text:h>';
+                        styleName + '">' + bookmark + inner + '</text:h>';
                 }
                 return inner
                     ? '<text:p text:style-name="' + styleName + '">' + inner + '</text:p>'
@@ -2009,6 +3175,21 @@
                     } else if (tag === 'PRE') {
                         out += paraToOdf(child, { pre: true, baseFmt: opts.baseFmt,
                                                   prefix: childOpts.prefix });
+                    } else if (tag === 'DIV' && child.classList &&
+                               child.classList.contains('toc')) {
+                        var entries = '';
+                        Array.prototype.forEach.call(child.querySelectorAll('p'), function (pp) {
+                            var a = pp.querySelector('a');
+                            if (!a) return;
+                            entries += '<text:p><text:a xlink:type="simple" xlink:href="' +
+                                escapeXML(a.getAttribute('href') || '#') + '">' +
+                                escapeXML(a.textContent) + '</text:a></text:p>';
+                        });
+                        out += '<text:table-of-content text:name="Contents">' +
+                            '<text:table-of-content-source text:outline-level="3"/>' +
+                            '<text:index-body><text:index-title>' +
+                            '<text:p>Contents</text:p></text:index-title>' +
+                            entries + '</text:index-body></text:table-of-content>';
                     } else if (tag === 'DIV' &&
                                child.querySelector('p,div,h1,h2,h3,h4,h5,h6,ul,ol,table,blockquote,pre,hr')) {
                         out += blocksToOdf(child, childOpts);
@@ -2022,6 +3203,22 @@
 
             var bodyXml = blocksToOdf(doc.body, {});
             if (!bodyXml) bodyXml = '<text:p/>';
+            if (ctx.tracked.length) {
+                var regions = ctx.tracked.map(function (t) {
+                    var info = '<office:change-info><dc:creator>' + escapeXML(t.author) +
+                        '</dc:creator>' +
+                        (t.date ? '<dc:date>' + escapeXML(t.date) + '</dc:date>' : '') +
+                        '</office:change-info>';
+                    return '<text:changed-region xml:id="' + t.id + '">' +
+                        (t.kind === 'insertion'
+                            ? '<text:insertion>' + info + '</text:insertion>'
+                            : '<text:deletion>' + info + '<text:p>' + t.deletedHtml +
+                              '</text:p></text:deletion>') +
+                        '</text:changed-region>';
+                }).join('');
+                bodyXml = '<text:tracked-changes>' + regions +
+                    '</text:tracked-changes>' + bodyXml;
+            }
             var automaticStyles = ctx.paraStyleXml.join('') + ctx.textStyleXml.join('') +
                 ctx.listStyleXml.join('') + ctx.tableStyleXml.join('') + ctx.cellStyleXml.join('');
             var ns = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' +
@@ -2478,6 +3675,32 @@
 
                 var skipped = { images: 0, tracked: 0, notes: 0, annotations: 0,
                                 objects: 0, shapes: 0 };
+                // Tracked-change regions + annotations, by id/name.
+                var changeRegions = {};
+                odfDescendants(contentDoc, 'changed-region').forEach(function (region) {
+                    var id = odfAttr(region, 'id');
+                    var del = odfDescendants(region, 'deletion')[0];
+                    var creator = odfDescendants(region, 'creator')[0];
+                    var date = odfDescendants(region, 'date')[0];
+                    changeRegions[id] = {
+                        kind: del ? 'deletion' : 'insertion',
+                        author: creator ? creator.textContent : '',
+                        date: date ? date.textContent : '',
+                        deletedText: del ? odfDescendants(del, 'p')
+                            .map(function (pp) { return pp.textContent; }).join(' ') : ''
+                    };
+                });
+                var annotations = {};
+                odfDescendants(contentDoc, 'annotation').forEach(function (ann) {
+                    var creator = odfDescendants(ann, 'creator')[0];
+                    var date = odfDescendants(ann, 'date')[0];
+                    annotations[odfAttr(ann, 'name') || ''] = {
+                        author: creator ? creator.textContent : '',
+                        date: date ? date.textContent : '',
+                        text: odfDescendants(ann, 'p')
+                            .map(function (pp) { return pp.textContent; }).join('\n')
+                    };
+                });
 
                 function imageHtml(frame) {
                     var images = odfDescendants(frame, 'image');
@@ -2546,12 +3769,41 @@
                         } else if (local === 'note') {
                             skipped.notes++;
                         } else if (local === 'annotation') {
-                            skipped.annotations++;
+                            // Range comments are wrapped by
+                            // annotation-start/end; a lone annotation
+                            // becomes a comment on a marker.
+                            if (!odfAttr(child, 'name'))
+                                out += '<span class="comment" data-comment="' +
+                                    escapeHTML(odfDescendants(child, 'p')
+                                        .map(function (pp) { return pp.textContent; }).join(' ')) +
+                                    '">\u{1F4AC}</span>';
+                        } else if (local === 'annotation-start') {
+                            var ann = annotations[odfAttr(child, 'name')] || {};
+                            out += '<span class="comment" data-author="' +
+                                escapeHTML(ann.author || '') + '" data-date="' +
+                                escapeHTML(ann.date || '') + '" data-comment="' +
+                                escapeHTML(ann.text || '') + '">';
+                        } else if (local === 'annotation-end') {
+                            out += '</span>';
+                        } else if (local === 'change-start') {
+                            var reg = changeRegions[odfAttr(child, 'change-id')] || {};
+                            out += '<ins class="track-ins" data-author="' +
+                                escapeHTML(reg.author || '') + '" data-date="' +
+                                escapeHTML(reg.date || '') + '">';
+                        } else if (local === 'change-end') {
+                            out += '</ins>';
+                        } else if (local === 'change') {
+                            var reg2 = changeRegions[odfAttr(child, 'change-id')] || {};
+                            if (reg2.kind === 'deletion')
+                                out += '<del class="track-del" data-author="' +
+                                    escapeHTML(reg2.author || '') + '" data-date="' +
+                                    escapeHTML(reg2.date || '') + '">' +
+                                    escapeHTML(reg2.deletedText || '') + '</del>';
                         } else if (local === 'object' || local === 'object-ole' ||
                                    local === 'plugin') {
                             skipped.objects++;
                         } else if (local === 'tracked-changes' || local === 'deletion') {
-                            skipped.tracked++;
+                            // Regions already mapped above; not content.
                         } else if (/^(bookmark|reference-mark|soft-page-break|sequence|ruby-text)/.test(local)) {
                             // Structural markers: no visible text of their own.
                         } else {
@@ -2737,12 +3989,21 @@
                         } else if (local === 'table') {
                             out += tableFromOdf(child);
                         } else if (local === 'tracked-changes') {
-                            skipped.tracked++;
+                            // Mapped to ins/del inline; not content itself.
+                        } else if (local === 'table-of-content') {
+                            var tocEntries = '';
+                            odfDescendants(child, 'a').forEach(function (a) {
+                                tocEntries += '<p class="toc-1"><a href="' +
+                                    escapeHTML(odfAttr(a, 'href') || '#') + '">' +
+                                    escapeHTML(a.textContent) + '</a></p>';
+                            });
+                            out += '<div class="toc" id="toc" contenteditable="false">' +
+                                '<p class="toc-title">Contents</p>' + tocEntries + '</div>';
                         } else if (local === 'frame') {
                             var img = imageHtml(child);
                             if (img) out += '<p>' + img + '</p>';
                         } else if (local === 'section' || local === 'text-box' ||
-                                   local === 'index-body' || local === 'table-of-content' ||
+                                   local === 'index-body' ||
                                    local === 'illustration-index' || local === 'user-index') {
                             out += blocksFromOdf(child);
                         } else if (local === 'forms' || local === 'sequence-decls' ||
@@ -2805,7 +4066,12 @@
                 normalisePageSetup: normalisePageSetup,
                 pageDimensionsMm: pageDimensionsMm,
                 printCssForPageSetup: printCssForPageSetup,
-                parseDocumentFile: parseDocumentFile
+                parseDocumentFile: parseDocumentFile,
+                acceptTrackedChanges: acceptTrackedChanges,
+                rejectTrackedChanges: rejectTrackedChanges,
+                stripComments: stripComments,
+                extractHeadings: extractHeadings,
+                buildTocHTML: buildTocHTML, upsertTOC: upsertTOC
             };
         }
 
@@ -3025,6 +4291,148 @@
             }
             saveSelection();
             markDirty();
+        }
+        /* ---- Tracked changes / comments / TOC UI ---- */
+        var tracking = false;
+        var trackAuthor = '';
+        function nowIso() { return new Date().toISOString().replace(/\.\d+Z$/, ''); }
+        function ensureAuthor() {
+            if (!trackAuthor)
+                trackAuthor = prompt('Your name (shown on tracked changes/comments):', '') || 'Author';
+            return trackAuthor;
+        }
+        function toggleTracking() {
+            tracking = !tracking;
+            if (tracking) ensureAuthor();
+            var btn = document.getElementById('trackToggle');
+            if (btn) btn.classList.toggle('active', tracking);
+            setStatus(tracking ? 'Tracking changes as ' + trackAuthor
+                               : 'Tracking off');
+            editor.focus();
+        }
+        editor.addEventListener('beforeinput', function (e) {
+            if (!tracking) return;
+            var sel = window.getSelection();
+            if (!sel.rangeCount || !editor.contains(sel.anchorNode)) return;
+            var range = sel.getRangeAt(0);
+            if (e.inputType === 'insertText' && e.data) {
+                e.preventDefault();
+                if (!range.collapsed) range.deleteContents();
+                var ins = document.createElement('ins');
+                ins.className = 'track-ins';
+                ins.setAttribute('data-author', trackAuthor);
+                ins.setAttribute('data-date', nowIso());
+                ins.textContent = e.data;
+                // Merge with a directly preceding insertion.
+                var prev = range.startContainer.nodeType === 3 &&
+                    range.startOffset === 0
+                    ? range.startContainer.previousSibling
+                    : null;
+                if (prev && prev.nodeType === 1 && prev.tagName === 'INS') {
+                    prev.textContent += e.data;
+                    range.setStartAfter(prev);
+                } else {
+                    range.insertNode(ins);
+                    range.setStartAfter(ins);
+                }
+                range.collapse(true);
+                sel.removeAllRanges(); sel.addRange(range);
+                saveSelection(); markDirty();
+            } else if ((e.inputType === 'deleteContentBackward' ||
+                        e.inputType === 'deleteContentForward') && range.collapsed) {
+                var node = range.startContainer;
+                if (node.nodeType !== 3) return;
+                var offset = range.startOffset;
+                var idx = e.inputType === 'deleteContentBackward' ? offset - 1 : offset;
+                if (idx < 0 || idx >= node.nodeValue.length) return;
+                e.preventDefault();
+                var parentIns = node.parentElement &&
+                    node.parentElement.closest('ins.track-ins');
+                if (parentIns) {
+                    // Deleting own tracked insertion just removes it.
+                    node.nodeValue = node.nodeValue.slice(0, idx) +
+                        node.nodeValue.slice(idx + 1);
+                    range.setStart(node, idx);
+                } else {
+                    var del = document.createElement('del');
+                    del.className = 'track-del';
+                    del.setAttribute('data-author', trackAuthor);
+                    del.setAttribute('data-date', nowIso());
+                    del.textContent = node.nodeValue[idx];
+                    var after = node.splitText(idx + 1);
+                    node.nodeValue = node.nodeValue.slice(0, idx);
+                    after.parentNode.insertBefore(del, after);
+                    range.setStartBefore(del);
+                }
+                range.collapse(true);
+                sel.removeAllRanges(); sel.addRange(range);
+                saveSelection(); markDirty();
+            }
+        });
+        function acceptAllTracked() {
+            editor.innerHTML = acceptTrackedChanges(editor.innerHTML);
+            markDirty(); setStatus('All tracked changes accepted');
+        }
+        function rejectAllTracked() {
+            editor.innerHTML = rejectTrackedChanges(editor.innerHTML);
+            markDirty(); setStatus('All tracked changes rejected');
+        }
+        function addComment() {
+            restoreSelection();
+            var sel = window.getSelection();
+            if (!sel.rangeCount || sel.isCollapsed ||
+                !editor.contains(sel.anchorNode)) {
+                setStatus('Select the text to comment on first');
+                return;
+            }
+            var text = prompt('Comment:', '');
+            if (!text) return;
+            ensureAuthor();
+            var range = sel.getRangeAt(0);
+            var span = document.createElement('span');
+            span.className = 'comment';
+            span.setAttribute('data-author', trackAuthor);
+            span.setAttribute('data-date', nowIso());
+            span.setAttribute('data-comment', text);
+            try { range.surroundContents(span); }
+            catch (err) {
+                span.appendChild(range.extractContents());
+                range.insertNode(span);
+            }
+            markDirty(); setStatus('Comment added');
+        }
+        function listComments() {
+            var comments = editor.querySelectorAll('.comment');
+            if (!comments.length) { setStatus('No comments'); return; }
+            var lines = Array.prototype.map.call(comments, function (c, i) {
+                return (i + 1) + '. ' + (c.getAttribute('data-author') || '') +
+                    ': ' + (c.getAttribute('data-comment') || '') +
+                    (c.getAttribute('data-resolved') ? ' (resolved)' : '');
+            });
+            alert(lines.join('\n'));
+        }
+        editor.addEventListener('click', function (e) {
+            var c = e.target.closest ? e.target.closest('.comment') : null;
+            if (!c) return;
+            var action = prompt(
+                (c.getAttribute('data-author') || '') + ': ' +
+                (c.getAttribute('data-comment') || '') +
+                '\n\nType "resolve" to resolve, "delete" to remove the comment, or Cancel:', '');
+            if (action === 'resolve') {
+                c.setAttribute('data-resolved', '1'); markDirty();
+            } else if (action === 'delete') {
+                var parent = c.parentNode;
+                while (c.firstChild) parent.insertBefore(c.firstChild, c);
+                c.remove(); markDirty();
+            }
+        });
+        function insertTOC() {
+            if (!extractHeadings(editor.innerHTML).length) {
+                setStatus('Add headings first — the contents list is built from them');
+                return;
+            }
+            editor.innerHTML = upsertTOC(sanitizeHTML(editor.innerHTML));
+            markDirty(); setStatus('Table of contents updated');
         }
         function toggleChecklist() {
             restoreSelection();
@@ -3339,6 +4747,8 @@
             markClean();
             setStatus('Document saved as ' + currentFileName);
         }
+        window.LenaWriterPdf = { exportHtml: pdfExportHtml,
+                                 exportJdoc: pdfExportJdoc };
         function exportDocument(format) {
             if (!format) return;
             var base = baseName(currentFileName);
@@ -3366,6 +4776,17 @@
             } else if (format === 'txt') {
                 download(base + '.txt', htmlToText(content), 'text/plain');
                 setStatus('Exported as ' + base + '.txt');
+            } else if (format === 'pdf') {
+                // Native exporter above: own layout/PDF writer, no
+                // print dialog and no external library.
+                try {
+                    var pdfBytes = pdfExportHtml(content, pageSetup, base);
+                    download(base + '.pdf', pdfBytes, 'application/pdf');
+                    setStatus('Exported as ' + base + '.pdf');
+                } catch (err) {
+                    setStatus('PDF export failed: ' + err.message);
+                    alert('PDF export failed: ' + err.message);
+                }
             } else if (format === 'odt') {
                 // Compressed entries (mimetype stored first); zipDeflate
                 // itself falls back to stored when compression is unavailable.

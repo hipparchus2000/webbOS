@@ -59,6 +59,10 @@ pub struct FrameRef {
     /// Presentation timestamp in milliseconds.
     pub timestamp_ms: i64,
     pub keyframe: bool,
+    /// Matroska invisible flag (altref frames): decoded for
+    /// reference but not displayed; its timestamp is the
+    /// future frame it predicts, so it is out of order.
+    pub invisible: bool,
     /// Byte range of the frame payload in the input.
     pub start: usize,
     pub len: usize,
@@ -375,6 +379,7 @@ impl Demux {
         let flags = data[pos + 2];
         pos += 3;
         let keyframe = flags & 0x80 != 0;
+        let invisible = flags & 0x08 != 0;
         let lacing = (flags >> 1) & 0x03;
         let ts_units = cluster_ts as i64 + rel_ts;
         let timestamp_ms = ts_units * (self.timestamp_scale_ns as i64) / 1_000_000;
@@ -472,6 +477,7 @@ impl Demux {
                     track,
                     timestamp_ms,
                     keyframe,
+                    invisible,
                     start: pos,
                     len: size,
                 });

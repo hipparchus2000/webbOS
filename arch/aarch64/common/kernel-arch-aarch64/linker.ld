@@ -74,10 +74,13 @@ SECTIONS
     . = ALIGN(4096);
     __bss_end = .;
 
-    /* Stack space - 128KB for kernel (matches entry SP 0x500000) */
+    /* Stack space - 512 KiB; entry SP = __stack_top (the entry
+     * code used to set a fixed 0x800000, which the full kernel's
+     * .rodata grew across — see kernel/src/arch/aarch64/linker.ld).
+     * Same reservation size as the full kernel. */
     . = ALIGN(4096);
     __stack_bottom = .;
-    . += 128 * 1024;
+    . += 512 * 1024;
     __stack_top = .;
 
     /* Heap space - 4MB for kernel */
@@ -87,6 +90,13 @@ SECTIONS
     __heap_end = .;
 
     __kernel_end = .;
+
+    /* Image + stack + heap reservation must stay below the
+     * fixed heap window at 0x1000000 (see the full kernel's
+     * linker script for the 0x800000 stack/.rodata collision
+     * this guards against). */
+    ASSERT(__kernel_end <= 0x1000000,
+           "kernel image + stack/heap reservation reached 0x1000000")
 
     /DISCARD/ : {
         *(.comment)

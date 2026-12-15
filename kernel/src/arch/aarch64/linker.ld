@@ -20,12 +20,18 @@
  *     sized from RAM at boot, not a link-time reservation.
  *   - The stack reservation is 512 KiB (the x86 kernel stack size;
  *     the desktop/browser recursion that sized it there exists here
- *     too). The entry code sets SP to the fixed top 0x800000
- *     (arch/aarch64/common/kernel-arch-aarch64/constants.rs), above
- *     this reservation; the reservation exists so the segment
- *     memsz accounts for stack space and the bootloader zeroes it,
- *     and so __stack_bottom/__stack_top stay meaningful if the
- *     entry ever switches to the symbol.
+ *     too), and the entry code sets SP to __stack_top. It used to
+ *     set a fixed top, 0x800000, above this reservation — until
+ *     bundle2 grew .rodata (0x7A6000..0x8CE000, 15 Dec 2026 Pi 5
+ *     build) across 0x800000 and the stack grew down through live
+ *     .rodata, corrupting &str fat pointers (Notepad/Terminal
+ *     memchr fault on a garbage pointer). The symbol moves with
+ *     the image; the ASSERT below keeps the reservation below the
+ *     heap window, so further growth fails the link loudly
+ *     instead of corrupting memory at runtime. Note the
+ *     reservation is not inside any PT_LOAD memsz, so the
+ *     bootloader neither zeroes nor bounds-checks it — this
+ *     ASSERT is the guard.
  *
  * Identity-mapped (no higher-half offset): the MMU runs the
  * Stage 55 TTBR0 identity map, so every address is physical.
@@ -78,14 +84,21 @@ SECTIONS
     . = ALIGN(4096);
     __bss_end = .;
 
-    /* Stack space reservation — 512 KiB (see note above; the
-     * entry SP is the fixed 0x800000). */
+    /* Stack space reservation — 512 KiB; entry SP = __stack_top
+     * (see note above). */
     . = ALIGN(4096);
     __stack_bottom = .;
     . += 512 * 1024;
     __stack_top = .;
 
     __kernel_end = .;
+
+    /* The stack must stay below the fixed heap window at
+     * 0x1000000 (kernel/src/common/mm/ HEAP_START). If image
+     * growth pushes it there, fail the link — do not move the
+     * stack back to a fixed address inside the image. */
+    ASSERT(__stack_top <= 0x1000000,
+           "kernel image + stack reservation reached the heap window at 0x1000000")
 
     /DISCARD/ : {
         *(.comment)
