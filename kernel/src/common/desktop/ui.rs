@@ -391,7 +391,7 @@ impl DesktopUI {
             ("Tasks", 'K', Some("system/icons/taskmanager_icon_64.png"), "taskmanager"),
             ("Users", 'U', Some("system/icons/usermanager_icon_64.png"), "usermanager"),
             ("Paint", 'P', Some("system/icons/paint_icon_64.png"), "paint"),
-            ("Settings", 'S', None, "settings"),
+            ("Settings", 'S', Some("system/icons/settings_gear.png"), "settings"),
             ("App Store", 'A', Some("system/icons/appstore_icon_64.png"), "appstore"),
         ];
         self.dock_icons = defs
@@ -1071,7 +1071,8 @@ impl DesktopUI {
                     }
                 }
             }
-            // Terminal stays monospace (#86): fixed-width is
+            // Terminal stays monospace (#86) but anti-aliased:
+            // fixed-width is
             // correct here — columns align and the prompt cursor
             // is placed by `prompt.len() * 8`.
             AppKind::Terminal => {
@@ -1088,17 +1089,17 @@ impl DesktopUI {
                 let mut ly = content_y + 8;
                 for line in app.term_lines.iter().skip(start).take(max_lines) {
                     let shown: String = line.chars().take(((w as i32 - 24) / 8) as usize).collect();
-                    driver.draw_text(&shown, x + 12, ly, palette::text_black(), 1);
+                    driver.draw_text_mono_aa(&shown, x + 12, ly, palette::text_black(), 1);
                     ly += 14;
                 }
                 if scroll > 0 {
-                    driver.draw_text(
+                    driver.draw_text_mono_aa(
                         "^ scrolled back - PgDn to return (Up/Down: history)",
                         x + 12, ly, 0xFF666666, 1);
                 } else {
                     let prompt = format!("{} $ {}", app.term_cwd, app.term_input);
-                    driver.draw_text(&prompt, x + 12, ly, palette::text_black(), 1);
-                    driver.draw_text("_", x + 12 + (prompt.len() as i32) * 8, ly, palette::text_black(), 1);
+                    driver.draw_text_mono_aa(&prompt, x + 12, ly, palette::text_black(), 1);
+                    driver.draw_text_mono_aa("_", x + 12 + (prompt.len() as i32) * 8, ly, palette::text_black(), 1);
                 }
                 // Scrollbar: only when there is more than a
                 // screenful. The thumb shows where the visible
@@ -1122,7 +1123,7 @@ impl DesktopUI {
                         crate::mm::allocator::used_heap(),
                         crate::mm::allocator::free_heap()),
                     x + 12, content_y + 8, palette::text_black(), 1);
-                // Task table header/rows stay monospace (#86):
+                // Task table header/rows stay monospace (#86), AA:
                 // the columns are aligned by character position.
                 // Heap bar
                 let used = crate::mm::allocator::used_heap() as u64;
@@ -1130,13 +1131,13 @@ impl DesktopUI {
                 let frac = if used+free>0 { (used*300/(used+free)) as u32 } else {0};
                 driver.fill_rect(x+400, content_y+6, 300, 10, 0xFFE8E8E8);
                 driver.fill_rect(x+400, content_y+6, frac.min(300), 10, 0xFF4A90D9);
-                driver.draw_text("PID  PPID State Name        Thr Child", x + 12, content_y + 28, palette::text_black(), 1);
+                driver.draw_text_mono_aa("PID  PPID State Name        Thr Child", x + 12, content_y + 28, palette::text_black(), 1);
                 let mut ly = content_y + 48;
                 for p in procs.iter().take(((content_h - 56) / 20) as usize) {
                     if app.selected_pid == Some(p.pid) {
                         driver.fill_rect(x + 8, ly - 2, w - 16, 18, 0xFFCCE5FF);
                     }
-                    driver.draw_text(
+                    driver.draw_text_mono_aa(
                         &format!("{:>3}  {:>4} {:<5} {:<11} {:>3} {:>5}", p.pid,
                             p.parent.map(|v| format!("{}",v)).unwrap_or_else(|| String::from("-")),
                             p.state, p.name, p.threads, p.children),
@@ -1164,15 +1165,15 @@ impl DesktopUI {
                 self.app_toolbar_button(driver, x, y, 3, "Admin");
                 driver.draw_text_prop(&app.user_status, x + 380, y + 44, 0xFF666666, 1);
                 let users = crate::users::list_users();
-                // User table header/rows stay monospace (#86),
+                // User table header/rows stay monospace (#86), AA,
                 // same reason as the task table.
-                driver.draw_text("ID    Username      Type   Status    Home", x + 12, content_y + 8, palette::text_black(), 1);
+                driver.draw_text_mono_aa("ID    Username      Type   Status    Home", x + 12, content_y + 8, palette::text_black(), 1);
                 let mut ly = content_y + 28;
                 for u in users.iter().take(((content_h - 56) / 20) as usize) {
                     if app.selected_user == Some(u.id) {
                         driver.fill_rect(x + 8, ly - 2, w - 16, 18, 0xFFCCE5FF);
                     }
-                    driver.draw_text(
+                    driver.draw_text_mono_aa(
                         &format!("{:<5} {:<13} {:<6} {:<9} {}",
                             u.id, u.username,
                             if u.is_admin { "admin" } else { "user" },
@@ -1491,6 +1492,12 @@ impl DesktopUI {
         // embedded_icons.rs); the single-letter fallback below only
         // runs if no icon matches the path.
         let icon_drawn = if let Some(ref path) = icon.icon_path {
+            if path.contains("settings") {
+                // Settings: procedural gear (draw_gear_icon),
+                // not the old single-letter 'S' fallback.
+                self.draw_gear_icon(driver, icon.x, icon.y, icon.width, icon.height);
+                return self.draw_dock_label(driver, icon);
+            }
             // (path fragment, icon data, width, height)
             let art: Option<(&[u8], u32, u32)> = if path.contains("globe") {
                 Some((embedded_icons::GLOBE_ICON_DATA,
@@ -1544,14 +1551,70 @@ impl DesktopUI {
 
         // Fallback to character display if no icon was drawn
         if !icon_drawn {
-            let char_x = icon.x + (icon.width as i32 / 2) - 8;
-            let char_y = icon.y + (icon.height as i32 / 2) - 8;
-            driver.draw_char(icon.icon_char, char_x, char_y, palette::text_black(), 2);
+            let label = alloc::string::String::from(icon.icon_char);
+            driver.draw_text_px(&label, icon.x + (icon.width as i32 / 2) - 7,
+                                icon.y + (icon.height as i32 / 2) - 11,
+                                palette::text_black(), 22.0);
         }
 
-        // Label (below icon)
+        self.draw_dock_label(driver, icon);
+    }
+
+    fn draw_dock_label(&self, driver: &mut VesaDriver, icon: &Icon) {
+        // Label (below icon), AA proportional font.
         let label_x = icon.x + (icon.width as i32 / 2) - (crate::drivers::vesa::prop_text_width(&icon.label, 1) / 2);
         driver.draw_text_prop(&icon.label, label_x, icon.y + icon.height as i32 + 4, palette::text_white(), 1);
+    }
+
+    /// Settings gear icon, drawn procedurally with 4x4
+    /// supersampling (anti-aliased edges at any tile size):
+    /// slate rounded tile, light gear = disc + 8 teeth
+    /// (4 axes, both signs; projections only, no trig),
+    /// centre hole showing the tile colour.
+    fn draw_gear_icon(&self, driver: &mut VesaDriver, x: i32, y: i32, w: u32, h: u32) {
+        driver.fill_rounded_rect(x + 1, y + 1, w - 2, h - 2, 8, 0xFF54626E);
+        let gear: u32 = 0xFFF2F5F7;
+        // (cos, sin) for 0, 45, 90, 135 degrees.
+        const AXES: [(f32, f32); 4] = [
+            (1.0, 0.0), (0.7071, 0.7071), (0.0, 1.0), (-0.7071, 0.7071),
+        ];
+        let inside = |dx: f32, dy: f32| -> bool {
+            let r2 = dx * dx + dy * dy;
+            if r2 < 0.30 * 0.30 { return false; } // centre hole
+            if r2 < 0.66 * 0.66 { return true; }  // gear body
+            for (c, s) in AXES {
+                let u = dx * c + dy * s;   // along tooth axis
+                let v = -dx * s + dy * c;  // across tooth
+                if u.abs() > 0.55 && u.abs() < 0.92 && v.abs() < 0.17 {
+                    return true;
+                }
+            }
+            false
+        };
+        for py in 0..h as i32 {
+            for px in 0..w as i32 {
+                let mut hits = 0u32;
+                for sy in 0..4 {
+                    for sx in 0..4 {
+                        // Normalised coords: centre 0, tile edge +-1.
+                        let dx = ((px as f32 + (sx as f32 + 0.5) / 4.0) / w as f32) * 2.0 - 1.0;
+                        let dy = ((py as f32 + (sy as f32 + 0.5) / 4.0) / h as f32) * 2.0 - 1.0;
+                        if inside(dx, dy) { hits += 1; }
+                    }
+                }
+                if hits == 0 { continue; }
+                let a = hits * 255 / 16;
+                let (sx, sy) = (x + px, y + py);
+                if sx < 0 || sy < 0 { continue; }
+                let dst = driver.get_pixel(sx as u32, sy as u32);
+                let blend = |fg: u32, bg: u32| (fg * a + bg * (255 - a)) / 255;
+                let out = 0xFF000000
+                    | (blend((gear >> 16) & 0xFF, (dst >> 16) & 0xFF) << 16)
+                    | (blend((gear >> 8) & 0xFF, (dst >> 8) & 0xFF) << 8)
+                    | blend(gear & 0xFF, dst & 0xFF);
+                driver.set_pixel(sx as u32, sy as u32, out);
+            }
+        }
     }
 
     /// Draw an RGBA icon scaled down to fit a box (never scaled up),
@@ -1651,9 +1714,9 @@ impl DesktopUI {
         // (white on the desktop background now that the white
         // square is gone — issue #3).
         if !icon_drawn {
-            let char_x = icon.x + (icon.width as i32 / 2) - 16;
-            let char_y = icon.y + 12;
-            driver.draw_char(icon.icon_char, char_x, char_y, palette::text_white(), 4);
+            let label = alloc::string::String::from(icon.icon_char);
+            driver.draw_text_px(&label, icon.x + (icon.width as i32 / 2) - 12,
+                                icon.y + 10, palette::text_white(), 36.0);
         }
 
         // Label (below icon)

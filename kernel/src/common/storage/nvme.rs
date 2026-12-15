@@ -6,7 +6,8 @@ use alloc::boxed::Box;
 
 use crate::storage::{BlockDevice, StorageError};
 use crate::drivers::pci;
-use crate::mm::virt_to_phys_u64;
+use crate::mm::virt_to_phys;
+use webbos_shared::types::VirtAddr;
 use crate::println;
 
 /// NVMe PCI class/subclass
@@ -107,6 +108,9 @@ pub struct NvmeController {
     sector_size: u64,
     model: [u8; 40],
     serial: [u8; 20],
+    /// Added to every DMA address (Pi 5 external PCIe inbound
+    /// window: PCI 0x1000000000 -> RAM 0). 0 on x86.
+    dma_offset: u64,
 }
 
 // SAFETY: NVMe types are only accessed from a single thread
@@ -152,7 +156,17 @@ impl NvmeController {
             sector_size: 512,
             model: [0; 40],
             serial: [0; 20],
+            dma_offset: 0,
         })
+    }
+
+    fn dma_addr(&self, addr: u64) -> u64 {
+        // Real translation, not offset arithmetic: the heap is
+        // not at PHYSICAL_MEMORY_OFFSET+phys (that gave ASQ
+        // 0x100009000 with 512 MiB RAM in QEMU, 15 Dec 2026).
+        let phys = virt_to_phys(VirtAddr::new(addr))
+            .map(|p| p.as_u64()).unwrap_or(addr);
+        phys + self.dma_offset
     }
 
     /// Initialize controller
@@ -179,11 +193,11 @@ impl NvmeController {
         }
 
         // Configure admin queues
-        let aqa = ((4096 / 16 - 1) << 16) | (4096 / 64 - 1); // 64 entries each
+        let aqa = (63 << 16) | 63; // 64 entries each (256-entry CQ rejected: Invalid Queue Size, QEMU)
         self.write_reg(REG_AQA, aqa);
         
-        let asq_phys = virt_to_phys_u64(self.admin_sq as u64);
-        let acq_phys = virt_to_phys_u64(self.admin_cq as u64);
+        let asq_phys = self.dma_addr(self.admin_sq as u64);
+        let acq_phys = self.dma_addr(self.admin_cq as u64);
         
         self.write_reg64(REG_ASQ, asq_phys);
         self.write_reg64(REG_ACQ, acq_phys);
@@ -206,18 +220,22 @@ impl NvmeController {
             }
         }
 
-        // Identify controller
-        self.identify_controller()?;
+        println!("[nvme] ready, ASQ 0x{:x} ACQ 0x{:x}", asq_phys, acq_phys);
+        self.identify_controller().map_err(|e| { println!("[nvme] identify controller failed {:?}", e); e })?;
 
+        // Set Features: Number of Queues (FID 07h), request
+        // 1 IO SQ + 1 IO CQ (0-based). Required before Create
+        // IO CQ on QEMU (else Invalid Queue Size).
+        let _ = self.submit_admin_cmd(0x09, 0, [0, 0], 0x07, 0);
         // Create I/O completion queue
-        self.create_io_cq()?;
+        self.create_io_cq().map_err(|e| { println!("[nvme] create io cq failed {:?}", e); e })?;
 
         // Create I/O submission queue
-        self.create_io_sq()?;
+        self.create_io_sq().map_err(|e| { println!("[nvme] create io sq failed {:?}", e); e })?;
 
         // Identify namespace 1
         self.namespace_id = 1;
-        self.identify_namespace()?;
+        self.identify_namespace().map_err(|e| { println!("[nvme] identify ns failed {:?}", e); e })?;
 
         Ok(())
     }
@@ -303,6 +321,7 @@ impl NvmeController {
                     let sct = (status >> 9) & 0x07;
                     
                     if sc != 0 || sct != 0 {
+                        println!("[nvme] completion error sct={} sc={} cid={}", sct, sc, result.cid);
                         return Err(StorageError::IoError);
                     }
 
@@ -325,7 +344,7 @@ impl NvmeController {
         self.submit_admin_cmd(
             CMD_IDENTIFY,
             0,
-            [virt_to_phys_u64(buffer as u64), 0],
+            [self.dma_addr(buffer as u64), 0],
             CNS_CONTROLLER,
             0
         )?;
@@ -334,15 +353,11 @@ impl NvmeController {
         unsafe {
             let data = core::slice::from_raw_parts(buffer, 4096);
             
-            // Model number (bytes 24-63)
-            for i in 0..40 {
-                self.model[i] = data[63 - i * 2 + (i % 2) * 1];
-            }
-            
-            // Serial number (bytes 4-23)
-            for i in 0..20 {
-                self.serial[i] = data[23 - i * 2 + (i % 2) * 1];
-            }
+            // Model number (bytes 24-63), serial (bytes 4-23):
+            // plain ASCII fields. (Previous index arithmetic
+            // underflowed at i>=32 and panicked, 15 Dec 2026.)
+            self.model.copy_from_slice(&data[24..64]);
+            self.serial.copy_from_slice(&data[4..24]);
         }
 
         Ok(())
@@ -355,7 +370,7 @@ impl NvmeController {
         self.submit_admin_cmd(
             CMD_IDENTIFY,
             self.namespace_id,
-            [virt_to_phys_u64(buffer as u64), 0],
+            [self.dma_addr(buffer as u64), 0],
             CNS_NAMESPACE,
             0
         )?;
@@ -382,14 +397,14 @@ impl NvmeController {
 
     /// Create I/O completion queue
     fn create_io_cq(&mut self) -> Result<(), StorageError> {
-        let cq_phys = virt_to_phys_u64(self.io_cq as u64);
+        let cq_phys = self.dma_addr(self.io_cq as u64);
         
         self.submit_admin_cmd(
             CMD_CREATE_CQ,
             0,
             [cq_phys, 0],
-            ((4096 / 16 - 1) << 16) | 1, // Size | Queue ID
-            0x0001_0001 // Interrupts enabled, physically contiguous
+            (63 << 16) | 1, // Size (64 entries) | Queue ID
+            0x0000_0001 // IV=0, IEN=0 (polled), physically contiguous
         )?;
 
         Ok(())
@@ -397,13 +412,13 @@ impl NvmeController {
 
     /// Create I/O submission queue
     fn create_io_sq(&mut self) -> Result<(), StorageError> {
-        let sq_phys = virt_to_phys_u64(self.io_sq as u64);
+        let sq_phys = self.dma_addr(self.io_sq as u64);
         
         self.submit_admin_cmd(
             CMD_CREATE_SQ,
             0,
             [sq_phys, 0],
-            ((4096 / 64 - 1) << 16) | 1, // Size | Queue ID
+            (63 << 16) | 1, // Size (64 entries) | Queue ID
             (1 << 16) | 1 // CQ ID | Physically contiguous
         )?;
 
@@ -427,7 +442,7 @@ impl NvmeController {
             (*entry).opcode = CMD_READ;
             (*entry).cid = tail as u16;
             (*entry).nsid = self.namespace_id;
-            (*entry).dptr = [virt_to_phys_u64(buf as u64), 0];
+            (*entry).dptr = [self.dma_addr(buf as u64), 0];
             (*entry).cdw10 = (lba & 0xFFFFFFFF) as u32;
             (*entry).cdw11 = ((lba >> 32) & 0xFFFFFFFF) as u32;
             (*entry).cdw12 = (count as u32) - 1; // 0-based count
@@ -461,7 +476,7 @@ impl NvmeController {
             (*entry).opcode = CMD_WRITE;
             (*entry).cid = tail as u16;
             (*entry).nsid = self.namespace_id;
-            (*entry).dptr = [virt_to_phys_u64(buf as u64), 0];
+            (*entry).dptr = [self.dma_addr(buf as u64), 0];
             (*entry).cdw10 = (lba & 0xFFFFFFFF) as u32;
             (*entry).cdw11 = ((lba >> 32) & 0xFFFFFFFF) as u32;
             (*entry).cdw12 = (count as u32) - 1;
@@ -611,6 +626,34 @@ impl BlockDevice for NvmeNamespace {
     }
 }
 
+/// Pi route: initialise an NVMe controller already enumerated
+/// by board PCIe bring-up (BAR assigned, MEM+BME on), at a CPU
+/// MMIO base, with a DMA address offset. Registers namespace 1
+/// as a block device. Returns false if no controller answers.
+pub fn init_at(cpu_base: u64, dma_offset: u64) -> bool {
+    let cap = unsafe { core::ptr::read_volatile(cpu_base as *const u32) };
+    if cap == 0 || cap == 0xFFFF_FFFF {
+        println!("[nvme] no controller at 0x{:x} (CAP 0x{:08x})", cpu_base, cap);
+        return false;
+    }
+    if let Some(mut controller) = NvmeController::new(cpu_base as *mut u8) {
+        controller.dma_offset = dma_offset;
+        if controller.init().is_ok() {
+            println!("[nvme] namespace 1: {} sectors ({} MB)",
+                controller.sector_count,
+                (controller.sector_count * controller.sector_size) / (1024 * 1024));
+            let ns = NvmeNamespace::from_controller(&mut controller, 1);
+            // Leak the controller: namespace holds a raw pointer
+            // to it (same pattern as x86 init()).
+            core::mem::forget(controller);
+            crate::storage::register_device(Box::new(ns));
+            return true;
+        }
+        println!("[nvme] controller init failed at 0x{:x}", cpu_base);
+    }
+    false
+}
+
 /// Initialize NVMe controller
 pub fn init() {
     println!("[nvme] Probing for NVMe controllers...");
@@ -622,14 +665,25 @@ pub fn init() {
         // Read BAR0
         let bar0 = device.read_config(0x10);
         let base_addr = if bar0 & 1 == 0 {
-            (bar0 & 0xFFFFFFF0) as u64
+            // 64-bit memory BAR: high dword in BAR1.
+            let bar1 = device.read_config(0x14) as u64;
+            ((bar0 & 0xFFFFFFF0) as u64) | (bar1 << 32)
         } else {
             println!("[nvme] Unexpected I/O BAR");
             return;
         };
-
-        // Map memory
-        let nvme_base = (base_addr + crate::mm::PHYSICAL_MEMORY_OFFSET) as *mut u8;
+        if base_addr == 0 {
+            println!("[nvme] BAR0 unassigned");
+            return;
+        }
+        // Enable memory space + bus mastering (firmware may not).
+        let cmd = device.read_config(0x04);
+        device.write_config(0x04, cmd | 0x6);
+        println!("[nvme] BAR0 phys 0x{:x}", base_addr);
+        let nvme_base = match crate::mm::map_mmio(base_addr, 0x4000) {
+            Some(v) => v as *mut u8,
+            None => { println!("[nvme] MMIO map failed"); return; }
+        };
 
         if let Some(mut controller) = NvmeController::new(nvme_base) {
             if controller.init().is_ok() {
@@ -647,6 +701,7 @@ pub fn init() {
 
                 // Create namespace device
                 let ns = NvmeNamespace::from_controller(&mut controller, 1);
+                core::mem::forget(controller); // ns holds raw ptr
                 crate::storage::register_device(Box::new(ns));
             } else {
                 println!("[nvme] Failed to initialize controller");

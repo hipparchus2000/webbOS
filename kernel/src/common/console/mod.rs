@@ -74,6 +74,11 @@ pub fn init() {
 /// this it would run as shell commands when the desktop exits and
 /// surprise the user. Only the serial port is drained — PS/2 keyboard
 /// input is the desktop's own and is untouched.
+/// One pending serial byte, if any (desktop serial input path).
+pub fn try_receive_serial() -> Option<u8> {
+    serial::try_receive()
+}
+
 pub fn flush_serial_input() -> usize {
     let mut n = 0;
     while serial::try_receive().is_some() {

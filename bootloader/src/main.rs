@@ -849,7 +849,24 @@ fn get_framebuffer_info() -> (FramebufferInfo, [DisplayMode; 32], u32, u32) {
         boot_println!("GOP mode {}: {}x{} stride {}", m.index, m.width, m.height, m.stride);
     }
 
-    if let Some((want_w, want_h)) = read_display_request() {
+    // HD-first default (Jeff, 15 Dec 2026): with no display.cfg
+    // request, prefer 1920x1080, else the largest mode that fits
+    // within 1920x1080. display.cfg still wins when present.
+    let display_request = read_display_request().or_else(|| {
+        let mut best: Option<(u32, u32)> = None;
+        for m in &modes[..count as usize] {
+            if m.width <= 1920 && m.height <= 1080 && m.width >= 640 && m.height >= 480 {
+                if best.map_or(true, |(bw, bh)| m.width * m.height > bw * bh) {
+                    best = Some((m.width, m.height));
+                }
+            }
+        }
+        if let Some((w, h)) = best {
+            boot_println!("HD-first default mode {}x{}", w, h);
+        }
+        best
+    });
+    if let Some((want_w, want_h)) = display_request {
         boot_println!("display.cfg requests {}x{}", want_w, want_h);
         let mut applied = false;
         for mode in &mode_objs {

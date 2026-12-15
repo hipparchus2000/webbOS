@@ -760,6 +760,70 @@ impl VesaDriver {
         }
     }
 
+    /// Anti-aliased monospace text: same 8*scale advance per
+    /// character as `draw_text` (terminal columns and table
+    /// alignment unchanged), but glyphs come from the AA atlas
+    /// (font_aa.rs), squeezed/centred into the fixed cell, and
+    /// alpha-blended. Glyphs with no atlas entry fall back to
+    /// the 8x8 bitmap, centred in the cell.
+    pub fn draw_text_mono_aa(&mut self, text: &str, x: i32, y: i32, color: u32, scale: u32) {
+        let mut cx = x;
+        for ch in text.chars() {
+            self.draw_char_mono_aa(ch, cx, y, color, scale);
+            cx += (8 * scale) as i32;
+        }
+    }
+
+    pub fn draw_char_mono_aa(&mut self, ch: char, x: i32, y: i32, color: u32, scale: u32) {
+        let cell = 8.0 * scale as f32;
+        if let Some(g) = font_aa::aa_glyph(ch) {
+            if g.w == 0 || g.h == 0 { return; }
+            let em = 11.0 * scale as f32;
+            let baseline = y as f32 + 9.0 * scale as f32;
+            let nat_w = g.w as f32 * em / 32.0;
+            let squeeze = if nat_w > cell - scale as f32 {
+                ((cell - scale as f32) / nat_w).max(0.4)
+            } else { 1.0 };
+            let gw = nat_w * squeeze;
+            let gh = g.h as f32 * em / 32.0;
+            let gx = x as f32 + (cell - gw) / 2.0;
+            let gy = baseline + g.top as f32 * em / 32.0;
+            for py in (gy as i32 - 1)..((gy + gh) as i32 + 1) {
+                for px in (gx as i32 - 1)..((gx + gw) as i32 + 1) {
+                    if px < 0 || py < 0 { continue; }
+                    let a = font_aa::aa_sample(g, (px as f32 + 0.5 - gx) / gw,
+                                               (py as f32 + 0.5 - gy) / gh);
+                    if a == 0 { continue; }
+                    let dst = self.get_pixel(px as u32, py as u32);
+                    let blend = |fg: u32, bg: u32| (fg * a + bg * (255 - a)) / 255;
+                    let out = 0xFF000000
+                        | (blend((color >> 16) & 0xFF, (dst >> 16) & 0xFF) << 16)
+                        | (blend((color >> 8) & 0xFF, (dst >> 8) & 0xFF) << 8)
+                        | blend(color & 0xFF, dst & 0xFF);
+                    self.set_pixel(px as u32, py as u32, out);
+                }
+            }
+            return;
+        }
+        if x < 0 || y < 0 { return; }
+        let bitmap = get_char_bitmap(ch);
+        for row in 0..8usize {
+            for col in 0..8usize {
+                if bitmap[row] & (1 << (7 - col)) != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            self.set_pixel(
+                                (x as u32) + (col as u32) * scale + sx,
+                                (y as u32) + (row as u32) * scale + sy,
+                                color
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Draw one character with the proportional font: the glyph is
     /// shifted left so its ink starts at `x`, and the caller advances
     /// by `prop_advance(ch) * scale`. Same bitmaps as `draw_char`,

@@ -229,7 +229,7 @@ impl TTBR1 {
     }
 }
 
-/// What to map: RAM as Normal, up to two Device windows (0 size =
+/// What to map: RAM as Normal, up to three Device windows (0 size =
 /// absent). Device bases must be 2 MB aligned (all three boards'
 /// windows are); `init` rounds the RAM size up and rounds a Device
 /// window's base down / end up, so a window is never under-mapped.
@@ -245,6 +245,14 @@ pub struct MapParams {
     pub extra_device_base: u64,
     /// Second Device window size, or 0 for none.
     pub extra_device_size: u64,
+    /// Third Device window base, or 0 for none (Pi 5 low AXI
+    /// window: SDHCI + PCIe root complexes).
+    pub extra2_device_base: u64,
+    /// Third Device window size, or 0 for none.
+    pub extra2_device_size: u64,
+    /// Fourth Device window base, or 0 (Pi 5 NVMe BAR window).
+    pub extra3_device_base: u64,
+    pub extra3_device_size: u64,
 }
 
 // Static page tables. They live at low physical addresses (the kernel
@@ -369,6 +377,18 @@ pub unsafe fn init(params: &MapParams) {
             &mut *l1,
             params.extra_device_base,
             params.extra_device_size,
+            DEVICE_FLAGS,
+        );
+        map_region(
+            &mut *l1,
+            params.extra2_device_base,
+            params.extra2_device_size,
+            DEVICE_FLAGS,
+        );
+        map_region(
+            &mut *l1,
+            params.extra3_device_base,
+            params.extra3_device_size,
             DEVICE_FLAGS,
         );
     }

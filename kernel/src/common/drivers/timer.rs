@@ -109,7 +109,26 @@ pub unsafe fn timer_interrupt() {
 pub fn read_rtc() -> RtcTime {
     #[cfg(target_arch = "aarch64")]
     {
-        return RtcTime { second: 0, minute: 0, hour: 0, day: 1, month: 1, year: 2000 };
+        // No CMOS RTC on Pi. Derive from the wall clock when it
+        // has been set (NTP); otherwise show uptime since
+        // midnight so the desktop clock at least advances
+        // instead of freezing at 00:00 (15 Dec 2026 Pi-emu find).
+        // Year stays 2000 in the uptime case, so rtc_unix()
+        // still reports untrusted/no-RTC to TLS.
+        use core::sync::atomic::Ordering;
+        let base = WALL_BASE_UNIX.load(Ordering::Relaxed);
+        if base != 0 {
+            let unix = base + (elapsed_ms().saturating_sub(
+                WALL_BASE_MS.load(Ordering::Relaxed))) / 1000;
+            return rtc_from_unix(unix);
+        }
+        let secs = elapsed_sec();
+        return RtcTime {
+            second: (secs % 60) as u8,
+            minute: ((secs / 60) % 60) as u8,
+            hour: ((secs / 3600) % 24) as u8,
+            day: 1, month: 1, year: 2000,
+        };
     }
     #[cfg(target_arch = "x86_64")]
     unsafe {
@@ -252,6 +271,32 @@ pub fn print_stats() {
     let formatted = rtc.format();
     if let Ok(time_str) = core::str::from_utf8(&formatted) {
         println!("  RTC: {}", time_str);
+    }
+}
+
+/// Civil date/time (UTC) from Unix seconds (Howard Hinnant's
+/// civil_from_days). Used by the aarch64 read_rtc once NTP has
+/// set the wall clock.
+fn rtc_from_unix(unix: u64) -> RtcTime {
+    let days = (unix / 86400) as i64;
+    let secs = unix % 86400;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    RtcTime {
+        second: (secs % 60) as u8,
+        minute: ((secs / 60) % 60) as u8,
+        hour: (secs / 3600) as u8,
+        day: d as u8,
+        month: m as u8,
+        year: y as u16,
     }
 }
 

@@ -287,7 +287,7 @@ fn gfx_input_self_test() {
 
     // --- Graphics: mailbox framebuffer, 1024x768x32. ---
     let mut fb = crate::framebuffer::PiFramebuffer::new();
-    let fb_ok = match fb.init(board::Board::MAILBOX_BASE, 1024, 768, 32) {
+    let fb_ok = match fb.init_best(board::Board::MAILBOX_BASE, 32) {
         Ok(()) => {
             let bars_ok = fb.test_pattern();
             println!("[gfx] test pattern drawn, readback {}/7 colour bars OK", bars_ok);
@@ -476,6 +476,10 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
             peripheral_size: board::Board::PERIPHERAL_SIZE,
             extra_device_base: board::Board::EXTRA_DEVICE_BASE,
             extra_device_size: board::Board::EXTRA_DEVICE_SIZE,
+            extra2_device_base: board::Board::EXTRA2_DEVICE_BASE,
+            extra2_device_size: board::Board::EXTRA2_DEVICE_SIZE,
+            extra3_device_base: board::Board::EXTRA3_DEVICE_BASE,
+            extra3_device_size: board::Board::EXTRA3_DEVICE_SIZE,
         });
     }
     mmu_self_test();

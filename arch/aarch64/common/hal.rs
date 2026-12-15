@@ -46,6 +46,16 @@ pub trait Board {
     const EXTRA_DEVICE_BASE: u64;
     /// Size of the second Device window in bytes, or 0 if none.
     const EXTRA_DEVICE_SIZE: u64;
+    /// Third Device window base, or 0 if none. Pi 5 only: the
+    /// BCM2712 low AXI window at 0x1000000000 holding SDIO1/SDHCI
+    /// and the PCIe root complexes, separate from both the on-SoC
+    /// window (0x107C000000) and the RP1 window (0x1F00000000).
+    const EXTRA2_DEVICE_BASE: u64 = 0;
+    /// Size of the third Device window in bytes, or 0 if none.
+    const EXTRA2_DEVICE_SIZE: u64 = 0;
+    /// Fourth Device window (Pi 5 NVMe outbound BAR window).
+    const EXTRA3_DEVICE_BASE: u64 = 0;
+    const EXTRA3_DEVICE_SIZE: u64 = 0;
     /// PL011 UART0 base — the early/debug UART. On Pi 5 this is the
     /// BCM2712's own UART0 (0x107D001000); the GPIO-header UART lives
     /// behind RP1 and needs PCIe up first (see RP1_UART0_BASE).

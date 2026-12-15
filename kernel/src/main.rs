@@ -242,6 +242,10 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
                 peripheral_size: board::Board::PERIPHERAL_SIZE,
                 extra_device_base: board::Board::EXTRA_DEVICE_BASE,
                 extra_device_size: board::Board::EXTRA_DEVICE_SIZE,
+                extra2_device_base: board::Board::EXTRA2_DEVICE_BASE,
+                extra2_device_size: board::Board::EXTRA2_DEVICE_SIZE,
+                extra3_device_base: board::Board::EXTRA3_DEVICE_BASE,
+                extra3_device_size: board::Board::EXTRA3_DEVICE_SIZE,
             });
         }
         // MMU self-test: Normal RAM writable above the stack and
@@ -326,6 +330,8 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     // Initialize storage subsystem
     println!("\n[storage] Initializing...");
     storage::init();
+    #[cfg(all(target_arch = "aarch64", feature = "board-pi5"))]
+    pi5_nvme_probe();
 
     // Test direct disk access first
     println!("\n[fs] Testing direct disk access...");
@@ -410,7 +416,7 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
         } else {
         use crate::hal::Board as _;
         let mut fb = framebuffer::PiFramebuffer::new();
-        match fb.init(board::Board::MAILBOX_BASE, 1024, 768, 32) {
+        match fb.init_best(board::Board::MAILBOX_BASE, 32) {
             Ok(()) => {
                 let i = fb.info();
                 println!("[vesa] mailbox framebuffer {}x{} pitch={} @ 0x{:x}", i.width, i.height, i.pitch, i.addr);
@@ -528,6 +534,8 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     // Pi 3 USB is DWC2 (initialised above); Pi 4/5 xHCI is gated
     // on PCIe/RP1 bring-up — see docs/STAGE75-USB.md.
     println!("\n[usb] Initializing USB host...");
+    #[cfg(all(target_arch = "aarch64", feature = "board-pi5"))]
+    pi5_rp1_probe();
     drivers::usb::init();
     println!(
         "[usb] xHCI keyboard={} mouse={}",
@@ -627,6 +635,238 @@ fn pi_poll_key() -> Option<char> {
         }
     }
     None
+}
+
+/// Pi 5 RP1 PCIe probe + xHCI bring-up (15 Dec 2026, from the
+/// Ebiroll emulator assessment). Minimal brcmstb root-complex
+/// path: verify RC ID, read RP1 config via EXT_CFG, assign BARs
+/// in firmware layout (BAR1 PCI 0x80000000 = CPU 0x1F00000000,
+/// RAM identity DMA), enable MEM+BME, then hand RP1 xHCI to the
+/// existing polled driver. Every step is ID-gated: on real
+/// hardware where firmware reset the link (pciex4_reset default)
+/// or in the Unicorn emulator (no PCIe model) the IDs will not
+/// match and this skips cleanly. Full RC reset/PERSTB/SERDES
+/// sequence for real hardware is documented remaining work in
+/// docs/STAGE75-USB.md; Ebiroll raspi5 models link-up reset state.
+#[cfg(all(target_arch = "aarch64", feature = "board-pi5"))]
+fn pi5_rp1_probe() {
+    use core::ptr::{read_volatile, write_volatile};
+    let rc = board::PCIE_BASE as usize;
+    let rd = |off: usize| unsafe { read_volatile((rc + off) as *const u32) };
+    let wr = |off: usize, v: u32| unsafe { write_volatile((rc + off) as *mut u32, v) };
+    let rc_id = rd(0x00);
+    println!("[rp1] PCIe2 RC id 0x{:08x} status 0x{:08x}", rc_id, rd(0x4068));
+    if rc_id != 0x2712_14E4 {
+        println!("[rp1] no BCM2712 RC (emulator or link down); skipping RP1");
+        return;
+    }
+    // Downstream config via EXT_CFG. Secondary bus number is
+    // firmware-assigned (usually 1); scan a few buses for RP1
+    // rather than assuming, and log root bus numbers.
+    println!("[rp1] root buses 0x{:08x} cmd 0x{:08x}", rd(0x18), rd(0x04));
+    // Assign secondary/subordinate bus 1 before scanning:
+    // downstream config routing keys off these numbers.
+    wr(0x18, (rd(0x18) & 0xFF00_00FF) | (1 << 8) | (1 << 16));
+    let mut rp1_bus = 0u32;
+    for bus in 1..=4u32 {
+        wr(0x9000, bus << 20);
+        let id = rd(0x8000);
+        println!("[rp1] bus {} id 0x{:08x}", bus, id);
+        if id == 0x0001_1DE4 { rp1_bus = bus; break; }
+    }
+    if rp1_bus == 0 {
+        println!("[rp1] RP1 not answering (link reset by firmware?); skipping");
+        return;
+    }
+    // EXT_CFG_INDEX selects bus/devfn only; the config offset
+    // is the offset within the 4 KiB EXT_CFG_DATA window.
+    let cfg_rd = |off: usize| -> u32 {
+        wr(0x9000, rp1_bus << 20);
+        rd(0x8000 + off)
+    };
+    let cfg_wr = |off: usize, v: u32| {
+        wr(0x9000, rp1_bus << 20);
+        wr(0x8000 + off, v);
+    };
+    println!("[rp1] RP1 on bus {} class 0x{:08x}", rp1_bus, cfg_rd(0x08));
+    // Root port: secondary/subordinate bus 1, memory window
+    // 0x80000000..0x804FFFFF, MEM + bus-master enable.
+    let buses = rd(0x18);
+    wr(0x18, (buses & 0xFF00_00FF) | (rp1_bus << 8) | (rp1_bus << 16));
+    wr(0x20, 0x8040_8000);
+    wr(0x04, rd(0x04) | 0x6);
+    // RP1 BARs, firmware layout.
+    cfg_wr(0x10, 0x8041_0000); // BAR0 MSI-X table
+    cfg_wr(0x14, 0x8000_0000); // BAR1 peripherals 4 MiB
+    cfg_wr(0x18, 0x8040_0000); // BAR2 SRAM 64 KiB
+    cfg_wr(0x04, cfg_rd(0x04) | 0x6);
+    let gem_id = unsafe { read_volatile(board::RP1_ETHERNET_BASE as *const u32) };
+    let xhci_cap = unsafe { read_volatile(board::RP1_XHCI_BASE as *const u32) };
+    println!("[rp1] GEM ctrl 0x{:08x} xHCI cap 0x{:08x}", gem_id, xhci_cap);
+    if xhci_cap == 0 || xhci_cap == 0xFFFF_FFFF {
+        println!("[rp1] xHCI regs not answering; skipping USB");
+        return;
+    }
+    match drivers::usb::xhci::init_at(board::RP1_XHCI_BASE) {
+        Ok(()) => println!("[rp1] RP1 xHCI initialised"),
+        Err(e) => println!("[rp1] RP1 xHCI init failed: {:?}", e),
+    }
+}
+
+/// Pi 5 NVMe probe (15 Dec 2026): external PCIe x1 root complex
+/// (0x1000110000, M.2 HAT connector), same brcmstb EXT_CFG path
+/// as RP1. ID/class-gated (mass-storage NVMe class 0x010802):
+/// assigns BAR0 at PCI 0x80000000 = CPU 0x1B80000000, MEM+BME,
+/// then hands off to the existing NVMe driver with the Pi 5
+/// inbound DMA offset (+64 GiB). Skips cleanly in emulators
+/// (no x1 model in Ebiroll/Unicorn) and when firmware has not
+/// trained the link — full RC reset/PERST sequence is the same
+/// remaining real-hardware work as RP1 (docs/STAGE75-USB.md).
+#[cfg(all(target_arch = "aarch64", feature = "board-pi5"))]
+fn pi5_nvme_probe() {
+    use core::ptr::{read_volatile, write_volatile};
+    let rc = board::PCIE_X1_BASE as usize;
+    let rd = |off: usize| unsafe { read_volatile((rc + off) as *const u32) };
+    let wr = |off: usize, v: u32| unsafe { write_volatile((rc + off) as *mut u32, v) };
+    let rc_id = rd(0x00);
+    println!("[nvme-pi] PCIe x1 RC id 0x{:08x} status 0x{:08x}", rc_id, rd(0x4068));
+    if rc_id != 0x2712_14E4 {
+        println!("[nvme-pi] no BCM2712 x1 RC (emulator); skipping NVMe");
+        return;
+    }
+    wr(0x18, (rd(0x18) & 0xFF00_00FF) | (1 << 8) | (1 << 16));
+    let cfg_rd = |off: usize| -> u32 { wr(0x9000, 1 << 20); rd(0x8000 + off) };
+    let cfg_wr = |off: usize, v: u32| { wr(0x9000, 1 << 20); wr(0x8000 + off, v); };
+    let id = cfg_rd(0x00);
+    let class = cfg_rd(0x08) >> 8;
+    println!("[nvme-pi] downstream id 0x{:08x} class 0x{:06x}", id, class);
+    if id == 0xFFFF_FFFF || class != 0x010802 {
+        println!("[nvme-pi] no NVMe device (link down / empty slot); skipping");
+        return;
+    }
+    wr(0x20, 0x8040_8000); // root memory window 0x80000000..0x804FFFFF
+    wr(0x04, rd(0x04) | 0x6);
+    cfg_wr(0x10, board::NVME_PCI_BASE); // BAR0 low (64-bit BAR)
+    cfg_wr(0x14, 0);                    // BAR0 high
+    cfg_wr(0x04, cfg_rd(0x04) | 0x6);   // MEM + bus master
+    if storage::nvme::init_at(board::NVME_CPU_BASE, board::NVME_DMA_OFFSET) {
+        println!("[nvme-pi] NVMe registered as block device");
+    }
+}
+
+/// Serial desktop input (Pi, 15 Dec 2026): the PL011 console is
+/// a keyboard + mouse for the desktop, so emulators and serial
+/// terminals can drive it without USB HID. Plain bytes are keys
+/// (CR=Enter, DEL=Backspace); ESC [ A/B/C/D/H/F are arrows/Home/
+/// End; xterm SGR mouse `ESC [ < b ; x ; y M/m` (1-based pixel
+/// coordinates) injects absolute mouse state; a lone ESC (no
+/// following byte by the next poll) exits the desktop, matching
+/// the USB/PS2 ESC behaviour. State lives in statics so the
+/// parser survives across desktop-loop ticks.
+#[cfg(target_arch = "aarch64")]
+fn pi_poll_serial_key() -> Option<char> {
+    use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+    // state: 0 idle, 1 saw ESC, 2 in CSI (params in PARAMS)
+    static STATE: AtomicU32 = AtomicU32::new(0);
+    static ESC_TICK: AtomicU64 = AtomicU64::new(0);
+    static PARAM_LEN: AtomicU32 = AtomicU32::new(0);
+    static PARAMS: [AtomicU64; 3] = [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)];
+    static BUTTONS: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let byte = match crate::console::try_receive_serial() {
+            Some(b) => b,
+            None => {
+                // Lone ESC: give a following byte one tick
+                // (~25 ms) to arrive, then treat as ESC key.
+                if STATE.load(Ordering::Relaxed) == 1 {
+                    let now = crate::arch::interrupts::get_timer_ticks();
+                    if now > ESC_TICK.load(Ordering::Relaxed) + 25 {
+                        STATE.store(0, Ordering::Relaxed);
+                        return Some('\u{1b}');
+                    }
+                }
+                return None;
+            }
+        };
+        match STATE.load(Ordering::Relaxed) {
+            1 => {
+                if byte == b'[' {
+                    STATE.store(2, Ordering::Relaxed);
+                    PARAM_LEN.store(0, Ordering::Relaxed);
+                    continue;
+                }
+                STATE.store(0, Ordering::Relaxed);
+                return Some('\u{1b}');
+            }
+            2 => {
+                if (0x40..=0x7E).contains(&byte) {
+                    // CSI final byte.
+                    STATE.store(0, Ordering::Relaxed);
+                    let len = PARAM_LEN.load(Ordering::Relaxed) as usize;
+                    let mut params = [0u8; 24];
+                    for (i, w) in PARAMS.iter().enumerate() {
+                        params[i * 8..i * 8 + 8].copy_from_slice(&w.load(Ordering::Relaxed).to_le_bytes());
+                    }
+                    let text = core::str::from_utf8(&params[..len]).unwrap_or("");
+                    if let Some(rest) = text.strip_prefix('<') {
+                        // SGR mouse: b;x;y with M=press/motion, m=release
+                        let mut it = rest.split(';');
+                        let b: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                        let x: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+                        let y: i32 = it.next().and_then(|v| v.parse().ok()).unwrap_or(1);
+                        let mut btns = BUTTONS.load(Ordering::Relaxed);
+                        let bit = match b & 0x43 {
+                            0 => 0x01, 1 => 0x04, 2 => 0x02, _ => 0,
+                        };
+                        if byte == b'M' && b & 0x40 == 0 {
+                            btns |= bit;
+                        } else if byte == b'm' {
+                            btns &= !bit;
+                        }
+                        BUTTONS.store(btns, Ordering::Relaxed);
+                        drivers::input::inject_mouse_state(x - 1, y - 1, btns as u8);
+                        desktop::ui::update_mouse(x - 1, y - 1);
+                        continue;
+                    }
+                    let ascii = match byte {
+                        b'A' => drivers::input::KEY_UP,
+                        b'B' => drivers::input::KEY_DOWN,
+                        b'C' => drivers::input::KEY_RIGHT,
+                        b'D' => drivers::input::KEY_LEFT,
+                        b'H' => drivers::input::KEY_HOME,
+                        b'F' => drivers::input::KEY_END,
+                        _ => 0,
+                    };
+                    if ascii != 0 {
+                        return Some(ascii as char);
+                    }
+                    continue;
+                }
+                let len = PARAM_LEN.load(Ordering::Relaxed) as usize;
+                if len < 24 {
+                    let w = &PARAMS[len / 8];
+                    let shift = (len % 8) * 8;
+                    w.store((w.load(Ordering::Relaxed) & !(0xFFu64 << shift)) | ((byte as u64) << shift), Ordering::Relaxed);
+                    PARAM_LEN.store((len + 1) as u32, Ordering::Relaxed);
+                }
+                continue;
+            }
+            _ => {}
+        }
+        match byte {
+            0x1B => {
+                STATE.store(1, Ordering::Relaxed);
+                ESC_TICK.store(crate::arch::interrupts::get_timer_ticks(), Ordering::Relaxed);
+                continue;
+            }
+            b'\r' => return Some('\n'),
+            0x7F | 0x08 => return Some('\u{8}'),
+            0x09 => return Some('\t'),
+            0x03 => return Some('\u{3}'),
+            0x20..=0x7E => return Some(byte as char),
+            _ => continue,
+        }
+    }
 }
 
 /// Desktop event loop - handles mouse and keyboard input for desktop
@@ -767,6 +1007,23 @@ fn desktop_event_loop() {
                         keys[nkeys] = desktop::ui::KeyEvent {
                             ch: ascii,
                             ascii: if (ascii as u32) < 0x80 { ascii as u8 } else { 0 },
+                            keycode: 0,
+                            modifiers: 0,
+                            down: true,
+                        };
+                        nkeys += 1;
+                        continue;
+                    }
+                    #[cfg(target_arch = "aarch64")]
+                    if let Some(ascii) = pi_poll_serial_key() {
+                        nevents += 1;
+                        if ascii == '\u{1b}' && !browser::is_fullscreen() {
+                            println!("[desktop] ESC pressed (serial), exiting desktop mode");
+                            return;
+                        }
+                        keys[nkeys] = desktop::ui::KeyEvent {
+                            ch: ascii,
+                            ascii: if (ascii as u32) < 0x100 { ascii as u8 } else { 0 },
                             keycode: 0,
                             modifiers: 0,
                             down: true,

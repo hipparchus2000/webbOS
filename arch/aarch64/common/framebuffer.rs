@@ -155,6 +155,55 @@ impl PiFramebuffer {
         Ok(())
     }
 
+    /// HD-first initialisation (Jeff, 15 Dec 2026): ask the
+    /// firmware for the display's physical size first (that is
+    /// the EDID/config.txt-derived native mode on real hardware),
+    /// cap it at 1920x1080, and use it. If the query fails or
+    /// returns zero (emulators), try 1920x1080, then 1280x720,
+    /// then 1024x768. A smaller native panel keeps its native
+    /// mode rather than being upscaled by the firmware.
+    pub fn init_best(&mut self, mailbox_base: u64, bpp: u8) -> Result<(), FramebufferError> {
+        let mb = Mailbox::new(mailbox_base);
+        let mut buf = PropertyBuffer::new();
+        let native = {
+            let msg = buf.single_tag(tags::GET_PHYSICAL_SIZE, &[0, 0]);
+            match mb.call(msg) {
+                Ok(()) => {
+                    let (w, h) = (buf.value(0), buf.value(1));
+                    if w >= 640 && h >= 480 { Some((w, h)) } else { None }
+                }
+                Err(_) => None,
+            }
+        };
+        let mut candidates: [(u32, u32); 4] = [(1920, 1080), (1280, 720), (1024, 768), (0, 0)];
+        if let Some((w, h)) = native {
+            crate::println!("[pi_fb] Display native {}x{} (mailbox/EDID)", w, h);
+            // A real HD+ panel: match it (capped 1080p). A small
+            // reported size is usually an emulator/firmware
+            // default (Ebiroll reports 640x480) rather than a
+            // real panel, and VideoCore scales the framebuffer
+            // to the HDMI mode anyway — so still try 1080p
+            // first, with the reported size as a fallback.
+            if w >= 1280 {
+                candidates = [(w.min(1920), h.min(1080)), (1280, 720), (1024, 768), (0, 0)];
+            } else {
+                candidates = [(1920, 1080), (1280, 720), (w, h), (1024, 768)];
+            }
+        }
+        let mut last_err = FramebufferError::BadGeometry;
+        for (w, h) in candidates {
+            if w == 0 { break; }
+            match self.init(mailbox_base, w, h, bpp) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    crate::println!("[pi_fb] {}x{} failed ({:?}); falling back", w, h, e);
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     pub fn is_initialized(&self) -> bool {
         self.initialized
     }
@@ -335,7 +384,7 @@ impl PiFramebuffer {
         }
         // Identifying text.
         self.draw_text("LenaOS Pi framebuffer test", 16, (h * 3 / 4) as i32, 0xFFFF_FFFF, 2);
-        self.draw_text("1024x768 32bpp mailbox", 16, (h * 3 / 4 + 24) as i32, 0xFFFF_FFFF, 2);
+        self.draw_text("mailbox framebuffer 32bpp", 16, (h * 3 / 4 + 24) as i32, 0xFFFF_FFFF, 2);
         self.draw_text("colour bars + checker + text", 16, (h * 3 / 4 + 48) as i32, 0xFFFF_FFFF, 2);
         self.flush();
         // Readback verification: one pixel from the middle of each

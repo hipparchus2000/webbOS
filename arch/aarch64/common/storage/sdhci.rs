@@ -46,7 +46,7 @@
 //! interface), NOT on the SDHCI — that block is the WiFi SDIO on real
 //! Pi 3 hardware. Real-Pi-3 SD support needs a separate SDHOST driver
 //! (follow-up); on Pi 4 (`SDHCI_BASE` = EMMC2, 0xFE340000) and Pi 5
-//! (`SDHCI_BASE` = SDIO1, 0x107CFFF000) the SDHCI base IS the card
+//! (`SDHCI_BASE` = SDIO1, 0x1000FFF000) the SDHCI base IS the card
 //! slot, so this driver is the right one for real hardware there
 //! (unverified on hardware — QEMU has no raspi4b/raspi5 machine).
 

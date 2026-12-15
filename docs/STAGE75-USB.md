@@ -127,14 +127,26 @@ enumerated at hub enumeration time only), report-protocol HID
 ### Pi 5 Ethernet (RP1 Cadence GEM) and Pi 4/5 USB (xHCI)
 
 - Pi 5 Ethernet is a Cadence GEM in RP1 (`RP1_ETHERNET_BASE =
-  0x1F00100000`, now in the board file), and Pi 5 USB is RP1
-  xHCI (`RP1_XHCI_BASE = 0x1F02000000`, already recorded);
-  Pi 4 USB is a VL805 xHCI on PCIe. All three need the PCIe
-  root complex brought up first (link training, BAR assignment,
-  RP1/VL805 clocks and resets), and there is no QEMU model for
-  any of it. The xHCI core here is ready to reuse via
-  `init_at(mmio_base)`; bulk/isoch endpoints would still need
-  adding for UAC/mass-storage over xHCI.
+  0x1F00100000`), and Pi 5 USB is RP1 xHCI
+  (`RP1_XHCI_BASE = 0x1F00200000`); Pi 4 USB is a VL805 xHCI
+  on PCIe.
+- Update 15 Dec 2026: minimal brcmstb PCIe2 probe landed
+  (`pi5_rp1_probe` in kernel main): RC ID check, secondary-bus
+  assignment, EXT_CFG scan for RP1 (1de4:0001), firmware-layout
+  BARs, MEM+BME, then `xhci::init_at(0x1F00200000)`. Verified
+  in the Ebiroll QEMU fork (`-M raspi5`): RP1 found on bus 1,
+  xHCI enumerates a USB keyboard (slots=1 in that model, so a
+  second device fails slot allocation there). Every step is
+  ID-gated and skips cleanly with no PCIe model (own Unicorn
+  emulator) or a firmware-reset link.
+- Remaining for real Pi 5 hardware: full RC reset sequence
+  (rescal, bridge reset, PERSTB, SERDES_IDDQ, PHY quirks,
+  outbound/inbound windows) because firmware resets the x4
+  link by default (`pciex4_reset`); DMA cache-coherency check;
+  Cadence GEM driver (~600-900 LOC polled: RP1 clock/RGMII,
+  PHY reset GPIO32, MDIO addr 1, RGMII TX-delay trap, EEE off)
+  — not yet written, so Pi 5 Ethernet still does not work.
+  Pi 4 VL805 bring-up likewise remains.
 - Consequently Pi 4/5 audio out is also gated on that PCIe +
   xHCI-isoch work. Pi 3 audio out is done (UAC over DWC2).
 
