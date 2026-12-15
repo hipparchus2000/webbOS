@@ -55,6 +55,10 @@ pub struct SetupConfig {
     /// Fixed UTC offset in minutes (no DST; see module docs).
     pub tz_offset_min: i32,
     pub admin: String,
+    /// Bundle2 welcome checklist completed (wallpaper, companion,
+    /// Drive/SMB/WireGuard defaults, OSK). Pending after first boot
+    /// until `setup welcome` runs; never blocks login.
+    pub welcome_done: bool,
 }
 
 impl Default for SetupConfig {
@@ -65,6 +69,7 @@ impl Default for SetupConfig {
             timezone: String::from("UTC"),
             tz_offset_min: 0,
             admin: String::new(),
+            welcome_done: false,
         }
     }
 }
@@ -145,6 +150,8 @@ pub fn load() -> SetupConfig {
                 }
             }
             ("admin", v) => cfg.admin = String::from(v),
+            ("welcome", "done") => cfg.welcome_done = true,
+            ("welcome", "pending") => cfg.welcome_done = false,
             _ => {}
         }
     }
@@ -166,8 +173,13 @@ pub fn save(cfg: &SetupConfig) -> bool {
         SetupState::Absent => return false,
     };
     let text = format!(
-        "state={}\nhostname={}\ntimezone={}\ntz_offset_min={}\nadmin={}\n",
-        state, cfg.hostname, cfg.timezone, cfg.tz_offset_min, cfg.admin
+        "state={}\nhostname={}\ntimezone={}\ntz_offset_min={}\nadmin={}\nwelcome={}\n",
+        state,
+        cfg.hostname,
+        cfg.timezone,
+        cfg.tz_offset_min,
+        cfg.admin,
+        if cfg.welcome_done { "done" } else { "pending" }
     );
     crate::fs::boot_disk::write_file(SETUP_FILE, text.as_bytes())
 }
@@ -445,6 +457,7 @@ pub fn run_wizard() -> bool {
         timezone,
         tz_offset_min,
         admin: admin.clone(),
+        welcome_done: false,
     };
     if !save(&cfg) {
         println!("[setup] ERROR: admin created but {} could not be written; setup remains pending.", SETUP_FILE);
@@ -455,6 +468,7 @@ pub fn run_wizard() -> bool {
         cfg.hostname, cfg.timezone, cfg.tz_offset_min, cfg.admin
     );
     println!("[setup] Default accounts removed; log in as {}.", admin);
+    println!("[setup] Welcome checklist pending: after login run 'setup welcome' (wallpaper, phone companion, Drive/SMB/WireGuard defaults, on-screen keyboard).");
     true
 }
 
@@ -488,8 +502,13 @@ pub fn handle_command(rest: &str) {
         None | Some("status") => {
             let cfg = load();
             println!(
-                "[setup] state={:?} hostname={} timezone={} tz_offset_min={} admin={}",
-                cfg.state, cfg.hostname, cfg.timezone, cfg.tz_offset_min, cfg.admin
+                "[setup] state={:?} hostname={} timezone={} tz_offset_min={} admin={} welcome={}",
+                cfg.state,
+                cfg.hostname,
+                cfg.timezone,
+                cfg.tz_offset_min,
+                cfg.admin,
+                if cfg.welcome_done { "done" } else { "pending" }
             );
         }
         Some("run") => {
@@ -500,6 +519,32 @@ pub fn handle_command(rest: &str) {
             cfg.state = SetupState::Pending;
             if save(&cfg) {
                 println!("[setup] Setup re-armed: the wizard will run on next boot (and replace all accounts).");
+            } else {
+                println!("[setup] ERROR: could not write {}.", SETUP_FILE);
+            }
+        }
+        Some("welcome") => {
+            // Optional second phase. Deliberately non-blocking and
+            // choice-preserving: it reports current bundle2 state,
+            // keeps every network service at its safe default unless
+            // the user separately enables it, and marks the
+            // checklist done. Specific choices stay in their own
+            // commands (wallpaper/notify/drive/smb/wg/osk).
+            println!("[setup] Welcome to LenaOS. Current choices:");
+            println!("[setup]   wallpaper: {} (wallpaper list|set <preset>|file <path>|off)", crate::bundle2::wallpaper::describe());
+            println!("[setup]   phone notifications: {} (notify pair)", if crate::bundle2::notify::paired() { "paired" } else { "not paired" });
+            println!("[setup]   Drive mirror: {} (off by default; drive setup/auth/unlock/sync)", crate::bundle2::drive::settings_value());
+            println!("[setup]   SMB share: {} (smb enable)", if crate::bundle2::smb::enabled() { "on" } else { "off" });
+            println!("[setup]   WireGuard VPN: {} (wg genkey/setpeer/enable)", if crate::bundle2::wireguard::enabled() { "on" } else { "off" });
+            println!("[setup]   on-screen keyboard: {} (osk on/off)", if crate::bundle2::touch::osk_on() { "on" } else { "off" });
+            println!("[setup]   face+PIN: optional, both required (facepin status); photo-spoof caveat in docs/BUNDLE2.md");
+            let mut cfg = load();
+            if cfg.state == SetupState::Absent {
+                cfg.state = SetupState::Done;
+            }
+            cfg.welcome_done = true;
+            if save(&cfg) {
+                println!("[setup] Welcome checklist done.");
             } else {
                 println!("[setup] ERROR: could not write {}.", SETUP_FILE);
             }
@@ -536,7 +581,7 @@ pub fn handle_command(rest: &str) {
             _ => println!("Usage: setup timezone <Area/City|UTC>"),
         },
         _ => {
-            println!("Usage: setup [status|run|reset|hostname <name>|timezone <Area/City>]");
+            println!("Usage: setup [status|run|welcome|reset|hostname <name>|timezone <Area/City>]");
         }
     }
 }

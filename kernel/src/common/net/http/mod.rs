@@ -38,6 +38,9 @@ pub enum Method {
     Head,
     Options,
     Patch,
+    /// WebDAV/CalDAV (Bundle 1 sync).
+    Report,
+    Propfind,
 }
 
 impl Method {
@@ -50,6 +53,8 @@ impl Method {
             Method::Head => "HEAD",
             Method::Options => "OPTIONS",
             Method::Patch => "PATCH",
+            Method::Report => "REPORT",
+            Method::Propfind => "PROPFIND",
         }
     }
 }
@@ -657,13 +662,14 @@ impl Client {
                 } else {
                     (req.method, req.body.clone())
                 };
+                let headers = redirect_headers(req, &url);
                 let new_req = Request {
                     method,
                     initiator: redirect_initiator(req, &url),
                     top_level: req.top_level,
                     no_cookies: req.no_cookies,
                     url,
-                    headers: req.headers.clone(),
+                    headers,
                     body,
                     version: req.version,
                 };
@@ -730,13 +736,14 @@ impl Client {
                 } else {
                     (req.method, req.body.clone())
                 };
+                let headers = redirect_headers(req, &url);
                 let new_req = Request {
                     method,
                     initiator: redirect_initiator(req, &url),
                     top_level: req.top_level,
                     no_cookies: req.no_cookies,
                     url,
-                    headers: req.headers.clone(),
+                    headers,
                     body,
                     version: req.version,
                 };
@@ -883,6 +890,19 @@ fn redirect_initiator(req: &Request, next: &Url) -> Option<String> {
     } else {
         Some(alloc::format!("{}", req.url))
     }
+}
+
+
+/// Headers for a redirect hop: Authorization is stripped
+/// when the hop crosses to a different host (Bundle 1:
+/// CalDAV Basic credentials must never follow a redirect
+/// off-server; same rule browsers apply to fetch).
+fn redirect_headers(req: &Request, next: &Url) -> BTreeMap<String, String> {
+    let mut headers = req.headers.clone();
+    if !req.url.host.eq_ignore_ascii_case(&next.host) {
+        headers.retain(|k, _| !k.eq_ignore_ascii_case("authorization"));
+    }
+    headers
 }
 
 fn is_redirect(status: u16) -> bool {

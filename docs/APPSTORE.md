@@ -38,11 +38,17 @@ Launch apps: Unit Converter, Tip Splitter, Password
 Generator, Pomodoro Timer, Habit Tracker, Shopping List,
 Dice Roller, Metronome, Colour Picker, Morse Code.
 
-Honest gap: sha256 pins content but is not a signature.
-Curation is the trust root until catalog signing (OTA-style
-key, public half in kernel) lands before any third-party
-submissions.
+Catalog signing (Bundle 1, docs/BUNDLE1.md §2): provision
+`/STOREKEY.TXT` (ECDSA P-256 public key, separate from the
+OTA key) and `/STORE/CATALOG.TXT` must carry a valid
+`/STORE/CATALOG.SIG` or listing/installing refuses
+fail-closed; optional `#version=N` first line is
+anti-rollback-checked. No key = unsigned, curation is the
+trust root, and `store list` says so. Sign with
+`scripts/store-sign.py`. This is the precondition for any
+third-party submissions; none are accepted yet.
 
 Test: `python3 tests/app_store.py` (QEMU: store list,
+plus signed-catalog leg in `tests/bundle1_qemu.py`;
 install + hash verify, installed audit, remove, store page
 renders in LenaOS browser).

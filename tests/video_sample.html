@@ -1,0 +1,29 @@
+<!DOCTYPE html>
+<html>
+<head><title>LenaOS WebM/VP8 video test</title></head>
+<body style="background:#202830;color:#e8e8e8;font-family:sans-serif">
+<h1>WebM / VP8 video</h1>
+<p>Royalty-free VP8 in WebM, decoded in-tree. Click the
+controls to play/pause/seek, or use the buttons (JS
+play()/pause()/currentTime).</p>
+<video id="v" src="SAMPLE.WBM" width="640" height="480" controls></video>
+<p>
+<button onclick="document.getElementById('v').play()">Play</button>
+<button onclick="document.getElementById('v').pause()">Pause</button>
+<button onclick="document.getElementById('v').currentTime=2">Seek 2s</button>
+</p>
+<p id="state">state: ?</p>
+<script>
+var v = document.getElementById('v');
+function show() {
+  document.getElementById('state').textContent =
+    'state: paused=' + v.paused + ' t=' + v.currentTime +
+    ' dur=' + v.duration + ' ' + v.videoWidth + 'x' + v.videoHeight +
+    ' canPlay vp8=' + v.canPlayType('video/webm; codecs="vp8"') +
+    ' h264=' + JSON.stringify(v.canPlayType('video/mp4; codecs="avc1"'));
+}
+show();
+setInterval(show, 500);
+</script>
+</body>
+</html>

@@ -22,7 +22,7 @@ class VM:
     as IDE disks in order (index 0 = boot disk / kernel device 0,
     index 1 = primary slave / kernel device 1)."""
 
-    def __init__(self, drives, mem="512M", audio=False, log_path=None):
+    def __init__(self, drives, mem="512M", audio=False, log_path=None, hostfwd=None, extra_args=None):
         self.dir = tempfile.mkdtemp(prefix="lenaos-vm-")
         self.serial_path = os.path.join(self.dir, "serial.sock")
         self.monitor_path = os.path.join(self.dir, "monitor.sock")
@@ -31,10 +31,12 @@ class VM:
         cmd = ["qemu-system-x86_64", "-bios", OVMF,
                "-m", mem, "-smp", "1", "-cpu", "qemu64",
                "-display", "none",
-               "-netdev", "user,id=net0",
+               "-netdev", "user,id=net0" + "".join(
+                   f",hostfwd={rule}" for rule in (hostfwd or [])),
                "-device", "virtio-net-pci,netdev=net0,romfile=",  # pinned QEMU: no efi-virtio.rom
                "-serial", f"unix:{self.serial_path},server,nowait",
                "-monitor", f"unix:{self.monitor_path},server,nowait"]
+        cmd += list(extra_args or [])
         for i, path in enumerate(drives):
             cmd += ["-drive", f"format=raw,file={path},if=ide,index={i}"]
         if audio:

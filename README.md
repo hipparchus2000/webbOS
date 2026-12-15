@@ -364,7 +364,16 @@ Screenshots of all of the above are in the gallery above.
   SDHOST gate documented); IME basics (AltGr, dead keys,
   Ctrl+Shift+U) and the £ key path via Unicode key events;
   screen reader via Piper as an option. Pi 4/5 remain
-  build-only and real hardware is untested. No third-party apps by
+  build-only and real hardware is untested.
+- Video + Bluetooth (docs/VIDEO-BT.md): `<video>` WebM/VP8
+  playback (royalty-free, no H.264; key frames decoded,
+  inter frames held over, WebM audio silent for now) with
+  native controls and JS play/pause/seek; Bluetooth A2DP
+  source stack (HCI pairing, L2CAP/SDP/AVDTP, in-tree SBC
+  encoder, AVRCP basics, Settings Bluetooth tab) over the
+  USB HCI transport — fixture/ffmpeg-verified, gated on a
+  physical dongle + speaker for the over-air test. No
+  third-party apps by
   design — this is an appliance OS; local HTML5/CSS/JS single-page
   apps in its own browser are the only other thing it runs.
 

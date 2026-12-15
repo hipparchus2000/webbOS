@@ -150,20 +150,36 @@ pub struct BootInfoFrameAllocator {
     region_idx: usize,
     /// Byte offset from the start of that region of the next frame.
     region_offset: u64,
+    /// Physical range never handed out: the loaded kernel image.
+    /// The UEFI map can mark the tail of the image Available
+    /// (the bootloader reserves it page-wise, but the region
+    /// split rounds to the next MiB), so once the image grew
+    /// past 0x900000 the heap frames overwrote kernel BSS and
+    /// the allocator corrupted itself (video-bt stage, Dec 2026).
+    exclude_start: u64,
+    exclude_end: u64,
 }
 
 impl BootInfoFrameAllocator {
-    /// Create a FrameAllocator from the passed memory map.
+    /// Create a FrameAllocator from the passed memory map,
+    /// excluding the physical range `[exclude_start, exclude_end)`
+    /// (the kernel image) even where the map marks it Available.
     ///
     /// # Safety
     /// This function is unsafe because the caller must guarantee that the passed
     /// memory map is valid. The main requirement is that all frames that are marked
-    /// as `USABLE` in it are really unused.
-    pub unsafe fn init(memory_map: &'static [webbos_shared::types::MemoryRegion]) -> Self {
+    /// as `USABLE` in it are really unused, apart from the excluded range.
+    pub unsafe fn init(
+        memory_map: &'static [webbos_shared::types::MemoryRegion],
+        exclude_start: u64,
+        exclude_end: u64,
+    ) -> Self {
         BootInfoFrameAllocator {
             memory_map,
             region_idx: 0,
             region_offset: 0,
+            exclude_start,
+            exclude_end,
         }
     }
 
@@ -190,9 +206,14 @@ impl BootInfoFrameAllocator {
             }
             let addr = region.base.as_u64() + self.region_offset;
             self.region_offset += PAGE_SIZE as u64;
+            // Never hand out a frame intersecting the kernel image,
+            // however the map labels it (see exclude_start).
+            if addr < self.exclude_end && addr + PAGE_SIZE as u64 > self.exclude_start {
+                continue;
+            }
             // Stage 74: no heap-hole skip any more — the heap
             // window moved above the offset map (mm HEAP_START),
-            // so every available frame is usable wherever it is.
+            // so every other available frame is usable wherever it is.
             return Some(PhysFrame::containing_address(PhysAddr::new(addr)));
         }
     }

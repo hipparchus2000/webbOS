@@ -102,6 +102,10 @@ mod platform;
 // schedules, persistence, allowlisted tool loop only.
 #[path = "common/scheduler.rs"]
 mod scheduler;
+// Bundle 2: notifications, wallpaper, face+PIN, voice music, SMB,
+// Drive mirror (off by default), WireGuard, podcasts, touch/OSK.
+#[path = "common/bundle2/mod.rs"]
+mod bundle2;
 
 use arch::cpu;
 use arch::interrupts;
@@ -352,6 +356,18 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     println!("\n[fs] Mounting boot disk FAT32...");
     if crate::fs::boot_disk::mount_boot_disk() {
         platform::load_settings();
+        // Full-coverage font pack (e.g. CJK) from /fonts/*.
+        if let Some((path, glyphs, cff)) =
+            crate::drivers::vesa::ttf::load_font_pack_from_disk()
+        {
+            println!(
+                "[fonts] pack {} installed: {} glyphs, {} outlines",
+                path,
+                glyphs,
+                if cff { "CFF" } else { "glyf" }
+            );
+        }
+        bundle2::init();
         println!("[fs] FAT32 mounted");
         match crate::fs::boot_disk::read_file("/hello.html") {
             Some(data) => {
@@ -948,6 +964,10 @@ fn desktop_event_loop() {
             // Scheduled inference jobs (Settings): throttled
             // internally to one due-check per second.
             scheduler::tick();
+            bundle2::poll();
+            for (wx, wy, dy) in bundle2::touch::take_wheel() {
+                desktop::ui::handle_wheel(wx, wy, dy);
+            }
             desktop::ui::sync_browser_geometry();
 
             // Stage 75: pump xHCI events (HID reports inject into
@@ -1248,6 +1268,7 @@ fn kernel_main() -> ! {
                 // Scheduled inference jobs fire at the prompt /
                 // login screen too, not only on the desktop.
                 scheduler::tick();
+                bundle2::poll();
             }
 
             if let Some(c) = key_opt {
@@ -1579,6 +1600,55 @@ fn process_platform_command(cmd_str: &str) -> bool {
             platform::selftest();
             true
         }
+        "fontpack" => {
+            // fontpack | fontpack load <path>
+            if let Some(path) = rest.strip_prefix("load ") {
+                let path = path.trim();
+                match crate::fs::boot_disk::read_file(path) {
+                    Some(data) => {
+                        let cff = crate::drivers::vesa::ttf::is_cff(&data);
+                        match crate::drivers::vesa::ttf::install_font_pack(data) {
+                            Ok(glyphs) => println!(
+                                "fontpack {} installed: {} glyphs, {} outlines",
+                                path,
+                                glyphs,
+                                if cff { "CFF" } else { "glyf" }
+                            ),
+                            Err(e) => println!("fontpack {} rejected: {}", path, e),
+                        }
+                    }
+                    None => println!("fontpack: {} not found on boot disk", path),
+                }
+            } else {
+                match crate::drivers::vesa::ttf::font_pack_status() {
+                    Some((glyphs, cff)) => println!(
+                        "fontpack installed: {} glyphs, {} outlines",
+                        glyphs,
+                        if cff { "CFF" } else { "glyf" }
+                    ),
+                    None => println!(
+                        "fontpack none (drop a glyf .ttf or CFF .otf/.ttc at /fonts/cjk.otf|ttf|ttc or /fonts/pack.* and reboot, or: fontpack load <path>)"
+                    ),
+                }
+                for (name, cp) in [
+                    ("CJK common U+4E2D", 0x4E2Du32),
+                    ("CJK rare U+9F98", 0x9F98),
+                    ("Arabic seen-initial U+FEB3", 0xFEB3),
+                    ("Hebrew alef U+05D0", 0x05D0),
+                ] {
+                    println!(
+                        "  {}: {}",
+                        name,
+                        if crate::drivers::vesa::ttf::embedded_has(cp) {
+                            "covered"
+                        } else {
+                            "missing"
+                        }
+                    );
+                }
+            }
+            true
+        }
         "clip" => {
             if let Some(text) = rest.strip_prefix("set ") {
                 println!("clipboard: {} bytes stored", platform::clipboard_set(text));
@@ -1715,7 +1785,7 @@ fn process_platform_command(cmd_str: &str) -> bool {
             } else if !rest.is_empty() {
                 match Locale::from_name(rest) {
                     Some(loc) => platform::set_locale(loc),
-                    None => println!("Usage: locale en-GB|en-US|es|de|fr|pt|it|nl|pl|ru|zh|ja | locale layout uk|us|es|de|fr"),
+                    None => println!("Usage: locale en-GB|en-US|es|de|fr|pt|it|nl|pl|ru|zh|ja|ar|he | locale layout uk|us|es|de|fr"),
                 }
             }
             let rtc = crate::drivers::timer::read_rtc();
@@ -1913,7 +1983,9 @@ fn process_platform_command(cmd_str: &str) -> bool {
             );
             println!("power: S3 suspend via 'power suspend' (Stage 77 wake trampoline + device re-init; USB/net/audio not re-initialised on resume)");
             println!("power: thermal {}", platform::thermal_report());
-            println!("power: idle HLT count {}", platform::idle_halts());
+            println!("power: {}", platform::bundle1::idle_report(
+                platform::idle_halts(), drivers::timer::elapsed_ms()));
+            println!("power: advice is advisory only (no fan/cpufreq actuator in tree); inference jobs should honour max/defer from the thermal line");
             true
         }
         "revoke" => {
@@ -2004,18 +2076,43 @@ fn process_platform_command(cmd_str: &str) -> bool {
             true
         }
         "bluetooth" => {
-            // Stage 76: USB HCI transport on both host stacks;
-            // `usb bt` probes a dongle or runs the loopback
-            // fixture. QEMU here has no dongle model.
-            #[cfg(target_arch = "aarch64")]
-            let present = usb::bt::present();
-            #[cfg(not(target_arch = "aarch64"))]
-            let present = drivers::usb::xhci::bt_present();
-            println!(
-                "bluetooth: HCI/L2CAP logic + USB transport present; dongle enumerated: {}",
-                present
-            );
-            println!("bluetooth: gate is a physical dongle (QEMU has no BT dongle model); try 'usb bt'");
+            // A2DP stack (platform::bluetooth): pairing, SDP,
+            // AVDTP/SBC streaming, AVRCP over the USB HCI
+            // transport. QEMU here has no dongle model, so
+            // without hardware every action fails honestly;
+            // `bluetooth test` runs the fake-peer fixtures.
+            let mut it = rest.split_whitespace();
+            let sub = it.next().unwrap_or("status");
+            let addr = it.next().and_then(platform::bluetooth::parse_addr);
+            match sub {
+                "test" => {
+                    platform::bluetooth::selftest();
+                    platform::sbc::selftest();
+                }
+                "status" | "" => {
+                    let (present, status, devices) =
+                        platform::bluetooth::snapshot();
+                    println!("bluetooth: {}", status);
+                    for d in devices {
+                        println!("  {}", d);
+                    }
+                    if !present {
+                        println!("bluetooth: no controller enumerated (physical USB dongle needed; QEMU has no BT dongle model). 'bluetooth test' runs fixtures.");
+                    }
+                }
+                "scan" | "connect" | "tone" | "play" | "pause" | "next"
+                | "prev" | "volup" | "voldown" | "stop" | "disconnect"
+                | "init" => {
+                    println!("bluetooth: {}", platform::bluetooth::action(sub, addr));
+                    let (_, _, devices) = platform::bluetooth::snapshot();
+                    for d in devices {
+                        println!("  {}", d);
+                    }
+                }
+                _ => println!(
+                    "Usage: bluetooth [status|scan|connect [AA:BB:..]|tone|play|pause|next|prev|volup|voldown|stop|disconnect|test]"
+                ),
+            }
             true
         }
         _ => false,
@@ -2237,6 +2334,9 @@ fn process_command(cmd: &[u8]) {
         ai::handle_command(rest.trim());
         return;
     }
+    if bundle2::handle_command(cmd_str) {
+        return;
+    }
     if cmd_str == "jobs" || cmd_str.starts_with("jobs ") {
         // Scheduled inference jobs (same backend as Settings pane).
         scheduler::handle_command(cmd_str.strip_prefix("jobs").unwrap_or("").trim());
@@ -2244,6 +2344,32 @@ fn process_command(cmd: &[u8]) {
     }
     if cmd_str == "store" || cmd_str.starts_with("store ") {
         platform::appstore::handle_command(cmd_str.strip_prefix("store").unwrap_or("").trim());
+        return;
+    }
+    // Bundle 1 commands (docs/BUNDLE1.md).
+    if cmd_str == "wifi" {
+        platform::bundle1::handle_wifi_command();
+        return;
+    }
+    if cmd_str == "privacy" || cmd_str.starts_with("privacy ") {
+        platform::bundle1::handle_privacy_command(cmd_str.strip_prefix("privacy").unwrap_or("").trim());
+        return;
+    }
+    if cmd_str == "sync" || cmd_str.starts_with("sync ") {
+        if !net::dhcp::is_bound() { net::dhcp::start_dhcp(); }
+        platform::bundle1::handle_sync_command(cmd_str.strip_prefix("sync").unwrap_or("").trim());
+        return;
+    }
+    if cmd_str == "maps" || cmd_str.starts_with("maps ") {
+        platform::bundle1::handle_maps_command(cmd_str.strip_prefix("maps").unwrap_or("").trim());
+        return;
+    }
+    if cmd_str == "backup" || cmd_str.starts_with("backup ") {
+        platform::bundle1::handle_backup_command(cmd_str.strip_prefix("backup").unwrap_or("").trim());
+        return;
+    }
+    if cmd_str == "bundle1test" {
+        platform::bundle1::selftest();
         return;
     }
     if cmd_str.starts_with("dns ") {
@@ -2389,7 +2515,21 @@ fn process_command(cmd: &[u8]) {
                 }
                 drivers::usb::xhci::bt_probe_or_fixture();
             }
-            _ => println!("Usage: usb [status|msc|msc test|bt]"),
+            "webcam" => {
+                drivers::usb::xhci::uvc_print_info();
+            }
+            "webcam capture" => {
+                match drivers::usb::xhci::uvc_capture_frame() {
+                    Ok((jpeg, w, h)) => {
+                        println!("[usb/uvc] captured MJPEG frame {}x{} ({} bytes)", w, h, jpeg.len());
+                        if crate::fs::boot_disk::write_file("/WEBCAM.JPG", &jpeg) {
+                            println!("[usb/uvc] wrote /WEBCAM.JPG (open file:///WEBCAM.JPG in the browser)");
+                        }
+                    }
+                    Err(e) => println!("[usb/uvc] capture failed: {}", e),
+                }
+            }
+            _ => println!("Usage: usb [status|msc|msc test|bt|webcam|webcam capture]"),
         }
         return;
     }
@@ -2803,14 +2943,22 @@ fn process_command(cmd: &[u8]) {
             println!("  clip       - Clipboard: clip | clip set <text> | clip clear");
             println!("  display    - GOP modes; display set <W>x<H> (applies on reboot)");
             println!("  a11y       - Accessibility: a11y contrast on/off, a11y text 1/2");
-            println!("  locale     - Locale/layout: locale en-GB|en-US|de-DE, locale layout uk|us");
+            println!("  locale     - Locale/layout: locale en-GB|en-US|de-DE|ar|he, locale layout uk|us");
+            println!("  fontpack   - Font pack status; fontpack load <path> (glyf .ttf / CFF .otf/.ttc)");
             println!("  pdf        - PDF viewer: pdf <path> [render]");
             println!("  vault      - Encrypted volume: vault format|write|read <pass> [text]");
             println!("  power      - ACPI power/thermal/idle report");
             println!("  print      - IPP print: print <path> <ip> [port]; spool lists jobs");
-            println!("  bluetooth  - Bluetooth status; usb bt probes transport/fixture");
-            println!("  usb        - USB status; usb msc|msc test|bt");
+            println!("  bluetooth  - A2DP: bluetooth [status|scan|connect|tone|play|pause|test]");
+            println!("  usb        - USB status; usb msc|msc test|bt|webcam [capture]");
             println!("  platformtest - Stage 75 platform self-test");
+            println!("  wifi       - BCM43455 proving assessment (no radio claimed)");
+            println!("  privacy    - Mic mute / wake-word switch: privacy [mic on|off|wake on|off]");
+            println!("  sync       - CalDAV/IMAP local sync: sync caldav|imap|status");
+            println!("  maps       - Offline OSM tiles: maps [info|tile <lat> <lon> <zoom>]");
+            println!("  backup     - Encrypted backup: backup create|list|restore <passphrase>");
+            println!("  bundle1test - Bundle 1 fixture self-test");
+            bundle2::help_lines();
         }
         "info" => {
             println!("System Information:");

@@ -506,6 +506,12 @@ impl NetworkInterface for VirtioNetDevice {
         }
 
         let mut queue = self.transmit_queue.lock();
+        // Single TX buffer: drain completions before reuse, and
+        // wait for this packet's completion below. Reusing the
+        // buffer while the device still owned the previous
+        // descriptor corrupted rapid sequential sends (HTTP
+        // request bursts, TCP ACK/FIN trains).
+        while queue.get_used().is_some() {}
         let tx_buf = self.tx_buffer.lock();
 
         unsafe {
@@ -528,6 +534,18 @@ impl NetworkInterface for VirtioNetDevice {
         // Notify device
         unsafe {
             pci_write16(self.base_addr, VIRTIO_PCI_QUEUE_NOTIFY, 1);
+        }
+
+        // Wait for the device to finish with the single TX buffer
+        // before returning (see above). Bounded spin: on timeout
+        // the packet may still go out, but the next send drains
+        // completions first.
+        for _ in 0..2_000_000 {
+            if queue.has_used() {
+                let _ = queue.get_used();
+                break;
+            }
+            core::hint::spin_loop();
         }
 
         Ok(data.len())

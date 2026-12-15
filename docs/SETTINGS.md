@@ -48,8 +48,11 @@ Serial equivalent (same backend): `jobs list`, `jobs add every 1h
 ## General tab
 
 High contrast, text scale, screen reader, reader voice
-(formant/Piper), locale, keyboard layout — persisted immediately
-via the platform settings file. Plus honest status lines:
+(formant/Piper), locale, keyboard layout, microphone mute
+and wake-word arming (Bundle 1 privacy switch — arming is
+a setting only, no detector listens; see docs/BUNDLE1.md
+§5) — persisted immediately via the platform settings
+file. Plus honest status lines:
 display mode, clock, knowledge store presence, model presence,
 DHCP state.
 

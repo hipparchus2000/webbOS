@@ -192,6 +192,28 @@ pub fn send_ipv4_packet(
         return Err(());
     }
 
+    // Bundle2 WireGuard: destinations inside the peer's AllowedIPs
+    // go through the tunnel with the tunnel address as source. The
+    // outer UDP packet to the peer endpoint is excluded by
+    // routes_to_tunnel, so this cannot recurse.
+    if crate::bundle2::wireguard::routes_to_tunnel(dst) {
+        let src = crate::bundle2::wireguard::tunnel_ip();
+        let mut header = Ipv4Header::new(protocol, src, dst, payload.len() as u16);
+        header.checksum = header.calculate_checksum();
+        let packet_len = 20 + payload.len();
+        if packet_len > 1500 {
+            return Err(());
+        }
+        let mut packet = vec![0u8; packet_len];
+        packet[0..20].copy_from_slice(&header.to_bytes());
+        packet[20..].copy_from_slice(payload);
+        return if crate::bundle2::wireguard::send_inner(&packet) {
+            Ok(packet_len)
+        } else {
+            Err(())
+        };
+    }
+
     // Create header
     let mut header = Ipv4Header::new(protocol, config.ip, dst, payload.len() as u16);
     

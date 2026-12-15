@@ -9,6 +9,9 @@
 //! bounded (clipboard cap, spool cap, parse caps) and fails closed.
 
 pub mod appstore;
+pub mod bluetooth;
+pub mod bundle1;
+pub mod sbc;
 pub mod i18n;
 pub mod i18n_table;
 pub mod fixtures;
@@ -67,13 +70,15 @@ pub fn clipboard_clear() {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Locale {
     EnGb, EnUs, EsEs, DeDe, FrFr, PtPt, ItIt, NlNl, PlPl, RuRu, ZhCn, JaJp,
+    ArEg, HeIl,
 }
 
 impl Locale {
-    pub const ALL: [Locale; 12] = [
+    pub const ALL: [Locale; 14] = [
         Locale::EnGb, Locale::EnUs, Locale::EsEs, Locale::DeDe,
         Locale::FrFr, Locale::PtPt, Locale::ItIt, Locale::NlNl,
         Locale::PlPl, Locale::RuRu, Locale::ZhCn, Locale::JaJp,
+        Locale::ArEg, Locale::HeIl,
     ];
     pub fn index(self) -> u32 {
         Locale::ALL.iter().position(|l| *l == self).unwrap_or(0) as u32
@@ -82,7 +87,7 @@ impl Locale {
         Locale::ALL.get(i as usize).copied().unwrap_or(Locale::EnGb)
     }
     pub fn next(self) -> Locale {
-        Locale::from_index((self.index() + 1) % 12)
+        Locale::from_index((self.index() + 1) % 14)
     }
     pub fn name(self) -> &'static str {
         match self {
@@ -92,7 +97,12 @@ impl Locale {
             Locale::ItIt => "it-IT", Locale::NlNl => "nl-NL",
             Locale::PlPl => "pl-PL", Locale::RuRu => "ru-RU",
             Locale::ZhCn => "zh-CN", Locale::JaJp => "ja-JP",
+            Locale::ArEg => "ar-EG", Locale::HeIl => "he-IL",
         }
+    }
+    /// Right-to-left locales (Arabic, Hebrew).
+    pub fn is_rtl(self) -> bool {
+        matches!(self, Locale::ArEg | Locale::HeIl)
     }
     /// Native name for the language picker.
     pub fn native_name(self) -> &'static str {
@@ -103,6 +113,7 @@ impl Locale {
             Locale::ItIt => "Italiano", Locale::NlNl => "Nederlands",
             Locale::PlPl => "Polski", Locale::RuRu => "Русский",
             Locale::ZhCn => "中文", Locale::JaJp => "日本語",
+            Locale::ArEg => "العربية", Locale::HeIl => "עברית",
         }
     }
     pub fn from_name(s: &str) -> Option<Self> {
@@ -119,7 +130,8 @@ impl Locale {
             "pt" => Some(Locale::PtPt), "it" => Some(Locale::ItIt),
             "nl" => Some(Locale::NlNl), "pl" => Some(Locale::PlPl),
             "ru" => Some(Locale::RuRu), "zh" => Some(Locale::ZhCn),
-            "ja" => Some(Locale::JaJp),
+            "ja" => Some(Locale::JaJp), "ar" => Some(Locale::ArEg),
+            "he" | "iw" => Some(Locale::HeIl),
             _ => None,
         }
     }
@@ -260,14 +272,16 @@ pub(crate) fn save_settings() {
         return;
     }
     let text = format!(
-        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\nstore_url={}\n",
+        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\nstore_url={}\nmic_muted={}\nwake_armed={}\n",
         if high_contrast() { "on" } else { "off" },
         text_scale(),
         locale().name(),
         keyboard_layout().name(),
         if screen_reader() { "on" } else { "off" },
         if reader_voice_piper() { "piper" } else { "formant" },
-        appstore::store_url()
+        appstore::store_url(),
+        if bundle1::mic_muted() { "on" } else { "off" },
+        if bundle1::wake_armed() { "on" } else { "off" }
     );
     let _ = crate::fs::boot_disk::write_file("/settings.cfg", text.as_bytes());
 }
@@ -297,6 +311,8 @@ pub fn load_settings() {
                 Some(("reader_voice", "piper")) => {
                     READER_VOICE.store(1, Ordering::Relaxed)
                 }
+                Some(("mic_muted", "on")) => bundle1::load_privacy(true, bundle1::wake_armed()),
+                Some(("wake_armed", "on")) => bundle1::load_privacy(bundle1::mic_muted(), true),
                 _ => {}
             }
         }
@@ -430,6 +446,8 @@ pub fn format_money(minor: i64) -> String {
         Locale::JaJp => format!("{}\u{5186}{}", sign, format_int(minor)),
         Locale::RuRu => format!("{}{}{}{:02} \u{20bd}", sign, whole, dec, frac),
         Locale::PlPl => format!("{}{}{}{:02} z\u{142}", sign, whole, dec, frac),
+        Locale::HeIl => format!("{}\u{20aa}{}{}{:02}", sign, whole, dec, frac),
+        Locale::ArEg => format!("{}{}{}{:02} \u{62c}.\u{645}.", sign, whole, dec, frac),
         _ => format!("{}{}{}{:02} \u{20ac}", sign, whole, dec, frac),
     }
 }
@@ -829,7 +847,52 @@ pub fn thermal_report() -> String {
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        String::from("unavailable (Pi mailbox thermal is a hardware-path item)")
+        // Bundle 1: Pi VideoCore mailbox property tags
+        // GET_TEMPERATURE (0x00030006, id 0 = SoC, milli-C),
+        // GET_THROTTLED (0x00050001), GET_CLOCK_RATE
+        // (0x00030002, id 3 = ARM). Bounded mailbox waits
+        // already fail closed with Timeout.
+        use crate::hal::Board as _;
+        let mb = crate::mailbox::Mailbox::new(crate::board::Board::MAILBOX_BASE);
+        // id+value tags (temperature, clock): reply value is
+        // word 1. GET_THROTTLED is a bare value tag (no id,
+        // 4-byte buffer — Linux raspberrypi-hwmon layout):
+        // reply is word 0.
+        let query = |tag: u32, id: u32| -> Option<u32> {
+            let mut buf = crate::mailbox::PropertyBuffer::new();
+            let msg_len = {
+                let msg = buf.single_tag(tag, &[id, 0]);
+                msg.len()
+            };
+            mb.call(&mut buf.0[..msg_len]).ok()?;
+            Some(buf.value(1))
+        };
+        let query_bare = |tag: u32| -> Option<u32> {
+            let mut buf = crate::mailbox::PropertyBuffer::new();
+            let msg_len = {
+                let msg = buf.single_tag(tag, &[0]);
+                msg.len()
+            };
+            mb.call(&mut buf.0[..msg_len]).ok()?;
+            Some(buf.value(0))
+        };
+        match query(0x0003_0006, 0) {
+            Some(milli) => {
+                let throttled = query_bare(0x0005_0001).unwrap_or(0);
+                let clock = query(0x0003_0002, 3).unwrap_or(0);
+                let advice = bundle1::note_thermal_sample(Some(milli as i32), throttled);
+                format!(
+                    "{}.{}C (Pi mailbox), throttled: {}, ARM clock {} MHz, advice {:?}: {}",
+                    milli / 1000,
+                    (milli % 1000) / 100,
+                    bundle1::throttled_report(throttled),
+                    clock / 1_000_000,
+                    advice.state,
+                    advice.reason
+                )
+            }
+            None => String::from("unavailable (Pi mailbox temperature tag did not answer)"),
+        }
     }
 }
 
@@ -1187,7 +1250,47 @@ pub fn selftest() {
     check("collation fold", i18n::compare(Locale::DeDe, "Äpfel", "Banane")
         == core::cmp::Ordering::Less);
     check("dead compose", i18n::compose_dead('^', 'w') == Some('ŵ'));
+    // RTL locales (machine-drafted strings, marked as such).
+    set_locale(Locale::ArEg);
+    check("catalogue AR", message("settings") == "الإعدادات");
+    check("locale AR rtl", locale().is_rtl());
+    check("plural AR few", i18n::plural_category(Locale::ArEg, 5) == "few");
+    check("month AR", i18n::month_name(Locale::ArEg, 1) == "يناير");
+    set_locale(Locale::HeIl);
+    check("catalogue HE", message("settings") == "הגדרות");
+    check("locale HE rtl", locale().is_rtl());
+    check("plural HE two", i18n::plural_category(Locale::HeIl, 2) == "two");
     set_locale(Locale::EnGb);
+
+    // Bidi + Arabic shaping (drivers::vesa::bidi).
+    {
+        use crate::drivers::vesa::{bidi, ttf};
+        check("bidi hebrew reverse", bidi::visual_order("אבג", None) == "גבא");
+        check(
+            "bidi hebrew number",
+            bidi::visual_order("אב 12", None) == "12 בא",
+        );
+        check(
+            "bidi embedded hebrew",
+            bidi::visual_order("abc אבג def", None) == "abc גבא def",
+        );
+        check(
+            "arabic shaping salaam",
+            bidi::shape_arabic("سلام") == "\u{feb3}\u{fefc}\u{fee1}",
+        );
+        check("arabic lam-alef", bidi::shape_arabic("لا") == "\u{fefb}");
+        // Embedded faces: CJK subset is CFF (OTTO) — this
+        // check fails if CFF parsing regresses; Arabic and
+        // Hebrew subsets cover presentation/basic forms.
+        let ink = |cp: u32| {
+            ttf::embedded_rasterise(cp, 32.0)
+                .map(|g| g.alpha.iter().map(|&a| a as u64).sum::<u64>())
+                .unwrap_or(0)
+        };
+        check("cff cjk glyph ink", ink(0x4E2D) > 1000);
+        check("arabic glyph ink", ink(0xFEB3) > 500);
+        check("hebrew glyph ink", ink(0x05D0) > 500);
+    }
 
     // Keyboard layout remap.
     set_keyboard_layout(KeyboardLayout::Uk);
@@ -1263,6 +1366,9 @@ pub fn selftest() {
     pass += p;
     fail += f;
     let (p, f) = revocation::selftest();
+    pass += p;
+    fail += f;
+    let (p, f) = bundle1::selftest();
     pass += p;
     fail += f;
 

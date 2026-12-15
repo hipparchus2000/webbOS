@@ -200,6 +200,27 @@ impl RenderContext {
     }
 }
 
+/// Native <video> controls overlay state for one element,
+/// keyed by DOM path. The browser refreshes this before each
+/// render (single browser, single address space — a static
+/// map is the simplest honest channel, same pattern as the
+/// canvas-ops map but without threading it through every
+/// render_box signature).
+#[derive(Clone)]
+pub struct VideoOverlay {
+    pub paused: bool,
+    pub seek_fraction: f32,
+    pub label: String,
+    pub controls: bool,
+}
+
+static VIDEO_OVERLAYS: spin::Mutex<BTreeMap<String, VideoOverlay>> =
+    spin::Mutex::new(BTreeMap::new());
+
+pub fn set_video_overlays(map: BTreeMap<String, VideoOverlay>) {
+    *VIDEO_OVERLAYS.lock() = map;
+}
+
 /// Clip rectangle (x0, y0, x1, y1), exclusive end.
 #[derive(Clone, Copy)]
 struct Clip {
@@ -837,6 +858,20 @@ fn render_box_inner(
         if let Some(img) = &b.image {
             blit_image(fb, clip, img, x, y, w, h, alpha, b.styles.object_fit_cover);
         }
+        // <video> native controls overlay (play/pause + seek
+        // bar + time), geometry shared with the click
+        // hit-test in video::controls_hit.
+        if b.tag == "video" {
+            if let Some(ov) = b
+                .dom_path
+                .as_ref()
+                .and_then(|p| VIDEO_OVERLAYS.lock().get(p).cloned())
+            {
+                if ov.controls {
+                    paint_video_controls(fb, clip, x, y, w, h, alpha, &ov);
+                }
+            }
+        }
         // SVG.
         if let Some(svg) = &b.svg {
             paint_svg_root(svg, b, fb, clip, x, y, w, h, alpha);
@@ -1208,10 +1243,12 @@ fn paint_text_box(
             display = format!("{}…", truncated);
         }
     }
-    render_text(
+    render_text_dir(
         fb,
         clip,
         &display,
+        Some(b.styles.direction_rtl),
+        b.styles.bidi_override,
         text_x,
         text_y,
         font_size,
@@ -1248,6 +1285,28 @@ fn render_text(
     italic: bool,
     letter_spacing: f32,
 ) {
+    render_text_dir(fb, clip, text, None, false, x, y, font_size, color, alpha, bold, italic, letter_spacing);
+}
+
+/// Render text in visual order: Arabic shaped to presentation
+/// forms, bidi levels resolved against `base_rtl` (None =
+/// first strong, dir=auto), or strict override for <bdo>.
+#[allow(clippy::too_many_arguments)]
+fn render_text_dir(
+    fb: &mut Framebuffer,
+    clip: Clip,
+    text: &str,
+    base_rtl: Option<bool>,
+    bidi_override: bool,
+    x: i32,
+    y: i32,
+    font_size: f32,
+    color: u32,
+    alpha: u32,
+    bold: bool,
+    italic: bool,
+    letter_spacing: f32,
+) {
     // Expanded mahjong labels (below) are wider than the single
     // glyph layout measured; shrink to fit the tile.
     let font_size = if text.chars().any(|c| (0x1F000..=0x1F02F).contains(&(c as u32))) {
@@ -1263,7 +1322,12 @@ fn render_text(
     // 8x8 font and rendered as blank tiles; substitute short
     // labels (E/S/W/N winds, RD/GD/WD dragons, 1C..9C chars,
     // 1B.. bams, 1D.. dots, F/S flowers/seasons).
-    let expanded: String = text
+    let visual = if bidi_override {
+        crate::drivers::vesa::bidi::visual_order_override(text, base_rtl.unwrap_or(false))
+    } else {
+        crate::drivers::vesa::bidi::visual_order(text, base_rtl)
+    };
+    let expanded: String = visual
         .chars()
         .flat_map(|ch| {
             let label: &str = match ch as u32 {
@@ -1399,6 +1463,52 @@ fn render_char(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn paint_video_controls(
+    fb: &mut Framebuffer,
+    clip: Clip,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    alpha: u32,
+    ov: &VideoOverlay,
+) {
+    use crate::browser::video::{CONTROLS_H, PLAY_BTN_W};
+    let bar_h = CONTROLS_H as i32;
+    if w < 60 || h <= bar_h {
+        return;
+    }
+    let bar_y = y + h - bar_h;
+    fill_rect_clip(fb, clip, x, bar_y, w, bar_h, 0xE0202020, alpha);
+    // Play triangle / pause bars in the button cell.
+    let cx = x + PLAY_BTN_W as i32 / 2;
+    let cy = bar_y + bar_h / 2;
+    if ov.paused {
+        for dy in -7..=7i32 {
+            let len = 10 - dy.abs();
+            fill_rect_clip(fb, clip, cx - 5, cy + dy, len, 1, 0xFFFFFFFF, alpha);
+        }
+    } else {
+        fill_rect_clip(fb, clip, cx - 7, cy - 7, 5, 14, 0xFFFFFFFF, alpha);
+        fill_rect_clip(fb, clip, cx + 2, cy - 7, 5, 14, 0xFFFFFFFF, alpha);
+    }
+    // Seek track + fill + knob.
+    let track_x0 = x + PLAY_BTN_W as i32 + 8;
+    let track_x1 = (x + w - 8).max(track_x0 + 1);
+    let track_y = cy - 2;
+    fill_rect_clip(fb, clip, track_x0, track_y, track_x1 - track_x0, 4, 0xFF666666, alpha);
+    let fill_w = ((track_x1 - track_x0) as f32 * ov.seek_fraction.clamp(0.0, 1.0)) as i32;
+    fill_rect_clip(fb, clip, track_x0, track_y, fill_w, 4, 0xFF3FA9F5, alpha);
+    fill_rect_clip(fb, clip, track_x0 + fill_w - 3, cy - 6, 6, 12, 0xFFFFFFFF, alpha);
+    // Time / status label above the bar, left-aligned.
+    if !ov.label.is_empty() {
+        render_text(
+            fb, clip, &ov.label, x + 6, bar_y - 18, 13.0, 0xFFFFFFFF, alpha, false, false,
+            0.0,
+        );
+    }
+}
+
 fn paint_control(
     b: &LayoutBox,
     control: &crate::browser::layout::Control,
@@ -1554,6 +1664,9 @@ fn paint_control(
             let tx = match b.styles.text_align {
                 TextAlign::Left => x + pad_l,
                 TextAlign::Right => x + w - tw - pad_l,
+                TextAlign::Start if b.styles.direction_rtl => x + w - tw - pad_l,
+                TextAlign::End if !b.styles.direction_rtl => x + w - tw - pad_l,
+                TextAlign::Start | TextAlign::End => x + pad_l,
                 _ => x + (w - tw) / 2,
             };
             render_text(
@@ -1581,6 +1694,8 @@ fn paint_control(
             let tx = match b.styles.text_align {
                 TextAlign::Center => x + (w - tw) / 2,
                 TextAlign::Right => x + w - tw - pad_l,
+                TextAlign::Start if b.styles.direction_rtl => x + w - tw - pad_l,
+                TextAlign::End if !b.styles.direction_rtl => x + w - tw - pad_l,
                 _ => {
                     if tw > inner_w {
                         x + pad_l + inner_w - tw

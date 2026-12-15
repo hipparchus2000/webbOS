@@ -84,6 +84,15 @@ fn draw_flag(driver: &mut VesaDriver, x: i32, y: i32, loc: crate::platform::Loca
             driver.fill_rect(x, y, w, h, 0xFFFFFFFF);
             driver.fill_circle(x + 12, y + 8, 4, 0xFFBC002D);
         }
+        ArEg => stripe_h(driver, &[0xFFCE1126, 0xFFFFFFFF, 0xFF000000]),
+        HeIl => {
+            driver.fill_rect(x, y, w, h, 0xFFFFFFFF);
+            driver.fill_rect(x, y + 2, w, 3, 0xFF0038B8);
+            driver.fill_rect(x, y + h as i32 - 5, w, 3, 0xFF0038B8);
+            // Star of David approximated by a blue diamond.
+            driver.fill_rect(x + 11, y + 6, 2, 4, 0xFF0038B8);
+            driver.fill_rect(x + 10, y + 7, 4, 2, 0xFF0038B8);
+        }
     }
     driver.fill_rect(x, y, w, 1, 0xFF888888);
     driver.fill_rect(x, y + h as i32 - 1, w, 1, 0xFF888888);
@@ -470,8 +479,11 @@ impl DesktopUI {
         let screen_w = info.width;
         let screen_h = info.height;
 
-        // Draw desktop background
-        driver.clear(palette::desktop_bg());
+        // Draw desktop background (wallpaper preset/image, or flat).
+        crate::bundle2::touch::set_screen(screen_w as i32, screen_h as i32);
+        if !crate::bundle2::wallpaper::draw(driver) {
+            driver.clear(palette::desktop_bg());
+        }
 
         // Draw menu bar
         self.draw_menu_bar(driver, screen_w);
@@ -506,6 +518,8 @@ impl DesktopUI {
 
         // Draw dock
         self.draw_dock(driver, screen_w, screen_h);
+        crate::bundle2::notify::draw_toasts(driver, screen_w as i32);
+        crate::bundle2::touch::draw_osk(driver, screen_w as i32, screen_h as i32);
 
         // Issue #79: refresh the cursor save-under buffer from the
         // freshly drawn frame BEFORE drawing the cursor on top.
@@ -1243,7 +1257,8 @@ impl DesktopUI {
             AppKind::Settings => {
                 self.app_toolbar_button(driver, x, y, 0, "Jobs");
                 self.app_toolbar_button(driver, x, y, 1, "General");
-                driver.draw_text_prop(&crate::scheduler::clock_status(), x + 200, y + 44, 0xFF666666, 1);
+                self.app_toolbar_button(driver, x, y, 2, "Bluetooth");
+                driver.draw_text_prop(&crate::scheduler::clock_status(), x + 290, y + 44, 0xFF666666, 1);
                 let btn = |driver: &mut VesaDriver, bx: i32, by: i32, bw: i32, label: &str, active: bool| {
                     let bg = if active { 0xFFCCE5FF } else { 0xFFE0E0E0 };
                     driver.fill_rounded_rect_border(bx, by, bw as u32, 24, BUTTON_RADIUS, 0xFFCCCCCC, bg);
@@ -1317,10 +1332,10 @@ impl DesktopUI {
                             dy += 4;
                         }
                     }
-                } else {
+                } else if app.set_tab == 1 {
                     // General tab: real platform settings, persisted
                     // by platform::save_settings on every change.
-                    let rows: [(&str, String); 7] = [
+                    let rows: [(&str, String); 12] = [
                         ("High contrast", if crate::platform::high_contrast() { "on".into() } else { "off".into() }),
                         ("Text scale", format!("{}", crate::platform::text_scale())),
                         ("Screen reader", if crate::platform::screen_reader() { "on".into() } else { "off".into() }),
@@ -1328,8 +1343,13 @@ impl DesktopUI {
                         ("Locale", format!("{} ({})", crate::platform::locale().native_name(), crate::platform::locale().name())),
                         ("Keyboard layout", crate::platform::keyboard_layout().name().into()),
                         ("App store", crate::platform::appstore::store_url()),
+                        ("Wallpaper", crate::bundle2::wallpaper::describe()),
+                        ("Drive mirror", crate::bundle2::drive::settings_value().into()),
+                        ("On-screen keyboard", if crate::bundle2::touch::osk_on() { "on".into() } else { "off".into() }),
+                        ("Microphone", if crate::platform::bundle1::mic_muted() { "MUTED".into() } else { "explicit only".into() }),
+                        ("Wake word", if crate::platform::bundle1::wake_armed() { "armed (not listening)".into() } else { "off".into() }),
                     ];
-                    let mut ry = y + 84;
+                    let mut ry = y + 74;
                     for (i, (label, value)) in rows.iter().enumerate() {
                         driver.draw_text_prop(label, x + 12, ry + 6, palette::text_black(), 1);
                         let shown: String = value.chars().take(38).collect();
@@ -1340,7 +1360,7 @@ impl DesktopUI {
                             driver.draw_text_prop(&shown, x + 300, ry + 6, palette::text_black(), 1);
                         }
                         btn(driver, x + 560, ry, 110, if i == 6 { "Open" } else { "Change" }, false);
-                        ry += 36;
+                        ry += 28;
                     }
                     let modes = crate::platform::display_modes();
                     let cur = crate::platform::display_current_index();
@@ -1359,7 +1379,7 @@ impl DesktopUI {
                     } else {
                         "no model file (/QWEN.GGUF absent) - jobs will log an error"
                     };
-                    let mut iy = ry + 16;
+                    let mut iy = ry + 10;
                     for line in [
                         format!("Display: {}", disp),
                         format!("Clock: {}", crate::scheduler::clock_status()),
@@ -1368,10 +1388,48 @@ impl DesktopUI {
                         format!("Network: DHCP {}", if crate::net::dhcp::is_bound() { "bound" } else { "not bound" }),
                     ] {
                         driver.draw_text_prop(&line, x + 12, iy, 0xFF666666, 1);
+                        iy += 18;
+                    }
+                } else {
+                    // Bluetooth tab: A2DP speakers/headphones.
+                    // Real controller/device state; in QEMU (no
+                    // dongle model) this honestly shows absent.
+                    let (present, bt_status, devices) =
+                        crate::platform::bluetooth::snapshot();
+                    driver.draw_text_prop(
+                        if present {
+                            "Bluetooth controller present (USB dongle)"
+                        } else {
+                            "No Bluetooth controller - plug in a USB dongle (QEMU has no BT dongle model)"
+                        },
+                        x + 12, y + 76, palette::text_black(), 1);
+                    let shown: String = bt_status.chars().take(94).collect();
+                    driver.draw_text_prop(&shown, x + 12, y + 94, 0xFF666666, 1);
+                    if devices.is_empty() {
+                        driver.draw_text_prop("No devices yet. Put speaker/headphones in pairing mode, then Scan.",
+                            x + 12, y + 122, 0xFF666666, 1);
+                    }
+                    let mut ly = y + 122;
+                    for d in devices.iter().take(6) {
+                        let shown: String = d.chars().take(94).collect();
+                        driver.draw_text_prop(&shown, x + 12, ly, palette::text_black(), 1);
+                        ly += 20;
+                    }
+                    for (i, label) in ["Scan", "Connect", "Test Tone", "Play", "Pause"].iter().enumerate() {
+                        btn(driver, x + 12 + i as i32 * 120, y + 268, 110, label, false);
+                    }
+                    let mut iy = y + 312;
+                    for line in [
+                        "A2DP source: SBC audio to speakers/headphones, AVRCP play/pause.",
+                        "Pairing: Just Works / PIN 0000. Link keys are RAM-only (re-pair after reboot).",
+                        "Pi onboard Bluetooth (UART) is not wired yet - use a USB dongle.",
+                        "Serial: bluetooth scan | connect [AA:BB:CC:DD:EE:FF] | tone | test",
+                    ] {
+                        driver.draw_text_prop(line, x + 12, iy, 0xFF666666, 1);
                         iy += 20;
                     }
                 }
-                let status: String = app.set_status.chars().take(118).collect();
+                let status: String = app.set_status.chars().take(94).collect();
                 driver.draw_text_prop(&status, x + 12, y + h as i32 - 24, 0xFF666666, 1);
             }
         }
@@ -1924,6 +1982,10 @@ impl DesktopUI {
                 } else if Self::app_button_hit(x, y, 1, ox, oy) {
                     app.set_tab = 1;
                     app.set_status = String::from("General settings (saved immediately)");
+                } else if Self::app_button_hit(x, y, 2, ox, oy) {
+                    app.set_tab = 2;
+                    let (_, bt_status, _) = crate::platform::bluetooth::snapshot();
+                    app.set_status = bt_status;
                 } else if app.set_tab == 0 {
                     // Job rows: y+98, 20px each, up to 8.
                     let row = (y - (oy + 98)) / 20;
@@ -1960,11 +2022,11 @@ impl DesktopUI {
                             }
                         }
                     }
-                } else {
-                    // General rows: y+84, 36px each, Change at x+560.
+                } else if app.set_tab == 1 {
+                    // General rows: y+74, 28px each, Change at x+560.
                     if x >= ox + 560 && x < ox + 670 {
-                        let row = (y - (oy + 84)) / 36;
-                        if y >= oy + 84 && (0..7).contains(&row) {
+                        let row = (y - (oy + 74)) / 28;
+                        if y >= oy + 74 && (0..12).contains(&row) {
                             match row {
                                 0 => crate::platform::set_high_contrast(!crate::platform::high_contrast()),
                                 1 => crate::platform::set_text_scale(if crate::platform::text_scale() == 1 { 2 } else { 1 }),
@@ -1972,13 +2034,48 @@ impl DesktopUI {
                                 3 => crate::platform::set_reader_voice_piper(!crate::platform::reader_voice_piper()),
                                 4 => crate::platform::set_locale(crate::platform::locale().next()),
                                 5 => crate::platform::set_keyboard_layout(crate::platform::keyboard_layout().next()),
-                                _ => {
+                                6 => {
                                     app.set_status = format!("App store: {} (set via serial: store url <url>)", crate::platform::appstore::store_url());
                                     println!("[desktop] Settings app store {}", crate::platform::appstore::store_url());
                                 }
+                                7 => crate::bundle2::wallpaper::cycle(),
+                                8 => {
+                                    let on = crate::bundle2::drive::toggle_enabled();
+                                    app.set_status = format!("Drive mirror {} (off by default; setup/unlock via serial drive commands)", if on { "on" } else { "off" });
+                                }
+                                9 => crate::bundle2::touch::set_osk(!crate::bundle2::touch::osk_on()),
+                                10 => crate::platform::bundle1::set_mic_muted(!crate::platform::bundle1::mic_muted()),
+                                _ => crate::platform::bundle1::set_wake_armed(!crate::platform::bundle1::wake_armed()),
                             }
-                            app.set_status = String::from("Setting changed and saved");
+                            if row != 6 && row != 8 {
+                                app.set_status = String::from("Setting changed and saved");
+                            }
                             println!("[desktop] Settings general row {} changed", row);
+                        }
+                    }
+                } else {
+                    // Bluetooth buttons: y+268, x+12+i*120, 110x24.
+                    if y >= oy + 268 && y < oy + 292 {
+                        let addr = crate::platform::bluetooth::parse_addr(&app.set_bt_addr);
+                        for i in 0..5 {
+                            let bx = ox + 12 + i * 120;
+                            if x >= bx && x < bx + 110 {
+                                let act = ["scan", "connect", "tone", "play", "pause"][i as usize];
+                                app.set_status =
+                                    crate::platform::bluetooth::action(act, addr);
+                                println!("[desktop] Settings bluetooth {}: {}", act, app.set_status);
+                            }
+                        }
+                    }
+                    // Device rows: click to select for Connect.
+                    let row = (y - (oy + 122)) / 20;
+                    if y >= oy + 120 && (0..6).contains(&row) {
+                        let (_, _, devices) = crate::platform::bluetooth::snapshot();
+                        if let Some(d) = devices.get(row as usize) {
+                            if let Some(a) = d.split_whitespace().next() {
+                                app.set_bt_addr = String::from(a);
+                                app.set_status = format!("Selected {}", d);
+                            }
                         }
                     }
                 }
@@ -3468,6 +3565,27 @@ pub fn handle_click(x: i32, y: i32) {
     }
     
     let mut desktop = DESKTOP_UI.lock();
+    let (screen_w, screen_h) = {
+        let info = driver.info();
+        (info.width as i32, info.height as i32)
+    };
+    // Bundle2 overlays sit above windows: OSK first, then toasts.
+    if let Some(chars) = crate::bundle2::touch::osk_click(screen_w, screen_h, x, y) {
+        for ch in chars {
+            desktop.handle_char(ch);
+        }
+        desktop.draw(&mut driver);
+        return;
+    }
+    let toast_count = crate::bundle2::notify::toasts().len();
+    if crate::bundle2::notify::toast_rects(screen_w, toast_count)
+        .iter()
+        .any(|&(tx, ty, tw, th)| x >= tx && x < tx + tw && y >= ty && y < ty + th)
+    {
+        crate::bundle2::notify::dismiss_toasts();
+        desktop.draw(&mut driver);
+        return;
+    }
     let needs_redraw = desktop.handle_click(x, y);
 
     if needs_redraw {

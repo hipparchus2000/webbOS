@@ -99,6 +99,7 @@ December 2026 tyre-kicking and LenaOS work. Detailed status lives in
 ## Out of scope / deferred
 
 - **WebAssembly runtime** — parser exists, execution engine deferred.
-- **App-store catalog signing** — store implemented 15 Dec 2026
-  (docs/APPSTORE.md); sha256 pins content but is not a signature.
-  OTA-style catalog signing before any third-party submissions.
+- **App-store catalog signing** — done in Bundle 1
+  (docs/BUNDLE1.md §2): ECDSA P-256 catalog signature,
+  `/STOREKEY.TXT` trust root, anti-rollback version.
+  Third-party submissions still need a curation process.

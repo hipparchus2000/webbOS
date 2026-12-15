@@ -112,7 +112,8 @@ pub fn process_udp_packet(src: Ipv4Address, _dst: Ipv4Address, data: &[u8]) {
         None => return,
     };
 
-    let payload = &data[8..];
+    let payload_len = (header.length as usize).saturating_sub(8).min(data.len() - 8);
+    let payload = &data[8..8 + payload_len];
     let dst_port = Port::new(header.dst_port);
 
     // DHCP replies arrive on port 68. The old code never dispatched them

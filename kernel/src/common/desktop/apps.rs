@@ -145,8 +145,10 @@ pub struct AppWindow {
     pub paint_text_pos: Option<(i32,i32)>,
     pub paint_text: String,
     // Settings (scheduled inference jobs + general)
-    /// 0 = Jobs tab, 1 = General tab.
+    /// 0 = Jobs tab, 1 = General tab, 2 = Bluetooth tab.
     pub set_tab: u8,
+    /// Selected Bluetooth device address ("AA:BB:.."), if any.
+    pub set_bt_addr: String,
     pub set_selected_job: Option<u32>,
     pub set_status: String,
     /// Edit form: 0 = not editing, 1 = name, 2 = schedule, 3 = prompt.
@@ -202,6 +204,7 @@ impl AppWindow {
             paint_text_pos: None,
             paint_text: String::new(),
             set_tab: 0,
+            set_bt_addr: String::new(),
             set_selected_job: None,
             set_status: String::new(),
             set_edit_stage: 0,

@@ -8,6 +8,8 @@ use core::ptr::{read_volatile, write_volatile};
 use spin::Mutex;
 use lazy_static::lazy_static;
 
+pub mod arabic_forms;
+pub mod bidi;
 pub mod font_aa;
 pub mod font_data;
 pub mod ttf;
@@ -805,6 +807,32 @@ impl VesaDriver {
             }
             return;
         }
+        // Vector fallback (Arabic/Hebrew/CJK glyphs the atlas
+        // lacks), centred/squeezed into the mono cell.
+        if ttf::embedded_has(ch as u32) {
+            let em = 11.0 * scale as f32;
+            if let Some(g) = cached_glyph(ch, em) {
+                let baseline = y as f32 + 9.0 * scale as f32;
+                let gx = x as f32 + (cell - g.advance) / 2.0;
+                for row in 0..g.h as i32 {
+                    for col in 0..g.w as i32 {
+                        let a = g.alpha[(row * g.w as i32 + col) as usize] as u32;
+                        if a == 0 { continue; }
+                        let px = gx as i32 + g.left + col;
+                        let py = baseline as i32 + g.top + row;
+                        if px < 0 || py < 0 { continue; }
+                        let dst = self.get_pixel(px as u32, py as u32);
+                        let blend = |fg: u32, bg: u32| (fg * a + bg * (255 - a)) / 255;
+                        let out = 0xFF000000
+                            | (blend((color >> 16) & 0xFF, (dst >> 16) & 0xFF) << 16)
+                            | (blend((color >> 8) & 0xFF, (dst >> 8) & 0xFF) << 8)
+                            | blend(color & 0xFF, dst & 0xFF);
+                        self.set_pixel(px as u32, py as u32, out);
+                    }
+                }
+                return;
+            }
+        }
         if x < 0 || y < 0 { return; }
         let bitmap = get_char_bitmap(ch);
         for row in 0..8usize {
@@ -862,6 +890,32 @@ impl VesaDriver {
             }
             return;
         }
+        // Vector fallback for glyphs the atlas lacks
+        // (Arabic presentation forms, Hebrew, CJK): rasterise
+        // at the same em the atlas metrics use.
+        if ttf::embedded_has(ch as u32) {
+            let em = 11.0 * scale as f32;
+            if let Some(g) = cached_glyph(ch, em) {
+                let baseline = y as f32 + 9.0 * scale as f32;
+                for row in 0..g.h as i32 {
+                    for col in 0..g.w as i32 {
+                        let a = g.alpha[(row * g.w as i32 + col) as usize] as u32;
+                        if a == 0 { continue; }
+                        let px = x + g.left + col;
+                        let py = baseline as i32 + g.top + row;
+                        if px < 0 || py < 0 { continue; }
+                        let dst = self.get_pixel(px as u32, py as u32);
+                        let blend = |fg: u32, bg: u32| (fg * a + bg * (255 - a)) / 255;
+                        let out = 0xFF000000
+                            | (blend((color >> 16) & 0xFF, (dst >> 16) & 0xFF) << 16)
+                            | (blend((color >> 8) & 0xFF, (dst >> 8) & 0xFF) << 8)
+                            | blend(color & 0xFF, dst & 0xFF);
+                        self.set_pixel(px as u32, py as u32, out);
+                    }
+                }
+                return;
+            }
+        }
         let (left, width) = glyph_ink_bounds(ch);
         if width == 0 { return; }
         let bitmap = get_char_bitmap(ch);
@@ -885,7 +939,8 @@ impl VesaDriver {
     pub fn draw_text_px(&mut self, text: &str, x: i32, y: i32, color: u32, px: f32) {
         let baseline = y as f32 + px * 0.92;
         let mut cx = x as f32;
-        for ch in text.chars() {
+        let visual = bidi::visual_order(text, None);
+        for ch in visual.chars() {
             if let Some(g) = cached_glyph(ch, px) {
                 for row in 0..g.h as i32 {
                     for col in 0..g.w as i32 {
@@ -920,13 +975,14 @@ impl VesaDriver {
     /// monospace `draw_text` stays for the terminal and for aligned
     /// tables, where fixed-width is correct.
     pub fn draw_text_prop(&mut self, text: &str, x: i32, y: i32, color: u32, scale: u32) {
+        // Bidi + Arabic shaping: draw in visual order (base
+        // direction from first strong char; desktop chrome
+        // layout itself is not mirrored — honest limit).
+        let visual = bidi::visual_order(text, None);
         let mut cx = x as f32;
-        for ch in text.chars() {
+        for ch in visual.chars() {
             self.draw_char_prop(ch, cx as i32, y, color, scale);
-            cx += match font_aa::aa_glyph(ch) {
-                Some(g) => g.adv4 as f32 / 4.0 * (11.0 * scale as f32) / 32.0,
-                None => (prop_advance(ch) * scale) as f32,
-            };
+            cx += prop_char_advance(ch, scale);
         }
     }
 
@@ -1148,11 +1204,11 @@ pub(crate) fn prop_advance(ch: char) -> u32 {
 
 /// Vector glyph cache: (codepoint, px*4) -> bitmap, capped.
 pub fn cached_glyph(ch: char, px: f32) -> Option<ttf::GlyphBitmap> {
-    static CACHE: Mutex<Vec<(u32, u32, ttf::GlyphBitmap)>> = Mutex::new(Vec::new());
-    let key = (ch as u32, (px * 4.0) as u32);
+    static CACHE: Mutex<Vec<(u32, u32, u32, ttf::GlyphBitmap)>> = Mutex::new(Vec::new());
+    let key = (ch as u32, (px * 4.0) as u32, ttf::pack_generation());
     {
         let cache = CACHE.lock();
-        if let Some((_, _, g)) = cache.iter().find(|(c, p, _)| (*c, *p) == key) {
+        if let Some((_, _, _, g)) = cache.iter().find(|(c, p, gen, _)| (*c, *p, *gen) == key) {
             return Some(g.clone());
         }
     }
@@ -1161,16 +1217,32 @@ pub fn cached_glyph(ch: char, px: f32) -> Option<ttf::GlyphBitmap> {
     if cache.len() >= 512 {
         cache.clear();
     }
-    cache.push((key.0, key.1, g.clone()));
+    cache.push((key.0, key.1, key.2, g.clone()));
     Some(g)
 }
 
-/// Width in pixels of `text` in the proportional font at `scale`.
-pub fn prop_text_width(text: &str, scale: u32) -> i32 {
-    text.chars().map(|ch| match font_aa::aa_glyph(ch) {
+/// Advance of one glyph in the proportional font at `scale`:
+/// atlas metrics where present, vector-face advance for
+/// atlas-missing glyphs (Arabic/Hebrew/CJK), else the 8x8
+/// derived advance. Shared by drawing and measuring.
+pub fn prop_char_advance(ch: char, scale: u32) -> f32 {
+    match font_aa::aa_glyph(ch) {
         Some(g) => g.adv4 as f32 / 4.0 * (11.0 * scale as f32) / 32.0,
-        None => (prop_advance(ch) * scale) as f32,
-    }).sum::<f32>() as i32
+        None => match ttf::embedded_advance(ch as u32, 11.0 * scale as f32) {
+            Some(a) => a,
+            None => (prop_advance(ch) * scale) as f32,
+        },
+    }
+}
+
+/// Width in pixels of `text` in the proportional font at
+/// `scale`. Arabic is shaped first (lam-alef merges change
+/// the width); bidi reordering does not change total width.
+pub fn prop_text_width(text: &str, scale: u32) -> i32 {
+    bidi::shape_arabic(text)
+        .chars()
+        .map(|ch| prop_char_advance(ch, scale))
+        .sum::<f32>() as i32
 }
 
 /// Get 8x8 bitmap for character.

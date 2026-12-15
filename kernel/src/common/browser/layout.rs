@@ -455,6 +455,9 @@ pub struct LayoutStyles {
     pub flex_direction: FlexDirection,
     pub writing_mode: WritingMode,
     pub direction_rtl: bool,
+    /// unicode-bidi: bidi-override (or <bdo>): lay out
+    /// strictly in `direction_rtl`, no weak/neutral rules.
+    pub bidi_override: bool,
     pub flex_wrap: bool,
     pub flex_wrap_reverse: bool,
     pub flex_wrap_balance: bool,
@@ -530,7 +533,7 @@ impl LayoutStyles {
             font_weight: FontWeight::Normal,
             font_style_italic: false,
             font_family: String::new(),
-            text_align: TextAlign::Left,
+            text_align: TextAlign::Start,
             line_height_factor: None,
             line_height_len: None,
             white_space: WhiteSpace::Normal,
@@ -543,6 +546,7 @@ impl LayoutStyles {
             flex_direction: FlexDirection::Row,
             writing_mode: WritingMode::HorizontalTb,
             direction_rtl: false,
+            bidi_override: false,
             flex_wrap: false,
             flex_wrap_reverse: false,
             flex_wrap_balance: false,
@@ -627,6 +631,10 @@ pub enum TextAlign {
     Center,
     Right,
     Justify,
+    /// Logical start/end: resolved against direction at
+    /// layout time (start = left in LTR, right in RTL).
+    Start,
+    End,
 }
 
 pub struct LayoutTree {
@@ -1824,6 +1832,34 @@ fn compute_styles(
     if element.tag == "center" {
         styles.text_align = TextAlign::Center;
     }
+    // dir attribute (HTML): rtl/ltr/auto. auto = first strong
+    // character of the element's text. <bdi> defaults to auto,
+    // <bdo> is bidi-override in its dir direction. Author CSS
+    // `direction` (applied below) wins over the attribute.
+    let dir_attr = element.get_attr("dir").map(|d| d.trim().to_ascii_lowercase());
+    match dir_attr.as_deref() {
+        Some("rtl") => styles.direction_rtl = true,
+        Some("ltr") => styles.direction_rtl = false,
+        Some("auto") => {
+            if let Some(rtl) =
+                crate::drivers::vesa::bidi::first_strong_rtl(&text_content(element))
+            {
+                styles.direction_rtl = rtl;
+            }
+        }
+        _ => {
+            if element.tag == "bdi" {
+                if let Some(rtl) =
+                    crate::drivers::vesa::bidi::first_strong_rtl(&text_content(element))
+                {
+                    styles.direction_rtl = rtl;
+                }
+            }
+        }
+    }
+    if element.tag == "bdo" {
+        styles.bidi_override = true;
+    }
 
     // Logical properties (block-size, margin-inline-start, ...)
     // map through the element's own writing-mode/direction,
@@ -1989,9 +2025,11 @@ fn apply_ua_defaults(element: &Element, inherited: &LayoutStyles, styles: &mut L
 fn parse_text_align(v: &str, fallback: TextAlign) -> TextAlign {
     match v.trim().to_ascii_lowercase().as_str() {
         "center" | "-webkit-center" => TextAlign::Center,
-        "right" | "end" => TextAlign::Right,
+        "right" => TextAlign::Right,
+        "end" => TextAlign::End,
         "justify" => TextAlign::Justify,
-        "left" | "start" => TextAlign::Left,
+        "left" => TextAlign::Left,
+        "start" => TextAlign::Start,
         _ => fallback,
     }
 }
@@ -2430,6 +2468,9 @@ fn apply_declaration(
             };
         }
         "direction" => styles.direction_rtl = low == "rtl",
+        "unicode-bidi" => {
+            styles.bidi_override = low == "bidi-override";
+        }
         "justify-content" | "justify-items" => styles.justify_content = parse_justify(&low),
         "align-items" => styles.align_items = parse_align(&low),
         "align-self" => {
@@ -2762,7 +2803,10 @@ fn parse_shadow(v: &str) -> Option<Shadow> {
 pub fn measure_text_width(text: &str, font_size: f32) -> f32 {
     // Natural proportional advances from the AA atlas (Noto Sans);
     // fallback to the old 8x8-derived units for other glyphs.
-    text.chars().map(|ch| {
+    // Arabic shaped first: presentation-form advances (and
+    // lam-alef merges) are what the renderer draws.
+    let shaped = crate::drivers::vesa::bidi::shape_arabic(text);
+    shaped.chars().map(|ch| {
         let atlas = crate::drivers::vesa::font_aa::aa_glyph(ch);
         if crate::drivers::vesa::ttf::use_vector(ch as u32, font_size, atlas.is_some()) {
             if let Some(a) = crate::drivers::vesa::ttf::embedded_advance(ch as u32, font_size) {
@@ -2902,6 +2946,15 @@ fn intrinsic_ratio(b: &LayoutBox, ctx: &Ctx) -> Option<f32> {
             }
         }
         "canvas" | "video" => {
+            // Decoded video frame dimensions win over the
+            // width/height attributes (intrinsic size).
+            if b.tag == "video" {
+                if let Some(img) = &b.image {
+                    if img.width > 0 && img.height > 0 {
+                        return Some(img.width as f32 / img.height as f32);
+                    }
+                }
+            }
             let w = b.attr("width").and_then(|v| v.parse::<f32>().ok()).unwrap_or(300.0);
             let h = b.attr("height").and_then(|v| v.parse::<f32>().ok()).unwrap_or(150.0);
             if w > 0.0 && h > 0.0 { Some(w / h) } else { None }
@@ -3039,6 +3092,18 @@ fn clamp_height(b: &LayoutBox, mut h: f32, containing: &Dimensions, ctx: &Ctx) -
 /// Natural (max-content) border-box width, margins excluded.
 fn is_whitespace_text(b: &LayoutBox) -> bool {
     b.text.as_deref().map(|t| t.trim().is_empty()).unwrap_or(false)
+}
+
+/// Concatenated text of a box subtree (for atom bidi class).
+fn box_text(b: &LayoutBox) -> String {
+    let mut out = String::new();
+    if let Some(t) = &b.text {
+        out.push_str(t);
+    }
+    for child in &b.children {
+        out.push_str(&box_text(child));
+    }
+    out
 }
 
 fn natural_width(b: &LayoutBox, ctx: &Ctx) -> f32 {
@@ -5099,11 +5164,18 @@ fn layout_inline_run(
         let line_baseline = max_ascent;
         let (float_left, avail_w) = avail(cursor_y, floats);
         let leftover = (avail_w - width).max(0.0);
+        let rtl = b.styles.direction_rtl;
         let mut x = content_x + float_left
             + match align {
                 TextAlign::Center => leftover / 2.0,
                 TextAlign::Right => leftover,
-                _ => 0.0,
+                TextAlign::End => {
+                    if rtl { 0.0 } else { leftover }
+                }
+                TextAlign::Start | TextAlign::Justify => {
+                    if rtl { leftover } else { 0.0 }
+                }
+                TextAlign::Left => 0.0,
             };
         // Justify: spread leftover over spaces (not last line).
         let space_count = atoms
@@ -5115,7 +5187,34 @@ fn layout_inline_run(
         } else {
             0.0
         };
-        for &a in &atoms {
+        // Atom-level bidi: reorder this line's atoms into
+        // visual order (per-atom approximation across inline
+        // boundaries), then place left-to-right. In an RTL
+        // paragraph this puts the first logical atom at the
+        // right; embedded LTR atoms keep their order.
+        let visual_atoms: Vec<usize> = if b.styles.bidi_override {
+            if rtl {
+                atoms.iter().rev().copied().collect()
+            } else {
+                atoms.clone()
+            }
+        } else {
+            let classes: Vec<u8> = atoms
+                .iter()
+                .map(|&a| {
+                    let child = &b.children[a];
+                    match &child.text {
+                        Some(t) => crate::drivers::vesa::bidi::atom_class(t),
+                        None => crate::drivers::vesa::bidi::atom_class(&box_text(child)),
+                    }
+                })
+                .collect();
+            crate::drivers::vesa::bidi::visual_atom_order(&classes, rtl)
+                .into_iter()
+                .map(|i| atoms[i])
+                .collect()
+        };
+        for &a in &visual_atoms {
             let child = &mut b.children[a];
             let atom_w = child.width + child.margin.horizontal();
             child.x = x + child.margin.left;

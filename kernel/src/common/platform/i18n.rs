@@ -7,10 +7,12 @@
 //! MT as if native.
 //!
 //! Locales: en-GB, en-US, es-ES, de-DE, fr-FR, pt-PT, it-IT,
-//! nl-NL, pl-PL, ru-RU, zh-CN, ja-JP. Welsh (cy) later.
-//! RTL (ar/he) and Indic shaping are later work; CJK glyphs
-//! come from the embedded vector-font subset (kana + UI hanzi)
+//! nl-NL, pl-PL, ru-RU, zh-CN, ja-JP, ar-EG, he-IL (RTL;
+//! ar/he strings machine-drafted, marked as such). Welsh
+//! (cy) later. Indic shaping is later work; CJK glyphs come
+//! from the embedded vector-font subset (kana + UI hanzi)
 //! plus loadable font packs — see drivers::vesa::ttf.
+//! Bidi + Arabic presentation-form shaping: drivers::vesa::bidi.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -32,6 +34,8 @@ pub fn column(loc: Locale) -> usize {
         Locale::RuRu => 8,
         Locale::ZhCn => 9,
         Locale::JaJp => 10,
+        Locale::ArEg => 11,
+        Locale::HeIl => 12,
     }
 }
 
@@ -57,12 +61,27 @@ pub fn format_message(loc: Locale, key: &str, args: &[&str]) -> String {
     out
 }
 
-/// CLDR-ish plural category: "one" / "few" / "many" / "other".
-/// Slavic (pl/ru) get few/many; zh/ja always other; fr/pt
-/// treat 0 as one.
+/// CLDR-ish plural category: "zero"/"one"/"two"/"few"/
+/// "many"/"other". Slavic (pl/ru) get few/many; zh/ja always
+/// other; fr/pt treat 0 as one; Arabic has all six; Hebrew
+/// one/two/many/other.
 pub fn plural_category(loc: Locale, n: u64) -> &'static str {
     match loc {
         Locale::ZhCn | Locale::JaJp => "other",
+        Locale::ArEg => match n {
+            0 => "zero",
+            1 => "one",
+            2 => "two",
+            _ if (3..=10).contains(&(n % 100)) => "few",
+            _ if (11..=99).contains(&(n % 100)) => "many",
+            _ => "other",
+        },
+        Locale::HeIl => match n {
+            1 => "one",
+            2 => "two",
+            _ if n > 10 && n % 10 == 0 => "many",
+            _ => "other",
+        },
         Locale::PlPl | Locale::RuRu => {
             let (n10, n100) = (n % 10, n % 100);
             if n10 == 1 && n100 != 11 {
@@ -106,6 +125,10 @@ pub fn month_name(loc: Locale, month: u32) -> &'static str {
         "七月","八月","九月","十月","十一月","十二月"];
     const JA: [&str; 12] = ["1月","2月","3月","4月","5月","6月",
         "7月","8月","9月","10月","11月","12月"];
+    const AR: [&str; 12] = ["يناير","فبراير","مارس","أبريل","مايو","يونيو",
+        "يوليو","أغسطس","سبتمبر","أكتوبر","نوفمبر","ديسمبر"];
+    const HE: [&str; 12] = ["ינואר","פברואר","מרץ","אפריל","מאי","יוני",
+        "יולי","אוגוסט","ספטמבר","אוקטובר","נובמבר","דצמבר"];
     let table = match loc {
         Locale::EnGb | Locale::EnUs => &EN,
         Locale::EsEs => &ES,
@@ -118,6 +141,8 @@ pub fn month_name(loc: Locale, month: u32) -> &'static str {
         Locale::RuRu => &RU,
         Locale::ZhCn => &ZH,
         Locale::JaJp => &JA,
+        Locale::ArEg => &AR,
+        Locale::HeIl => &HE,
     };
     table[((month.max(1).min(12)) - 1) as usize]
 }
@@ -135,6 +160,8 @@ pub fn weekday_name(loc: Locale, weekday_mon0: u32) -> &'static str {
     const RU: [&str; 7] = ["понедельник","вторник","среда","четверг","пятница","суббота","воскресенье"];
     const ZH: [&str; 7] = ["星期一","星期二","星期三","星期四","星期五","星期六","星期日"];
     const JA: [&str; 7] = ["月曜日","火曜日","水曜日","木曜日","金曜日","土曜日","日曜日"];
+    const AR: [&str; 7] = ["الاثنين","الثلاثاء","الأربعاء","الخميس","الجمعة","السبت","الأحد"];
+    const HE: [&str; 7] = ["יום שני","יום שלישי","יום רביעי","יום חמישי","יום שישי","שבת","יום ראשון"];
     let table = match loc {
         Locale::EnGb | Locale::EnUs => &EN,
         Locale::EsEs => &ES,
@@ -147,14 +174,18 @@ pub fn weekday_name(loc: Locale, weekday_mon0: u32) -> &'static str {
         Locale::RuRu => &RU,
         Locale::ZhCn => &ZH,
         Locale::JaJp => &JA,
+        Locale::ArEg => &AR,
+        Locale::HeIl => &HE,
     };
     table[(weekday_mon0 % 7) as usize]
 }
 
-/// First day of week, Monday=0. US Sunday-first; rest Monday.
+/// First day of week, Monday=0. US/Israel Sunday-first,
+/// Egypt Saturday-first; rest Monday.
 pub fn first_weekday(loc: Locale) -> u32 {
     match loc {
-        Locale::EnUs => 6,
+        Locale::EnUs | Locale::HeIl => 6,
+        Locale::ArEg => 5,
         _ => 0,
     }
 }
@@ -162,7 +193,8 @@ pub fn first_weekday(loc: Locale) -> u32 {
 /// Decimal separator / thousands separator per locale.
 pub fn separators(loc: Locale) -> (char, char) {
     match loc {
-        Locale::EnGb | Locale::EnUs | Locale::ZhCn | Locale::JaJp => ('.', ','),
+        Locale::EnGb | Locale::EnUs | Locale::ZhCn | Locale::JaJp | Locale::HeIl => ('.', ','),
+        Locale::ArEg => ('\u{66b}', '\u{66c}'),
         Locale::FrFr | Locale::PlPl | Locale::RuRu => (',', ' '),
         _ => (',', '.'),
     }

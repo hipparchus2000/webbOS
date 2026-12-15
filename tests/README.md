@@ -48,3 +48,13 @@ Generate coverage reports with:
 ```bash
 cargo tarpaulin --out Html
 ```
+
+## Bundle 2
+
+`python3 tests/bundle2.py` (after `bash build.sh --target x86_64`)
+boots a fresh image with QEMU host forwarding and checks the
+bundle-2 features from outside the guest where a wire protocol is
+involved: notifications companion, SMB2 raw client, independent
+WireGuard initiator, mock podcast/Drive servers, face+PIN,
+wallpaper/OSK, voice music, setup welcome, and `bundle2test`.
+See `docs/BUNDLE2.md`.

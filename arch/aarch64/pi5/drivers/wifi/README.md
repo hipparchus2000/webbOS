@@ -1,5 +1,14 @@
 # BCM43438/BCM43455 WiFi Driver
 
+> **Status (Bundle 1 assessment, 15 Dec 2026): NOT compiled
+> into any LenaOS kernel, never run on hardware.** No `mod`
+> declaration reaches this directory; it references modules
+> that do not exist in the current crate layout, and parts
+> below claimed complete are stubbed in the code. Treat
+> this as reference material for the proving run in
+> `docs/BUNDLE1.md` §1, not as a working driver. The
+> `wifi` serial command prints the assessment.
+
 This directory contains the WiFi driver implementation for Raspberry Pi's built-in wireless chip.
 
 ## Overview

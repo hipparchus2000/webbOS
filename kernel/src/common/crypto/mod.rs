@@ -9,6 +9,7 @@
 //! - RDRAND-based RNG (with a loud non-CSPRNG fallback)
 //! - Minimal bignum + RSA verification (PKCS#1 v1.5, PSS)
 
+pub mod blake2s;
 pub mod sha1;
 pub mod sha256;
 pub mod sha384;

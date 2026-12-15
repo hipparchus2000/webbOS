@@ -118,8 +118,10 @@ impl LoginScreen {
         // QEMU/TCG, so the display lagged the serial log by seconds.
         driver.begin_frame();
 
-        // Clear screen to blue
-        driver.clear(palette::BG_TOP);
+        // Wallpaper behind the login card; flat colour if off.
+        if !crate::bundle2::wallpaper::draw(&mut driver) {
+            driver.clear(palette::BG_TOP);
+        }
 
         // Draw a simple white rectangle in center as test
         let rect_w = 400u32;

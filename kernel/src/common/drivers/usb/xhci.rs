@@ -358,6 +358,8 @@ impl EventRing {
 enum EpKind {
     Keyboard,
     Mouse,
+    /// USB HID digitizer/touchscreen (bundle2 touch layout).
+    Touch,
     HubStatus,
     BulkIn,
     BulkOut,
@@ -397,6 +399,7 @@ struct UsbEp {
     queued_len: usize,
     queued: bool,
     wait: Option<EpWait>,
+    touch_layout: Option<crate::bundle2::touch::TouchLayout>,
 }
 
 impl UsbEp {
@@ -455,6 +458,26 @@ struct UacStream {
     freq_control: bool,
 }
 
+/// UVC webcam streaming state (Bundle 1): MJPEG only,
+/// isochronous or bulk IN. Capture is hardware-gated
+/// (QEMU here has no UVC model); descriptor parsing and
+/// frame reassembly are fixture-verified in bundle1.
+#[derive(Clone, Copy)]
+struct UvcInfo {
+    interface_num: u8,
+    alt_setting: u8,
+    dci: u8,
+    ep_addr: u8,
+    mps: u16,
+    bulk: bool,
+    format_index: u8,
+    frame_index: u8,
+    width: u16,
+    height: u16,
+    max_frame_bytes: u32,
+    interval_100ns: u32,
+}
+
 /// Bluetooth USB transport state (HCI over EP0/intr/bulk).
 #[derive(Clone, Copy)]
 struct BtInfo {
@@ -496,6 +519,7 @@ struct Device {
     msc: Option<MscInfo>,
     uac: Option<UacInfo>,
     bt: Option<BtInfo>,
+    uvc: Option<UvcInfo>,
     /// Bluetooth HCI event packets (H4-framed) awaiting a reader.
     bt_events: Vec<Vec<u8>>,
 }
@@ -892,12 +916,12 @@ impl Xhci {
             };
             ep.queued = false;
             let actual = ep.queued_len.saturating_sub(residual as usize);
-            let mut report = [0u8; 64];
-            let n = actual.min(64);
+            let mut report = [0u8; 256];
+            let n = actual.min(256);
             report[..n].copy_from_slice(&ep.buf.bytes()[..n]);
-            (ep.kind, report, n, code)
+            (ep.kind, report, n, code, ep.touch_layout)
         };
-        let (kind, report, n, code) = extracted;
+        let (kind, report, n, code, touch_layout) = extracted;
         if code == CC_SUCCESS || code == CC_SHORT_PACKET {
             self.reports += 1;
             match kind {
@@ -963,6 +987,21 @@ impl Xhci {
                         );
                     }
                     let _ = last;
+                }
+                EpKind::Touch => {
+                    if let Some(layout) = touch_layout {
+                        if let Some((tip, x, y)) =
+                            crate::bundle2::touch::decode_report(&layout, &report[..n])
+                        {
+                            crate::bundle2::touch::feed_report(
+                                tip,
+                                x,
+                                y,
+                                layout.x.logical_max.max(0) as u32,
+                                layout.y.logical_max.max(0) as u32,
+                            );
+                        }
+                    }
                 }
                 EpKind::BtEvent => {
                     // HCI event packet; H4-frame it (type 0x04)
@@ -1030,6 +1069,7 @@ impl Xhci {
             Some(
                 EpKind::Keyboard
                 | EpKind::Mouse
+                | EpKind::Touch
                 | EpKind::HubStatus
                 | EpKind::BtEvent
                 | EpKind::IntrIn,
@@ -1047,7 +1087,7 @@ impl Xhci {
         if ep.queued {
             return;
         }
-        let len = (ep.mps as usize).min(64).max(8);
+        let len = (ep.mps as usize).min(256).max(8);
         ep.queued_len = len;
         ep.queued = true;
         ep.ring
@@ -1607,6 +1647,7 @@ struct IfaceDesc {
 struct ParsedConfig {
     config_value: u8,
     ifaces: Vec<IfaceDesc>,
+    uvc: crate::platform::bundle1::UvcFormats,
     hub_status_ep: Option<(u8, u16, u8)>, // ep addr, mps, bInterval
     is_hub: bool,
     first_interface_class: u8,
@@ -1616,6 +1657,7 @@ fn parse_config(desc: &[u8]) -> ParsedConfig {
     let mut out = ParsedConfig {
         config_value: 1,
         ifaces: Vec::new(),
+        uvc: crate::platform::bundle1::parse_uvc_descriptors(desc),
         hub_status_ep: None,
         is_hub: false,
         first_interface_class: 0,
@@ -1827,6 +1869,7 @@ impl Xhci {
             msc: None,
             uac: None,
             bt: None,
+            uvc: None,
             bt_events: Vec::new(),
         }));
         self.dcbaa.write64(slot as usize * 8, dev_ctx.phys);
@@ -1930,6 +1973,7 @@ impl Xhci {
         let mut uac_out: Option<UacStream> = None;
         let mut uac_capture: Option<UacStream> = None;
         let mut bt: Option<BtInfo> = None;
+        let mut uvc: Option<UvcInfo> = None;
         let mut hid_ifaces: Vec<(EpKind, u8, u8)> = Vec::new(); // kind, iface, dci
         let mut alt_settings: Vec<(u8, u8)> = Vec::new(); // iface, alt
 
@@ -1948,6 +1992,7 @@ impl Xhci {
                 queued_len: 0,
                 queued: false,
                 wait: None,
+                touch_layout: None,
             })
         };
 
@@ -1966,6 +2011,42 @@ impl Xhci {
                             hid_ifaces.push((kind, iface.num, e.dci));
                             eps.push(e);
                             break;
+                        }
+                    }
+                }
+                // HID non-boot interface: claim only if its report
+                // descriptor contains a digitizer Tip+X+Y report.
+                // Other HID functions remain unclaimed rather than
+                // being guessed at.
+                (0x03, _, _) if iface.alt == 0 => {
+                    if let Some(ep) = iface.eps.iter().find(|e| e.is_in() && e.xfer_type() == 3) {
+                        let mut desc = [0u8; 512];
+                        let setup = [0x81, 0x06, 0, 0x22, iface.num, 0, 0x00, 0x02];
+                        match self.control(slot, setup, Some(&mut desc)) {
+                            Ok(n) => {
+                                if let Some(layout) =
+                                    crate::bundle2::touch::parse_report_descriptor(&desc[..n.min(desc.len())])
+                                {
+                                    let mut e = make_ep(EpKind::Touch, iface, ep)?;
+                                    e.touch_layout = Some(layout);
+                                    println!(
+                                        "[usb/xhci] slot {} touchscreen iface {} report_id={} x_max={} y_max={}",
+                                        slot, iface.num, layout.report_id,
+                                        layout.x.logical_max, layout.y.logical_max
+                                    );
+                                    crate::bundle2::touch::note_present();
+                                    eps.push(e);
+                                } else {
+                                    println!(
+                                        "[usb/xhci] slot {} HID iface {} has no digitizer report; unclaimed",
+                                        slot, iface.num
+                                    );
+                                }
+                            }
+                            Err(e) => println!(
+                                "[usb/xhci] slot {} HID iface {} report descriptor: {:?}; unclaimed",
+                                slot, iface.num, e
+                            ),
                         }
                     }
                 }
@@ -2084,6 +2165,63 @@ impl Xhci {
                         );
                     }
                 }
+                // UVC VideoStreaming (Bundle 1): MJPEG format
+                // required (in-tree JPEG decoder); isoch IN
+                // preferred, bulk IN accepted. Isoch alts with
+                // MPS > 512 exceed the current isoch DMA stride
+                // cap and are skipped for a smaller alt.
+                (0x0E, 0x02, _) if uvc.is_none() && !parsed.uvc.mjpeg.is_empty() => {
+                    // Smallest frame at least 320x240, else first.
+                    let frame = parsed
+                        .uvc
+                        .mjpeg
+                        .iter()
+                        .filter(|f| f.width >= 320 && f.height >= 240)
+                        .min_by_key(|f| f.width as u32 * f.height as u32)
+                        .or_else(|| parsed.uvc.mjpeg.first())
+                        .copied();
+                    if let Some(frame) = frame {
+                        for ep in &iface.eps {
+                            if !ep.is_in() || ep.mps() == 0 {
+                                continue;
+                            }
+                            let bulk = ep.xfer_type() == 2;
+                            let isoch = ep.xfer_type() == 1 && ep.mps() <= 512;
+                            if !bulk && !isoch {
+                                continue;
+                            }
+                            let kind = if bulk { EpKind::BulkIn } else { EpKind::IsochIn };
+                            let e = make_ep(kind, iface, ep)?;
+                            uvc = Some(UvcInfo {
+                                interface_num: iface.num,
+                                alt_setting: iface.alt,
+                                dci: e.dci,
+                                ep_addr: ep.addr,
+                                mps: ep.mps(),
+                                bulk,
+                                format_index: frame.format_index,
+                                frame_index: frame.frame_index,
+                                width: frame.width,
+                                height: frame.height,
+                                max_frame_bytes: frame.max_frame_bytes,
+                                interval_100ns: frame.default_interval_100ns,
+                            });
+                            eps.push(e);
+                            // No SET_INTERFACE yet: UVC wants
+                            // probe/commit before the streaming
+                            // alt is selected (uvc_capture does
+                            // both). Bulk webcams may only have
+                            // alt 0, which is fine.
+                            println!(
+                                "[usb/xhci] slot {} UVC webcam iface {} alt {} ep {:02x} {} MJPEG {}x{}",
+                                slot, iface.num, iface.alt, ep.addr,
+                                if bulk { "bulk" } else { "isoch" },
+                                frame.width, frame.height
+                            );
+                            break;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -2115,6 +2253,7 @@ impl Xhci {
             dev.msc = msc;
             dev.uac = uac;
             dev.bt = bt;
+            dev.uvc = uvc;
         }
 
         // SET_INTERFACE for streaming alt settings (deduplicated:
@@ -2179,6 +2318,7 @@ impl Xhci {
                             e.kind,
                             EpKind::Keyboard
                                 | EpKind::Mouse
+                                | EpKind::Touch
                                 | EpKind::HubStatus
                                 | EpKind::BtEvent
                                 | EpKind::IntrIn
@@ -2331,6 +2471,7 @@ impl Xhci {
                 queued_len: 0,
                 queued: false,
                 wait: None,
+                touch_layout: None,
             }];
             let dci = eps[0].dci;
             self.configure_endpoints(slot, &eps, true, num_ports)?;
@@ -3073,6 +3214,126 @@ impl Xhci {
         Ok((mono, st.sample_rate))
     }
 
+    // -- UVC webcam capture (Bundle 1) ----------------------------------
+    // Probe/commit negotiation on EP0 (class interface
+    // requests), then payload packets into the bundle1
+    // assembler until one whole MJPEG frame lands or the
+    // budget runs out. Hardware-gated: no UVC model in this
+    // QEMU, so this path is compile-verified only until a
+    // real webcam is plugged in (`usb webcam capture`).
+
+    fn uvc_device(&self) -> Option<(u8, UvcInfo)> {
+        for dev in self.devices.iter().flatten() {
+            if let Some(uvc) = dev.uvc {
+                return Some((dev.slot, uvc));
+            }
+        }
+        None
+    }
+
+    fn uvc_capture(&mut self) -> core::result::Result<(Vec<u8>, u16, u16), &'static str> {
+        use crate::platform::bundle1::{UvcAssembler, UvcProbeCommit};
+        let (slot, uvc) = self.uvc_device().ok_or("no UVC webcam enumerated (QEMU here has no UVC model; plug in a real MJPEG webcam)")?;
+        // Privacy: a webcam capture is explicit-command only,
+        // same switch as the microphone.
+        crate::platform::bundle1::capture_allowed(true)?;
+        let want = UvcProbeCommit {
+            format_index: uvc.format_index,
+            frame_index: uvc.frame_index,
+            frame_interval_100ns: if uvc.interval_100ns == 0 { 333_333 } else { uvc.interval_100ns },
+            max_frame_size: uvc.max_frame_bytes,
+            max_payload_transfer_size: uvc.mps as u32,
+        };
+        // SET_CUR probe, GET_CUR probe (device-adjusted),
+        // SET_CUR commit with the adjusted values.
+        let mut probe = want.to_bytes();
+        let setup = [0x21, 0x01, 0x00, 0x01, uvc.interface_num, 0, 26, 0];
+        self.control(slot, setup, Some(&mut probe))
+            .map_err(|_| "UVC SET_CUR probe refused")?;
+        let mut got = [0u8; 26];
+        let setup = [0xA1, 0x81, 0x00, 0x01, uvc.interface_num, 0, 26, 0];
+        let n = self.control(slot, setup, Some(&mut got))
+            .map_err(|_| "UVC GET_CUR probe refused")?;
+        let negotiated = UvcProbeCommit::from_bytes(&got[..n.min(26)]).unwrap_or(want);
+        println!(
+            "[usb/uvc] negotiated format {} frame {} interval {} max_frame {} max_payload {}",
+            negotiated.format_index, negotiated.frame_index,
+            negotiated.frame_interval_100ns, negotiated.max_frame_size,
+            negotiated.max_payload_transfer_size
+        );
+        let mut commit = negotiated.to_bytes();
+        let setup = [0x21, 0x01, 0x00, 0x02, uvc.interface_num, 0, 26, 0];
+        self.control(slot, setup, Some(&mut commit))
+            .map_err(|_| "UVC SET_CUR commit refused")?;
+        // Start streaming: select the streaming alt setting.
+        let setup = [0x01, 0x0B, uvc.alt_setting, 0, uvc.interface_num, 0, 0, 0];
+        self.control(slot, setup, None)
+            .map_err(|_| "UVC SET_INTERFACE (streaming alt) refused")?;
+        let max_frame = if negotiated.max_frame_size > 0 {
+            negotiated.max_frame_size as usize
+        } else {
+            uvc.max_frame_bytes as usize
+        };
+        let mut asm = UvcAssembler::new(max_frame);
+        let start = now_ms();
+        let mut frame: Option<Vec<u8>> = None;
+        let mut packets = 0u64;
+        while frame.is_none() && now_ms() - start < 10_000 && packets < 40_000 {
+            if uvc.bulk {
+                let mut buf = alloc::vec![0u8; uvc.mps as usize];
+                match self.bulk_transfer(slot, uvc.dci, &mut buf) {
+                    Ok(n) if n > 0 => {
+                        packets += 1;
+                        frame = asm.feed(&buf[..n]);
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        println!("[usb/uvc] bulk read error {:?}", e);
+                        break;
+                    }
+                }
+            } else {
+                let lens = match self.isoch_packets(slot, uvc.dci, 8, uvc.mps as usize) {
+                    Ok(l) => l,
+                    Err(e) => {
+                        println!("[usb/uvc] isoch read error {:?}", e);
+                        break;
+                    }
+                };
+                // Copy payloads out before feeding (assembler
+                // borrows nothing, but the DMA page is reused
+                // by the next batch).
+                let mut batch: Vec<Vec<u8>> = Vec::new();
+                if let Some(dev) = self.device(slot) {
+                    if let Some(ep) = dev.eps.iter().find(|e| e.dci == uvc.dci) {
+                        for (b, &actual) in lens.iter().enumerate() {
+                            if actual > 0 {
+                                batch.push(ep.buf.bytes()[b * 512..b * 512 + actual].to_vec());
+                            }
+                        }
+                    }
+                }
+                for pkt in &batch {
+                    packets += 1;
+                    if let Some(f) = asm.feed(pkt) {
+                        frame = Some(f);
+                        break;
+                    }
+                }
+            }
+        }
+        // Stop streaming (alt 0 = zero bandwidth) either way.
+        let setup = [0x01, 0x0B, 0, 0, uvc.interface_num, 0, 0, 0];
+        let _ = self.control(slot, setup, None);
+        println!(
+            "[usb/uvc] capture: {} packets, {} frame(s) done, {} dropped, {}ms",
+            packets, asm.frames_done, asm.frames_dropped, now_ms() - start
+        );
+        frame
+            .map(|f| (f, uvc.width, uvc.height))
+            .ok_or("no complete MJPEG frame captured (see packet/drop counts above)")
+    }
+
     // -- Bluetooth HCI transport over USB (Stage 76) ----------------------
     // Commands: EP0 class request (bmRequestType 0x20, bRequest 0).
     // Events: interrupt-IN (async queue, H4-framed on arrival).
@@ -3579,6 +3840,14 @@ impl Xhci {
             if dev.bt.is_some() {
                 println!("[usb/xhci]    bluetooth HCI transport");
             }
+            if let Some(uvc) = dev.uvc {
+                println!(
+                    "[usb/xhci]    uvc webcam {}x{} MJPEG {} iface {} alt {}",
+                    uvc.width, uvc.height,
+                    if uvc.bulk { "bulk" } else { "isoch" },
+                    uvc.interface_num, uvc.alt_setting
+                );
+            }
         }
     }
 }
@@ -3683,12 +3952,63 @@ pub fn uac_capture_pcm(ms: u32) -> core::result::Result<(Vec<i16>, u32), &'stati
 }
 
 /// True when a Bluetooth USB transport is enumerated.
+/// True when a UVC (MJPEG) webcam is enumerated over xHCI.
+pub fn uvc_present() -> bool {
+    let guard = XHCI.lock();
+    guard.as_ref().map(|x| x.uvc_device().is_some()).unwrap_or(false)
+}
+
+pub fn uvc_print_info() {
+    let guard = XHCI.lock();
+    match guard.as_ref().and_then(|x| x.uvc_device()) {
+        Some((slot, uvc)) => println!(
+            "[usb/uvc] webcam slot {} iface {} alt {} ep {:02x} {} MJPEG {}x{} (usb webcam capture grabs one frame)",
+            slot, uvc.interface_num, uvc.alt_setting, uvc.ep_addr,
+            if uvc.bulk { "bulk" } else { "isoch" }, uvc.width, uvc.height
+        ),
+        None => println!("[usb/uvc] no UVC webcam enumerated (QEMU here has no UVC device model; this is a real-hardware path)"),
+    }
+}
+
+/// Capture one MJPEG frame: (jpeg bytes, width, height).
+pub fn uvc_capture_frame() -> core::result::Result<(Vec<u8>, u16, u16), &'static str> {
+    let mut guard = XHCI.lock();
+    let x = guard.as_mut().ok_or("no xHCI controller")?;
+    x.uvc_capture()
+}
+
 pub fn bt_present() -> bool {
     let guard = XHCI.lock();
     guard
         .as_ref()
         .map(|x| x.bt_slot().is_some())
         .unwrap_or(false)
+}
+
+/// Public Bluetooth transport wrappers for the A2DP stack
+/// (platform::bluetooth). Each takes the XHCI lock for one
+/// transfer; the stack's blocking sequence style matches.
+pub fn bt_send_command(h4: &[u8]) -> core::result::Result<(), &'static str> {
+    let mut guard = XHCI.lock();
+    let x = guard.as_mut().ok_or("no xHCI controller")?;
+    x.bt_send_command(h4).map_err(|_| "bt: HCI command transfer failed")
+}
+
+pub fn bt_next_event(timeout_ms: u64) -> Option<Vec<u8>> {
+    let mut guard = XHCI.lock();
+    guard.as_mut().and_then(|x| x.bt_next_event(timeout_ms))
+}
+
+pub fn bt_acl_send(h4: &[u8]) -> core::result::Result<(), &'static str> {
+    let mut guard = XHCI.lock();
+    let x = guard.as_mut().ok_or("no xHCI controller")?;
+    x.bt_acl_send(h4).map(|_| ()).map_err(|_| "bt: ACL send failed")
+}
+
+pub fn bt_acl_recv() -> core::result::Result<Vec<u8>, &'static str> {
+    let mut guard = XHCI.lock();
+    let x = guard.as_mut().ok_or("no xHCI controller")?;
+    x.bt_acl_recv().map_err(|_| "bt: ACL receive failed/timeout")
 }
 
 /// `usb bt`: probe a real dongle if present; otherwise run the

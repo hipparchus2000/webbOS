@@ -270,10 +270,13 @@ def add_directory_entry(f, bpb, dir_cluster, name, ext, attr, start_cluster, siz
 def find_directory(f, bpb, parent_cluster, dirname):
     """Find a subdirectory by name."""
     entries, _, _ = list_directory(f, bpb, parent_cluster)
-    dirname_83 = dirname.upper().ljust(11)[:11]
+    # parse_directory_entry strips the 8.3 padding, so compare
+    # stripped names (the padded comparison never matched and a
+    # duplicate directory was created instead).
+    dirname_83 = dirname.upper().strip()[:8]
 
     for entry in entries:
-        if entry['name'].upper() == dirname_83 and entry['attr'] & 0x10:
+        if entry['name'].upper().strip() == dirname_83 and entry['attr'] & 0x10:
             return entry['start_cluster']
     return None
 

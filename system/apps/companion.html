@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LenaOS Companion</title>
+<style>
+  body{font-family:system-ui,sans-serif;margin:0;background:#1c1f28;color:#eee}
+  main{max-width:560px;margin:0 auto;padding:20px}
+  h1{font-size:22px} label{display:block;margin:14px 0 4px;color:#aab}
+  input,textarea{width:100%;box-sizing:border-box;padding:12px;border-radius:8px;border:1px solid #444;background:#262a36;color:#eee;font-size:16px}
+  button{margin-top:16px;padding:12px 20px;border:0;border-radius:8px;background:#3e6ae0;color:#fff;font-size:16px}
+  .note{color:#99a;font-size:13px;line-height:1.5}
+  .msg{background:#262a36;border-radius:8px;padding:12px;margin:10px 0}
+  .msg b{display:block}
+  #status{margin-top:12px;color:#9c9}
+</style>
+</head>
+<body>
+<main>
+  <h1>LenaOS Companion</h1>
+  <p class="note">Mirror notifications to your LenaOS machine and receive
+  its notifications here. Pair first: run <code>notify pair</code> on
+  LenaOS and paste the token below. LAN only — messages are
+  HMAC-authenticated but not encrypted in transit.</p>
+
+  <label for="token">Pairing token</label>
+  <input id="token" autocomplete="off" placeholder="32 hex characters">
+  <button id="save">Save pairing</button>
+
+  <label for="app">App</label>
+  <input id="app" value="Phone">
+  <label for="title">Title</label>
+  <input id="title" placeholder="Notification title">
+  <label for="body">Body</label>
+  <textarea id="body" rows="3"></textarea>
+  <button id="send">Send to LenaOS</button>
+  <div id="status"></div>
+
+  <h2>From LenaOS</h2>
+  <div id="inbox"><p class="note">Polling…</p></div>
+</main>
+<script>
+"use strict";
+// SHA-256 + HMAC in plain JS: crypto.subtle needs a secure context,
+// which a LAN http:// page is not, so the companion cannot rely on it.
+function sha256(bytes){
+  const K=[0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2];
+  let h=[0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19];
+  const bitLen=bytes.length*8;
+  const msg=Array.from(bytes); msg.push(0x80);
+  while(msg.length%64!==56)msg.push(0);
+  // 64-bit length; messages here are far below 2^32 bits.
+  msg.push(0,0,0,0,(bitLen>>>24)&255,(bitLen>>>16)&255,(bitLen>>>8)&255,bitLen&255);
+  const rotr=(x,n)=>((x>>>n)|(x<<(32-n)))>>>0;
+  for(let off=0;off<msg.length;off+=64){
+    const w=new Array(64);
+    for(let i=0;i<16;i++)w[i]=((msg[off+i*4]<<24)|(msg[off+i*4+1]<<16)|(msg[off+i*4+2]<<8)|msg[off+i*4+3])>>>0;
+    for(let i=16;i<64;i++){
+      const s0=rotr(w[i-15],7)^rotr(w[i-15],18)^(w[i-15]>>>3);
+      const s1=rotr(w[i-2],17)^rotr(w[i-2],19)^(w[i-2]>>>10);
+      w[i]=(w[i-16]+s0+w[i-7]+s1)>>>0;
+    }
+    let[a,b,c,d,e,f,g,hh]=h;
+    for(let i=0;i<64;i++){
+      const S1=rotr(e,6)^rotr(e,11)^rotr(e,25);
+      const ch=(e&f)^(~e&g);
+      const t1=(hh+S1+ch+K[i]+w[i])>>>0;
+      const S0=rotr(a,2)^rotr(a,13)^rotr(a,22);
+      const maj=(a&b)^(a&c)^(b&c);
+      const t2=(S0+maj)>>>0;
+      hh=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0;
+    }
+    h=[(h[0]+a)>>>0,(h[1]+b)>>>0,(h[2]+c)>>>0,(h[3]+d)>>>0,
+       (h[4]+e)>>>0,(h[5]+f)>>>0,(h[6]+g)>>>0,(h[7]+hh)>>>0];
+  }
+  const out=[];
+  for(const x of h)out.push((x>>>24)&255,(x>>>16)&255,(x>>>8)&255,x&255);
+  return out;
+}
+const enc=s=>Array.from(new TextEncoder().encode(s));
+const hex=bs=>bs.map(b=>b.toString(16).padStart(2,"0")).join("");
+function hexBytes(s){const o=[];for(let i=0;i+1<s.length;i+=2)o.push(parseInt(s.substr(i,2),16));return o;}
+function hmacHex(tokenHex,message){
+  let key=hexBytes(tokenHex.trim().toLowerCase());
+  if(key.length>64)key=sha256(key);
+  while(key.length<64)key.push(0);
+  const inner=key.map(b=>b^0x36).concat(enc(message));
+  const outer=key.map(b=>b^0x5c).concat(sha256(inner));
+  return hex(sha256(outer));
+}
+// Self-check against the FIPS 180-4 "abc" vector; refuse to run broken.
+if(hex(sha256(enc("abc")))!=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"){
+  document.getElementById("status").textContent="SHA-256 self-check failed; not sending.";
+  throw new Error("sha256 self-check");
+}
+const $=id=>document.getElementById(id);
+$("token").value=localStorage.getItem("lena-token")||"";
+let counter=parseInt(localStorage.getItem("lena-counter")||"0",10);
+function nextCounter(){counter+=1;localStorage.setItem("lena-counter",String(counter));return counter;}
+$("save").onclick=()=>{
+  localStorage.setItem("lena-token",$("token").value.trim());
+  localStorage.setItem("lena-counter","0");counter=0;
+  $("status").textContent="Pairing saved. Counter reset — re-pair on LenaOS if it rejects replays.";
+};
+$("send").onclick=async()=>{
+  const token=$("token").value.trim();
+  const app=$("app").value||"Phone",title=$("title").value,body=$("body").value;
+  const c=nextCounter();
+  const sig=hmacHex(token,"NOTIFY\n"+c+"\n"+app+"\n"+title+"\n"+body);
+  try{
+    const r=await fetch("/notify",{method:"POST",
+      headers:{"X-Lena-Counter":String(c),"X-Lena-Hmac":sig},
+      body:app+"\t"+title+"\t"+body});
+    const j=await r.json();
+    $("status").textContent=j.ok?("Delivered (#"+j.id+")"):("Rejected: "+j.error);
+  }catch(e){$("status").textContent="Send failed: "+e;}
+};
+const seen=new Set();
+async function poll(){
+  const token=$("token").value.trim();
+  if(token.length===32){
+    const c=nextCounter();
+    const sig=hmacHex(token,"POLL\n"+c);
+    try{
+      const r=await fetch("/poll?counter="+c+"&hmac="+sig);
+      if(r.ok){
+        const msgs=await r.json();
+        const box=$("inbox");box.innerHTML="";
+        if(!msgs.length)box.innerHTML='<p class="note">No notifications yet.</p>';
+        for(const m of msgs.slice().reverse()){
+          const d=document.createElement("div");d.className="msg";
+          const b=document.createElement("b");b.textContent=m.app+": "+m.title;
+          d.appendChild(b);d.appendChild(document.createTextNode(m.body));
+          box.appendChild(d);
+          if(!seen.has(m.id)&&"Notification"in window&&Notification.permission==="granted"){
+            new Notification(m.app+": "+m.title,{body:m.body});
+          }
+          seen.add(m.id);
+        }
+      }
+    }catch(e){/* LenaOS asleep/offline; keep polling */}
+  }
+  setTimeout(poll,15000);
+}
+if("Notification"in window&&Notification.permission==="default")Notification.requestPermission();
+poll();
+</script>
+</body>
+</html>

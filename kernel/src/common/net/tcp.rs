@@ -531,6 +531,24 @@ pub fn accept(port: Port) -> Option<ConnectionId> {
     None
 }
 
+/// All established connections accepted on a listening port.
+/// Server loops (SMB, notification companion) need the whole set,
+/// unlike `accept`, which returns the first match every time.
+pub fn established_on(port: Port) -> alloc::vec::Vec<ConnectionId> {
+    CONNECTIONS
+        .lock()
+        .iter()
+        .filter(|(id, conn)| id.local_port == port && conn.state == TcpState::Established)
+        .map(|(id, _)| *id)
+        .collect()
+}
+
+/// Stop accepting new connections on a port. Existing connections
+/// are the caller's to close.
+pub fn unlisten(port: Port) {
+    LISTENING_SOCKETS.lock().remove(&port);
+}
+
 /// Send data on connection
 pub fn send(id: ConnectionId, data: &[u8]) -> Result<usize, ()> {
     let mut connections = CONNECTIONS.lock();

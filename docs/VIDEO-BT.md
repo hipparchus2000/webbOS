@@ -1,0 +1,181 @@
+# Video (WebM/VP8) and Bluetooth A2DP
+
+Branch `video-bt` from `d85f4c2`. Two stages: royalty-free
+video first (no H.264 anywhere), then Bluetooth A2DP audio
+to speakers/headphones. Single-address-space design stands;
+no whole-disk encryption work; nothing pushed.
+
+## Video: `<video>` WebM/VP8
+
+### What works
+
+- **WebM/EBML demuxer** (`kernel/src/common/browser/webm.rs`,
+  in-tree, no crates): EBML header/DocType check, Segment
+  (incl. unknown size), Info (TimestampScale, Duration),
+  Tracks (codec, dimensions, audio rate/channels), Clusters,
+  SimpleBlock and BlockGroup/Block, all four lacing modes.
+  Frames are byte ranges into the input (no payload copies).
+  Caps: 64 MiB input, 200k frames, 16 tracks.
+- **VP8 key-frame decoding** reuses the existing in-tree VP8
+  decoder (`vp8.rs`, built for lossy WebP). The player's
+  current key frame is mirrored into the element's `image`
+  slot, so layout/render treat `<video>` like any replaced
+  element.
+- **`<video>` element** (`video.rs` + browser integration):
+  `src` attribute or `<source>` child, `data:` base64 or
+  fetched URL, `controls` / `autoplay` / `loop` / `muted`
+  attributes, max 2 videos per page, 16 MiB per file.
+  Native controls overlay (play/pause button, seek bar,
+  time label) painted by the renderer; click hit-testing
+  shares the same geometry (`video::controls_hit`).
+  Clicking the video body toggles play/pause.
+- **JS media API**: `play()` (returns a resolved Promise),
+  `pause()`, `canPlayType()` (`video/webm; codecs=vp8` →
+  `"probably"`, H.264/VP9/AV1 → `""`), and properties
+  `paused`, `ended`, `currentTime` (read + seek by
+  assignment), `duration`, `videoWidth`, `videoHeight`,
+  `readyState`, `muted`, `volume`, `loop` mirrored from the
+  player. Sample page: `tests/video_sample.html`.
+
+### Honest limits
+
+- **Inter frames are not decoded yet.** The VP8 decoder is
+  key-frame-only; P-frames are counted (`inter_skipped` in
+  the status line) and the last key frame is held. With a
+  typical 0.5–2 s GOP this is a slideshow at GOP rate, not
+  smooth motion. Seek lands exactly on the key frame at or
+  before the target. VP8 inter-frame motion compensation is
+  the remaining big piece.
+- **WebM audio is silent.** Opus/Vorbis tracks are
+  inventoried and named in the status/controls label
+  ("silent: audio track not decoded yet"); no audio decode
+  or A/V sync yet.
+- **VP9, AV1 and H.264 are rejected by name** in the
+  demuxer. No H.264 decoder was added (royalty-free first,
+  per brief).
+
+### Verification
+
+`python3 tests/video_verify.py` — generates samples with
+ffmpeg, drives the host harness (`tests/video_host_test.rs`:
+load, controls hit-test, play/poll to ended, seek, pause),
+compares decoded key frames against ffmpeg at the same
+timestamps, checks Opus inventory and VP9 rejection.
+Sample: `testsrc2` 320×240, 10 fps, 3 s, GOP 5
+(`-c:v libvpx -b:v 400k -g 5 -keyint_min 5`): 30 frames,
+6 key frames decoded, 24 inter held over, mean absolute
+pixel difference vs ffmpeg 2.85–3.54 (YUV→RGB conversion
+differences, not wrong frames).
+
+QEMU: `tests/video_bt_qemu.py` boots a copied image with
+`VIDEO.HTM` + `SAMPLE.WBM`, navigates, screenshots the
+paused frame (`browser shot`, extracted from the image),
+plays/seeks/pauses via serial browser eval, checks the
+Bluetooth fixtures and honest no-controller state, and
+screenshots the Settings Bluetooth tab. All legs pass
+(15 Dec 2026).
+
+Boot fix found by that test: this stage grew the kernel
+image past 0x900000, where the UEFI map starts marking
+memory Available, so heap frames overwrote kernel BSS and
+the allocator corrupted itself at FAT mount.
+`BootInfoFrameAllocator` now excludes the loaded kernel
+image range (`[kernel_addr, kernel_size)`, where
+`kernel_size` is the highest loaded end address).
+
+## Bluetooth A2DP
+
+### What works (packet/fixture level)
+
+`kernel/src/common/platform/bluetooth.rs` +
+`kernel/src/common/platform/sbc.rs`, in-tree, no crates:
+
+- **HCI**: inquiry scan, remote names, ACL connect,
+  authentication with SSP Just Works / numeric-comparison
+  auto-confirm, legacy PIN `0000`, stored link-key reply,
+  IO-capability reply (NoInputNoOutput), passkey-entry
+  honestly declined. Link keys are RAM-only.
+- **Transports**: USB HCI on xHCI (x86) and DWC2 (Pi) —
+  EP0 commands, interrupt-IN events, bulk ACL — via public
+  wrappers around the Stage 76 transport. An incremental
+  **H4 UART parser** (split feeds, garbage resync, bounded)
+  is ready for a UART-attached controller.
+- **L2CAP** signalling: connect/config/disconnect,
+  MTU 672, multiple channels (SDP, AVDTP signalling, AVDTP
+  media, AVRCP).
+- **SDP**: ServiceSearchAttribute for Audio Sink (0x110B);
+  response walker extracts service UUIDs (Audio Sink,
+  AVRCP Target) and protocol PSMs.
+- **AVDTP/A2DP**: Discover, Get All Capabilities, Set
+  Configuration, Open, Start, Suspend; SBC capability
+  negotiation (prefer 48 kHz stereo, 16 blocks, 8 subbands,
+  loudness, bitpool 49 clamped to the sink's range); RTP +
+  SBC payload-header media packets, up to 5 frames/packet.
+- **SBC encoder**: 16/32/44.1/48 kHz, mono/stereo, 16
+  blocks, 8 subbands, loudness/SNR allocation, bitpool
+  2..=53. 80-tap modulated pseudo-QMF analysis filterbank;
+  prototype/phase constants fitted from a reference
+  decoder's synthesis basis (impulse probing + least
+  squares). Negotiation prefers SNR allocation, whose
+  bit-allocation rule verified exact against the reference
+  decoder; loudness allocation is the fallback.
+- **AVRCP basics**: AVCTP pass-through play/pause/stop/
+  next/previous/volume up/down (press + release), response
+  parsing.
+- **Controls**: serial `bluetooth
+  [status|scan|connect [AA:BB:..]|tone|play|pause|next|
+  prev|volup|voldown|stop|disconnect|test]` and a Settings
+  **Bluetooth tab** (controller state, device list, Scan /
+  Connect / Test Tone / Play / Pause buttons, honest
+  no-controller state).
+
+### Honest limits
+
+- **Not verified over the air.** QEMU in this VM has no
+  Bluetooth dongle model. The full sequence (init → scan →
+  pair → SDP → AVDTP open/start → media packets → AVRCP →
+  suspend → disconnect) is verified against a scripted
+  fake controller/sink in the in-guest fixtures
+  (`bluetooth test`), and SBC frames are verified by
+  decoding with ffmpeg (`tests/sbc_verify.py`). First real
+  test needs a physical USB dongle + A2DP speaker or
+  headphones; expect pairing/negotiation quirks to shake
+  out there.
+- **Pi onboard Bluetooth is not wired**: it is
+  UART-attached and needs a BT UART driver + firmware
+  loading. The H4 parser exists; the console PL011 is not
+  stolen for it. Use a USB dongle on the Pi (DWC2 path).
+- **Pairing store is RAM-only**: devices re-pair after
+  reboot. No passkey entry, no LE Audio, no HFP/SCO
+  (headset mic), no A2DP sink role (we are the source).
+- ACL receive on USB is a blocking bulk transfer, so
+  connect is a blocking sequence and AVRCP responses are
+  read after sending; media send is caller-paced.
+
+### Verification
+
+- `python3 tests/sbc_verify.py` — encodes tone/mix/sweep/
+  silence (stereo/mono, 48k/44.1k, loudness/SNR) with the
+  host harness, decodes with ffmpeg, measures SNR with
+  delay/gain alignment and dominant frequency. Measured
+  15 Dec 2026: 440 Hz tone 56 dB, four-tone mix 22 dB,
+  sweep 13 dB, mono 1 kHz 57 dB, silence RMS 0.00008,
+  decoded gain ~1.05, delay 72 samples.
+- Serial `bluetooth test` in QEMU — HCI/H4/L2CAP/SDP/
+  AVDTP/AVRCP fixtures, fake-peer full sequence,
+  no-controller honest failure, SBC frame/CRC/allocation
+  checks. Asserted by `tests/video_bt_qemu.py`.
+- Serial `bluetooth` in QEMU — reports no controller
+  honestly; scan/connect fail, never fake success.
+
+## Remaining work (in order)
+
+1. VP8 inter-frame motion compensation (smooth playback).
+2. Opus (then Vorbis) decode + A/V sync for WebM audio.
+3. Physical dongle + speaker test; fix pairing/negotiation
+   quirks; persistent link-key store.
+4. Pi onboard BT: UART driver + firmware loading on the
+   H4 parser.
+5. SBC analysis filterbank refinement (prototype filter
+   closer to the reference) if SNR on real hardware
+   disappoints.

@@ -637,6 +637,20 @@ pub fn capture_utterance_backend(
     ms: u32,
     backend: &str,
 ) -> Result<alloc::vec::Vec<i16>, &'static str> {
+    // Bundle 1 privacy switch: this is the single capture
+    // entry point (audio record / ai listen / voiceask all
+    // funnel here), so the mute gate here covers every mic.
+    crate::platform::bundle1::capture_allowed(true)?;
+    crate::platform::bundle1::note_capture_start();
+    let result = capture_utterance_inner(ms, backend);
+    crate::platform::bundle1::note_capture_stop();
+    result
+}
+
+fn capture_utterance_inner(
+    ms: u32,
+    backend: &str,
+) -> Result<alloc::vec::Vec<i16>, &'static str> {
     let ms = ms.clamp(100, 30_000);
     let mono = {
         let mut state = STATE.lock();

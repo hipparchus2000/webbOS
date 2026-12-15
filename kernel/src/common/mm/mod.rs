@@ -141,8 +141,17 @@ pub unsafe fn init(boot_info: &'static BootInfo) {
         // table walks changed.)
         let mut mapper = crate::arch::paging::init(0);
 
-        // Initialize frame allocator
-        let mut frame_allocator = BootInfoFrameAllocator::init(memory_map);
+        // Initialize frame allocator, excluding the kernel image:
+        // boot_info.kernel_size is the highest loaded end address
+        // (bootloader load_kernel), not a byte count, so the image
+        // spans [kernel_addr, kernel_size). The UEFI map may mark
+        // the image tail Available; heap frames must never land
+        // in kernel BSS (see BootInfoFrameAllocator).
+        let mut frame_allocator = BootInfoFrameAllocator::init(
+            memory_map,
+            boot_info.kernel_addr.as_u64(),
+            boot_info.kernel_size,
+        );
 
         allocator::init_heap(&mut mapper, &mut frame_allocator, heap_size)
             .expect("heap initialization failed");

@@ -1265,6 +1265,12 @@ fn run_transcribe(model_path: &str, source: &str) -> Option<String> {
     }
 }
 
+/// Public wrapper for voice-command callers (bundle2 music):
+/// transcribe a WAV path or `record[:ms]` source and return text.
+pub fn transcribe_source(model_path: &str, source: &str) -> Option<String> {
+    run_transcribe(model_path, source)
+}
+
 pub fn cmd_transcribe(rest: &str) {
     let mut parts = rest.split_whitespace();
     let _ = parts.next(); // "transcribe"

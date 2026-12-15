@@ -19,6 +19,8 @@ pub mod layout;
 pub mod render;
 pub mod image;
 pub mod vp8;
+pub mod webm;
+pub mod video;
 
 use crate::println;
 
@@ -75,6 +77,17 @@ pub struct AnimState {
     finished: bool,
 }
 
+/// One <video> element on the current page (WebM/VP8).
+/// The player's current key frame is mirrored into the
+/// element's `image` slot, so layout/render treat it like
+/// any replaced element; poll_timers advances playback.
+pub struct VideoState {
+    path: String,
+    src: String,
+    player: video::VideoPlayer,
+    controls: bool,
+}
+
 /// Browser instance
 pub struct Browser {
     /// Browser configuration
@@ -99,6 +112,8 @@ pub struct Browser {
     pub render_context: render::RenderContext,
     /// Stage 76: animated images on the current page.
     pub animations: Vec<AnimState>,
+    /// <video> players on the current page (max 2).
+    pub videos: Vec<VideoState>,
     /// Stage 77: decoded-image budget spent on this page
     /// (count + pixels), shared by the initial load and the
     /// post-load sweep for JS-added images so a timer cannot
@@ -172,6 +187,7 @@ impl Browser {
             scroll_y: 0.0,
             render_context,
             animations: Vec::new(),
+            videos: Vec::new(),
             img_count: 0,
             img_pixels: 0,
             a11y_focus: None,
@@ -253,6 +269,7 @@ impl Browser {
                 self.render_context.layout_tree = None;
                 self.js = None;
                 self.animations.clear();
+                self.videos.clear();
                 self.img_count = 0;
                 self.img_pixels = 0;
                 let document = html::parse(&content)?;
@@ -301,6 +318,7 @@ impl Browser {
                 if self.config.images_enabled {
                     self.load_new_images();
                 }
+                self.load_new_videos();
                 // Iframes scripts added get their documents too.
                 self.load_iframes();
                 // Elements scripts created need hooks too, and
@@ -874,6 +892,330 @@ impl Browser {
         changed
     }
 
+    /// Fetch and start every <video src> (or first <source>
+    /// child) not yet attempted at its current src. WebM/VP8
+    /// only; other containers/codecs log the demuxer's named
+    /// error and leave the element empty (poster/alt path).
+    /// Caps: 2 videos per page, 16 MiB per file (heap).
+    fn load_new_videos(&mut self) -> bool {
+        let Some(doc_rc) = self.document.clone() else {
+            return false;
+        };
+        fn collect(
+            elem: &html::Element,
+            path: &str,
+            out: &mut Vec<(String, String, bool, bool, bool, bool)>,
+        ) {
+            if elem.tag == "video" {
+                let src = elem.get_attr("src").map(String::from).or_else(|| {
+                    elem.children.iter().find_map(|c| match c {
+                        html::Node::Element(ce) if ce.tag == "source" => {
+                            ce.get_attr("src").map(String::from)
+                        }
+                        _ => None,
+                    })
+                });
+                if let Some(src) = src {
+                    if !src.is_empty() {
+                        out.push((
+                            String::from(path),
+                            src,
+                            elem.get_attr("controls").is_some(),
+                            elem.get_attr("autoplay").is_some(),
+                            elem.get_attr("loop").is_some(),
+                            elem.get_attr("muted").is_some(),
+                        ));
+                    }
+                }
+            }
+            for (i, child) in elem.children.iter().enumerate() {
+                if let html::Node::Element(child_elem) = child {
+                    let child_path = if path.is_empty() {
+                        alloc::format!("{}", i)
+                    } else {
+                        alloc::format!("{}/{}", path, i)
+                    };
+                    collect(child_elem, &child_path, out);
+                }
+            }
+        }
+        let mut found: Vec<(String, String, bool, bool, bool, bool)> = Vec::new();
+        collect(&doc_rc.lock().root, "", &mut found);
+        let mut changed = false;
+        for (path, src, controls, autoplay, loop_, muted) in found {
+            if self.videos.iter().any(|v| v.path == path && v.src == src) {
+                continue;
+            }
+            self.videos.retain(|v| v.path != path);
+            if self.videos.len() >= 2 {
+                println!("[browser] video skipped (page cap): {}", src);
+                continue;
+            }
+            let bytes: Option<Vec<u8>> = if let Some(rest) = src.strip_prefix("data:") {
+                match rest.split_once(',') {
+                    Some((meta, payload)) if meta.contains("base64") => {
+                        Some(base64_decode(payload))
+                    }
+                    _ => None,
+                }
+            } else {
+                let resolved = resolve_url(&self.current_url, &src);
+                match Url::parse(&resolved).and_then(|u| self.fetch(&u)) {
+                    Ok(b) => Some(b),
+                    Err(e) => {
+                        println!("[browser] video fetch failed: {} ({:?})", resolved, e);
+                        None
+                    }
+                }
+            };
+            let Some(bytes) = bytes else { continue };
+            if bytes.len() > 16 * 1024 * 1024 {
+                println!("[browser] video skipped (16 MiB cap): {} bytes", bytes.len());
+                continue;
+            }
+            match video::VideoPlayer::new(bytes) {
+                Ok(mut player) => {
+                    player.loop_playback = loop_;
+                    player.muted = muted;
+                    println!(
+                        "[browser] video loaded {} {}",
+                        src,
+                        player.status_line()
+                    );
+                    if autoplay {
+                        player.play(crate::drivers::timer::ticks());
+                    }
+                    if let Some(img) = &player.current_image {
+                        let mut doc = doc_rc.lock();
+                        if let Some(elem) = html::element_at_mut(&mut doc, &path) {
+                            elem.image = Some(img.clone());
+                        }
+                    }
+                    self.videos.push(VideoState { path, src, player, controls });
+                    changed = true;
+                }
+                Err(e) => {
+                    println!("[browser] video rejected {}: {}", src, e);
+                }
+            }
+        }
+        if changed {
+            self.sync_video_props();
+        }
+        changed
+    }
+
+    /// Mirror player state onto the JS wrapper properties
+    /// (paused/currentTime/duration/videoWidth/videoHeight/
+    /// ended/readyState) and the render controls overlay.
+    fn sync_video_props(&mut self) {
+        let mut overlays = alloc::collections::BTreeMap::new();
+        // Snapshot first: set_wrapper_prop borrows self mutably.
+        let snapshots: Vec<_> = self
+            .videos
+            .iter()
+            .map(|v| {
+                let p = &v.player;
+                (
+                    v.path.clone(),
+                    v.controls,
+                    p.is_paused(),
+                    p.position_ms(),
+                    p.duration_ms(),
+                    p.width(),
+                    p.height(),
+                    p.state() == video::PlayState::Ended,
+                    p.muted,
+                    p.volume,
+                    p.audio_codec().is_some(),
+                )
+            })
+            .collect();
+        for (path, controls, paused, pos_ms, dur_ms, width, height, ended, muted, volume, has_audio) in snapshots {
+            let pos_s = pos_ms as f64 / 1000.0;
+            let dur_s = dur_ms as f64 / 1000.0;
+            self.set_wrapper_prop(&path, "paused", js::Value::Boolean(paused));
+            self.set_wrapper_prop(&path, "currentTime", js::Value::Number(pos_s));
+            self.set_wrapper_prop(&path, "duration", js::Value::Number(dur_s));
+            self.set_wrapper_prop(&path, "videoWidth", js::Value::Number(width as f64));
+            self.set_wrapper_prop(&path, "videoHeight", js::Value::Number(height as f64));
+            self.set_wrapper_prop(&path, "ended", js::Value::Boolean(ended));
+            self.set_wrapper_prop(&path, "readyState", js::Value::Number(4.0));
+            self.set_wrapper_prop(&path, "muted", js::Value::Boolean(muted));
+            self.set_wrapper_prop(&path, "volume", js::Value::Number(volume as f64));
+            let label = alloc::format!(
+                "{}:{:02} / {}:{:02}{}",
+                pos_ms / 60000,
+                (pos_ms / 1000) % 60,
+                dur_ms / 60000,
+                (dur_ms / 1000) % 60,
+                if has_audio {
+                    "  (silent: audio track not decoded yet)"
+                } else {
+                    ""
+                }
+            );
+            overlays.insert(
+                path,
+                render::VideoOverlay {
+                    paused,
+                    seek_fraction: video::seek_fraction(pos_ms, dur_ms),
+                    label,
+                    controls,
+                },
+            );
+        }
+        render::set_video_overlays(overlays);
+    }
+
+    /// Advance playing videos; swap in new key frames.
+    fn poll_videos(&mut self) -> bool {
+        if self.videos.is_empty() {
+            return false;
+        }
+        let now = crate::drivers::timer::ticks();
+        let Some(doc_rc) = self.document.clone() else {
+            return false;
+        };
+        // JS `el.currentTime = t` lands on the wrapper
+        // property; a jump from the player's position is a
+        // seek request (sync_video_props writes it back).
+        let seeks: Vec<(String, i64)> = self
+            .videos
+            .iter()
+            .map(|v| (v.path.clone(), v.player.position_ms()))
+            .collect();
+        for (path, pos) in seeks {
+            if let js::Value::Number(ct) = self.wrapper_prop(&path, "currentTime") {
+                let target = (ct * 1000.0) as i64;
+                if (target - pos).abs() > 350 {
+                    for v in self.videos.iter_mut() {
+                        if v.path == path {
+                            v.player.seek_ms(target, now);
+                            println!(
+                                "[browser] video currentTime seek {}",
+                                v.player.status_line()
+                            );
+                            if let Some(img) = &v.player.current_image {
+                                let mut doc = doc_rc.lock();
+                                if let Some(elem) =
+                                    html::element_at_mut(&mut doc, &v.path)
+                                {
+                                    elem.image = Some(img.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut changed = false;
+        for v in self.videos.iter_mut() {
+            let was_playing = !v.player.is_paused();
+            if v.player.poll(now) {
+                if let Some(img) = &v.player.current_image {
+                    let mut doc = doc_rc.lock();
+                    if let Some(elem) = html::element_at_mut(&mut doc, &v.path) {
+                        elem.image = Some(img.clone());
+                    }
+                }
+                println!(
+                    "[browser] video {} {}",
+                    v.path,
+                    v.player.status_line()
+                );
+                changed = true;
+            } else if was_playing {
+                // Position/seek bar moves even between key
+                // frames: repaint so controls stay honest.
+                changed = true;
+            }
+        }
+        if changed {
+            self.sync_video_props();
+        }
+        changed
+    }
+
+    /// Layout box rect (page coords) for a DOM path.
+    fn box_rect(&self, path: &str) -> Option<(f32, f32, f32, f32)> {
+        fn walk(
+            b: &layout::LayoutBox,
+            path: &str,
+            ox: f32,
+            oy: f32,
+        ) -> Option<(f32, f32, f32, f32)> {
+            let ax = b.x + ox;
+            let ay = b.y + oy;
+            if b.dom_path.as_deref() == Some(path) {
+                return Some((ax, ay, b.width, b.height));
+            }
+            for c in &b.children {
+                if let Some(r) = walk(c, path, ax, ay) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+        let tree = self.render_context.layout_tree.as_ref()?;
+        walk(&tree.root, path, 0.0, 0.0)
+    }
+
+    /// <video> click default action: controls bar hit-test
+    /// (play/pause, seek), otherwise toggle play/pause.
+    /// `x`,`y` are viewport coords; returns true if handled.
+    fn video_click(&mut self, path: &str, x: f32, y: f32) -> bool {
+        let Some(rect) = self.box_rect(path) else {
+            return false;
+        };
+        let (bx, by, bw, bh) = rect;
+        let rel_x = x - bx;
+        let rel_y = (y + self.scroll_y) - by;
+        let now = crate::drivers::timer::ticks();
+        let mut action = String::new();
+        for v in self.videos.iter_mut() {
+            if v.path != path {
+                continue;
+            }
+            if v.controls {
+                match video::controls_hit(bw, bh, rel_x, rel_y) {
+                    video::ControlHit::PlayPause => {
+                        v.player.toggle(now);
+                        action = alloc::format!("toggle {}", v.player.status_line());
+                    }
+                    video::ControlHit::Seek(frac) => {
+                        let target = (frac * v.player.duration_ms() as f32) as i64;
+                        v.player.seek_ms(target, now);
+                        action = alloc::format!("seek {}", v.player.status_line());
+                    }
+                    video::ControlHit::None => {
+                        v.player.toggle(now);
+                        action = alloc::format!("toggle {}", v.player.status_line());
+                    }
+                }
+            } else {
+                v.player.toggle(now);
+                action = alloc::format!("toggle {}", v.player.status_line());
+            }
+            if let Some(img) = &v.player.current_image {
+                if let Some(doc_rc) = self.document.clone() {
+                    let mut doc = doc_rc.lock();
+                    if let Some(elem) = html::element_at_mut(&mut doc, &v.path) {
+                        elem.image = Some(img.clone());
+                    }
+                }
+            }
+        }
+        if action.is_empty() {
+            return false;
+        }
+        println!("[browser] video click {} {}", path, action);
+        self.sync_video_props();
+        let _ = self.layout();
+        let _ = self.render();
+        true
+    }
+
     /// Perform layout
     fn layout(&mut self) -> Result<(), BrowserError> {
         if let Some(ref doc) = self.document {
@@ -1440,8 +1782,15 @@ pub fn poll_timers() -> bool {
         if dirty && browser.load_new_images() {
             dirty = true;
         }
+        if dirty && browser.load_new_videos() {
+            dirty = true;
+        }
         // Stage 76: advance animated images whose frame is due.
         if browser.poll_animations() {
+            dirty = true;
+        }
+        // Advance <video> playback (key frames + seek bar).
+        if browser.poll_videos() {
             dirty = true;
         }
         if dirty {
@@ -1780,6 +2129,19 @@ window.__lena_fn_rect = function() {
   return {x:0, y:0, width:0, height:0, top:0, left:0, right:0, bottom:0};
 };
 window.__lena_fn_submit = function() { window.__lena_req_push('submit', this, null, null); };
+window.__lena_fn_play = function() { window.__lena_req_push('videoPlay', this, null, null); return (typeof Promise !== 'undefined') ? Promise.resolve() : undefined; };
+window.__lena_fn_pause = function() { window.__lena_req_push('videoPause', this, null, null); };
+window.__lena_fn_can_play = function(t) {
+  t = String(t || '').toLowerCase();
+  if (t.indexOf('video/webm') === 0) {
+    if (t.indexOf('vp9') >= 0 || t.indexOf('av01') >= 0 || t.indexOf('avc') >= 0) { return ''; }
+    // VP8 video is decoded; Opus/Vorbis audio is inventoried
+    // but silent for now, so audio codecs alone are 'maybe'.
+    if (t.indexOf('vp8') >= 0) { return 'probably'; }
+    return 'maybe';
+  }
+  return '';
+};
 window.__lena_fn_reset = function() { window.__lena_req_push('reset', this, null, null); };
 window.__lena_fn_exit_fullscreen = function() { window.__lena_req_push('exitFullscreen', null, null, null); return (typeof Promise !== 'undefined') ? Promise.resolve() : undefined; };
 window.__lena_fn_has_focus = function() { return true; };
@@ -2057,6 +2419,18 @@ impl Browser {
                 }
             }
             let tag = self.tag_of(&path).unwrap_or_default();
+            if tag == "video" || tag == "audio" {
+                for (name, g) in [
+                    ("play", "__lena_fn_play"),
+                    ("pause", "__lena_fn_pause"),
+                    ("canPlayType", "__lena_fn_can_play"),
+                ] {
+                    if matches!(self.wrapper_prop(&path, name), js::Value::Undefined) {
+                        let f = self.global_value(g);
+                        self.set_wrapper_prop(&path, name, f);
+                    }
+                }
+            }
             if tag == "form" {
                 for (name, f) in [("submit", &submit_fn), ("requestSubmit", &submit_fn), ("reset", &reset_fn)] {
                     if matches!(self.wrapper_prop(&path, name), js::Value::Undefined) {
@@ -2561,6 +2935,28 @@ impl Browser {
                 "submit" => {
                     if let Some(p) = path {
                         self.submit_form(&p);
+                    }
+                }
+                "videoPlay" | "videoPause" => {
+                    if let Some(p) = path {
+                        let now = crate::drivers::timer::ticks();
+                        for v in self.videos.iter_mut() {
+                            if v.path == p {
+                                if kind == "videoPlay" {
+                                    v.player.play(now);
+                                } else {
+                                    v.player.pause();
+                                }
+                                println!(
+                                    "[browser] video {} {}",
+                                    kind,
+                                    v.player.status_line()
+                                );
+                            }
+                        }
+                        self.sync_video_props();
+                        let _ = self.layout();
+                        let _ = self.render();
                     }
                 }
                 "reset" => {
@@ -3210,11 +3606,11 @@ impl Browser {
     pub fn dispatch_click_path(&mut self, path: &str, x: f32, y: f32, detail: u32) -> EventResult {
         let r = self.dispatch_pointer("click", path, x, y, 0, self.mouse_buttons, detail, 0, None);
         if !r.default_prevented {
-            self.click_default_action(path);
+            self.click_default_action_at(path, x, y);
         }
         r
     }
-    fn click_default_action(&mut self, path: &str) {
+    fn click_default_action_at(&mut self, path: &str, x: f32, y: f32) {
         // Walk up: the clicked node may be inside a button/link/label.
         for anc in ancestor_paths(path) {
             let tag = self.tag_of(&anc).unwrap_or_default();
@@ -3303,6 +3699,10 @@ impl Browser {
                         self.set_focus(Some(c.clone()), false);
                         self.dispatch_click_path(&c, 0.0, 0.0, 1);
                     }
+                    return;
+                }
+                "video" => {
+                    self.video_click(&anc, x, y);
                     return;
                 }
                 _ => {}
