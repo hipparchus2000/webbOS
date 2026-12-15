@@ -1,7 +1,12 @@
 # Settings and scheduled inference jobs
 
 The native **Settings** app (dock icon, or `launch settings` then
-`show` on serial) has two tabs.
+`show` on serial) has Jobs and General tabs, plus a Bluetooth tab
+(Bundle/video-bt stage: controller state, device list, Scan /
+Connect / Test Tone / Play / Pause, honest no-controller state —
+see docs/VIDEO-BT.md). Bundle 2 adds wallpaper selection
+(Settings → General) and face+PIN unlock enrolment
+(docs/BUNDLE2.md).
 
 ## Jobs tab — timed inference scripts
 
@@ -59,3 +64,14 @@ DHCP state.
 Test: `python3 tests/settings_jobs.py` (schedule parsing,
 accelerated firing, run-now/edit/delete, Settings screenshot,
 persistence across reboot, platformtest regression).
+
+## Final-stage update (15 Dec 2026, master 3770f67)
+
+Merged since the sections above were written: browser compliance
+rounds 3-5, CFF/RTL fonts, WebM/VP8 video + Bluetooth A2DP,
+Bundle 1 and Bundle 2, and the Pi HD/NVMe fixes. Current measured
+browser numbers are the round-5 figures in
+`docs/BROWSER-COMPLIANCE.md` (CSS2 54.6%, flexbox 57.9%,
+dom/nodes 88.3%, dom/collections 96.7%, dom/lists 100%).
+Real-hardware testing remains the next phase; emulation results
+are labelled as such and are not hardware claims.

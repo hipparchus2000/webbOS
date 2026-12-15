@@ -1,9 +1,49 @@
+# LenaOS Features — current summary (15 Dec 2026, master 3770f67)
+
+> The detailed list below this summary is partly historical
+> (early-stage wording kept for the record). This summary is the
+> current feature state; per-area detail lives in the linked docs.
+
+- **Platforms:** x86_64 UEFI; ARM64 Raspberry Pi 3/4/5 boot to
+  desktop in emulation (own Unicorn emulator + Ebiroll QEMU fork)
+  at 1920x1080, serial keyboard/mouse, FAT mount, RP1 USB keyboard
+  enumerated, NVMe driver verified on x86 QEMU. Real Pi hardware
+  still needs the full brcmstb RC reset sequence before RP1
+  USB/NVMe; Cadence GEM Ethernet driver unwritten.
+- **Browser:** own HTML/CSS/JS engine, in-tree TLS 1.3. Last
+  measured (round 5, 15 Dec 2026): CSS2 54.6%, flexbox 57.9%,
+  dom/nodes 88.3%, dom/collections 96.7%, dom/lists 100%
+  (docs/BROWSER-COMPLIANCE.md). WebM/VP8 `<video>` with
+  key-frame-only decode (docs/VIDEO-BT.md).
+- **Local AI:** Qwen2.5 0.5B/1.5B GGUF inference, Whisper speech-in,
+  Piper speech-out, entropy-triggered RAG with honest don't-know
+  (docs/KNOWLEDGE.md), 37-case eval gate 37/37 (docs/EVAL.md).
+- **Fonts/i18n:** glyf + CFF/Type2 rasteriser, embedded Noto
+  subsets incl. Arabic/Hebrew, full CJK font pack from disk,
+  14 locales, UAX #9 bidi + Arabic shaping (docs/I18N-FONTS.md).
+- **Bundle 1:** WiFi proving assessment (no driver claimed),
+  signed store catalog, CalDAV/IMAP sync, offline OSM maps,
+  wake-word privacy switch, encrypted backup/restore, UVC webcam,
+  power/thermal policy (docs/BUNDLE1.md).
+- **Bundle 2:** phone-companion notifications, wallpaper,
+  face+PIN unlock, voice music, SMB2/3 share, encrypted Google
+  Drive mirror (off by default), WireGuard inbound, podcast
+  player, touchscreen + on-screen keyboard, Lean proofs of small
+  critical bits, egui SD/USB installer (docs/BUNDLE2.md).
+- **Bluetooth:** HCI/AVDTP/A2DP + SBC encoder, fixture-verified;
+  not yet verified over the air (docs/VIDEO-BT.md).
+- **Design rules that stand:** single address space, no kernel
+  preemption/user mode/syscalls, no third-party apps beyond
+  curated store PWAs, models not committed, no whole-disk
+  encryption.
+
+---
 # LenaOS Features
 
 > **Implementation Status:** See [STATUS.md](STATUS.md) for detailed completion information.
 
 ## Overview
-WebbOS is a web browser operating system that provides a complete desktop environment with applications, user management, and networking capabilities.
+LenaOS (formerly WebbOS) is a web browser operating system that provides a complete desktop environment with applications, user management, and networking capabilities.
 
 ## Core Features
 

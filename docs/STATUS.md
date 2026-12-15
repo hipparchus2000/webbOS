@@ -1,6 +1,6 @@
 # LenaOS Implementation Status
 
-> **Update 15 Dec 2026:** the app store below as not implemented/pending is now implemented — curated store, Settings URL, hash-verified install to `/APPS/ADDED`, 10 launch apps, QEMU 9/9 (docs/APPSTORE.md). Rest of this document is the dated snapshot it says it is.
+> **Final-stage update 15 Dec 2026 (master 3770f67):** browser rounds 3-5 (CSS2 54.6%, flexbox 57.9%, dom/nodes 88.3%), CFF/RTL fonts, VP8 video + Bluetooth A2DP, Bundles 1-2, Pi 3/4/5 emulation at 1080p. See docs/DOCUMENTATION-UPDATE-2026-12-15.md. Earlier: the app store below as not implemented/pending is now implemented — curated store, Settings URL, hash-verified install to `/APPS/ADDED`, 10 launch apps, QEMU 9/9 (docs/APPSTORE.md). Rest of this document is the dated snapshot it says it is.
 
 
 > Last updated: 2026-01-29

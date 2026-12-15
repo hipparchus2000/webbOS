@@ -1,7 +1,7 @@
 # Bundle 1 — eight later-list items (Welsh excluded)
 
 Jeff's go-ahead, 15 Dec 2026. Branch `bundle1` from
-`d85f4c2`. Each item: what is implemented and verified,
+`d85f4c2`, merged to master (5eb7a1d) and in final master 3770f67. Each item: what is implemented and verified,
 what remains, and what is hardware-gated. Nothing here
 claims a radio, a camera, or a sensor that was not
 measured. Single-address-space design kept; no whole-disk
@@ -277,3 +277,14 @@ thresholds, throttled decode, QEMU `power` line.
   an 11-char padded name, so adding into an existing
   directory created a duplicate directory instead
   (found via `/STORE/CATALOG.SIG`).
+
+## Final-stage update (15 Dec 2026, master 3770f67)
+
+Merged since the sections above were written: browser compliance
+rounds 3-5, CFF/RTL fonts, WebM/VP8 video + Bluetooth A2DP,
+Bundle 1 and Bundle 2, and the Pi HD/NVMe fixes. Current measured
+browser numbers are the round-5 figures in
+`docs/BROWSER-COMPLIANCE.md` (CSS2 54.6%, flexbox 57.9%,
+dom/nodes 88.3%, dom/collections 96.7%, dom/lists 100%).
+Real-hardware testing remains the next phase; emulation results
+are labelled as such and are not hardware claims.

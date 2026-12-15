@@ -1,4 +1,33 @@
-# Testing LenaOS
+# Testing LenaOS (current, 15 Dec 2026)
+
+## Cadence and gates
+
+- **Every checkin (fast gate):** QEMU test drivers in `tests/`
+  (apps/games pipeline, platformtest, settings jobs, entropy/RAG,
+  app store, bundle1/bundle2 legs), the 37-case AI eval seed set
+  (`python3 scripts/eval-rag.py --baseline eval/baseline.json`;
+  `ai eval` in guest; gate in `tests/ai_eval.py`), and builds for
+  x86_64/pi3/pi4/pi5 with 0 errors.
+- **Intermittent / on-demand (not every checkin):** full WPT and
+  Test262 suites, full external LLM eval datasets, and the
+  correctness-lint pass (docs/QUALITY.md). Browser rounds 1-5
+  re-measured targeted WPT subsets; round 5 is the last measured
+  baseline (CSS2 54.6%, flexbox 57.9%, dom/nodes 88.3%).
+- **Emulation:** x86 QEMU plus Pi 3/4/5 in the own Unicorn
+  emulator and Ebiroll QEMU fork (1080p desktop, serial input).
+  Emulation passes are not real-hardware claims; Pi WiFi,
+  Bluetooth over-the-air, mic fidelity and LAN DNS/NTP remain
+  hardware-gated.
+- **Verification style:** independent host checks where possible
+  (ffmpeg decodes SBC frames; LibreOffice checks office formats;
+  scripted fake Bluetooth controller/sink), honest limits stated
+  next to every claim.
+
+The strategy notes below are historical (early `make test-*`
+wording); the gates above are what actually runs.
+
+---
+# Testing LenaOS — historical strategy notes
 
 ## Test Strategy
 

@@ -4,7 +4,8 @@ Complete operating system (x86_64 and ARM64) with its own browser, desktop and l
 
 A lean OS and desktop written in Rust with built-in inference engines — a low attack surface for local embedded intelligence. (Formerly WebbOS; renamed LenaOS at the top level only, 13 Dec 2026 — code identifiers and stage history keep the old name.) It boots
 from UEFI on x86_64, and the full kernel also boots on ARM64 (Raspberry
-Pi 3 in QEMU; Pi 4/5 build-only so far, real hardware untested). It has
+Pi 3/4/5 in emulation — own Unicorn-based emulator and the Ebiroll
+QEMU fork, 1080p desktop; real hardware untested). It has
 its own browser with a JavaScript engine and in-tree TLS 1.3, a desktop with apps, FAT32
 and exFAT filesystems, networking, audio playback, and it runs local LLMs
 (Qwen2.5 0.5B and 1.5B), speech-in (Whisper) and speech-out
@@ -19,7 +20,18 @@ from the real thing running in QEMU.
 
 Code: https://github.com/hipparchus2000/LenaOS (renamed from webbOS 14 Dec 2026; the old URL redirects)
 
-> **Status (14 Dec 2026):** Stage 77 integrated and renamed LenaOS at the
+> **Status (15 Dec 2026, final stage, master 3770f67):** browser
+> compliance rounds 3-5 (CSS2 54.6%, flexbox 57.9%, dom/nodes
+> 88.3%, dom/lists 100% — last measured, round 5), CFF/Type2
+> fonts with Arabic/Hebrew RTL, WebM/VP8 video (key-frame-only
+> decode, honest slideshow limit) and Bluetooth A2DP/SBC
+> (fixture-verified, not yet over the air), Bundle 1 (signed
+> store catalog, CalDAV/IMAP sync, offline maps, encrypted
+> backup, UVC, power/thermal) and Bundle 2 (notifications,
+> wallpaper, face+PIN, voice music, SMB2/3, encrypted Drive
+> mirror off by default, WireGuard inbound, podcasts, touch +
+> on-screen keyboard, Lean proofs, egui installer), Pi HD/NVMe
+> fixes. Stage 77 integrated and renamed LenaOS at the
 > top level; booting, desktop, browser and local LLM working in QEMU
 > (x86_64; full kernel also on Pi 3; builds x86_64/pi3/pi4/pi5, 0 errors).
 > Jeff's single-file HTML office suite, daily apps and games (28 in
@@ -67,7 +79,8 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   pinned sha256 per app; install verifies the hash and copies the
   single-file PWA into `/APPS/ADDED/` (never mixed with vendored
   system apps), with an audit registry and remove. 10 launch apps,
-  offline-first; catalog signing is the remaining gap — see
+  offline-first; catalog signing landed in Bundle 1 (ECDSA P-256, fail-closed
+  when a key is provisioned) — see
   [docs/APPSTORE.md](docs/APPSTORE.md). Beyond the native windows,
   the appliance ships Jeff's own single-file HTML office suite and games in
   `system/apps/` and `system/games/`, running in LenaOS's own browser
@@ -126,20 +139,23 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   signed OTA update packages (ECDSA P-256, in-tree verify) apply with a
   backup slot and bootloader rollback if the new kernel fails to boot.
   See [docs/INSTALL-OTA.md](docs/INSTALL-OTA.md).
-- **Fonts** — true vector text: an in-tree TrueType (glyf) rasteriser
-  with embedded Noto Sans / Noto Sans CJK subsets (OFL) renders large
+- **Fonts** — true vector text: an in-tree TrueType/OpenType rasteriser
+  (glyf **and CFF/Type2 cubic outlines**, incl. CID-keyed CJK) with
+  embedded Noto Sans / CJK / Arabic / Hebrew subsets (OFL) renders large
   text crisply at any size (Weather's 52px °C) and covers Latin
   Extended, Greek, Cyrillic, kana and UI hanzi/kanji; small text keeps
   the anti-aliased proportional atlas, terminal/tables stay monospace.
 - **Languages** — en-GB, en-US, Spanish, German, French, Portuguese,
-  Italian, Dutch, Polish, Russian, Chinese (zh-CN) and Japanese, with
+  Italian, Dutch, Polish, Russian, Chinese (zh-CN), Japanese,
+  Arabic (ar-EG) and Hebrew (he-IL) — 14 locales, with bounded
+  UAX #9 bidi and Arabic presentation-forms shaping (RTL) — with
   a flag language picker in Settings, locale date/number/currency
   formats, month/weekday names, plurals, accent-folded collation, and
   UK/US/ES/DE/FR keyboard layouts with dead-key composition. All OS
   strings live in one catalogue (`system/i18n/catalogue.txt`); HTML
   games carry the same catalogue as an in-page flag picker.
-  Translations are machine-drafted, native review welcome. Welsh,
-  RTL and Indic shaping are later work. See
+  Translations are machine-drafted, native review welcome. Welsh
+  and Indic shaping are later work; RTL landed 15 Dec 2026. See
   [docs/I18N-FONTS.md](docs/I18N-FONTS.md).
 
 ## 📸 Screenshots
@@ -314,7 +330,7 @@ import/export.
 
 Screenshots of all of the above are in the gallery above.
 
-## Current status (12 Dec 2026)
+## Current status (15 Dec 2026)
 
 - x86_64: boots from UEFI into the desktop in QEMU; browser, networking,
   audio playback and the local LLM all verified there.
@@ -363,8 +379,9 @@ Screenshots of all of the above are in the gallery above.
   bootloader OTA attempt counting/rollback parity (real Pi 3
   SDHOST gate documented); IME basics (AltGr, dead keys,
   Ctrl+Shift+U) and the £ key path via Unicode key events;
-  screen reader via Piper as an option. Pi 4/5 remain
-  build-only and real hardware is untested.
+  screen reader via Piper as an option. (Pi 4/5 were build-only
+  at stage 77; they now boot to a 1080p desktop in emulation —
+  real hardware still untested.)
 - Video + Bluetooth (docs/VIDEO-BT.md): `<video>` WebM/VP8
   playback (royalty-free, no H.264; key frames decoded,
   inter frames held over, WebM audio silent for now) with
@@ -490,11 +507,11 @@ shutdown      - Shutdown system
 
 | Component | Specification |
 |-----------|---------------|
-| **Architecture** | x86_64; ARM64 (Pi 3 boots in QEMU, Pi 4/5 build-only) |
+| **Architecture** | x86_64; ARM64 (Pi 3/4/5 boot to desktop in emulation at 1080p; real hardware untested) |
 | **Boot** | UEFI (x86_64) |
 | **Kernel Base** | 0xFFFF800000100000 |
 | **Heap** | Half of available RAM, 8 MiB–1280 MiB (x86; window above the offset map) |
-| **Resolution** | 1280x800 (32-bit color, QEMU screenshots) |
+| **Resolution** | 1280x800 x86 QEMU screenshots; 1920x1080 Pi emulation |
 | **Memory** | 128 MB default in QEMU; 512 MB / 1 GB / 2 GB also boot |
 | **Storage** | FAT32 and exFAT; LBA48 drives up to 2 TiB |
 | **Network** | VirtIO/e1000, DHCP, DNS, HTTP + HTTPS (TLS 1.3) |
@@ -581,7 +598,14 @@ From the original specification (`urs.md`):
 
 ## Documentation
 
-- [Status](STATUS.md) — current implementation status, 12 Dec 2026
+- [Status](STATUS.md) — current implementation status, 15 Dec 2026
+- [Documentation update list](docs/DOCUMENTATION-UPDATE-2026-12-15.md) — final-stage doc refresh, 15 Dec 2026
+- [Browser compliance](docs/BROWSER-COMPLIANCE.md) — WPT/Test262 full runs + rounds 1-5
+- [Fonts & i18n](docs/I18N-FONTS.md) — CFF/Type2, CJK pack, bidi/Arabic RTL, 14 locales
+- [Video & Bluetooth](docs/VIDEO-BT.md) — WebM/VP8 key-frame-only, A2DP/SBC fixture-verified
+- [Bundle 1](docs/BUNDLE1.md) / [Bundle 2](docs/BUNDLE2.md) — 15 Dec feature bundles
+- [Knowledge](docs/KNOWLEDGE.md) — entropy-triggered RAG store
+- [Testing](docs/TESTING.md) / [Quality](docs/QUALITY.md) — gates and lint policy
 - [TODO](TODO.md) — programme of work, in order
 - [Build Instructions](docs/BUILD.md) — detailed build process
 - [Running Guide](docs/RUNNING.md) — how to run LenaOS
@@ -613,3 +637,11 @@ LenaOS is licensed under the MIT License — see the [LICENSE](LICENSE) file for
 **LenaOS** — a lean operating system built on bare metal, written
 from scratch in Rust by LLMs (originally Kimi and Claude, more recently
 Muse).
+
+- **Browser rounds 3-5 (15 Dec 2026, last measured):** CSS2
+  227/416 (54.6%), css-flexbox 587/1013 (57.9%), dom/nodes
+  4966/5624 (88.3%), dom/collections 58/60 (96.7%), dom/lists
+  187/187 (100%). Round 3 was not re-measured at the time;
+  round 4 re-measured it (CSS2 225, flexbox 576, dom 4826)
+  before its own fixes. Detail and clusters:
+  `tests/browser-compliance/CLUSTERS-R3.md` .. `CLUSTERS-R5.md`.

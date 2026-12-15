@@ -225,3 +225,21 @@ so anything new stands out.
   judge/swans excluded): **34 → 0**; `node --check` clean.
 - Kernel and bootloader build clean under clippy (exit 0).
   cargo audit still not installed in the VM, not run.
+
+## Final-stage update (15 Dec 2026, master 3770f67)
+
+Merged since the sections above were written: browser compliance
+rounds 3-5, CFF/RTL fonts, WebM/VP8 video + Bluetooth A2DP,
+Bundle 1 and Bundle 2, and the Pi HD/NVMe fixes. Current measured
+browser numbers are the round-5 figures in
+`docs/BROWSER-COMPLIANCE.md` (CSS2 54.6%, flexbox 57.9%,
+dom/nodes 88.3%, dom/collections 96.7%, dom/lists 100%).
+Real-hardware testing remains the next phase; emulation results
+are labelled as such and are not hardware claims.
+
+No new full lint run was made for the final stage; the 14 Dec
+evening correctness-only numbers above remain the last measured
+(clippy 903 kernel diagnostics, ruff 123, ESLint 4 known
+false positives + 62 warnings). New code in rounds 3-5 and the
+bundles was checked with clippy for no *new* warnings in its
+round. Formatting remains deliberately not a gate.

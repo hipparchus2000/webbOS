@@ -1,3 +1,25 @@
+# Browser compliance — current numbers (15 Dec 2026)
+
+Last measured: **round 5** (same WPT clone/subsets as round 4).
+These supersede the round-2 figures quoted in older summaries
+(CSS2 53.6%, flexbox 56.5%, dom/nodes 85.5%).
+
+| Subset | Round 2 | Round 5 (last measured) |
+|---|---:|---:|
+| css/CSS2 reftests | 223/416 (53.6%) | **227/416 (54.6%)** |
+| css/css-flexbox reftests | 572/1013 (56.5%) | **587/1013 (57.9%)** |
+| dom/nodes subtests | 4809/5622 (85.5%) | **4966/5624 (88.3%)** |
+| dom/collections | 54/60 (90.0%) | **58/60 (96.7%)** |
+| dom/lists | 145/187 (77.5%) | **187/187 (100%)** |
+
+Round 3 fixes were verified synthetically at the time and
+re-measured in round 4 (CSS2 225, flexbox 576, dom/nodes 4826).
+Cluster detail: `tests/browser-compliance/CLUSTERS-R1.md` ..
+`CLUSTERS-R5.md`. Full-suite first-run numbers (Test262 24.8%,
+WPT 15.0%) are the 14 Dec baseline below and have not been
+re-run in full since.
+
+---
 # Browser compliance — full suites, first run (14 Dec 2026)
 
 Jeff's instruction: full test, not curated — run everything, then
