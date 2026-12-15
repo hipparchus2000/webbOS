@@ -381,6 +381,11 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
         println!("[fs] FAT32 mount failed - browser file:// will not work");
     }
 
+    // Second drive: Linux ext4 (NVMe when booting from SD) at
+    // /linux. Read/write when clean; read-only with a stated
+    // reason when the journal needs Linux-side recovery.
+    crate::fs::boot_disk::mount_second_drive();
+
     // Initialize network stack
     println!("\n[net] Initializing network stack...");
     net::init();
@@ -2287,6 +2292,15 @@ fn process_command(cmd: &[u8]) {
         }
         return;
     }
+    if cmd_str == "drives" || cmd_str == "drives sync" {
+        if cmd_str == "drives sync" {
+            crate::fs::boot_disk::sync_linux();
+        }
+        for line in crate::fs::boot_disk::drives_report() {
+            println!("{}", line);
+        }
+        return;
+    }
     if let Some(rest) = cmd_str.strip_prefix("ls") {
         let path = rest.trim();
         let path = if path.is_empty() { "/" } else { path };
@@ -3091,6 +3105,7 @@ fn process_command(cmd: &[u8]) {
         }
         "reboot" => {
             println!("Rebooting...");
+            crate::fs::boot_disk::sync_linux();
             cpu::reboot();
         }
         // TK-06: bare forms print usage (the prefix arms above do the work).
@@ -3120,6 +3135,7 @@ fn process_command(cmd: &[u8]) {
         }
         "shutdown" => {
             println!("Shutting down...");
+            crate::fs::boot_disk::sync_linux();
             cpu::shutdown();
         }
         _ => {

@@ -108,3 +108,10 @@ pub fn write(start: u64, count: usize, buf: &[u8]) -> Result<(), StorageError> {
         Err(StorageError::NotFound)
     }
 }
+
+/// Handle for an arbitrary registered block device (second-drive
+/// scan for ext4; device 0 is normally the boot disk, the Pi 5
+/// NVMe registers after the SD card).
+pub fn device_disk(idx: usize) -> Arc<BootDisk> {
+    Arc::new(BootDisk::new(idx))
+}

@@ -192,3 +192,8 @@ pub fn print_devices() {
         );
     }
 }
+
+/// Name of a registered block device, for mount reporting.
+pub fn device_name(idx: usize) -> Option<String> {
+    BLOCK_DEVICES.lock().get(idx).map(|d| String::from(d.name()))
+}

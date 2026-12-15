@@ -19,6 +19,7 @@ use lazy_static::lazy_static;
 use crate::fs::fat32::Fat32Fs;
 use crate::fs::fat32::PagedFile;
 use crate::fs::exfat::ExFatFs;
+use crate::fs::ext4::Ext4Fs;
 use crate::storage::{BlockDevice, StorageError};
 use crate::println;
 
@@ -30,6 +31,8 @@ use crate::println;
 enum MountedFs {
     Fat32(Arc<Fat32Fs>),
     ExFat(Arc<ExFatFs>),
+    /// Second-drive ext4 (Linux NVMe), mounted at /linux.
+    Ext4(Arc<Ext4Fs>),
 }
 
 impl MountedFs {
@@ -37,6 +40,7 @@ impl MountedFs {
         match self {
             MountedFs::Fat32(fs) => fs.read_file(path),
             MountedFs::ExFat(fs) => fs.read_file(path),
+            MountedFs::Ext4(fs) => fs.read_file(path),
         }
     }
 
@@ -44,6 +48,7 @@ impl MountedFs {
         match self {
             MountedFs::Fat32(fs) => fs.write_file(path, data),
             MountedFs::ExFat(fs) => fs.write_file(path, data),
+            MountedFs::Ext4(fs) => fs.write_file(path, data),
         }
     }
 
@@ -51,6 +56,7 @@ impl MountedFs {
         match self {
             MountedFs::Fat32(fs) => fs.delete_file(path),
             MountedFs::ExFat(fs) => fs.delete_file(path),
+            MountedFs::Ext4(fs) => fs.delete_file(path),
         }
     }
 
@@ -58,6 +64,7 @@ impl MountedFs {
         match self {
             MountedFs::Fat32(fs) => fs.rename_file(src, dst),
             MountedFs::ExFat(fs) => fs.rename_file(src, dst),
+            MountedFs::Ext4(fs) => fs.rename_file(src, dst),
         }
     }
 
@@ -65,6 +72,7 @@ impl MountedFs {
         match self {
             MountedFs::Fat32(fs) => fs.create_dir(path),
             MountedFs::ExFat(fs) => fs.create_dir(path),
+            MountedFs::Ext4(fs) => fs.create_dir(path),
         }
     }
 
@@ -72,6 +80,7 @@ impl MountedFs {
         match self {
             MountedFs::Fat32(fs) => fs.copy_file(src, dst),
             MountedFs::ExFat(fs) => fs.copy_file(src, dst),
+            MountedFs::Ext4(fs) => fs.copy_file(src, dst),
         }
     }
 
@@ -79,6 +88,7 @@ impl MountedFs {
         match self {
             MountedFs::Fat32(fs) => fs.list_dir(path),
             MountedFs::ExFat(fs) => fs.list_dir(path),
+            MountedFs::Ext4(fs) => fs.list_dir(path),
         }
     }
 }
@@ -91,6 +101,64 @@ lazy_static! {
     /// /data alongside the ESP. None on superfloppy images
     /// and single-partition disks.
     static ref DATA_FS: Mutex<Option<MountedFs>> = Mutex::new(None);
+    /// Second-drive ext4 mount at /linux (Linux NVMe when booting
+    /// from SD/USB). None when no ext4 partition was found.
+    static ref LINUX_FS: Mutex<Option<MountedFs>> = Mutex::new(None);
+    /// (device, start_lba) of the root and /data partitions, so
+    /// the ext4 scan never tries to mount them again.
+    static ref BOOT_PARTITIONS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
+}
+
+/// True when a second-drive ext4 filesystem is mounted at /linux.
+pub fn linux_mounted() -> bool {
+    LINUX_FS.lock().is_some()
+}
+
+/// Human-readable mount table for the shell `drives` command.
+pub fn drives_report() -> alloc::vec::Vec<alloc::string::String> {
+    use alloc::format;
+    let mut out = alloc::vec::Vec::new();
+    out.push(format!(
+        "/        {}",
+        if MOUNTED_FS.lock().is_some() { "boot disk (FAT32/exFAT)" } else { "not mounted" }
+    ));
+    if data_mounted() {
+        out.push(alloc::string::String::from("/data    data partition (FAT32/exFAT)"));
+    }
+    if let Some(MountedFs::Ext4(fs)) = LINUX_FS.lock().clone() {
+        out.push(format!(
+            "/linux   ext4 '{}' on {} — {} MiB, {} MiB free, {}",
+            fs.label(),
+            fs.origin(),
+            fs.total_bytes() / (1024 * 1024),
+            fs.free_bytes() / (1024 * 1024),
+            if fs.write_enabled() {
+                "read/write"
+            } else {
+                "READ-ONLY"
+            }
+        ));
+        if !fs.write_enabled() {
+            out.push(format!("         read-only: {}", fs.ro_reason()));
+        }
+    } else {
+        out.push(alloc::string::String::from(
+            "/linux   no ext4 second drive found",
+        ));
+    }
+    out
+}
+
+/// Flush the ext4 mount and mark it clean (shutdown/reboot/
+/// `drives sync`). Write operations already sync themselves;
+/// this is belt-and-braces.
+pub fn sync_linux() {
+    if let Some(MountedFs::Ext4(fs)) = LINUX_FS.lock().clone() {
+        match fs.sync() {
+            Ok(()) => println!("[ext4] /linux synced clean"),
+            Err(e) => println!("[ext4] /linux sync failed: {:?}", e),
+        }
+    }
 }
 
 /// True when a /data partition is mounted (Stage 77).
@@ -108,14 +176,16 @@ pub fn data_mounted() -> bool {
 fn fs_for(path: &str) -> Option<(MountedFs, alloc::string::String)> {
     use alloc::string::ToString;
     let trimmed = path.trim_end_matches('/');
-    if trimmed == "/data" || path.starts_with("/data/") {
-        if let Some(fs) = DATA_FS.lock().clone() {
-            let rel = if trimmed == "/data" {
-                "/".to_string()
-            } else {
-                path[5..].to_string()
-            };
-            return Some((fs, rel));
+    for (mount, slot) in [("/data", &*DATA_FS), ("/linux", &*LINUX_FS)] {
+        if trimmed == mount || path.starts_with(&alloc::format!("{}/", mount)) {
+            if let Some(fs) = slot.lock().clone() {
+                let rel = if trimmed == mount {
+                    "/".to_string()
+                } else {
+                    path[mount.len()..].to_string()
+                };
+                return Some((fs, rel));
+            }
         }
     }
     MOUNTED_FS.lock().clone().map(|fs| (fs, path.to_string()))
@@ -123,8 +193,19 @@ fn fs_for(path: &str) -> Option<(MountedFs, alloc::string::String)> {
 
 /// Which mount a path belongs to (for cross-mount copy).
 fn is_data_path(path: &str) -> bool {
-    data_mounted()
-        && (path.trim_end_matches('/') == "/data" || path.starts_with("/data/"))
+    mount_id(path) != 0
+}
+
+/// Which mount a path belongs to: 0 root, 1 /data, 2 /linux.
+fn mount_id(path: &str) -> u8 {
+    let trimmed = path.trim_end_matches('/');
+    if data_mounted() && (trimmed == "/data" || path.starts_with("/data/")) {
+        return 1;
+    }
+    if linux_mounted() && (trimmed == "/linux" || path.starts_with("/linux/")) {
+        return 2;
+    }
+    0
 }
 
 /// EFI System Partition type GUID, in on-disk (mixed-endian) byte
@@ -249,6 +330,7 @@ pub fn mount_boot_disk() -> bool {
     };
     let parts = gpt_partitions(&disk);
     if parts.is_empty() {
+        BOOT_PARTITIONS.lock().push((0, 0));
         return match mount_volume(&disk, 0, disk.block_count(), "/") {
             Some(fs) => {
                 *MOUNTED_FS.lock() = Some(fs);
@@ -266,6 +348,7 @@ pub fn mount_boot_disk() -> bool {
             parts[0]
         });
     println!("[boot_disk] GPT ESP at LBA {} ({} sectors)", esp.0, esp.1);
+    BOOT_PARTITIONS.lock().push((0, esp.0));
     let root = match mount_volume(&disk, esp.0, esp.1, "/") {
         Some(fs) => fs,
         None => return false,
@@ -277,6 +360,7 @@ pub fn mount_boot_disk() -> bool {
             "[boot_disk] GPT data partition at LBA {} ({} sectors); mounting at /data",
             data.0, data.1
         );
+        BOOT_PARTITIONS.lock().push((0, data.0));
         if let Some(fs) = mount_volume(&disk, data.0, data.1, "/data") {
             *DATA_FS.lock() = Some(fs);
             println!("[boot_disk] data partition mounted at /data");
@@ -415,7 +499,7 @@ pub fn delete_file(path: &str) -> bool {
 /// (/ <-> /data) is copy-then-delete for files; directories
 /// refuse cross-mount (no recursive copy — honest limit).
 pub fn rename_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
-    if is_data_path(src) != is_data_path(dst) {
+    if mount_id(src) != mount_id(dst) {
         if is_dir(src) {
             println!("[boot_disk] rename {} -> {} refused: cross-mount directory", src, dst);
             return Err(crate::fs::FsError::InvalidArgument);
@@ -459,7 +543,7 @@ pub fn create_dir(path: &str) -> Result<(), crate::fs::FsError> {
 /// reader/writer pair (Stage 77), so / <-> /data works for
 /// files of any size without holding them in heap.
 pub fn copy_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
-    if is_data_path(src) != is_data_path(dst) {
+    if mount_id(src) != mount_id(dst) {
         return match copy_file_streaming(src, dst) {
             Some(_) => Ok(()),
             None => Err(crate::fs::FsError::IoError),
@@ -489,11 +573,17 @@ pub fn list_dir(path: &str) -> Option<Vec<alloc::string::String>> {
     match fs.list_dir(&rel) {
         Ok(mut names) => {
             // The /data mount point shows in the root listing.
-            if (path.is_empty() || path == "/")
-                && data_mounted()
-                && !names.iter().any(|n| n.eq_ignore_ascii_case("data"))
-            {
-                names.push(alloc::string::String::from("data"));
+            if path.is_empty() || path == "/" {
+                if data_mounted()
+                    && !names.iter().any(|n| n.eq_ignore_ascii_case("data"))
+                {
+                    names.push(alloc::string::String::from("data"));
+                }
+                if linux_mounted()
+                    && !names.iter().any(|n| n.eq_ignore_ascii_case("linux"))
+                {
+                    names.push(alloc::string::String::from("linux"));
+                }
             }
             Some(names)
         }
@@ -518,6 +608,9 @@ pub fn is_dir(path: &str) -> bool {
     if path.trim_end_matches('/') == "/data" && data_mounted() {
         return true;
     }
+    if path.trim_end_matches('/') == "/linux" && linux_mounted() {
+        return true;
+    }
     let Some((fs, rel)) = fs_for(path) else {
         return false;
     };
@@ -530,6 +623,7 @@ pub fn is_dir(path: &str) -> bool {
 pub enum StreamReader {
     Fat(PagedFile),
     ExFat(crate::fs::exfat::ExFatPagedFile),
+    Ext4(crate::fs::ext4::Ext4PagedFile),
 }
 
 impl StreamReader {
@@ -537,24 +631,28 @@ impl StreamReader {
         match self {
             StreamReader::Fat(f) => f.size(),
             StreamReader::ExFat(f) => f.size(),
+            StreamReader::Ext4(f) => f.size(),
         }
     }
     pub fn seek(&mut self, offset: u64) {
         match self {
             StreamReader::Fat(f) => f.seek(offset),
             StreamReader::ExFat(f) => f.seek(offset),
+            StreamReader::Ext4(f) => f.seek(offset),
         }
     }
     pub fn read(&mut self, buf: &mut [u8]) -> Result<usize, crate::fs::FsError> {
         match self {
             StreamReader::Fat(f) => f.read(buf),
             StreamReader::ExFat(f) => f.read(buf),
+            StreamReader::Ext4(f) => f.read(buf),
         }
     }
     pub fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), crate::fs::FsError> {
         match self {
             StreamReader::Fat(f) => f.read_exact(buf),
             StreamReader::ExFat(f) => f.read_exact(buf),
+            StreamReader::Ext4(f) => f.read_exact(buf),
         }
     }
 }
@@ -566,6 +664,7 @@ impl StreamReader {
 pub enum StreamWriter {
     Fat(crate::fs::fat32::StreamWriter),
     ExFat(crate::fs::exfat::ExFatStreamWriter),
+    Ext4(crate::fs::ext4::Ext4StreamWriter),
 }
 
 impl StreamWriter {
@@ -573,18 +672,21 @@ impl StreamWriter {
         match self {
             StreamWriter::Fat(w) => w.write_chunk(data),
             StreamWriter::ExFat(w) => w.write_chunk(data),
+            StreamWriter::Ext4(w) => w.write_chunk(data),
         }
     }
     pub fn finish(self) -> Result<(), crate::fs::FsError> {
         match self {
             StreamWriter::Fat(w) => w.finish(),
             StreamWriter::ExFat(w) => w.finish(),
+            StreamWriter::Ext4(w) => w.finish(),
         }
     }
     pub fn abort(self) {
         match self {
             StreamWriter::Fat(w) => w.abort(),
             StreamWriter::ExFat(w) => w.abort(),
+            StreamWriter::Ext4(w) => w.abort(),
         }
     }
 }
@@ -606,6 +708,7 @@ pub fn open_reader_quiet(path: &str) -> Option<StreamReader> {
     match fs {
         MountedFs::Fat32(fs) => fs.open_paged(&rel).ok().map(StreamReader::Fat),
         MountedFs::ExFat(fs) => fs.open_paged(&rel).ok().map(StreamReader::ExFat),
+        MountedFs::Ext4(fs) => fs.open_paged(&rel).ok().map(StreamReader::Ext4),
     }
 }
 
@@ -615,6 +718,7 @@ pub fn create_writer(path: &str, size: u64) -> Option<StreamWriter> {
     let result = match fs {
         MountedFs::Fat32(fs) => fs.create_stream_writer(&rel, size).map(StreamWriter::Fat),
         MountedFs::ExFat(fs) => fs.create_stream_writer(&rel, size).map(StreamWriter::ExFat),
+        MountedFs::Ext4(fs) => fs.create_stream_writer(&rel, size).map(StreamWriter::Ext4),
     };
     match result {
         Ok(w) => Some(w),
@@ -653,4 +757,133 @@ pub fn copy_file_streaming(src: &str, dst: &str) -> Option<u64> {
             None
         }
     }
+}
+
+/// MBR partitions of a disk as (first_lba, sector_count).
+/// GPT protective MBR (type 0xEE) returns empty — GPT is handled
+/// by `gpt_partitions`. Extended partitions are not walked
+/// (Linux NVMe installs are GPT or plain MBR primaries).
+fn mbr_partitions(
+    disk: &Arc<crate::storage::boot_disk::BootDisk>,
+) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    let mut mbr = [0u8; 512];
+    if disk.read_blocks(0, 1, &mut mbr).is_err()
+        || mbr[510] != 0x55
+        || mbr[511] != 0xAA
+    {
+        return out;
+    }
+    for i in 0..4 {
+        let e = &mbr[446 + i * 16..446 + i * 16 + 16];
+        let ptype = e[4];
+        if ptype == 0 || ptype == 0xEE {
+            continue;
+        }
+        let first = u32::from_le_bytes([e[8], e[9], e[10], e[11]]) as u64;
+        let count = u32::from_le_bytes([e[12], e[13], e[14], e[15]]) as u64;
+        if first > 0 && count > 0 {
+            out.push((first, count));
+        }
+    }
+    out
+}
+
+/// True when the volume at `start_lba` carries an ext2/3/4
+/// superblock magic (offset 1024 + 56).
+fn probe_ext4(
+    disk: &Arc<crate::storage::boot_disk::BootDisk>,
+    start_lba: u64,
+) -> bool {
+    let mut sector = [0u8; 512];
+    // Superblock starts at byte 1024 = sector start+2; magic at +56.
+    disk.read_blocks(start_lba + 2, 1, &mut sector).is_ok()
+        && sector[56] == 0x53
+        && sector[57] == 0xEF
+}
+
+/// Scan every registered block device for an ext4 partition and
+/// mount the first one found at /linux. Boot partitions (root,
+/// /data) are skipped. Non-boot devices are scanned first — the
+/// Pi 5 case is SD boot (device 0) + NVMe (device 1); x86 QEMU
+/// tests attach the ext4 image as the second drive. GPT and MBR
+/// partition tables and whole-device filesystems are recognised.
+/// Returns true when /linux is mounted.
+pub fn mount_second_drive() -> bool {
+    if linux_mounted() {
+        return true;
+    }
+    let count = crate::storage::device_count();
+    if count == 0 {
+        return false;
+    }
+    let boot_parts = BOOT_PARTITIONS.lock().clone();
+    let mut order: Vec<usize> = (1..count).collect();
+    order.push(0);
+    for idx in order {
+        let disk = crate::storage::boot_disk::device_disk(idx);
+        let name = crate::storage::device_name(idx)
+            .unwrap_or_else(|| alloc::string::String::from("disk"));
+        // Candidate volumes: GPT partitions, else MBR, else whole.
+        let mut candidates: Vec<(u64, u64, alloc::string::String)> = Vec::new();
+        let gpt = gpt_partitions(&disk);
+        if !gpt.is_empty() {
+            for (n, (first, sectors, _esp)) in gpt.iter().enumerate() {
+                candidates.push((
+                    *first,
+                    *sectors,
+                    alloc::format!("device {} ({}) GPT partition {}", idx, name, n + 1),
+                ));
+            }
+        } else {
+            let mbr = mbr_partitions(&disk);
+            if !mbr.is_empty() {
+                for (n, (first, sectors)) in mbr.iter().enumerate() {
+                    candidates.push((
+                        *first,
+                        *sectors,
+                        alloc::format!("device {} ({}) MBR partition {}", idx, name, n + 1),
+                    ));
+                }
+            } else {
+                candidates.push((
+                    0,
+                    disk.block_count(),
+                    alloc::format!("device {} ({}) whole disk", idx, name),
+                ));
+            }
+        }
+        for (first, sectors, origin) in candidates {
+            if boot_parts.contains(&(idx, first)) {
+                continue;
+            }
+            if sectors < 4096 {
+                continue; // too small to be a Linux root/data fs
+            }
+            if !probe_ext4(&disk, first) {
+                continue;
+            }
+            println!("[boot_disk] ext4 candidate: {}", origin);
+            let wrapped = Box::new(OffsetDiskWrapper {
+                disk: disk.clone(),
+                start_lba: first,
+                sector_count: sectors,
+            }) as Box<dyn BlockDevice>;
+            match Ext4Fs::new(wrapped, origin) {
+                Ok(fs) => {
+                    let fs = Arc::new(fs);
+                    let fs_dyn: Arc<dyn crate::fs::FileSystem> = fs.clone();
+                    let _ = crate::fs::mount("/linux", fs_dyn);
+                    *LINUX_FS.lock() = Some(MountedFs::Ext4(fs));
+                    println!("[boot_disk] ext4 mounted at /linux");
+                    return true;
+                }
+                Err(e) => {
+                    println!("[boot_disk] ext4 mount failed: {:?}", e);
+                }
+            }
+        }
+    }
+    println!("[boot_disk] no ext4 second drive found");
+    false
 }

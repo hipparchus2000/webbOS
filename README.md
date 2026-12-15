@@ -88,7 +88,12 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   (see [Office apps and games](#office-apps-and-games)).
 - **Files** — FAT32 and exFAT filesystems, read and write, with LBA48
   addressing for drives up to 2 TiB (exFAT verified at 64 MiB and
-  256 GiB in QEMU).
+  256 GiB in QEMU). A second drive's **ext4** filesystem (the Linux
+  NVMe when booting from SD) mounts at `/linux`, read/write when
+  clean, read-only with a stated reason when the journal needs
+  Linux-side recovery — ordered writes with flush barriers and
+  full metadata checksums, but no journal replay (see
+  [docs/EXT4.md](docs/EXT4.md)).
 - **Networking** — virtio-net/e1000, DHCP, DNS, HTTP and HTTPS (in-tree
   TLS 1.3, full Mozilla root store, no silent HTTP fallback).
 - **Local AI** — runs Qwen2.5 0.5B and 1.5B (Q4_K_M GGUF) on the
