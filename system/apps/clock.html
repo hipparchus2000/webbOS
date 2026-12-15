@@ -49,6 +49,10 @@ input[type=time] { width:130px; }
 
 /* screenshot-review fixes: explicit line-height (heading clipping), DOM clock
    face instead of canvas, panels shown via inline style not .panel.open */
+/* LenaOS browser: body flex-column collapses .content{flex:1;overflow:auto}
+   to zero height and clips the panel (blank clock); block layout renders. */
+body { display:block; }
+.content { flex:none; overflow:visible; }
 .panel { display:block; }
 .panel h2 { line-height:1.45; padding-top:5px; }
 .toolbar .title { line-height:1.45; }

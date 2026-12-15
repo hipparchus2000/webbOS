@@ -53,6 +53,9 @@ textarea { min-height:70px; }
 @media (max-width:800px) { .main { flex-direction:column; } .sidebar { width:auto; border-left:none; border-top:1px solid #aed6f1; } .cell { min-height:58px; } }
 
 /* screenshot-review fixes: headings clipped at top -> explicit line-height/padding */
+/* LenaOS browser paints the status bar over the top of .main; extra top
+   padding keeps the month/day headings clear of it. */
+.content, .sidebar { padding-top:28px; }
 .sidebar h2, .content h2 { line-height:1.45; padding-top:5px; }
 .sidebar h3 { line-height:1.45; padding-top:3px; }
 .toolbar .title { line-height:1.45; }

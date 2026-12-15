@@ -145,8 +145,11 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
 ## 📸 Screenshots
 
 The December 2026 build running in QEMU. App and game screenshots
-are captured by the test pipeline (`tests/office_apps_games.py`)
-from LenaOS's own browser, 14 Dec 2026, unless captioned otherwise.
+are captured by the test pipeline (`tests/gallery_screenshots.py`)
+from LenaOS's own browser — retaken 15 Dec 2026 on the current
+browser kernel (all 29 apps/games navigate with no uncaught JS;
+native Settings and Paint via QEMU screendump), unless captioned
+otherwise.
 Note: snapshot pushes are text-only, so PNG/JPG files are committed
 locally in `screenshots/` and uploaded via the GitHub web UI;
 image links resolve once uploaded.
