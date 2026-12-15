@@ -276,11 +276,15 @@ pub struct JsObject {
     pub bytes: Option<Arc<Mutex<Vec<u8>>>>,
     /// Typed array / DataView backing, if this object is one.
     pub typed: Option<TypedData>,
+    /// Property descriptors: key -> (writable, enumerable,
+    /// configurable). Absent = all true (ordinary assignment).
+    pub descriptors: BTreeMap<String, (bool, bool, bool)>,
+    pub extensible: bool,
 }
 
 impl JsObject {
     pub fn new() -> Self {
-        Self { properties: BTreeMap::new(), dom: None, ctor: None, promise: None, proto: None, map: None, set: None, iter: None, generator: None, regex: None, resp_body: None, xhr: None, getters: BTreeMap::new(), setters: BTreeMap::new(), private_fields: BTreeMap::new(), private_methods: BTreeMap::new(), proxy: None, date_ms: None, bytes: None, typed: None }
+        Self { properties: BTreeMap::new(), dom: None, ctor: None, promise: None, proto: None, map: None, set: None, iter: None, generator: None, regex: None, resp_body: None, xhr: None, getters: BTreeMap::new(), setters: BTreeMap::new(), private_fields: BTreeMap::new(), private_methods: BTreeMap::new(), proxy: None, date_ms: None, bytes: None, typed: None, descriptors: BTreeMap::new(), extensible: true }
     }
 
     pub fn get(&self, key: &str) -> Value {
@@ -290,11 +294,27 @@ impl JsObject {
     pub fn set(&mut self, key: &str, value: Value) {
         self.properties.insert(String::from(key), value);
     }
+    pub fn desc(&self, key: &str) -> (bool, bool, bool) {
+        self.descriptors.get(key).copied().unwrap_or((true, true, true))
+    }
+    pub fn is_enumerable(&self, key: &str) -> bool { self.desc(key).1 }
 }
 
 /// Native function signature. `kind` disambiguates shared
 /// implementations (e.g. which String method); `this` is the
 /// receiver; `args` are the evaluated arguments.
+pub fn throw_error_value(name: &str, msg: String) -> JsErr {
+    let obj = Arc::new(Mutex::new(JsObject::new()));
+    {
+        let mut o = obj.lock();
+        o.ctor = Some(String::from(name));
+        o.set("message", Value::String(msg.clone()));
+        o.set("name", Value::String(String::from(name)));
+        o.set("stack", Value::String(alloc::format!("{}: {}", name, msg)));
+    }
+    JsErr::Throw(Value::Object(obj))
+}
+
 pub type NativeFn = fn(&mut JsContext, u32, Value, Vec<Value>) -> Result<Value, JsErr>;
 
 /// JavaScript function: user-defined (params + body + captured
@@ -344,20 +364,21 @@ pub struct Function {
     /// callbacks (Array.map etc.) shadowed the captured `this`
     /// with undefined and class methods using arrows broke.
     pub is_arrow: bool,
+    pub is_strict: bool,
 }
 
 impl Function {
     pub fn user(name: String, params: Arc<Vec<Pattern>>, body: Arc<Vec<Statement>>, captured: Arc<Scope>) -> Self {
-        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new(), is_arrow: false }
+        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new(), is_arrow: false, is_strict: false }
     }
 
     pub fn user_async(name: String, params: Arc<Vec<Pattern>>, body: Arc<Vec<Statement>>, captured: Arc<Scope>) -> Self {
-        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: true, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new(), is_arrow: false }
+        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: true, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: false, proxy: None, private_fields: Vec::new(), is_arrow: false, is_strict: false }
     }
 
     /// Stage 63 (generators): `function* name(params) { body }`.
     pub fn user_gen(name: String, params: Arc<Vec<Pattern>>, body: Arc<Vec<Statement>>, captured: Arc<Scope>) -> Self {
-        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: true, proxy: None, private_fields: Vec::new(), is_arrow: false }
+        Self { name, params, body, captured: Some(captured), native: None, kind: 0, is_async: false, prototype: Arc::new(Mutex::new(JsObject::new())), props: Mutex::new(BTreeMap::new()), parent_ctor: None, is_generator: true, proxy: None, private_fields: Vec::new(), is_arrow: false, is_strict: false }
     }
 
     pub fn native(name: &str, kind: u32, f: NativeFn) -> Self {
@@ -376,6 +397,7 @@ impl Function {
             proxy: None,
             private_fields: Vec::new(),
             is_arrow: false,
+            is_strict: false,
         }
     }
 
@@ -398,6 +420,7 @@ impl Function {
             proxy: Some(data),
             private_fields: self.private_fields.clone(),
             is_arrow: self.is_arrow,
+            is_strict: self.is_strict,
         }
     }
 }
@@ -715,12 +738,13 @@ pub struct AnyState {
 #[derive(Debug)]
 pub struct Scope {
     pub vars: Mutex<BTreeMap<String, Value>>,
+    pub consts: Mutex<alloc::collections::BTreeSet<String>>,
     pub parent: Option<Arc<Scope>>,
 }
 
 impl Scope {
     pub fn new(parent: Option<Arc<Scope>>) -> Arc<Scope> {
-        Arc::new(Scope { vars: Mutex::new(BTreeMap::new()), parent })
+        Arc::new(Scope { vars: Mutex::new(BTreeMap::new()), consts: Mutex::new(alloc::collections::BTreeSet::new()), parent })
     }
 
     pub fn get(&self, name: &str) -> Option<Value> {
@@ -733,6 +757,10 @@ impl Scope {
         }
     }
 
+    pub fn is_const(&self, name: &str) -> bool {
+        if self.consts.lock().contains(name) { return true; }
+        match &self.parent { Some(p) => p.is_const(name), None => false }
+    }
     /// Assign to an existing binding up the chain, if one exists.
     pub fn set_existing(&self, name: &str, value: Value) -> bool {
         if self.vars.lock().contains_key(name) {
@@ -1406,6 +1434,13 @@ pub struct JsContext {
     /// run until QEMU was killed). The budget aborts the script with
     /// a hard error instead; it is reset at each entry point.
     steps: u64,
+    /// Strict mode of currently executing code.
+    strict: bool,
+    /// Intrinsic error prototypes by name (not looked up via
+    /// globals, which user code may overwrite).
+    error_protos: BTreeMap<String, Arc<Mutex<JsObject>>>,
+    /// Intrinsic eval function value, for direct-eval detection.
+    eval_fn: Option<Value>,
 }
 
 /// TK2-04: maximum interpreter steps per script block / event
@@ -1472,6 +1507,9 @@ impl JsContext {
             print_requested: false,
             pending_loop_label: None,
             last_click_prevented: false,
+            strict: false,
+            error_protos: BTreeMap::new(),
+            eval_fn: None,
         };
         ctx.install_builtins();
         ctx
@@ -1579,6 +1617,59 @@ impl JsContext {
         self.canvas_ops.keys().cloned().collect()
     }
 
+
+    pub fn make_error(&self, name: &str, msg: String) -> Value {
+        let obj = Arc::new(Mutex::new(JsObject::new()));
+        {
+            let mut o = obj.lock();
+            o.ctor = Some(String::from(name));
+            o.proto = self.error_protos.get(name).cloned()
+                .or_else(|| self.error_protos.get("Error").cloned());
+            o.set("message", Value::String(msg.clone()));
+            o.set("name", Value::String(String::from(name)));
+            o.set("stack", Value::String(if msg.is_empty() {
+                String::from(name)
+            } else {
+                alloc::format!("{}: {}", name, msg)
+            }));
+        }
+        Value::Object(obj)
+    }
+    pub fn throw_error(&self, name: &str, msg: String) -> JsErr {
+        JsErr::Throw(self.make_error(name, msg))
+    }
+    pub fn type_error(&self, msg: &str) -> JsErr {
+        self.throw_error("TypeError", String::from(msg))
+    }
+
+    pub fn eval_code(&mut self, code: &str, direct: bool) -> Result<Value, JsErr> {
+        let mut tokenizer = Tokenizer::new(code.as_bytes());
+        let tokens = tokenizer.tokenize();
+        let mut parser = Parser::new(tokens);
+        let stmts = parser.parse().map_err(|_| {
+            self.throw_error("SyntaxError", String::from("Invalid or unexpected token"))
+        })?;
+        let prev_strict = self.strict;
+        let directive = has_use_strict(&stmts);
+        self.strict = directive || (direct && prev_strict);
+        let saved = self.scopes.len();
+        if direct && self.strict {
+            self.push_scope();
+        } else if !direct {
+            self.scopes.truncate(1);
+        }
+        self.hoist_vars(&stmts);
+        let r = self.eval_statements(&stmts);
+        self.scopes.truncate(saved);
+        self.strict = prev_strict;
+        match r {
+            Ok(Flow::Normal(v)) => Ok(v),
+            Ok(Flow::Throw(v)) => Err(JsErr::Throw(v)),
+            Ok(_) => Err(self.throw_error("SyntaxError", String::from("Illegal return/break/continue in eval"))),
+            Err(e) => Err(e),
+        }
+    }
+
     fn define_global(&mut self, name: &str, value: Value) {
         self.global.vars.lock().insert(String::from(name), value);
     }
@@ -1592,6 +1683,10 @@ impl JsContext {
             (String::from("warn"), native_fn("warn", 2, native_console)),
         ]);
         self.define_global("console", console);
+        let eval_fn = native_fn("eval", 0, native_eval);
+        self.eval_fn = Some(eval_fn.clone());
+        self.define_global("eval", eval_fn);
+        self.define_global("Function", native_fn("Function", 0, native_function_ctor));
 
         // Math: constants + functions (kind = method id).
         let math = make_object(vec![
@@ -1656,7 +1751,7 @@ impl JsContext {
             (String::from("hasOwn"), native_fn("hasOwn", 5, native_object)),
             (String::from("freeze"), native_fn("freeze", 6, native_object)),
             (String::from("seal"), native_fn("seal", 7, native_object)),
-            (String::from("preventExtensions"), native_fn("preventExtensions", 7, native_object)),
+            (String::from("preventExtensions"), native_fn("preventExtensions", 20, native_object)),
             (String::from("isFrozen"), native_fn("isFrozen", 8, native_object)),
             (String::from("is"), native_fn("is", 9, native_object)),
             (String::from("getPrototypeOf"), native_fn("getPrototypeOf", 10, native_object)),
@@ -1666,7 +1761,9 @@ impl JsContext {
             (String::from("getOwnPropertyDescriptor"), native_fn("getOwnPropertyDescriptor", 14, native_object)),
             (String::from("getOwnPropertyDescriptors"), native_fn("getOwnPropertyDescriptors", 15, native_object)),
             (String::from("create"), native_fn("create", 16, native_object)),
-            (String::from("getOwnPropertyNames"), native_fn("getOwnPropertyNames", 0, native_object)),
+            (String::from("getOwnPropertyNames"), native_fn("getOwnPropertyNames", 17, native_object)),
+            (String::from("isExtensible"), native_fn("isExtensible", 18, native_object)),
+            (String::from("isSealed"), native_fn("isSealed", 19, native_object)),
         ]);
         self.define_global("Object", object);
 
@@ -1890,6 +1987,12 @@ impl JsContext {
                 f.prototype.lock().set("name", Value::String(String::from(name)));
                 f.prototype.lock().set("message", Value::String(String::new()));
                 f.prototype.lock().set("toString", native_fn("toString", 0, native_error_tostring));
+                if name != "Error" {
+                    if let Some(ep) = self.error_protos.get("Error") {
+                        f.prototype.lock().proto = Some(ep.clone());
+                    }
+                }
+                self.error_protos.insert(String::from(name), f.prototype.clone());
             }
             self.define_global(name, ctor);
         }
@@ -1953,6 +2056,17 @@ impl JsContext {
             props.insert(String::from("revokeObjectURL"), native_fn("revokeObjectURL", 1, native_object_url));
         }
         self.define_global("URL", url_ctor);
+        self.define_global("FormData", native_fn("FormData", 81, native_ctor));
+        let ws_ctor = native_fn("WebSocket", 82, native_ctor);
+        if let Value::Function(f) = &ws_ctor {
+            let mut props = f.props.lock();
+            props.insert(String::from("CONNECTING"), Value::Number(0.0));
+            props.insert(String::from("OPEN"), Value::Number(1.0));
+            props.insert(String::from("CLOSING"), Value::Number(2.0));
+            props.insert(String::from("CLOSED"), Value::Number(3.0));
+        }
+        self.define_global("WebSocket", ws_ctor);
+        self.define_global("MessageEvent", native_fn("MessageEvent", 83, native_ctor));
         // DOM interface names for instanceof / feature checks.
         for name in [
             "Node", "Element", "HTMLElement", "HTMLCanvasElement",
@@ -2021,7 +2135,7 @@ impl JsContext {
         self.define_global("close", native_fn("close", 28, native_global_fn));
         self.define_global("focus", native_fn("focus", 28, native_global_fn));
         self.define_global("blur", native_fn("blur", 28, native_global_fn));
-        self.define_global("postMessage", native_fn("postMessage", 28, native_global_fn));
+        self.define_global("postMessage", native_fn("postMessage", 29, native_global_fn));
         self.define_global("NaN", Value::Number(f64::NAN));
         self.define_global("Infinity", Value::Number(f64::INFINITY));
         self.define_global("undefined", Value::Undefined);
@@ -2119,6 +2233,9 @@ impl JsContext {
         let tokens = tokenizer.tokenize();
         let mut parser = Parser::new(tokens);
         let stmts = parser.parse()?;
+        let prev_strict = self.strict;
+        self.strict = has_use_strict(&stmts);
+        self.hoist_vars(&stmts);
         let outcome = match self.eval_statements(&stmts) {
             Ok(_) => Ok(()),
             Err(JsErr::Throw(v)) => {
@@ -2144,6 +2261,7 @@ impl JsContext {
         // Stage 61: promise reactions queued while the block ran
         // (including resolutions from the block itself) run now,
         // in order, before the next script block.
+        self.strict = prev_strict;
         self.drain_microtasks();
         outcome
     }
@@ -2155,10 +2273,56 @@ impl JsContext {
     /// declared further down the same script/block/function
     /// (sheet.html `makeSheet`, three.js `Yh`). Define them in
     /// the current scope before running the statement list.
+    fn hoist_vars(&mut self, stmts: &[Statement]) {
+        fn collect(stmts: &[Statement], out: &mut Vec<String>) {
+            for stmt in stmts {
+                match stmt {
+                    Statement::Decl(_, true, decls) => {
+                        for d in decls {
+                            match d {
+                                Declarator::Name(n, _) => out.push(n.clone()),
+                                Declarator::Pattern(pat, _) => pattern_names(pat, out),
+                            }
+                        }
+                    }
+                    Statement::Block(b) => collect(b, out),
+                    Statement::If(_, a, b) => {
+                        collect(core::slice::from_ref(a.as_ref()), out);
+                        if let Some(b) = b { collect(core::slice::from_ref(b.as_ref()), out); }
+                    }
+                    Statement::While(_, b) | Statement::DoWhile(b, _)
+                    | Statement::Labeled(_, b) => collect(core::slice::from_ref(b.as_ref()), out),
+                    Statement::For { init, body, .. } => {
+                        if let Some(i) = init { collect(core::slice::from_ref(i.as_ref()), out); }
+                        collect(core::slice::from_ref(body.as_ref()), out);
+                    }
+                    Statement::ForIn { body, .. } => collect(core::slice::from_ref(body.as_ref()), out),
+                    Statement::Switch { cases, .. } => {
+                        for (_, body) in cases { collect(body, out); }
+                    }
+                    Statement::Try { block, catch_block, finally_block, .. } => {
+                        collect(block, out);
+                        if let Some(b) = catch_block { collect(b, out); }
+                        if let Some(b) = finally_block { collect(b, out); }
+                    }
+                    Statement::ExportDecl(inner) => collect(core::slice::from_ref(inner.as_ref()), out),
+                    _ => {}
+                }
+            }
+        }
+        let mut names = Vec::new();
+        collect(stmts, &mut names);
+        for n in names {
+            if self.current_scope().vars.lock().get(&n).is_none() {
+                self.define(&n, Value::Undefined);
+            }
+        }
+    }
+
     fn hoist_functions(&mut self, stmts: &[Statement]) {
         for stmt in stmts {
             if let Statement::FunctionDecl(name, params, body, is_async, is_generator) = stmt {
-                let f = Value::Function(Arc::new(if *is_generator {
+                let mut func = if *is_generator {
                     Function::user_gen(name.clone(), params.clone(), body.clone(),
                                        self.current_scope())
                 } else if *is_async {
@@ -2167,8 +2331,9 @@ impl JsContext {
                 } else {
                     Function::user(name.clone(), params.clone(), body.clone(),
                                    self.current_scope())
-                }));
-                self.define(name, f);
+                };
+                func.is_strict = self.strict || has_use_strict(body);
+                self.define(name, Value::Function(Arc::new(func)));
             }
         }
     }
@@ -2413,11 +2578,28 @@ impl JsContext {
                     }
                 }
                 Microtask::XhrEvent { obj, event } => {
-                    let prop = alloc::format!("on{}", event);
-                    let handler = self.get_member(&obj, &prop).unwrap_or(Value::Undefined);
-                    if matches!(handler, Value::Function(_)) {
-                        if let Err(JsErr::Throw(v)) = self.call_value(&handler, obj.clone(), vec![]) {
-                            self.log(&alloc::format!("Uncaught {}", v.to_string()));
+                    if event == "__ws_fail" {
+                        if let Value::Object(o) = &obj {
+                            o.lock().set("readyState", Value::Number(3.0));
+                        }
+                        for type_ in ["error", "close"] {
+                            let ev = self.make_event(type_, obj.clone());
+                            if type_ == "close" {
+                                if let Value::Object(eo) = &ev {
+                                    eo.lock().set("code", Value::Number(1006.0));
+                                    eo.lock().set("reason", Value::String(String::new()));
+                                    eo.lock().set("wasClean", Value::Boolean(false));
+                                }
+                            }
+                            let _ = self.fire_at_node(&obj, &ev, type_);
+                        }
+                    } else {
+                        let prop = alloc::format!("on{}", event);
+                        let handler = self.get_member(&obj, &prop).unwrap_or(Value::Undefined);
+                        if matches!(handler, Value::Function(_)) {
+                            if let Err(JsErr::Throw(v)) = self.call_value(&handler, obj.clone(), vec![]) {
+                                self.log(&alloc::format!("Uncaught {}", v.to_string()));
+                            }
                         }
                     }
                 }
@@ -2634,6 +2816,10 @@ enum Token {
     /// A literal chunk of a template literal; `more` is true when a
     /// `${...}` interpolation follows this chunk.
     TemplateText(String, bool),
+    /// Continuation chunk of a template literal (after a
+    /// substitution) — distinct so tagged-template parsing
+    /// does not mistake it for a new template start.
+    TemplateChunk(String, bool),
     /// Stage 63 (private fields): `#name` — a private name. The
     /// `#` is part of the name; member access and class members
     /// store the property key as `"#name"`.
@@ -2901,21 +3087,23 @@ impl<'a> Tokenizer<'a> {
         let mut out = Vec::new();
         self.next(); // consume '`'
         let mut lit = String::new();
+        let mut first_chunk = true;
         loop {
             match self.peek() {
                 None => {
-                    out.push(Token::TemplateText(lit, false));
+                    if first_chunk { out.push(Token::TemplateText(lit, false)); } else { out.push(Token::TemplateChunk(lit, false)); }
                     break;
                 }
                 Some(b'`') => {
                     self.next();
-                    out.push(Token::TemplateText(lit, false));
+                    if first_chunk { out.push(Token::TemplateText(lit, false)); } else { out.push(Token::TemplateChunk(lit, false)); }
                     break;
                 }
                 Some(b'$') if self.peek_at(1) == Some(b'{') => {
                     self.next();
                     self.next();
-                    out.push(Token::TemplateText(core::mem::take(&mut lit), true));
+                    if first_chunk { out.push(Token::TemplateText(core::mem::take(&mut lit), true)); } else { out.push(Token::TemplateChunk(core::mem::take(&mut lit), true)); }
+                    first_chunk = false;
                     // Tokenize the ${...} expression until the
                     // matching '}' at depth 0 (consumed, not emitted).
                     let mut depth = 0i32;
@@ -3017,12 +3205,16 @@ impl<'a> Tokenizer<'a> {
             }
             _ => {
                 // Operators: try 3-char, then 2-char, then 1-char.
+                if self.input[self.pos..].starts_with(b">>>=") {
+                    self.pos += 4;
+                    return Some(Token::Operator(String::from(">>>=")));
+                }
                 let three = if self.pos + 2 < self.input.len() {
                     core::str::from_utf8(&self.input[self.pos..self.pos + 3]).unwrap_or("")
                 } else {
                     ""
                 };
-                if ["===", "!==", "**=", "<<=", ">>=", ">>>"].contains(&three) {
+                if ["===", "!==", "**=", "<<=", ">>=", ">>>", "||=", "&&=", "??="].contains(&three) {
                     self.pos += 3;
                     return Some(Token::Operator(String::from(three)));
                 }
@@ -3031,6 +3223,12 @@ impl<'a> Tokenizer<'a> {
                 } else {
                     ""
                 };
+                // `?.` optional chaining, but not when a digit
+                // follows (`a?.5:3` is a ternary with .5).
+                if two == "?." && !self.peek_at(2).map(|c| c.is_ascii_digit()).unwrap_or(false) {
+                    self.pos += 2;
+                    return Some(Token::Operator(String::from("?.")));
+                }
                 if ["==", "!=", "<=", ">=", "&&", "||", "??", "++", "--",
                     "+=", "-=", "*=", "/=", "%=", "**", "=>", "<<", ">>",
                     "&=", "|=", "^="].contains(&two) {
@@ -3055,6 +3253,7 @@ impl<'a> Tokenizer<'a> {
             | Some(Token::Number(_))
             | Some(Token::String(_))
             | Some(Token::TemplateText(_, _))
+            | Some(Token::TemplateChunk(_, _))
             | Some(Token::RParen)
             | Some(Token::RBracket)
             | Some(Token::RBrace)
@@ -3202,7 +3401,7 @@ pub enum Declarator {
 pub enum Statement {
     /// var / let / const declarators: plain names or
     /// destructuring patterns (Stage 63 spread).
-    Decl(Vec<Declarator>),
+    Decl(bool, bool, Vec<Declarator>),
     Expr(Expr),
     Empty,
     Return(Option<Expr>),
@@ -3358,8 +3557,30 @@ pub enum Expr {
     /// Stage 61: a regex literal `/pattern/flags`.
     Regex(String, String),
     New(Box<Expr>, Vec<Expr>),
+    /// Optional chain: base + steps; a nullish value at an
+    /// optional step short-circuits the whole chain to undefined.
+    Chain(Box<Expr>, Vec<ChainStep>),
     Sequence(Vec<Expr>),
     Conditional(Box<Expr>, Box<Expr>, Box<Expr>),
+}
+
+#[derive(Debug, Clone)]
+pub enum ChainStep {
+    Member(String, bool),
+    Index(Box<Expr>, bool),
+    Call(Vec<Expr>, bool),
+}
+
+pub fn has_use_strict(stmts: &[Statement]) -> bool {
+    for stmt in stmts {
+        match stmt {
+            Statement::Expr(Expr::String(s)) => {
+                if s == "use strict" { return true; }
+            }
+            _ => break,
+        }
+    }
+    false
 }
 
 /// Parser
@@ -3750,6 +3971,8 @@ impl Parser {
     }
 
     fn parse_decl(&mut self) -> Result<Statement, BrowserError> {
+        let is_const = self.is_kw("const");
+        let is_var = self.is_kw("var");
         self.next(); // consume var/let/const
         let mut decls = Vec::new();
         loop {
@@ -3783,7 +4006,7 @@ impl Parser {
             break;
         }
         self.eat_semicolon();
-        Ok(Statement::Decl(decls))
+        Ok(Statement::Decl(is_const, is_var, decls))
     }
 
     fn parse_function_decl(&mut self, is_async: bool) -> Result<Statement, BrowserError> {
@@ -4000,6 +4223,8 @@ impl Parser {
         // `for (let|var|const name in|of ...)` — or a pattern:
         // `for (const [k, v] of ...)` / `for (const {a} of ...)`.
         if matches!(self.peek(), Token::Keyword(k) if k == "var" || k == "let" || k == "const") {
+            let is_const = self.is_kw("const");
+            let is_var = self.is_kw("var");
             self.next();
             // Stage 63 (spread): a pattern declarator.
             if matches!(self.peek(), Token::LBrace | Token::LBracket) {
@@ -4026,7 +4251,7 @@ impl Parser {
                 self.next();
                 let init = self.parse_assignment()?;
                 let decls = vec![Declarator::Pattern(pat, init)];
-                return self.parse_for_rest(Some(Box::new(Statement::Decl(decls))));
+                return self.parse_for_rest(Some(Box::new(Statement::Decl(is_const, is_var, decls))));
             }
             let name = match self.next() {
                 Token::Identifier(n) => n,
@@ -4067,7 +4292,7 @@ impl Parser {
                 };
                 decls.push(Declarator::Name(n, init));
             }
-            return self.parse_for_rest(Some(Box::new(Statement::Decl(decls))));
+            return self.parse_for_rest(Some(Box::new(Statement::Decl(is_const, is_var, decls))));
         }
 
         // `for (name in|of ...)` — assignment target, no declaration.
@@ -4383,6 +4608,7 @@ impl Parser {
                 | Token::Number(_)
                 | Token::String(_)
                 | Token::TemplateText(_, _)
+                | Token::TemplateChunk(_, _)
                 | Token::Keyword(_)
                 | Token::Comma
                 | Token::Colon => {}
@@ -4463,7 +4689,7 @@ impl Parser {
         let left = self.parse_conditional()?;
         if let Token::Operator(op) = self.peek().clone() {
             let assign_op = match op.as_str() {
-                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<=" | ">>=" => Some(op),
+                "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | ">>>=" | "||=" | "&&=" | "??=" => Some(op),
                 _ => None,
             };
             if let Some(op) = assign_op {
@@ -4711,51 +4937,128 @@ impl Parser {
 
     fn parse_call(&mut self) -> Result<Expr, BrowserError> {
         let mut expr = self.parse_primary()?;
+        // Once an optional step appears, the rest of the chain is
+        // collected as ChainSteps so a nullish short-circuit skips
+        // every later step (including argument/index evaluation).
+        let mut chain: Option<Vec<ChainStep>> = None;
+        // Steps before the first optional step are folded into
+        // `expr` as before, BUT a folded member call loses its
+        // receiver for `a.b?.()`. So also record every step;
+        // when an optional step appears, rebuild the chain from
+        // the primary expression.
+        let primary = expr.clone();
+        let mut all_steps: Vec<ChainStep> = Vec::new();
         loop {
+            if self.is_op("?.") {
+                if matches!(&primary, Expr::Identifier(n) if n == "super" || n == "import") {
+                    return Err(BrowserError::JsError);
+                }
+                self.next();
+                if chain.is_none() {
+                    chain = Some(core::mem::take(&mut all_steps));
+                    expr = primary.clone();
+                }
+                let steps = chain.as_mut().unwrap();
+                match self.peek() {
+                    Token::LParen => {
+                        self.next();
+                        let args = self.parse_args()?;
+                        self.expect(Token::RParen)?;
+                        steps.push(ChainStep::Call(args, true));
+                    }
+                    Token::LBracket => {
+                        self.next();
+                        let index = self.parse_expr()?;
+                        self.expect(Token::RBracket)?;
+                        steps.push(ChainStep::Index(Box::new(index), true));
+                    }
+                    _ => {
+                        let name = match self.next() {
+                            Token::Identifier(n) => n,
+                            Token::Keyword(n) => n,
+                            Token::PrivateName(n) => alloc::format!("#{}", n),
+                            _ => return Err(BrowserError::JsError),
+                        };
+                        steps.push(ChainStep::Member(name, true));
+                    }
+                }
+                continue;
+            }
             match self.peek() {
                 Token::LParen => {
                     self.next();
                     let args = self.parse_args()?;
                     self.expect(Token::RParen)?;
-                    // Stage 63 (modules): `import(<spec>)` is the
-                    // dynamic import operator, not a call of a
-                    // function named `import`.
-                    if let Expr::Identifier(n) = &expr {
-                        if n == "import" {
-                            if args.len() != 1 {
-                                return Err(BrowserError::JsError);
+                    if chain.is_none() {
+                        if let Expr::Identifier(n) = &expr {
+                            if n == "import" {
+                                if args.len() != 1 {
+                                    return Err(BrowserError::JsError);
+                                }
+                                expr = Expr::DynamicImport(Box::new(args.into_iter().next().unwrap()));
+                                continue;
                             }
-                            expr = Expr::DynamicImport(Box::new(args.into_iter().next().unwrap()));
-                            continue;
                         }
+                        all_steps.push(ChainStep::Call(args.clone(), false));
+                        expr = Expr::Call(Box::new(expr), args);
+                    } else {
+                        chain.as_mut().unwrap().push(ChainStep::Call(args, false));
                     }
-                    expr = Expr::Call(Box::new(expr), args);
                 }
                 Token::Dot => {
                     self.next();
-                    match self.next() {
-                        Token::Identifier(name) => {
-                            expr = Expr::Member(Box::new(expr), name);
-                        }
-                        Token::Keyword(name) => {
-                            // e.g. `obj.new` / reserved words as props.
-                            expr = Expr::Member(Box::new(expr), name);
-                        }
-                        // Stage 63 (private fields): `obj.#x`.
-                        Token::PrivateName(name) => {
-                            expr = Expr::Member(Box::new(expr), alloc::format!("#{}", name));
-                        }
+                    let name = match self.next() {
+                        Token::Identifier(n) => n,
+                        Token::Keyword(n) => n,
+                        Token::PrivateName(n) => alloc::format!("#{}", n),
                         _ => return Err(BrowserError::JsError),
+                    };
+                    if chain.is_none() {
+                        all_steps.push(ChainStep::Member(name.clone(), false));
+                        expr = Expr::Member(Box::new(expr), name);
+                    } else {
+                        chain.as_mut().unwrap().push(ChainStep::Member(name, false));
                     }
                 }
                 Token::LBracket => {
                     self.next();
                     let index = self.parse_expr()?;
                     self.expect(Token::RBracket)?;
-                    expr = Expr::Index(Box::new(expr), Box::new(index));
+                    if chain.is_none() {
+                        all_steps.push(ChainStep::Index(Box::new(index.clone()), false));
+                        expr = Expr::Index(Box::new(expr), Box::new(index));
+                    } else {
+                        chain.as_mut().unwrap().push(ChainStep::Index(Box::new(index), false));
+                    }
+                }
+                Token::TemplateText(_, _) => {
+                    // Tagged template: tag`...` == tag(strings, ...exprs)
+                    let tpl = self.parse_primary()?;
+                    let args = match tpl {
+                        Expr::Template(parts) => {
+                            let mut strings = Vec::new();
+                            let mut vals = Vec::new();
+                            for (i, part) in parts.into_iter().enumerate() {
+                                if i % 2 == 0 { strings.push(part); } else { vals.push(part); }
+                            }
+                            let mut a = vec![Expr::Array(strings)];
+                            a.extend(vals);
+                            a
+                        }
+                        other => vec![other],
+                    };
+                    if chain.is_none() {
+                        all_steps.push(ChainStep::Call(args.clone(), false));
+                        expr = Expr::Call(Box::new(expr), args);
+                    } else {
+                        chain.as_mut().unwrap().push(ChainStep::Call(args, false));
+                    }
                 }
                 _ => break,
             }
+        }
+        if let Some(steps) = chain {
+            return Ok(Expr::Chain(Box::new(expr), steps));
         }
         Ok(expr)
     }
@@ -4764,6 +5067,9 @@ impl Parser {
     fn parse_member_only(&mut self) -> Result<Expr, BrowserError> {
         let mut expr = self.parse_primary()?;
         loop {
+            if self.is_op("?.") {
+                return Err(BrowserError::JsError);
+            }
             match self.peek() {
                 Token::Dot => {
                     self.next();
@@ -4824,7 +5130,7 @@ impl Parser {
                     let e = self.parse_expr()?;
                     parts.push(e);
                     match self.next() {
-                        Token::TemplateText(s, more2) => {
+                        Token::TemplateChunk(s, more2) => {
                             parts.push(Expr::String(s));
                             m = more2;
                         }
@@ -5182,7 +5488,7 @@ impl JsContext {
             // its ownKeys trap; anything else lists its
             // own keys (object properties, array/string
             // indices) as before.
-            self.own_keys(&iter_val)?
+            self.enumerable_keys(&iter_val)?
                 .into_iter()
                 .map(Value::String)
                 .collect()
@@ -5229,7 +5535,7 @@ impl JsContext {
     fn eval_statement(&mut self, stmt: &Statement) -> Result<Flow, JsErr> {
         self.tick()?;
         match stmt {
-            Statement::Decl(decls) => {
+            Statement::Decl(is_const, _is_var, decls) => {
                 // Stage 63 (spread): a declarator is a plain name
                 // or a pattern (`const {a, b} = obj`,
                 // `let [x, y] = arr`).
@@ -5238,13 +5544,29 @@ impl JsContext {
                         Declarator::Name(name, init) => {
                             let value = match init {
                                 Some(e) => self.eval_expr(e)?,
-                                None => Value::Undefined,
+                                None => {
+                                    if *_is_var
+                                        && self.current_scope().get(name).is_some() {
+                                        continue;
+                                    }
+                                    Value::Undefined
+                                }
                             };
                             self.define(name, value);
+                            if *is_const {
+                                self.current_scope().consts.lock().insert(name.clone());
+                            }
                         }
                         Declarator::Pattern(pat, init) => {
                             let value = self.eval_expr(init)?;
                             self.bind_pattern(pat, &value)?;
+                            if *is_const {
+                                let mut names = Vec::new();
+                                pattern_names(pat, &mut names);
+                                for n in names {
+                                    self.current_scope().consts.lock().insert(n);
+                                }
+                            }
                         }
                     }
                 }
@@ -5347,7 +5669,7 @@ impl JsContext {
                 Ok(Flow::Normal(Value::Undefined))
             }
             Statement::FunctionDecl(name, params, body, is_async, is_generator) => {
-                let f = Value::Function(Arc::new(if *is_generator {
+                let mut func = if *is_generator {
                     Function::user_gen(
                         name.clone(),
                         params.clone(),
@@ -5368,8 +5690,9 @@ impl JsContext {
                         body.clone(),
                         self.current_scope(),
                     )
-                }));
-                self.define(name, f);
+                };
+                func.is_strict = self.strict || has_use_strict(body);
+                self.define(name, Value::Function(Arc::new(func)));
                 Ok(Flow::Normal(Value::Undefined))
             }
             // Stage 63 (modules): static import — load (or reuse)
@@ -5401,14 +5724,12 @@ impl JsContext {
             Statement::ExportDecl(inner) => {
                 self.eval_statement(inner)?;
                 let Some(rec) = self.current_module.clone() else {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "SyntaxError: export outside a module",
-                    ))));
+                    return Err(self.throw_error("SyntaxError", String::from("export outside a module")));
                 };
                 let names: Vec<String> = match inner.as_ref() {
                     // Stage 63 (spread): a declaration can bind
                     // several names through a pattern.
-                    Statement::Decl(decls) => {
+                    Statement::Decl(_, _, decls) => {
                         let mut names = Vec::new();
                         for d in decls {
                             match d {
@@ -5433,9 +5754,7 @@ impl JsContext {
             // from another module.
             Statement::ExportList { names, source } => {
                 let Some(rec) = self.current_module.clone() else {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "SyntaxError: export outside a module",
-                    ))));
+                    return Err(self.throw_error("SyntaxError", String::from("export outside a module")));
                 };
                 match source {
                     None => {
@@ -5468,9 +5787,7 @@ impl JsContext {
                     _ => {}
                 }
                 let Some(rec) = self.current_module.clone() else {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "SyntaxError: export outside a module",
-                    ))));
+                    return Err(self.throw_error("SyntaxError", String::from("export outside a module")));
                 };
                 self.record_export(&rec, "default", v);
                 Ok(Flow::Normal(Value::Undefined))
@@ -5480,9 +5797,7 @@ impl JsContext {
             Statement::ExportStar { source } => {
                 let other = self.load_module(source)?;
                 let Some(rec) = self.current_module.clone() else {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "SyntaxError: export outside a module",
-                    ))));
+                    return Err(self.throw_error("SyntaxError", String::from("export outside a module")));
                 };
                 let exports = other.lock().exports.clone();
                 for (k, v) in exports {
@@ -5598,6 +5913,18 @@ impl JsContext {
     fn assign_to(&mut self, target: &Expr, value: Value) -> Result<Value, JsErr> {
         match target {
             Expr::Identifier(name) => {
+                if self.current_scope().is_const(name) {
+                    return Err(self.throw_error("TypeError",
+                        String::from("Assignment to constant variable")));
+                }
+                if self.current_scope().get(name).is_none() {
+                    if self.strict {
+                        return Err(self.throw_error("ReferenceError",
+                            alloc::format!("{} is not defined", name)));
+                    }
+                    self.global.vars.lock().insert(name.clone(), value.clone());
+                    return Ok(value);
+                }
                 self.set(name, value.clone());
                 Ok(value)
             }
@@ -5629,7 +5956,13 @@ impl JsContext {
     /// assignment and ++/--).
     fn read_target(&mut self, target: &Expr) -> Result<Value, JsErr> {
         match target {
-            Expr::Identifier(name) => Ok(self.get(name)),
+            Expr::Identifier(name) => {
+                match self.current_scope().get(name) {
+                    Some(v) => Ok(v),
+                    None => Err(self.throw_error("ReferenceError",
+                        alloc::format!("{} is not defined", name))),
+                }
+            }
             Expr::Member(obj_expr, prop) => {
                 let obj = self.eval_expr(obj_expr)?;
                 self.get_member(&obj, prop)
@@ -5658,6 +5991,7 @@ impl JsContext {
             "^=" => "^",
             "<<=" => "<<",
             ">>=" => ">>",
+            ">>>=" => ">>>",
             _ => return Err(JsErr::Browser(BrowserError::JsError)),
         };
         self.eval_binary(base, old.clone(), rhs.clone())
@@ -5666,7 +6000,13 @@ impl JsContext {
     fn eval_expr(&mut self, expr: &Expr) -> Result<Value, JsErr> {
         self.tick()?;
         match expr {
-            Expr::Identifier(name) => Ok(self.get(name)),
+            Expr::Identifier(name) => {
+                match self.current_scope().get(name) {
+                    Some(v) => Ok(v),
+                    None => Err(self.throw_error("ReferenceError",
+                        alloc::format!("{} is not defined", name))),
+                }
+            }
             Expr::Number(n) => Ok(Value::Number(*n)),
             Expr::String(s) => Ok(Value::String(s.clone())),
             Expr::Boolean(b) => Ok(Value::Boolean(*b)),
@@ -5677,21 +6017,16 @@ impl JsContext {
             // inside an array / object literal or a call — the
             // parser never produces it anywhere else, so reaching
             // here is a TypeError.
-            Expr::Spread(_) => Err(JsErr::Throw(Value::String(String::from(
-                "TypeError: Spread syntax requires ...iterable",
-            )))),
+            Expr::Spread(_) => Err(self.throw_error("TypeError", String::from("Spread syntax requires ...iterable"))),
             Expr::ComputedProp(..) | Expr::AccessorProp(..) => {
-                Err(JsErr::Throw(Value::String(String::from(
-                    "TypeError: computed/accessor property outside object literal",
-                ))))
+                Err(self.throw_error("TypeError", String::from("computed/accessor property outside object literal")))
             }
             // Stage 63 (private fields): `#x` as a value is a
             // TypeError — it is only meaningful as the left
             // operand of `in` (handled in the Binary arm).
-            Expr::PrivateName(name) => Err(JsErr::Throw(Value::String(alloc::format!(
-                "TypeError: Private field '{}' must be declared in an enclosing class",
+            Expr::PrivateName(name) => Err(self.throw_error("TypeError", alloc::format!("Private field '{}' must be declared in an enclosing class",
                 name
-            )))),
+            ))),
             Expr::Template(parts) => {
                 let mut out = String::new();
                 for part in parts {
@@ -5794,10 +6129,11 @@ impl JsContext {
             Expr::Unary(op, operand) => {
                 match op.as_str() {
                     "typeof" => {
-                        // `typeof x` where x is undeclared is
-                        // "undefined", not an error — but our get()
-                        // already returns Undefined for those, so
-                        // just evaluate normally.
+                        if let Expr::Identifier(name) = operand.as_ref() {
+                            if self.current_scope().get(name).is_none() {
+                                return Ok(Value::String(String::from("undefined")));
+                            }
+                        }
                         let v = self.eval_expr(operand)?;
                         Ok(Value::String(String::from(v.type_of())))
                     }
@@ -5806,15 +6142,25 @@ impl JsContext {
                         Ok(Value::Undefined)
                     }
                     "delete" => {
+                        if let Expr::Identifier(name) = operand.as_ref() {
+                            if self.strict {
+                                return Err(self.throw_error("SyntaxError",
+                                    String::from("Delete of an unqualified identifier in strict mode")));
+                            }
+                            return Ok(Value::Boolean(
+                                self.current_scope().get(name).is_none()));
+                        }
                         match operand.as_ref() {
                             Expr::Member(obj_expr, prop) => {
                                 let obj = self.eval_expr(obj_expr)?;
                                 // A proxy's deleteProperty trap
                                 // returning false is a TypeError.
                                 if !self.delete_member(&obj, prop)? {
-                                    return Err(JsErr::Throw(Value::String(String::from(
-                                        "TypeError: Proxy deleteProperty trap returned false",
-                                    ))));
+                                    if self.strict {
+                                        return Err(self.throw_error("TypeError",
+                                            alloc::format!("Cannot delete property '{}'", prop)));
+                                    }
+                                    return Ok(Value::Boolean(false));
                                 }
                                 Ok(Value::Boolean(true))
                             }
@@ -5822,9 +6168,58 @@ impl JsContext {
                                 let obj = self.eval_expr(obj_expr)?;
                                 let idx = self.eval_expr(idx_expr)?;
                                 if !self.delete_index(&obj, &idx)? {
-                                    return Err(JsErr::Throw(Value::String(String::from(
-                                        "TypeError: Proxy deleteProperty trap returned false",
-                                    ))));
+                                    if self.strict {
+                                        return Err(self.throw_error("TypeError",
+                                            String::from("Cannot delete property")));
+                                    }
+                                    return Ok(Value::Boolean(false));
+                                }
+                                Ok(Value::Boolean(true))
+                            }
+                            Expr::Chain(base, steps) => {
+                                // delete a?.b: true if short-circuited,
+                                // else delete final member/index.
+                                let mut value = self.eval_expr(base)?;
+                                for (i, step) in steps.iter().enumerate() {
+                                    let last = i + 1 == steps.len();
+                                    match step {
+                                        ChainStep::Member(name, optional) => {
+                                            if *optional && matches!(value, Value::Null | Value::Undefined) {
+                                                return Ok(Value::Boolean(true));
+                                            }
+                                            if last {
+                                                let ok = self.delete_member(&value, name)?;
+                                                if !ok && self.strict {
+                                                    return Err(self.throw_error("TypeError",
+                                                        alloc::format!("Cannot delete property '{}'", name)));
+                                                }
+                                                return Ok(Value::Boolean(ok));
+                                            }
+                                            value = self.get_member(&value, name)?;
+                                        }
+                                        ChainStep::Index(idx_expr, optional) => {
+                                            if *optional && matches!(value, Value::Null | Value::Undefined) {
+                                                return Ok(Value::Boolean(true));
+                                            }
+                                            let idx = self.eval_expr(idx_expr)?;
+                                            if last {
+                                                let ok = self.delete_index(&value, &idx)?;
+                                                if !ok && self.strict {
+                                                    return Err(self.throw_error("TypeError",
+                                                        String::from("Cannot delete property")));
+                                                }
+                                                return Ok(Value::Boolean(ok));
+                                            }
+                                            value = self.get_index(&value, &idx)?;
+                                        }
+                                        ChainStep::Call(args, optional) => {
+                                            if *optional && matches!(value, Value::Null | Value::Undefined) {
+                                                return Ok(Value::Boolean(true));
+                                            }
+                                            let arg_values = self.eval_args(args)?;
+                                            value = self.call_value(&value, Value::Undefined, arg_values)?;
+                                        }
+                                    }
                                 }
                                 Ok(Value::Boolean(true))
                             }
@@ -5878,11 +6273,28 @@ impl JsContext {
                 // `super.method(...)` calls the base prototype's
                 // method with the current `this`.
                 if let Expr::Identifier(n) = callee.as_ref() {
+                    if n == "eval" {
+                        let resolved = self.current_scope().get("eval");
+                        let is_intrinsic = match (&resolved, &self.eval_fn) {
+                            (Some(Value::Function(a)), Some(Value::Function(b))) =>
+                                Arc::ptr_eq(a, b),
+                            _ => false,
+                        };
+                        if is_intrinsic {
+                            let arg_values = self.eval_args(args)?;
+                            return match arg_values.first() {
+                                Some(Value::String(code)) => {
+                                    let code = code.clone();
+                                    self.eval_code(&code, true)
+                                }
+                                Some(v) => Ok(v.clone()),
+                                None => Ok(Value::Undefined),
+                            };
+                        }
+                    }
                     if n == "super" {
                         let parent = self.super_stack.last().cloned().ok_or_else(|| {
-                            JsErr::Throw(Value::String(String::from(
-                                "TypeError: super() called outside a derived constructor",
-                            )))
+                            self.throw_error("TypeError", String::from("super() called outside a derived constructor"))
                         })?;
                         let arg_values = self.eval_args(args)?;
                         let this_val = self.get("this");
@@ -5893,9 +6305,7 @@ impl JsContext {
                     if let Expr::Identifier(n) = obj_expr.as_ref() {
                         if n == "super" {
                             let parent = self.super_stack.last().cloned().ok_or_else(|| {
-                                JsErr::Throw(Value::String(String::from(
-                                    "TypeError: super used outside a derived constructor",
-                                )))
+                                self.throw_error("TypeError", String::from("super used outside a derived constructor"))
                             })?;
                             let method = self.get_member(&parent, "prototype")
                                 .and_then(|proto| self.get_member(&proto, prop))?;
@@ -5910,7 +6320,7 @@ impl JsContext {
                 // supplies `this` as undefined; functions read it
                 // via the "this" binding).
                 let (func_val, this_val) = match callee.as_ref() {
-                    Expr::Member(obj_expr, prop) => {
+            Expr::Member(obj_expr, prop) => {
                         let obj = self.eval_expr(obj_expr)?;
                         let f = self.get_member(&obj, prop)?;
                         (f, obj)
@@ -5925,6 +6335,38 @@ impl JsContext {
                 };
                 let arg_values = self.eval_args(args)?;
                 self.call_value(&func_val, this_val, arg_values)
+            }
+                    Expr::Chain(base, steps) => {
+                let mut value = self.eval_expr(base)?;
+                let mut this_val = Value::Undefined;
+                for step in steps {
+                    match step {
+                        ChainStep::Member(name, optional) => {
+                            if *optional && matches!(value, Value::Null | Value::Undefined) {
+                                return Ok(Value::Undefined);
+                            }
+                            this_val = value.clone();
+                            value = self.get_member(&value, name)?;
+                        }
+                        ChainStep::Index(idx_expr, optional) => {
+                            if *optional && matches!(value, Value::Null | Value::Undefined) {
+                                return Ok(Value::Undefined);
+                            }
+                            let idx = self.eval_expr(idx_expr)?;
+                            this_val = value.clone();
+                            value = self.get_index(&value, &idx)?;
+                        }
+                        ChainStep::Call(args, optional) => {
+                            if *optional && matches!(value, Value::Null | Value::Undefined) {
+                                return Ok(Value::Undefined);
+                            }
+                            let arg_values = self.eval_args(args)?;
+                            value = self.call_value(&value, this_val.clone(), arg_values)?;
+                            this_val = Value::Undefined;
+                        }
+                    }
+                }
+                Ok(value)
             }
             Expr::Member(obj_expr, prop) => {
                 let obj = self.eval_expr(obj_expr)?;
@@ -5962,7 +6404,7 @@ impl JsContext {
                             if matches!(v, Value::Null | Value::Undefined) {
                                 continue;
                             }
-                            for k in self.own_keys(&v)? {
+                            for k in self.enumerable_keys(&v)? {
                                 let pv = self.get_member(&v, &k)?;
                                 obj.lock().set(&k, pv);
                             }
@@ -5971,9 +6413,7 @@ impl JsContext {
                         // is a TypeError — it is only valid as a
                         // destructuring target.
                         Expr::Assign { .. } => {
-                            return Err(JsErr::Throw(Value::String(String::from(
-                                "TypeError: Invalid shorthand property initializer",
-                            ))));
+                            return Err(self.throw_error("TypeError", String::from("Invalid shorthand property initializer")));
                         }
                         Expr::ComputedProp(key_expr, value_expr) => {
                             let k = self.eval_expr(key_expr)?.to_string();
@@ -6002,7 +6442,7 @@ impl JsContext {
                 Ok(Value::Object(obj))
             }
             Expr::Function { name, params, body, is_async, is_generator } => {
-                let f = if *is_generator {
+                let mut f = if *is_generator {
                     Function::user_gen(
                         name.clone().unwrap_or_default(),
                         params.clone(),
@@ -6024,6 +6464,7 @@ impl JsContext {
                         self.current_scope(),
                     )
                 };
+                f.is_strict = self.strict || has_use_strict(body);
                 Ok(Value::Function(Arc::new(f)))
             }
             Expr::Arrow { params, body, is_async, is_generator } => {
@@ -6047,19 +6488,38 @@ impl JsContext {
                     )
                 };
                 f.is_arrow = true;
+                f.is_strict = self.strict || has_use_strict(body);
                 // Stage 63: arrows are never generators, but keep
                 // the flag honest if one ever is parsed as such.
                 let _ = is_generator;
                 Ok(Value::Function(Arc::new(f)))
             }
             Expr::Assign { op, target, value } => {
-                let rhs = self.eval_expr(value)?;
-                match op {
-                    None => self.assign_to(target, rhs),
-                    Some(op) => {
+                match op.as_deref() {
+                    Some("||=") | Some("&&=") | Some("??=") => {
                         let old = self.read_target(target)?;
-                        let new = self.apply_compound(op, &old, &rhs)?;
-                        self.assign_to(target, new)
+                        let take = match op.as_deref() {
+                            Some("||=") => !old.is_truthy(),
+                            Some("&&=") => old.is_truthy(),
+                            _ => matches!(old, Value::Null | Value::Undefined),
+                        };
+                        if take {
+                            let rhs = self.eval_expr(value)?;
+                            self.assign_to(target, rhs)
+                        } else {
+                            Ok(old)
+                        }
+                    }
+                    _ => {
+                        let rhs = self.eval_expr(value)?;
+                        match op {
+                            None => self.assign_to(target, rhs),
+                            Some(op) => {
+                                let old = self.read_target(target)?;
+                                let new = self.apply_compound(op, &old, &rhs)?;
+                                self.assign_to(target, new)
+                            }
+                        }
                     }
                 }
             }
@@ -6069,9 +6529,7 @@ impl JsContext {
             }
             Expr::Await(operand, id) => {
                 if !self.in_async_fn {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "TypeError: await is only valid in async functions",
-                    ))));
+                    return Err(self.throw_error("TypeError", String::from("await is only valid in async functions")));
                 }
                 // Stage 63 (await): a settled slot resolves inline
                 // — this is how a re-run statement passes awaits it
@@ -6096,9 +6554,7 @@ impl JsContext {
                             // restart it. A settled await inside a
                             // loop is fine (it resolves inline).
                             if self.loop_depth > 0 {
-                                return Err(JsErr::Throw(Value::String(String::from(
-                                    "TypeError: await inside a loop is not supported (re-running the loop would restart it)",
-                                ))));
+                                return Err(self.throw_error("TypeError", String::from("await inside a loop is not supported (re-running the loop would restart it)")));
                             }
                             Err(JsErr::Await(*id, v))
                         }
@@ -6110,18 +6566,14 @@ impl JsContext {
             }
             Expr::Yield(operand) => {
                 if self.gen_run.is_none() {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "TypeError: yield is only valid in generator functions",
-                    ))));
+                    return Err(self.throw_error("TypeError", String::from("yield is only valid in generator functions")));
                 }
                 let v = self.eval_expr(operand)?;
                 self.gen_yield(v)
             }
             Expr::YieldStar(operand) => {
                 if self.gen_run.is_none() {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "TypeError: yield is only valid in generator functions",
-                    ))));
+                    return Err(self.throw_error("TypeError", String::from("yield is only valid in generator functions")));
                 }
                 let v = self.eval_expr(operand)?;
                 // Collect first (like for-of): the delegated
@@ -6281,6 +6733,10 @@ impl JsContext {
             ("DataView", Value::Object(o)) => {
                 o.lock().typed.as_ref().map(|t| t.elem == 255).unwrap_or(false)
             }
+            (n, Value::Object(o)) if n.ends_with("Error") => {
+                o.lock().ctor.as_deref() == Some(n)
+                    || (n == "Error" && o.lock().ctor.as_deref().map(|c| c.ends_with("Error")).unwrap_or(false))
+            }
             ("Error", Value::Object(o)) => {
                 // Proto chain already checked for function ctors;
                 // this covers the name-object form.
@@ -6342,10 +6798,9 @@ impl JsContext {
             // old arm returned Undefined, so `undefinedFn()` and
             // `undefinedVar.foo()` (via get_member, now also throwing)
             // both ran on silently.
-            _ => Err(JsErr::Throw(Value::String(alloc::format!(
-                "TypeError: {} is not a function",
+            _ => Err(self.throw_error("TypeError", alloc::format!("{} is not a function",
                 func_val.type_of()
-            )))),
+            ))),
         }
     }
 
@@ -6376,13 +6831,21 @@ impl JsContext {
         if let Some(native) = func.native {
             return native(self, func.kind, this_val, args);
         }
+        let prev_strict = self.strict;
+        self.strict = func.is_strict;
+        let this_val = if !func.is_strict && !func.is_arrow
+            && matches!(this_val, Value::Null | Value::Undefined) {
+            self.global.get("globalThis").unwrap_or(Value::Undefined)
+        } else { this_val };
         if self.depth >= 200 {
-            return Err(JsErr::Browser(BrowserError::JsError));
+            return Err(self.throw_error("RangeError",
+                String::from("Maximum call stack size exceeded")));
         }
         // Stage 63 (generators): calling a `function*` returns a
         // generator object at once; the body runs (and re-runs) in
         // the generator driver, not here.
         if func.is_generator {
+            self.strict = prev_strict;
             return Ok(make_generator(func.clone(), this_val, args));
         }
         // A synchronous or async function called from a generator
@@ -6406,6 +6869,7 @@ impl JsContext {
             self.scopes.truncate(saved_scope_depth);
             self.depth -= 1;
             self.gen_run = prev_gen;
+            self.strict = prev_strict;
             return Err(e);
         }
         // Stage 61 (classes): `super(...)` / `super.m()` inside
@@ -6426,12 +6890,14 @@ impl JsContext {
             }
             self.depth -= 1;
             self.gen_run = prev_gen;
+            self.strict = prev_strict;
             return Ok(promise_val);
         }
         // A synchronous function called from an async body does not
         // inherit `await` legality: save and clear the flag.
         let prev_async = self.in_async_fn;
         self.in_async_fn = false;
+        self.hoist_vars(&func.body);
         self.hoist_functions(&func.body);
         let mut result = Value::Undefined;
         let mut flow = Flow::Normal(Value::Undefined);
@@ -6472,6 +6938,7 @@ impl JsContext {
         self.depth -= 1;
         self.in_async_fn = prev_async;
         self.gen_run = prev_gen;
+        self.strict = prev_strict;
         if let Some(e) = body_err {
             return Err(e);
         }
@@ -6733,9 +7200,7 @@ impl JsContext {
                 }
                 "Symbol" => {
                     // `new Symbol()` throws in real JS.
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "TypeError: Symbol is not a constructor",
-                    ))));
+                    return Err(self.throw_error("TypeError", String::from("Symbol is not a constructor")));
                 }
                 "Proxy" => {
                     // Stage 63 (Proxy): `new Proxy(target,
@@ -6778,10 +7243,9 @@ impl JsContext {
         } else {
             // TK2-20: `new` on a non-constructor throws, like
             // calling a non-function (see call_value above).
-            Err(JsErr::Throw(Value::String(alloc::format!(
-                "TypeError: {} is not a constructor",
+            Err(self.throw_error("TypeError", alloc::format!("{} is not a constructor",
                 func_val.type_of()
-            ))))
+            )))
         }
     }
 }
@@ -6795,9 +7259,7 @@ impl JsContext {
     /// (JsErr::Yield) when it is the next unconsumed one.
     fn gen_yield(&mut self, value: Value) -> Result<Value, JsErr> {
         let Some(run) = self.gen_run.as_mut() else {
-            return Err(JsErr::Throw(Value::String(String::from(
-                "TypeError: yield is only valid in generator functions",
-            ))));
+            return Err(self.throw_error("TypeError", String::from("yield is only valid in generator functions")));
         };
         let ord = run.count;
         run.count += 1;
@@ -7013,13 +7475,12 @@ impl JsContext {
             return Ok(rec.clone());
         }
         let resp = self.http_request(&url, "GET", &[], None).map_err(|_| {
-            JsErr::Throw(Value::String(alloc::format!("Error: failed to load module {}", spec)))
+            self.throw_error("Error", alloc::format!("failed to load module {}", spec))
         })?;
         if !(200..300).contains(&resp.status) {
-            return Err(JsErr::Throw(Value::String(alloc::format!(
-                "Error: failed to load module {} (HTTP {})",
+            return Err(self.throw_error("Error", alloc::format!("failed to load module {} (HTTP {})",
                 spec, resp.status
-            ))));
+            )));
         }
         self.run_module(&resp.body, &url)
     }
@@ -7045,15 +7506,18 @@ impl JsContext {
         let prev_module = self.current_module.replace(rec.clone());
         let scope = Scope::new(Some(self.global.clone()));
         self.scopes.push(scope);
+        let prev_strict = self.strict;
+        self.strict = true; // modules are strict
         let mut tokenizer = Tokenizer::new(code);
         let tokens = tokenizer.tokenize();
         let mut parser = Parser::new_module(tokens);
         let parsed = parser.parse();
         let outcome = match parsed {
-            Ok(stmts) => self.eval_statements(&stmts),
+            Ok(stmts) => { self.hoist_vars(&stmts); self.eval_statements(&stmts) }
             Err(e) => Err(JsErr::Browser(e)),
         };
         self.scopes.pop();
+        self.strict = prev_strict;
         self.current_module = prev_module;
         rec.lock().state = ModuleState::Evaluated;
         match outcome {
@@ -7105,9 +7569,7 @@ impl JsContext {
     /// Throw if this proxy was revoked (`Proxy.revocable`).
     fn check_revoked(p: &ProxyData) -> Result<(), JsErr> {
         if *p.revoked.lock() {
-            return Err(JsErr::Throw(Value::String(String::from(
-                "TypeError: Cannot perform operation on a proxy that has been revoked",
-            ))));
+            return Err(throw_error_value("TypeError", String::from("Cannot perform operation on a proxy that has been revoked")));
         }
         Ok(())
     }
@@ -7122,10 +7584,9 @@ impl JsContext {
             return Ok(None);
         }
         if !matches!(trap, Value::Function(_)) {
-            return Err(JsErr::Throw(Value::String(alloc::format!(
-                "TypeError: Proxy trap {} is not callable",
+            return Err(self.throw_error("TypeError", alloc::format!("Proxy trap {} is not callable",
                 name
-            ))));
+            )));
         }
         Ok(Some(trap))
     }
@@ -7192,9 +7653,16 @@ impl JsContext {
                     }
                     _ => {}
                 }
-                borrowed.properties.keys()
-                    .filter(|k| !k.starts_with("__listeners_") && !k.starts_with("__inline"))
-                    .cloned().collect()
+                {
+                    let mut keys: Vec<String> = borrowed.properties.keys()
+                        .filter(|k| !k.starts_with("__listeners_")
+                            && !k.starts_with("__inline") && !k.starts_with("__"))
+                        .cloned().collect();
+                    for k in borrowed.getters.keys().chain(borrowed.setters.keys()) {
+                        if !keys.contains(k) { keys.push(k.clone()); }
+                    }
+                    keys
+                }
             }
             Value::Array(a) => (0..a.lock().len()).map(|i| alloc::format!("{}", i)).collect(),
             Value::String(s) => (0..s.chars().count()).map(|i| alloc::format!("{}", i)).collect(),
@@ -7204,14 +7672,22 @@ impl JsContext {
 
     /// ownKeys trap result (an array of key strings), or the
     /// target's own keys when there is no trap.
+    pub fn enumerable_keys(&mut self, v: &Value) -> Result<Vec<String>, JsErr> {
+        let keys = self.own_keys(v)?;
+        Ok(match v {
+            Value::Object(o) if value_proxy(v).is_none() => {
+                let o = o.lock();
+                keys.into_iter().filter(|k| o.is_enumerable(k)).collect()
+            }
+            _ => keys,
+        })
+    }
     fn proxy_own_keys(&mut self, p: &ProxyData) -> Result<Vec<String>, JsErr> {
         if let Some(v) = self.call_trap(p, "ownKeys", vec![])? {
             if let Value::Array(a) = v {
                 return Ok(a.lock().iter().map(|e| e.to_string()).collect());
             }
-            return Err(JsErr::Throw(Value::String(String::from(
-                "TypeError: Proxy ownKeys trap must return an array",
-            ))));
+            return Err(self.throw_error("TypeError", String::from("Proxy ownKeys trap must return an array")));
         }
         self.own_keys(&p.target)
     }
@@ -7223,9 +7699,7 @@ impl JsContext {
             return match v {
                 Value::Object(o) => Ok(Some(o)),
                 Value::Null => Ok(None),
-                _ => Err(JsErr::Throw(Value::String(String::from(
-                    "TypeError: Proxy getPrototypeOf trap must return an object or null",
-                )))),
+                _ => Err(self.throw_error("TypeError", String::from("Proxy getPrototypeOf trap must return an object or null"))),
             };
         }
         Ok(match &p.target {
@@ -7275,10 +7749,9 @@ impl JsContext {
     /// Stage 63 (private fields): the TypeError for a private
     /// access on an object that does not have the brand.
     fn private_brand_error(prop: &str) -> JsErr {
-        JsErr::Throw(Value::String(alloc::format!(
-            "TypeError: Cannot read private member {} from an object whose class did not declare it",
+        throw_error_value("TypeError", alloc::format!("Cannot read private member {} from an object whose class did not declare it",
             prop
-        )))
+        ))
     }
 
     /// Stage 63 (private fields): read `obj.#name`. Own private
@@ -7407,15 +7880,11 @@ impl JsContext {
         match &target {
             Value::Object(_) | Value::Array(_) | Value::Function(_) => {}
             _ => {
-                return Err(JsErr::Throw(Value::String(String::from(
-                    "TypeError: Proxy target must be an object",
-                ))));
+                return Err(self.throw_error("TypeError", String::from("Proxy target must be an object")));
             }
         }
         if !matches!(handler, Value::Object(_)) {
-            return Err(JsErr::Throw(Value::String(String::from(
-                "TypeError: Proxy handler must be an object",
-            ))));
+            return Err(self.throw_error("TypeError", String::from("Proxy handler must be an object")));
         }
         let data = ProxyData::new(target.clone(), handler);
         Ok(match target {
@@ -7442,23 +7911,18 @@ impl JsContext {
                         if matches!(v, Value::Object(_) | Value::Array(_) | Value::Function(_)) {
                             return Ok(v);
                         }
-                        return Err(JsErr::Throw(Value::String(String::from(
-                            "TypeError: Proxy construct trap must return an object",
-                        ))));
+                        return Err(self.throw_error("TypeError", String::from("Proxy construct trap must return an object")));
                     }
                     return match &p.target {
                         Value::Function(tf) => self.construct_function(tf, args),
-                        _ => Err(JsErr::Throw(Value::String(String::from(
-                            "TypeError: proxy target is not a constructor",
-                        )))),
+                        _ => Err(self.throw_error("TypeError", String::from("proxy target is not a constructor"))),
                     };
                 }
                 self.construct_function(f, args)
             }
-            _ => Err(JsErr::Throw(Value::String(alloc::format!(
-                "TypeError: {} is not a constructor",
+            _ => Err(self.throw_error("TypeError", alloc::format!("{} is not a constructor",
                 func_val.type_of()
-            )))),
+            ))),
         }
     }
 
@@ -7467,9 +7931,7 @@ impl JsContext {
     /// no construct trap. `new` on a generator throws.
     fn construct_function(&mut self, f: &Arc<Function>, args: Vec<Value>) -> Result<Value, JsErr> {
         if f.is_generator {
-            return Err(JsErr::Throw(Value::String(String::from(
-                "TypeError: generator function is not a constructor",
-            ))));
+            return Err(self.throw_error("TypeError", String::from("generator function is not a constructor")));
         }
         let this_obj = Arc::new(Mutex::new(JsObject::new()));
         this_obj.lock().ctor = Some(f.name.clone());
@@ -7512,14 +7974,10 @@ impl JsContext {
                     drop(b);
                     Ok(self.iterable_values(value))
                 } else {
-                    Err(JsErr::Throw(Value::String(String::from(
-                        "TypeError: value is not iterable",
-                    ))))
+                    Err(self.throw_error("TypeError", String::from("value is not iterable")))
                 }
             }
-            _ => Err(JsErr::Throw(Value::String(String::from(
-                "TypeError: value is not iterable",
-            )))),
+            _ => Err(self.throw_error("TypeError", String::from("value is not iterable"))),
         }
     }
 
@@ -7605,7 +8063,7 @@ impl JsContext {
     /// pattern; reads go through the get trap for proxies.
     fn rest_object(&mut self, value: &Value, except: &[String]) -> Result<Value, JsErr> {
         let obj = Arc::new(Mutex::new(JsObject::new()));
-        for k in self.own_keys(value)? {
+        for k in self.enumerable_keys(value)? {
             if except.iter().any(|e| e == &k) {
                 continue;
             }
@@ -7805,11 +8263,10 @@ impl JsContext {
     /// the object itself as the receiver.
     fn get_member_recv(&mut self, obj: &Value, prop: &str, receiver: &Value) -> Result<Value, JsErr> {
         if matches!(obj, Value::Null | Value::Undefined) {
-            return Err(JsErr::Throw(Value::String(alloc::format!(
-                "TypeError: Cannot read properties of {} (reading '{}')",
-                obj.type_of(),
+            return Err(self.throw_error("TypeError", alloc::format!("Cannot read properties of {} (reading '{}')",
+                if matches!(obj, Value::Null) { "null" } else { "undefined" },
                 prop
-            ))));
+            )));
         }
         // Stage 63 (private fields): `"#name"` properties go
         // through the brand check, never through a proxy trap
@@ -7985,6 +8442,10 @@ impl JsContext {
                 }
                 // Object.prototype methods.
                 match prop {
+                    "__proto__" => Ok(match o.lock().proto.clone() {
+                        Some(p) => Value::Object(p),
+                        None => Value::Null,
+                    }),
                     "hasOwnProperty" => Ok(native_fn("hasOwnProperty", 2, native_object_proto)),
                     "isPrototypeOf" => Ok(native_fn("isPrototypeOf", 3, native_object_proto)),
                     "propertyIsEnumerable" => Ok(native_fn("propertyIsEnumerable", 4, native_object_proto)),
@@ -8058,6 +8519,7 @@ impl JsContext {
                 // parameter (patterns count as one each).
                 "length" => Ok(Value::Number(function_length(&f.params) as f64)),
                 "name" => Ok(Value::String(f.name.clone())),
+                "constructor" => Ok(self.global.get("Function").unwrap_or(Value::Undefined)),
                 // Stage 61 (classes): statics live in props;
                 // `prototype` is the prototype object.
                 "prototype" => Ok(Value::Object(function_prototype(f))),
@@ -8097,9 +8559,7 @@ impl JsContext {
         if let Some(p) = value_proxy(obj) {
             if let Some(v) = self.call_trap(&p, "set", vec![Value::String(String::from(prop)), value.clone(), obj.clone()])? {
                 if !v.is_truthy() {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "TypeError: Proxy set trap returned false",
-                    ))));
+                    return Err(self.throw_error("TypeError", String::from("Proxy set trap returned false")));
                 }
                 return Ok(());
             }
@@ -8215,6 +8675,35 @@ impl JsContext {
                         return Ok(());
                     }
                 }
+                if prop == "__proto__" {
+                    match &value {
+                        Value::Object(p) => o.lock().proto = Some(p.clone()),
+                        Value::Null => o.lock().proto = None,
+                        _ => {}
+                    }
+                    return Ok(());
+                }
+                {
+                    let borrowed = o.lock();
+                    let exists = borrowed.properties.contains_key(prop)
+                        || borrowed.getters.contains_key(prop)
+                        || borrowed.setters.contains_key(prop);
+                    if exists && !borrowed.desc(prop).0
+                        && borrowed.properties.contains_key(prop) {
+                        if self.strict {
+                            return Err(self.throw_error("TypeError",
+                                alloc::format!("Cannot assign to read only property '{}'", prop)));
+                        }
+                        return Ok(());
+                    }
+                    if !exists && !borrowed.extensible {
+                        if self.strict {
+                            return Err(self.throw_error("TypeError",
+                                alloc::format!("Cannot add property {}, object is not extensible", prop)));
+                        }
+                        return Ok(());
+                    }
+                }
                 o.lock().set(prop, value);
                 Ok(())
             }
@@ -8240,11 +8729,10 @@ impl JsContext {
         // get_member above — `undefinedVar[0]` is a TypeError, not
         // Undefined.
         if matches!(obj, Value::Null | Value::Undefined) {
-            return Err(JsErr::Throw(Value::String(alloc::format!(
-                "TypeError: Cannot read properties of {} (reading '{}')",
-                obj.type_of(),
+            return Err(self.throw_error("TypeError", alloc::format!("Cannot read properties of {} (reading '{}')",
+                if matches!(obj, Value::Null) { "null" } else { "undefined" },
                 idx.to_string()
-            ))));
+            )));
         }
         match obj {
             Value::Array(a) => {
@@ -8346,7 +8834,20 @@ impl JsContext {
                 self.needs_rerender = true;
                 return Ok(true);
             }
-            o.lock().properties.remove(prop);
+            {
+                let borrowed = o.lock();
+                let exists = borrowed.properties.contains_key(prop)
+                    || borrowed.getters.contains_key(prop)
+                    || borrowed.setters.contains_key(prop);
+                if exists && !borrowed.desc(prop).2 {
+                    return Ok(false);
+                }
+            }
+            let mut borrowed = o.lock();
+            borrowed.properties.remove(prop);
+            borrowed.getters.remove(prop);
+            borrowed.setters.remove(prop);
+            borrowed.descriptors.remove(prop);
         }
         Ok(true)
     }
@@ -8703,6 +9204,34 @@ impl JsContext {
             | "setCustomValidity" | "showModal" | "close" | "show" | "play" | "pause" => {
                 native_fn(prop, 64, native_dom_method)
             }
+            "content" if tag == "template" => {
+                let key = alloc::format!("{}#content", path);
+                if let Some(w) = self.wrappers.get(&key) {
+                    Value::Object(w.clone())
+                } else {
+                    let o = Arc::new(Mutex::new(JsObject::new()));
+                    o.lock().dom = Some(DomRef::Element(String::from(path)));
+                    o.lock().ctor = Some(String::from("DocumentFragment"));
+                    o.lock().set("nodeType", Value::Number(11.0));
+                    o.lock().set("nodeName", Value::String(String::from("#document-fragment")));
+                    o.lock().set("tagName", Value::Undefined);
+                    self.wrappers.insert(key, o.clone());
+                    Value::Object(o)
+                }
+            }
+            "contentWindow" if tag == "iframe" => {
+                match self.window_obj.clone() {
+                    Some(w) => Value::Object(w),
+                    None => Value::Null,
+                }
+            }
+            "contentDocument" if tag == "iframe" => {
+                match self.document_obj.clone() {
+                    Some(d) => Value::Object(d),
+                    None => Value::Null,
+                }
+            }
+            "srcdoc" if tag == "iframe" => Value::String(attr(self, "srcdoc")),
             // Parsed-document root (DOMParser): document-ish props.
             "documentElement" if tag == "html" => self.element_wrapper(path),
             "body" if tag == "html" => {
@@ -9160,6 +9689,45 @@ impl JsContext {
         make_array(out)
     }
 
+    fn form_data_entries(&mut self, path: &str) -> Vec<Value> {
+        let mut out = Vec::new();
+        fn walk(e: &html::Element, out: &mut Vec<Value>) {
+            for child in &e.children {
+                if let html::Node::Element(c) = child {
+                    if matches!(c.tag.as_str(), "input" | "textarea" | "select")
+                        && c.get_attr("disabled").is_none() {
+                        if let Some(name) = c.get_attr("name") {
+                            let ty = c.get_attr("type").unwrap_or("");
+                            let skip = matches!(ty, "submit" | "button" | "reset" | "image")
+                                || ((ty == "checkbox" || ty == "radio")
+                                    && c.get_attr("checked").is_none());
+                            if !skip {
+                                let value = if c.tag == "textarea" {
+                                    html::text_content(c)
+                                } else {
+                                    c.get_attr("value").unwrap_or("").to_string()
+                                };
+                                out.push(make_array(vec![
+                                    Value::String(String::from(name)),
+                                    Value::String(value),
+                                ]));
+                            }
+                        }
+                    }
+                    walk(c, out);
+                }
+            }
+        }
+        if let Some(entries) = self.with_element(path, |e| {
+            let mut v = Vec::new();
+            walk(e, &mut v);
+            v
+        }) {
+            out = entries;
+        }
+        out
+    }
+
     fn dom_set_title(&mut self, title: &str) {
         let dom = match &self.dom {
             Some(d) => d.clone(),
@@ -9212,7 +9780,8 @@ impl JsContext {
             "dispatchEvent" => native_fn("dispatchEvent", 60, native_dom_method),
             "scrollTo" | "scrollBy" => native_fn(prop, 26, native_global_fn),
             "open" => native_fn("open", 27, native_global_fn),
-            "close" | "focus" | "blur" | "postMessage" | "stop" => {
+            "postMessage" => native_fn("postMessage", 29, native_global_fn),
+            "close" | "focus" | "blur" | "stop" => {
                 native_fn(prop, 28, native_global_fn)
             }
             "name" => Value::String(String::new()),
@@ -9912,6 +10481,38 @@ fn arg_str(args: &[Value], i: usize) -> String {
 
 /// console.log / error / warn (kind 0/1/2): join args with a
 /// space, print to serial, keep in the output buffer.
+fn native_eval(ctx: &mut JsContext, _kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    match args.first() {
+        Some(Value::String(code)) => ctx.eval_code(&code.clone(), false),
+        Some(v) => Ok(v.clone()),
+        None => Ok(Value::Undefined),
+    }
+}
+
+fn native_function_ctor(ctx: &mut JsContext, _kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let (params, body) = match args.split_last() {
+        Some((last, rest)) => (
+            rest.iter().map(|a| a.to_string()).collect::<Vec<_>>().join(","),
+            last.to_string(),
+        ),
+        None => (String::new(), String::new()),
+    };
+    let src = alloc::format!("(function anonymous({}) {{\n{}\n}})", params, body);
+    let mut tokenizer = Tokenizer::new(src.as_bytes());
+    let tokens = tokenizer.tokenize();
+    let mut parser = Parser::new(tokens);
+    let stmts = parser.parse().map_err(|_| {
+        ctx.throw_error("SyntaxError", String::from("Invalid Function constructor arguments"))
+    })?;
+    if let Some(Statement::Expr(Expr::Function { params, body, .. })) = stmts.into_iter().next() {
+        let mut f = Function::user(String::from("anonymous"), params, body.clone(), ctx.global.clone());
+        f.is_strict = has_use_strict(&body);
+        Ok(Value::Function(Arc::new(f)))
+    } else {
+        Err(ctx.throw_error("SyntaxError", String::from("Invalid Function constructor arguments")))
+    }
+}
+
 fn native_console(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let parts: Vec<String> = args.iter().map(|v| v.to_string()).collect();
     let msg = parts.join(" ");
@@ -10308,6 +10909,80 @@ impl<'a> JsonParser<'a> {
     }
 }
 
+pub fn describe_own_property(target: &Value, key: &str) -> Value {
+    match target {
+        Value::Object(o) => {
+            let o = o.lock();
+            let (w, e, c) = o.desc(key);
+            if o.getters.contains_key(key) || o.setters.contains_key(key) {
+                return make_object(vec![
+                    (String::from("get"), o.getters.get(key).cloned().unwrap_or(Value::Undefined)),
+                    (String::from("set"), o.setters.get(key).cloned().unwrap_or(Value::Undefined)),
+                    (String::from("enumerable"), Value::Boolean(e)),
+                    (String::from("configurable"), Value::Boolean(c)),
+                ]);
+            }
+            match o.properties.get(key) {
+                Some(v) => make_object(vec![
+                    (String::from("value"), v.clone()),
+                    (String::from("writable"), Value::Boolean(w)),
+                    (String::from("enumerable"), Value::Boolean(e)),
+                    (String::from("configurable"), Value::Boolean(c)),
+                ]),
+                None => Value::Undefined,
+            }
+        }
+        Value::Array(a) => {
+            if key == "length" {
+                return make_object(vec![
+                    (String::from("value"), Value::Number(a.lock().len() as f64)),
+                    (String::from("writable"), Value::Boolean(true)),
+                    (String::from("enumerable"), Value::Boolean(false)),
+                    (String::from("configurable"), Value::Boolean(false)),
+                ]);
+            }
+            match key.parse::<usize>() {
+                Ok(i) if i < a.lock().len() => make_object(vec![
+                    (String::from("value"), a.lock()[i].clone()),
+                    (String::from("writable"), Value::Boolean(true)),
+                    (String::from("enumerable"), Value::Boolean(true)),
+                    (String::from("configurable"), Value::Boolean(true)),
+                ]),
+                _ => Value::Undefined,
+            }
+        }
+        Value::String(st) => {
+            if key == "length" {
+                return make_object(vec![
+                    (String::from("value"), Value::Number(st.chars().count() as f64)),
+                    (String::from("writable"), Value::Boolean(false)),
+                    (String::from("enumerable"), Value::Boolean(false)),
+                    (String::from("configurable"), Value::Boolean(false)),
+                ]);
+            }
+            Value::Undefined
+        }
+        Value::Function(f) => {
+            let (val, w, e, c) = match key {
+                "name" => (Value::String(f.name.clone()), false, false, true),
+                "length" => (Value::Number(function_length(&f.params) as f64), false, false, true),
+                "prototype" => (Value::Object(function_prototype(f)), true, false, false),
+                _ => match f.props.lock().get(key).cloned() {
+                    Some(v) => (v, true, true, true),
+                    None => return Value::Undefined,
+                },
+            };
+            make_object(vec![
+                (String::from("value"), val),
+                (String::from("writable"), Value::Boolean(w)),
+                (String::from("enumerable"), Value::Boolean(e)),
+                (String::from("configurable"), Value::Boolean(c)),
+            ])
+        }
+        _ => Value::Undefined,
+    }
+}
+
 /// Object.keys / values / entries / assign (kind 0/1/2/3).
 fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let target = args.first().cloned().unwrap_or(Value::Undefined);
@@ -10317,7 +10992,7 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
             if value_proxy(&target).is_some() {
                 // Stage 63 (Proxy): keys come from the ownKeys
                 // trap; values go through the get trap.
-                for k in ctx.own_keys(&target)? {
+                for k in ctx.enumerable_keys(&target)? {
                     match kind {
                         0 => out.push(Value::String(k.clone())),
                         1 => out.push(ctx.get_member(&target, &k)?),
@@ -10328,7 +11003,7 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
                 if o.lock().typed.is_some()
                     || matches!(o.lock().dom, Some(DomRef::Dataset(_)) | Some(DomRef::ClassList(_))))
             {
-                for k in ctx.own_keys(&target)? {
+                for k in ctx.enumerable_keys(&target)? {
                     match kind {
                         0 => out.push(Value::String(k.clone())),
                         1 => out.push(ctx.get_member(&target, &k)?),
@@ -10336,12 +11011,23 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
                             Value::String(k.clone()), ctx.get_member(&target, &k)?])),
                     }
                 }
-            } else if let Value::Object(o) = &target {
-                for (k, v) in o.lock().properties.iter() {
+            } else if let Value::Object(_) = &target {
+                for k in ctx.enumerable_keys(&target)? {
                     match kind {
                         0 => out.push(Value::String(k.clone())),
-                        1 => out.push(v.clone()),
-                        _ => out.push(make_array(vec![Value::String(k.clone()), v.clone()])),
+                        1 => out.push(ctx.get_member(&target, &k)?),
+                        _ => out.push(make_array(vec![
+                            Value::String(k.clone()), ctx.get_member(&target, &k)?])),
+                    }
+                }
+            } else if let Value::Array(a) = &target {
+                let items = a.lock().clone();
+                for (i, v) in items.into_iter().enumerate() {
+                    match kind {
+                        0 => out.push(Value::String(alloc::format!("{}", i))),
+                        1 => out.push(v),
+                        _ => out.push(make_array(vec![
+                            Value::String(alloc::format!("{}", i)), v])),
                     }
                 }
             }
@@ -10354,25 +11040,14 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
                     if value_proxy(src).is_some() {
                         // Stage 63 (Proxy): read the source
                         // through its traps.
-                        for k in ctx.own_keys(src)? {
+                        for k in ctx.enumerable_keys(src)? {
                             let v = ctx.get_member(src, &k)?;
                             ctx.set_member(&target, &k, v)?;
                         }
-                    } else if let Value::Object(s) = src {
-                        let props: Vec<(String, Value)> = s
-                            .lock()
-                            .properties
-                            .iter()
-                            .map(|(k, v)| (k.clone(), v.clone()))
-                            .collect();
-                        for (k, v) in props {
-                            // A proxy target takes the write
-                            // through its set trap.
-                            if value_proxy(&target).is_some() {
-                                ctx.set_member(&target, &k, v)?;
-                            } else {
-                                t.lock().set(&k, v);
-                            }
+                    } else if matches!(src, Value::Object(_) | Value::Array(_)) {
+                        for k in ctx.enumerable_keys(src)? {
+                            let v = ctx.get_member(src, &k)?;
+                            ctx.set_member(&target, &k, v)?;
                         }
                     }
                 }
@@ -10396,15 +11071,47 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
             // hasOwn(obj, key)
             let key = arg_str(&args, 1);
             Ok(Value::Boolean(match &target {
-                Value::Object(o) => o.lock().properties.contains_key(&key),
+                Value::Object(o) => { let o=o.lock(); o.properties.contains_key(&key)||o.getters.contains_key(&key)||o.setters.contains_key(&key) }
                 Value::Array(a) => key == "length"
                     || key.parse::<usize>().map(|i| i < a.lock().len()).unwrap_or(false),
                 _ => false,
             }))
         }
-        // freeze/seal/preventExtensions: no enforcement, identity.
-        6 | 7 => Ok(target),
-        8 => Ok(Value::Boolean(false)),
+        6 | 7 | 20 => {
+            if let Value::Object(o) = &target {
+                let mut o = o.lock();
+                o.extensible = false;
+                if kind != 20 {
+                    let keys: Vec<String> = o.properties.keys().cloned()
+                        .chain(o.getters.keys().cloned())
+                        .chain(o.setters.keys().cloned()).collect();
+                    for k in keys {
+                        let (w, e, _c) = o.desc(&k);
+                        o.descriptors.insert(k, (if kind == 6 { false } else { w }, e, false));
+                    }
+                }
+            }
+            Ok(target)
+        }
+        8 | 19 => Ok(Value::Boolean(match &target {
+            Value::Object(o) => {
+                let o = o.lock();
+                !o.extensible && o.properties.keys().all(|k| {
+                    let (w, _e, c) = o.desc(k);
+                    !c && (kind == 19 || !w)
+                }) && o.getters.keys().chain(o.setters.keys())
+                    .all(|k| !o.desc(k).2)
+            }
+            Value::Array(_) => false,
+            _ => true,
+        })),
+        17 => Ok(make_array(ctx.own_keys(&target)?.into_iter()
+            .map(Value::String).collect())),
+        18 => Ok(Value::Boolean(match &target {
+            Value::Object(o) => o.lock().extensible,
+            Value::Array(_) | Value::Function(_) => true,
+            _ => false,
+        })),
         9 => {
             let other = args.get(1).cloned().unwrap_or(Value::Undefined);
             let same = match (&target, &other) {
@@ -10425,7 +11132,16 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
             _ => Value::Null,
         }),
         11 => {
+            match args.get(1) {
+                Some(Value::Object(_)) | Some(Value::Null) => {}
+                _ => return Err(ctx.throw_error("TypeError",
+                    String::from("Object prototype may only be an Object or null"))),
+            }
             if let Value::Object(o) = &target {
+                if !o.lock().extensible {
+                    return Err(ctx.throw_error("TypeError",
+                        String::from("Cannot set prototype of a non-extensible object")));
+                }
                 o.lock().proto = match args.get(1) {
                     Some(Value::Object(p)) => Some(p.clone()),
                     _ => None,
@@ -10434,25 +11150,95 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
             Ok(target)
         }
         12 => {
-            // defineProperty(obj, key, descriptor)
             let key = arg_str(&args, 1);
-            if let Some(desc) = args.get(2).cloned() {
-                let getter = ctx.get_member(&desc, "get").unwrap_or(Value::Undefined);
-                let setter = ctx.get_member(&desc, "set").unwrap_or(Value::Undefined);
-                if let Value::Object(o) = &target {
-                    if matches!(getter, Value::Function(_)) {
-                        o.lock().getters.insert(key.clone(), getter);
+            let desc = args.get(2).cloned().unwrap_or(Value::Undefined);
+            if !matches!(desc, Value::Object(_) | Value::Function(_)) {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("Property description must be an object")));
+            }
+            let has = |ctx: &mut JsContext, k: &str| ctx.has_property(&desc, k).unwrap_or(false);
+            let has_value = has(ctx, "value");
+            let has_writable = has(ctx, "writable");
+            let has_get = has(ctx, "get");
+            let has_set = has(ctx, "set");
+            if (has_value || has_writable) && (has_get || has_set) {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("Invalid property descriptor. Cannot both specify accessors and a value or writable attribute")));
+            }
+            let getter = ctx.get_member(&desc, "get").unwrap_or(Value::Undefined);
+            let setter = ctx.get_member(&desc, "set").unwrap_or(Value::Undefined);
+            if has_get && !matches!(getter, Value::Function(_) | Value::Undefined) {
+                return Err(ctx.throw_error("TypeError", String::from("Getter must be a function")));
+            }
+            if has_set && !matches!(setter, Value::Function(_) | Value::Undefined) {
+                return Err(ctx.throw_error("TypeError", String::from("Setter must be a function")));
+            }
+            let value = ctx.get_member(&desc, "value").unwrap_or(Value::Undefined);
+            let flag = |ctx: &mut JsContext, k: &str| -> Option<bool> {
+                if ctx.has_property(&desc, k).unwrap_or(false) {
+                    Some(ctx.get_member(&desc, k).map(|v| v.is_truthy()).unwrap_or(false))
+                } else { None }
+            };
+            let f_writable = flag(ctx, "writable");
+            let f_enumerable = flag(ctx, "enumerable");
+            let f_configurable = flag(ctx, "configurable");
+            match &target {
+                Value::Object(o) => {
+                    let mut o = o.lock();
+                    let exists = o.properties.contains_key(&key)
+                        || o.getters.contains_key(&key)
+                        || o.setters.contains_key(&key);
+                    if !exists && !o.extensible {
+                        return Err(ctx.throw_error("TypeError",
+                            alloc::format!("Cannot define property {}, object is not extensible", key)));
                     }
-                    if matches!(setter, Value::Function(_)) {
-                        o.lock().setters.insert(key.clone(), setter);
+                    let cur = if exists { o.desc(&key) } else { (false, false, false) };
+                    if exists && !cur.2 {
+                        if f_configurable == Some(true)
+                            || f_enumerable.map(|e| e != cur.1).unwrap_or(false) {
+                            return Err(ctx.throw_error("TypeError",
+                                alloc::format!("Cannot redefine property: {}", key)));
+                        }
                     }
+                    let is_accessor = has_get || has_set
+                        || (!has_value && !has_writable
+                            && (o.getters.contains_key(&key) || o.setters.contains_key(&key)));
+                    if is_accessor {
+                        o.properties.remove(&key);
+                        if has_get {
+                            if matches!(getter, Value::Function(_)) {
+                                o.getters.insert(key.clone(), getter);
+                            } else { o.getters.remove(&key); }
+                        }
+                        if has_set {
+                            if matches!(setter, Value::Function(_)) {
+                                o.setters.insert(key.clone(), setter);
+                            } else { o.setters.remove(&key); }
+                        }
+                        if !o.getters.contains_key(&key) && !o.setters.contains_key(&key) {
+                            o.properties.insert(key.clone(), Value::Undefined);
+                        }
+                    } else {
+                        o.getters.remove(&key);
+                        o.setters.remove(&key);
+                        if has_value || !exists {
+                            o.properties.insert(key.clone(), value);
+                        }
+                    }
+                    o.descriptors.insert(key.clone(), (
+                        f_writable.unwrap_or(cur.0),
+                        f_enumerable.unwrap_or(cur.1),
+                        f_configurable.unwrap_or(cur.2),
+                    ));
                 }
-                let value = ctx.get_member(&desc, "value").unwrap_or(Value::Undefined);
-                if !matches!(value, Value::Undefined)
-                    || ctx.has_property(&desc, "value").unwrap_or(false)
-                {
-                    ctx.set_member(&target, &key, value)?;
+                Value::Array(_) => {
+                    if has_value { ctx.set_member(&target, &key, value)?; }
                 }
+                Value::Function(f) => {
+                    if has_value { f.props.lock().insert(key, value); }
+                }
+                _ => return Err(ctx.throw_error("TypeError",
+                    String::from("Object.defineProperty called on non-object"))),
             }
             Ok(target)
         }
@@ -10469,18 +11255,7 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
         }
         14 => {
             let key = arg_str(&args, 1);
-            let exists = ctx.has_property(&target, &key).unwrap_or(false)
-                || matches!(&target, Value::Object(o) if o.lock().properties.contains_key(&key));
-            if !exists {
-                return Ok(Value::Undefined);
-            }
-            let value = ctx.get_member(&target, &key).unwrap_or(Value::Undefined);
-            Ok(make_object(vec![
-                (String::from("value"), value),
-                (String::from("writable"), Value::Boolean(true)),
-                (String::from("enumerable"), Value::Boolean(true)),
-                (String::from("configurable"), Value::Boolean(true)),
-            ]))
+            Ok(describe_own_property(&target, &key))
         }
         15 => {
             let out = make_object(vec![]);
@@ -10546,9 +11321,7 @@ fn native_array_static(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<V
 /// Proxy.revocable (kind 1) and the revoke function (kind 2).
 fn native_proxy_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     match kind {
-        0 => Err(JsErr::Throw(Value::String(String::from(
-            "TypeError: Proxy constructor requires 'new'",
-        )))),
+        0 => Err(ctx.throw_error("TypeError", String::from("Proxy constructor requires 'new'"))),
         1 => {
             // revocable(target, handler) -> {proxy, revoke}
             let target = args.first().cloned().unwrap_or(Value::Undefined);
@@ -10578,9 +11351,7 @@ fn native_proxy_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
 fn reflect_target_ok(v: &Value) -> Result<(), JsErr> {
     match v {
         Value::Object(_) | Value::Array(_) | Value::Function(_) => Ok(()),
-        _ => Err(JsErr::Throw(Value::String(String::from(
-            "TypeError: Reflect target must be an object",
-        )))),
+        _ => Err(throw_error_value("TypeError", String::from("Reflect target must be an object"))),
     }
 }
 
@@ -10690,9 +11461,7 @@ fn native_reflect(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
             let call_args = match args.get(2) {
                 Some(Value::Array(a)) => a.lock().clone(),
                 _ => {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "TypeError: Reflect.apply arguments must be an array",
-                    ))))
+                    return Err(ctx.throw_error("TypeError", String::from("Reflect.apply arguments must be an array")))
                 }
             };
             ctx.call_value(&target, this_arg, call_args)
@@ -10704,9 +11473,7 @@ fn native_reflect(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
             let call_args = match args.get(1) {
                 Some(Value::Array(a)) => a.lock().clone(),
                 _ => {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "TypeError: Reflect.construct arguments must be an array",
-                    ))))
+                    return Err(ctx.throw_error("TypeError", String::from("Reflect.construct arguments must be an array")))
                 }
             };
             ctx.construct_value(&target, call_args)
@@ -10724,18 +11491,16 @@ fn native_reflect(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
                 if let Some(v) = ctx.call_trap(&p, "getOwnPropertyDescriptor", vec![Value::String(prop(1))])? {
                     return Ok(v);
                 }
-                return Ok(reflect_describe_own(&p.target, &prop(1)));
+                return Ok(describe_own_property(&p.target, &prop(1)));
             }
-            Ok(reflect_describe_own(&target, &prop(1)))
+            Ok(describe_own_property(&target, &prop(1)))
         }
         8 => {
             // defineProperty(target, prop, descriptor)
             reflect_target_ok(&target)?;
             let desc = args.get(2).cloned().unwrap_or(Value::Undefined);
             if !matches!(desc, Value::Object(_)) {
-                return Err(JsErr::Throw(Value::String(String::from(
-                    "TypeError: Property description must be an object",
-                ))));
+                return Err(ctx.throw_error("TypeError", String::from("Property description must be an object")));
             }
             if let Some(p) = value_proxy(&target) {
                 if let Some(v) = ctx.call_trap(&p, "defineProperty", vec![Value::String(prop(1)), desc.clone()])? {
@@ -10747,11 +11512,12 @@ fn native_reflect(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
                 }
                 return Ok(Value::Boolean(true));
             }
-            let val = ctx.get_member(&desc, "value")?;
-            if !matches!(val, Value::Undefined) {
-                ctx.set_member(&target, &prop(1), val)?;
+            match native_object(ctx, 12, Value::Undefined,
+                vec![target.clone(), Value::String(prop(1)), desc]) {
+                Ok(_) => Ok(Value::Boolean(true)),
+                Err(JsErr::Throw(_)) => Ok(Value::Boolean(false)),
+                Err(e) => Err(e),
             }
-            Ok(Value::Boolean(true))
         }
         9 => {
             // getPrototypeOf(target)
@@ -10784,13 +11550,15 @@ fn native_reflect(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
             Ok(Value::Boolean(reflect_set_proto(&target, &proto)))
         }
         11 => {
-            // isExtensible — not tracked; always true.
             reflect_target_ok(&target)?;
-            Ok(Value::Boolean(true))
+            Ok(Value::Boolean(match &target {
+                Value::Object(o) => o.lock().extensible,
+                _ => true,
+            }))
         }
         _ => {
-            // preventExtensions — no-op returning true.
             reflect_target_ok(&target)?;
+            if let Value::Object(o) = &target { o.lock().extensible = false; }
             Ok(Value::Boolean(true))
         }
     }
@@ -11005,6 +11773,41 @@ fn native_global_fn(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Valu
         // no-ops here (the desktop slice owns scrolling); open
         // returns null like a blocked popup.
         26 | 28 => Ok(Value::Undefined),
+        29 => {
+            // postMessage(data, targetOrigin): deliver a message
+            // event to this window's listeners asynchronously.
+            let data = args.first().cloned().unwrap_or(Value::Undefined);
+            let target = ctx.window_obj.clone().map(Value::Object)
+                .unwrap_or(Value::Undefined);
+            let event = ctx.make_event("message", target.clone());
+            if let Value::Object(o) = &event {
+                o.lock().ctor = Some(String::from("MessageEvent"));
+                o.lock().set("data", data);
+                o.lock().set("origin", Value::String(
+                    parse_url_parts(&ctx.base_url)
+                        .map(|p| alloc::format!("{}://{}", p.scheme, p.host))
+                        .unwrap_or_default()));
+                o.lock().set("source", target.clone());
+                o.lock().set("ports", make_array(vec![]));
+            }
+            if let Value::Object(w) = &target {
+                let listeners = w.lock().get("__listeners_message");
+                if let Value::Array(arr) = listeners {
+                    for f in arr.lock().clone() {
+                        ctx.microtasks.push_back(Microtask::Call {
+                            func: f, args: vec![event.clone()],
+                        });
+                    }
+                }
+                let on = w.lock().get("onmessage");
+                if matches!(on, Value::Function(_)) {
+                    ctx.microtasks.push_back(Microtask::Call {
+                        func: on, args: vec![event],
+                    });
+                }
+            }
+            Ok(Value::Undefined)
+        }
         27 => Ok(Value::Null),
         _ => Ok(Value::Undefined),
     }
@@ -11013,7 +11816,7 @@ fn native_global_fn(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Valu
 /// Stage 61 — Promise instance methods: 0 then, 1 catch, 2 finally.
 fn native_promise_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let Some(inner) = ctx.promise_of(&this) else {
-        return Err(JsErr::Throw(Value::String(String::from("TypeError: Promise method called on a non-promise"))));
+        return Err(ctx.throw_error("TypeError", String::from("Promise method called on a non-promise")));
     };
     let _ = inner;
     match kind {
@@ -11068,7 +11871,7 @@ impl JsContext {
     pub fn promise_all(&mut self, iterable: Value, settled: bool) -> Result<Value, JsErr> {
         let items: Vec<Value> = match &iterable {
             Value::Array(a) => a.lock().clone(),
-            _ => return Err(JsErr::Throw(Value::String(String::from("TypeError: Promise.all argument must be an array")))),
+            _ => return Err(self.throw_error("TypeError", String::from("Promise.all argument must be an array"))),
         };
         let (out, out_inner) = self.new_promise();
         if items.is_empty() {
@@ -11117,7 +11920,7 @@ impl JsContext {
     pub fn promise_race(&mut self, iterable: Value) -> Result<Value, JsErr> {
         let items: Vec<Value> = match &iterable {
             Value::Array(a) => a.lock().clone(),
-            _ => return Err(JsErr::Throw(Value::String(String::from("TypeError: Promise.race argument must be an array")))),
+            _ => return Err(self.throw_error("TypeError", String::from("Promise.race argument must be an array"))),
         };
         let (out, out_inner) = self.new_promise();
         for item in items {
@@ -11138,7 +11941,7 @@ impl JsContext {
     pub fn promise_any(&mut self, iterable: Value) -> Result<Value, JsErr> {
         let items: Vec<Value> = match &iterable {
             Value::Array(a) => a.lock().clone(),
-            _ => return Err(JsErr::Throw(Value::String(String::from("TypeError: Promise.any argument must be an array")))),
+            _ => return Err(self.throw_error("TypeError", String::from("Promise.any argument must be an array"))),
         };
         let (out, out_inner) = self.new_promise();
         if items.is_empty() {
@@ -11304,9 +12107,7 @@ impl JsContext {
                 o.lock().regex = Some(data);
                 Ok(Value::Object(o))
             }
-            Err(()) => Err(JsErr::Throw(Value::String(String::from(
-                "SyntaxError: Invalid regular expression",
-            )))),
+            Err(()) => Err(self.throw_error("SyntaxError", String::from("Invalid regular expression"))),
         }
     }
 
@@ -11681,15 +12482,11 @@ fn native_generator_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
         Value::Object(o) => match &o.lock().generator {
             Some(g) => g.clone(),
             None => {
-                return Err(JsErr::Throw(Value::String(String::from(
-                    "TypeError: Generator method called on a non-generator",
-                ))))
+                return Err(ctx.throw_error("TypeError", String::from("Generator method called on a non-generator")))
             }
         },
         _ => {
-            return Err(JsErr::Throw(Value::String(String::from(
-                "TypeError: Generator method called on a non-generator",
-            ))))
+            return Err(ctx.throw_error("TypeError", String::from("Generator method called on a non-generator")))
         }
     };
     let (done, started) = {
@@ -12012,10 +12809,10 @@ fn native_xhr_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
 /// 5 keys, 6 values, 7 entries, 8 forEach.
 fn native_map_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let Value::Object(o) = &this else {
-        return Err(JsErr::Throw(Value::String(String::from("TypeError: Map method called on a non-Map"))));
+        return Err(ctx.throw_error("TypeError", String::from("Map method called on a non-Map")));
     };
     let Some(map) = o.lock().map.clone() else {
-        return Err(JsErr::Throw(Value::String(String::from("TypeError: Map method called on a non-Map"))));
+        return Err(ctx.throw_error("TypeError", String::from("Map method called on a non-Map")));
     };
     match kind {
         0 => {
@@ -12074,10 +12871,10 @@ fn native_map_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
 /// 4 keys, 5 values, 6 entries, 7 forEach.
 fn native_set_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let Value::Object(o) = &this else {
-        return Err(JsErr::Throw(Value::String(String::from("TypeError: Set method called on a non-Set"))));
+        return Err(ctx.throw_error("TypeError", String::from("Set method called on a non-Set")));
     };
     let Some(set) = o.lock().set.clone() else {
-        return Err(JsErr::Throw(Value::String(String::from("TypeError: Set method called on a non-Set"))));
+        return Err(ctx.throw_error("TypeError", String::from("Set method called on a non-Set")));
     };
     match kind {
         0 => {
@@ -12305,7 +13102,7 @@ fn native_object_proto(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<V
         2 | 4 => {
             let key = arg_str(&args, 0);
             let own = match &this {
-                Value::Object(o) => o.lock().properties.contains_key(&key),
+                Value::Object(o) => { let o=o.lock(); o.properties.contains_key(&key)||o.getters.contains_key(&key)||o.setters.contains_key(&key) }
                 Value::Array(a) => key == "length"
                     || key.parse::<usize>().map(|i| i < a.lock().len()).unwrap_or(false),
                 Value::String(s) => key == "length"
@@ -12315,9 +13112,10 @@ fn native_object_proto(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<V
                     || matches!(key.as_str(), "name" | "length" | "prototype"),
                 _ => false,
             };
-            // propertyIsEnumerable: own and not length/name/prototype.
-            Ok(Value::Boolean(own && (kind == 2
-                || !matches!(key.as_str(), "length" | "name" | "prototype"))))
+            Ok(Value::Boolean(own && (kind == 2 || match &this {
+                Value::Object(o) => o.lock().is_enumerable(&key),
+                _ => !matches!(key.as_str(), "length" | "name" | "prototype"),
+            })))
         }
         3 => {
             // isPrototypeOf: walk the argument's prototype chain.
@@ -12360,6 +13158,7 @@ fn native_function_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec
                 proxy: f.proxy.clone(),
                 private_fields: f.private_fields.clone(),
                 is_arrow: f.is_arrow,
+                is_strict: f.is_strict,
             };
             let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
             let bound_args: Vec<Value> = args.get(1..).unwrap_or(&[]).to_vec();
@@ -12368,8 +13167,7 @@ fn native_function_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec
             let _ = &mut bound;
             return Ok(Value::Function(Arc::new(bound)));
         }
-        return Err(JsErr::Throw(Value::String(String::from(
-            "TypeError: bind called on a non-function"))));
+        return Err(ctx.throw_error("TypeError", String::from("bind called on a non-function")));
     }
     let this_arg = args.first().cloned().unwrap_or(Value::Undefined);
     let call_args: Vec<Value> = if kind == 0 {
@@ -12913,9 +13711,7 @@ fn native_string_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<V
             let re = match re_opt {
                 Some(re) => {
                     if !re.lock().compiled.global {
-                        return Err(JsErr::Throw(Value::String(String::from(
-                            "TypeError: String.prototype.matchAll requires a global regular expression",
-                        ))));
+                        return Err(ctx.throw_error("TypeError", String::from("String.prototype.matchAll requires a global regular expression")));
                     }
                     let r = re.lock();
                     Arc::new(Mutex::new(RegExpData {
@@ -13454,8 +14250,7 @@ fn native_array_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Va
                 args[1].clone()
             } else {
                 if items.is_empty() {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "TypeError: Reduce of empty array with no initial value"))));
+                    return Err(ctx.throw_error("TypeError", String::from("Reduce of empty array with no initial value")));
                 }
                 idx -= 1;
                 items[items.len() - 1].clone()
@@ -14122,6 +14917,27 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         50 => {
             // cloneNode(deep?)
             let deep = args.first().map(|v| v.is_truthy()).unwrap_or(false);
+            let is_fragment = matches!(&this, Value::Object(o)
+                if o.lock().ctor.as_deref() == Some("DocumentFragment"));
+            if is_fragment {
+                if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                    let children = ctx.with_element(&p, |e| {
+                        if deep { e.children.clone() } else { Vec::new() }
+                    }).unwrap_or_default();
+                    let mut frag = html::Element::new("#document-fragment");
+                    frag.children = children;
+                    let id = ctx.next_detached;
+                    ctx.next_detached += 1;
+                    ctx.detached.insert(id, frag);
+                    let wrapper = ctx.element_wrapper(&alloc::format!("d{}", id));
+                    if let Value::Object(o) = &wrapper {
+                        o.lock().ctor = Some(String::from("DocumentFragment"));
+                        o.lock().set("nodeType", Value::Number(11.0));
+                        o.lock().set("nodeName", Value::String(String::from("#document-fragment")));
+                    }
+                    return Ok(wrapper);
+                }
+            }
             match dom_scope_of(&this) {
                 Some(DomScope::Elem(p)) => {
                     let cloned = ctx.with_element(&p, |e| html::clone_element(e, deep));
@@ -15534,6 +16350,88 @@ fn event_flag(event: &Value, key: &str) -> bool {
 /// fresh instance on `new X()` (proto already linked by
 /// construct_function) or the derived instance on `super(...)`;
 /// plain calls get Undefined and create/return as JS does.
+fn formdata_entries(this: &Value) -> Vec<Value> {
+    match this {
+        Value::Object(o) => match o.lock().get("__entries") {
+            Value::Array(a) => a.lock().clone(),
+            _ => Vec::new(),
+        },
+        _ => Vec::new(),
+    }
+}
+fn formdata_store(this: &Value, entries: Vec<Value>) {
+    if let Value::Object(o) = this {
+        o.lock().set("__entries", make_array(entries));
+    }
+}
+fn entry_kv(v: &Value) -> (String, Value) {
+    match v {
+        Value::Array(a) => {
+            let a = a.lock();
+            (a.first().map(|x| x.to_string()).unwrap_or_default(),
+             a.get(1).cloned().unwrap_or(Value::Undefined))
+        }
+        _ => (String::new(), Value::Undefined),
+    }
+}
+fn native_formdata_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let name = arg_str(&args, 0);
+    let mut entries = formdata_entries(&this);
+    Ok(match kind {
+        0 => { entries.push(make_array(vec![Value::String(name),
+            args.get(1).cloned().unwrap_or(Value::Undefined)]));
+            formdata_store(&this, entries); Value::Undefined }
+        1 => { entries.retain(|e| entry_kv(e).0 != name);
+            entries.push(make_array(vec![Value::String(name),
+                args.get(1).cloned().unwrap_or(Value::Undefined)]));
+            formdata_store(&this, entries); Value::Undefined }
+        2 => entries.iter().find(|e| entry_kv(e).0 == name)
+            .map(|e| entry_kv(e).1).unwrap_or(Value::Null),
+        3 => make_array(entries.iter().filter(|e| entry_kv(e).0 == name)
+            .map(|e| entry_kv(e).1).collect()),
+        4 => Value::Boolean(entries.iter().any(|e| entry_kv(e).0 == name)),
+        5 => { entries.retain(|e| entry_kv(e).0 != name);
+            formdata_store(&this, entries); Value::Undefined }
+        6 => make_iterator(entries),
+        7 => make_iterator(entries.iter().map(|e| Value::String(entry_kv(e).0)).collect()),
+        8 => make_iterator(entries.iter().map(|e| entry_kv(e).1).collect()),
+        9 => {
+            let f = args.first().cloned().unwrap_or(Value::Undefined);
+            for e in &entries {
+                let (k, v) = entry_kv(e);
+                ctx.call_value(&f, this.clone(), vec![v, Value::String(k), this.clone()])?;
+            }
+            Value::Undefined
+        }
+        _ => Value::Undefined,
+    })
+}
+fn native_websocket_method(ctx: &mut JsContext, kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    let state = match &this {
+        Value::Object(o) => o.lock().get("readyState").to_number(),
+        _ => 3.0,
+    };
+    match kind {
+        0 => {
+            if state == 0.0 {
+                Err(ctx.throw_error("DOMException",
+                    String::from("Still in CONNECTING state")))
+            } else if state != 1.0 {
+                Ok(Value::Undefined)
+            } else {
+                Ok(Value::Undefined)
+            }
+        }
+        _ => {
+            if let Value::Object(o) = &this {
+                if state < 2.0 {
+                    o.lock().set("readyState", Value::Number(3.0));
+                }
+            }
+            Ok(Value::Undefined)
+        }
+    }
+}
 fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let instance = |ctx: &mut JsContext, name: &str| -> Value {
         match &this {
@@ -15736,13 +16634,26 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
                 _ => Arc::new(Mutex::new(Vec::new())),
             };
             let total = buffer.lock().len();
-            let offset = arg_num(&args, 1, 0.0).max(0.0) as usize;
-            let length = args.get(2)
-                .map(|v| v.to_number().max(0.0) as usize)
-                .unwrap_or(total.saturating_sub(offset));
+            let offset = arg_num(&args, 1, 0.0);
+            if offset < 0.0 || offset as usize > total {
+                return Err(ctx.throw_error("RangeError",
+                    String::from("Start offset is outside the bounds of the buffer")));
+            }
+            let offset = offset as usize;
+            let length = match args.get(2) {
+                Some(v) => {
+                    let l = v.to_number();
+                    if l < 0.0 || offset + l as usize > total {
+                        return Err(ctx.throw_error("RangeError",
+                            String::from("Invalid DataView length")));
+                    }
+                    l as usize
+                }
+                None => total - offset,
+            };
             if let Value::Object(o) = &obj {
                 o.lock().typed = Some(TypedData {
-                    elem: 255, buffer, byte_offset: offset.min(total), length,
+                    elem: 255, buffer, byte_offset: offset, length,
                 });
             }
             Ok(obj)
@@ -15781,11 +16692,31 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
                         (buffer, 0, t.length)
                     } else if let Some(b) = src_bytes {
                         let total = b.lock().len();
-                        let offset = arg_num(&args, 1, 0.0).max(0.0) as usize;
-                        let length = args.get(2)
-                            .map(|v| v.to_number().max(0.0) as usize)
-                            .unwrap_or(total.saturating_sub(offset) / size);
-                        (b, offset.min(total), length)
+                        let offset_f = arg_num(&args, 1, 0.0);
+                        if offset_f < 0.0 || offset_f as usize > total
+                            || (offset_f as usize) % size != 0 {
+                            return Err(ctx.throw_error("RangeError",
+                                String::from("Start offset is outside the bounds of the buffer")));
+                        }
+                        let offset = offset_f as usize;
+                        let length = match args.get(2) {
+                            Some(v) => {
+                                let l = v.to_number();
+                                if l < 0.0 || offset + l as usize * size > total {
+                                    return Err(ctx.throw_error("RangeError",
+                                        String::from("Invalid typed array length")));
+                                }
+                                l as usize
+                            }
+                            None => {
+                                if (total - offset) % size != 0 {
+                                    return Err(ctx.throw_error("RangeError",
+                                        String::from("Byte length of buffer is not a multiple of element size")));
+                                }
+                                (total - offset) / size
+                            }
+                        };
+                        (b, offset, length)
                     } else {
                         let items = ctx.iterable_values(&args[0]);
                         let buffer = Arc::new(Mutex::new(vec![0u8; items.len() * size]));
@@ -15816,8 +16747,7 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
             let name = if kind == 67 { "CompressionStream" } else { "DecompressionStream" };
             let format = arg_str(&args, 0);
             if !matches!(format.as_str(), "deflate-raw" | "deflate" | "gzip") {
-                return Err(JsErr::Throw(Value::String(alloc::format!(
-                    "TypeError: Unsupported compression format '{}'", format))));
+                return Err(ctx.throw_error("TypeError", alloc::format!("Unsupported compression format '{}'", format)));
             }
             let obj = instance(ctx, name);
             if let Value::Object(o) = &obj {
@@ -15898,8 +16828,7 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
             if args.len() == 1 {
                 if let Value::Number(n) = args[0] {
                     if n < 0.0 || n > 1_000_000.0 {
-                        return Err(JsErr::Throw(Value::String(String::from(
-                            "RangeError: Invalid array length"))));
+                        return Err(ctx.throw_error("RangeError", String::from("Invalid array length")));
                     }
                     return Ok(make_array(vec![Value::Undefined; n as usize]));
                 }
@@ -15915,8 +16844,79 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
                 _ => Ok(make_object(vec![])),
             }
         }
-        80 => Err(JsErr::Throw(Value::String(String::from(
-            "TypeError: URL constructor requires 'new'")))),
+        81 => {
+            let obj = instance(ctx, "FormData");
+            let mut entries: Vec<Value> = Vec::new();
+            if let Some(form) = args.first() {
+                if let Value::Object(o) = form {
+                    if let Some(DomRef::Element(path)) = o.lock().dom.clone() {
+                        entries = ctx.form_data_entries(&path);
+                    }
+                }
+            }
+            if let Value::Object(o) = &obj {
+                let mut b = o.lock();
+                b.set("__entries", make_array(entries));
+                for (name, kind) in [("append",0),("set",1),("get",2),("getAll",3),
+                    ("has",4),("delete",5),("entries",6),("keys",7),("values",8),
+                    ("forEach",9)] {
+                    b.set(name, native_fn(name, kind, native_formdata_method));
+                }
+            }
+            Ok(obj)
+        }
+        82 => {
+            let url = arg_str(&args, 0);
+            if url.is_empty() {
+                return Err(ctx.throw_error("SyntaxError",
+                    String::from("Failed to construct 'WebSocket': The URL is invalid")));
+            }
+            let obj = instance(ctx, "WebSocket");
+            if let Value::Object(o) = &obj {
+                let mut b = o.lock();
+                b.set("url", Value::String(url));
+                b.set("readyState", Value::Number(0.0));
+                b.set("bufferedAmount", Value::Number(0.0));
+                b.set("extensions", Value::String(String::new()));
+                b.set("protocol", Value::String(String::new()));
+                b.set("binaryType", Value::String(String::from("blob")));
+                b.set("CONNECTING", Value::Number(0.0));
+                b.set("OPEN", Value::Number(1.0));
+                b.set("CLOSING", Value::Number(2.0));
+                b.set("CLOSED", Value::Number(3.0));
+                b.set("send", native_fn("send", 0, native_websocket_method));
+                b.set("close", native_fn("close", 1, native_websocket_method));
+                b.set("addEventListener", native_fn("addEventListener", 12, native_dom_method));
+                b.set("removeEventListener", native_fn("removeEventListener", 13, native_dom_method));
+                b.set("dispatchEvent", native_fn("dispatchEvent", 60, native_dom_method));
+            }
+            // No WebSocket transport in the engine yet: fail the
+            // connection honestly (error then close, readyState
+            // CLOSED) on a microtask, as a refused connection.
+            ctx.microtasks.push_back(Microtask::XhrEvent {
+                obj: obj.clone(), event: String::from("__ws_fail"),
+            });
+            Ok(obj)
+        }
+        83 => {
+            let type_ = arg_str(&args, 0);
+            let opts = args.get(1).cloned().unwrap_or(Value::Undefined);
+            let event = ctx.make_event(&type_, Value::Null);
+            if let Value::Object(o) = &event {
+                o.lock().ctor = Some(String::from("MessageEvent"));
+                o.lock().set("isTrusted", Value::Boolean(false));
+                o.lock().set("data",
+                    ctx.get_member(&opts, "data").unwrap_or(Value::Null));
+                o.lock().set("origin",
+                    Value::String(ctx.get_member(&opts, "origin")
+                        .map(|v| v.to_string()).unwrap_or_default()));
+                o.lock().set("source",
+                    ctx.get_member(&opts, "source").unwrap_or(Value::Null));
+                o.lock().set("ports", make_array(vec![]));
+            }
+            Ok(event)
+        }
+        80 => Err(ctx.throw_error("TypeError", String::from("URL constructor requires 'new'"))),
         _ => Ok(Value::Undefined),
     }
 }
@@ -16173,7 +17173,11 @@ fn native_typed_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Va
     let values = typed_values(&t);
     let v = match kind {
         0 => {
-            let offset = arg_num(&args, 1, 0.0).max(0.0) as usize;
+            let offset_f = arg_num(&args, 1, 0.0);
+            if offset_f < 0.0 {
+                return Err(ctx.throw_error("RangeError", String::from("Offset is out of bounds")));
+            }
+            let offset = offset_f as usize;
             let src = args.first().cloned().unwrap_or(Value::Undefined);
             let items: Vec<f64> = match &src {
                 Value::Object(o) if o.lock().typed.is_some() => {
@@ -16181,6 +17185,9 @@ fn native_typed_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Va
                 }
                 _ => ctx.iterable_values(&src).iter().map(|v| v.to_number()).collect(),
             };
+            if offset + items.len() > t.length {
+                return Err(ctx.throw_error("RangeError", String::from("Offset is out of bounds")));
+            }
             for (i, item) in items.iter().enumerate() {
                 typed_set(&t, offset + i, *item);
             }
@@ -16301,8 +17308,7 @@ fn native_typed_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Va
                 args[1].clone()
             } else {
                 if values.is_empty() {
-                    return Err(JsErr::Throw(Value::String(String::from(
-                        "TypeError: Reduce of empty array with no initial value"))));
+                    return Err(ctx.throw_error("TypeError", String::from("Reduce of empty array with no initial value")));
                 }
                 idx = 1;
                 Value::Number(values[0])
@@ -16387,7 +17393,7 @@ fn native_typed_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Va
     Ok(v)
 }
 
-fn native_dataview_method(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+fn native_dataview_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let Some(t) = typed_of(&this) else {
         return Ok(Value::Undefined);
     };
@@ -16395,15 +17401,19 @@ fn native_dataview_method(_ctx: &mut JsContext, kind: u32, this: Value, args: Ve
     // Float32,Float64,BigInt64,BigUint64 (no Uint8Clamped).
     let elem = [0u8, 1, 3, 4, 5, 6, 7, 8, 9, 10][(kind % 10) as usize];
     let size = typed_elem_size(elem);
-    let offset = arg_num(&args, 0, 0.0).max(0.0) as usize;
+    let offset_f = arg_num(&args, 0, 0.0);
+    if offset_f < 0.0 || offset_f as usize + size > t.length {
+        return Err(ctx.throw_error("RangeError",
+            String::from("Offset is outside the bounds of the DataView")));
+    }
+    let offset = offset_f as usize;
     let little = args.get(if kind < 10 { 1 } else { 2 })
         .map(|v| v.is_truthy()).unwrap_or(false);
     if kind < 10 {
         let buf = t.buffer.lock();
         let start = t.byte_offset + offset;
         if start + size > buf.len() {
-            return Err(JsErr::Throw(Value::String(String::from(
-                "RangeError: Offset is outside the bounds of the DataView"))));
+            return Err(ctx.throw_error("RangeError", String::from("Offset is outside the bounds of the DataView")));
         }
         let mut bytes: Vec<u8> = buf[start..start + size].to_vec();
         if !little {
@@ -16426,8 +17436,7 @@ fn native_dataview_method(_ctx: &mut JsContext, kind: u32, this: Value, args: Ve
     let mut buf = t.buffer.lock();
     let start = t.byte_offset + offset;
     if start + size > buf.len() {
-        return Err(JsErr::Throw(Value::String(String::from(
-            "RangeError: Offset is outside the bounds of the DataView"))));
+        return Err(ctx.throw_error("RangeError", String::from("Offset is outside the bounds of the DataView")));
     }
     buf[start..start + size].copy_from_slice(&bytes);
     Ok(Value::Undefined)

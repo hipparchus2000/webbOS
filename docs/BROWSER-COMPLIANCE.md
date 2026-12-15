@@ -255,3 +255,54 @@ LenaOS deliberately does not have. The fixes above came
 directly from running the full suites; the ranked list is the
 agenda if/when browser work resumes. Re-run periodically, not
 per checkin, and compare against these numbers.
+
+## Care list — done 14 Dec 2026 (subset-verified)
+
+Implemented the care list above (items 1–7, 9, 10; item 8 CSS
+reftest path not built — no pixel-compare in the headless
+harness, layout still unmeasured):
+
+- `eval` (direct/indirect, strict scoping) and `Function`
+  constructor; `fn.constructor === Function`.
+- Optional chaining `?.` (member/index/call, whole-chain
+  short-circuit, receiver preserved, `delete a?.b`) and
+  logical assignment `||= &&= ??=`; tagged templates.
+- Descriptors enforced: defineProperty writable/enumerable/
+  configurable + accessors, Object.keys/values/entries/assign/
+  spread/for-in enumerable filtering, freeze/seal/
+  preventExtensions/isFrozen/isSealed/isExtensible,
+  getOwnPropertyDescriptor(s)/Names, `__proto__`, Reflect
+  descriptor/extensibility.
+- Correct error types: internal throws are real
+  TypeError/ReferenceError/RangeError/SyntaxError instances
+  (`instanceof Error` works); undeclared read is a
+  ReferenceError, `typeof undeclared` is "undefined"; var
+  hoisting added so that does not break ordinary scripts.
+- Strict mode basics: directive prologue, modules/classes
+  strict, const assignment TypeError, strict undeclared
+  assignment/delete-identifier, sloppy `this` conversion.
+- iframe `contentWindow`/`contentDocument`, window
+  `postMessage` delivering a MessageEvent to listeners,
+  `<template>.content` DocumentFragment (cloneNode deep),
+  FormData (append/set/get/getAll/has/delete/entries/keys/
+  values/forEach, form harvesting), WebSocket API surface
+  (no transport yet: connection fails honestly with
+  error+close 1006), MessageEvent constructor.
+- TypedArray/DataView bounds: constructor offset/length/
+  alignment RangeErrors, DataView get/set bounds, typed
+  `set` overflow RangeError.
+
+Targeted subset results after the change (full suites not
+re-run — intermittent cadence): Test262 optional-chaining +
+logical-assignment 127/214 (59.3%, was parse-error: 0),
+eval+Function 236/913 (25.8%, was absent), directive-prologue
+38/62 (61.3%), Object descriptor/freeze/seal/keys/proto
+1228/3238 (37.9%), DataView+Uint8/Int32/Float64Array
+122/1260 (9.7% — generated matrices dominate). WPT subtests:
+forms+FormData 657/4049 (16.2%), template element 229/1266
+(18.1%), websockets 112/309 (36.2%), dom/nodes 326/4503
+(7.2%, one batch timed out). Kernel x86_64 builds clean.
+QEMU was absent from the VM, so the office-apps pipeline and
+platformtest could not run; all 29 vendored apps/games were
+loaded in the host harness instead — clean except timer
+errors in the two capybara games (not previously QEMU-verified).
