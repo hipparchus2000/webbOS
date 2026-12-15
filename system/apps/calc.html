@@ -652,13 +652,15 @@
             updateDisplay();
         }
 
+        // String(digit), not digit.toString(): digit is already a string,
+        // and LenaOS's browser gives strings a non-callable toString.
         function inputDigit(digit) {
             if (display === 'Error') { display = '0'; waitingForOperand = false; }
             if (waitingForOperand && !enteringExponent) {
-                display = digit.toString();
+                display = String(digit);
                 waitingForOperand = false;
             } else {
-                display = display === '0' && !enteringExponent ? digit.toString() : display + digit;
+                display = display === '0' && !enteringExponent ? String(digit) : display + digit;
             }
         }
 

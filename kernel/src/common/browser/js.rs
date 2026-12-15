@@ -118,7 +118,68 @@ pub enum Value {
 /// A reference to a DOM node, by tree path (see `html::element_at`).
 /// Detached nodes created by `document.createElement` live in
 /// `JsContext::detached` under keys like `"d3"` until appended.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// What a live NodeList/HTMLCollection reflects. Entries are
+/// recomputed on every read, so the collection is live.
+#[derive(Debug, Clone)]
+pub enum CollectionSpec {
+    ChildNodes(String),
+    Children(String),
+    /// Scope: None = document, Some(path) = element descendants.
+    TagName(Option<String>, String),
+    TagNameNs(Option<String>, Option<String>, String),
+    ClassName(Option<String>, String),
+    ByName(String),
+    /// document.forms/images/links/scripts/anchors/embeds.
+    DocumentKind(String),
+    /// Static snapshot (querySelectorAll, MutationRecord nodes).
+    Snapshot(Vec<Value>),
+    /// document.childNodes (true) / document.children (false):
+    /// the root element only in this document model.
+    DocumentChildNodes(bool),
+}
+
+impl CollectionSpec {
+    pub fn is_html_collection(&self) -> bool {
+        match self {
+            CollectionSpec::ChildNodes(_)
+            | CollectionSpec::Snapshot(_)
+            | CollectionSpec::ByName(_) => false,
+            CollectionSpec::DocumentChildNodes(all) => !all,
+            _ => true,
+        }
+    }
+    fn remap(&self, old: &str, new: &str) -> Option<CollectionSpec> {
+        let map_path = |p: &str| -> Option<String> {
+            if p == old {
+                Some(String::from(new))
+            } else if let Some(rest) = p.strip_prefix(old) {
+                if rest.starts_with('/') {
+                    Some(alloc::format!("{}{}", new, rest))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        match self {
+            CollectionSpec::ChildNodes(p) => map_path(p).map(CollectionSpec::ChildNodes),
+            CollectionSpec::Children(p) => map_path(p).map(CollectionSpec::Children),
+            CollectionSpec::TagName(Some(p), t) => {
+                map_path(p).map(|p| CollectionSpec::TagName(Some(p), t.clone()))
+            }
+            CollectionSpec::TagNameNs(Some(p), ns, l) => {
+                map_path(p).map(|p| CollectionSpec::TagNameNs(Some(p), ns.clone(), l.clone()))
+            }
+            CollectionSpec::ClassName(Some(p), c) => {
+                map_path(p).map(|p| CollectionSpec::ClassName(Some(p), c.clone()))
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
 pub enum DomRef {
     Document,
     Window,
@@ -134,6 +195,8 @@ pub enum DomRef {
     /// A text node: path of the node itself (parent path + child
     /// index), e.g. `"0/1/2"` where children[2] is a Text node.
     TextNode(String),
+    /// A live NodeList/HTMLCollection.
+    Collection(CollectionSpec),
 }
 
 /// Typed-array / DataView backing store. `elem` encodes the
@@ -305,6 +368,27 @@ impl JsObject {
 /// receiver; `args` are the evaluated arguments.
 /// A syntactic private name: `#` followed by an identifier.
 /// A bare "#" is an ordinary property key (e.g. a wall tile).
+/// Canonical array-index property name ("0", "1", ...).
+fn canonical_index(prop: &str) -> Option<usize> {
+    let i: usize = prop.parse().ok()?;
+    // Array-index range: below 2^32-1. Larger integer-like
+    // names are named properties (e.g. id="4294967295").
+    if i < 4294967295 && alloc::format!("{}", i) == prop {
+        Some(i)
+    } else {
+        None
+    }
+}
+
+/// Object.prototype members: synthesized DOM views must not
+/// shadow these with Undefined.
+fn is_object_proto_prop(prop: &str) -> bool {
+    matches!(prop, "hasOwnProperty" | "isPrototypeOf"
+        | "propertyIsEnumerable" | "valueOf" | "constructor"
+        | "__proto__" | "__defineGetter__" | "__defineSetter__"
+        | "__lookupGetter__" | "__lookupSetter__" | "toLocaleString")
+}
+
 pub fn is_private_name(prop: &str) -> bool {
     let mut chars = prop.chars();
     chars.next() == Some('#')
@@ -602,6 +686,11 @@ pub struct SetData {
 pub struct IteratorData {
     pub items: Vec<Value>,
     pub pos: usize,
+    /// Live DOM iterator: (spec, kind) kind 0=values 1=keys
+    /// 2=entries; entries recomputed on each next().
+    pub live: Option<(CollectionSpec, u8)>,
+    /// Live classList iterator: (element path, kind).
+    pub live_class_list: Option<(String, u8)>,
 }
 
 /// Stage 63 (generators) — what a suspended generator remembers
@@ -721,6 +810,43 @@ pub enum Microtask {
     /// Stage 61 (XHR): call the XHR object's `on<event>` handler
     /// (`load`, `error`, `abort`) — `this` is the XHR object.
     XhrEvent { obj: Value, event: String },
+    /// MutationObserver delivery (observer id).
+    MutationDelivery { observer_id: u64 },
+}
+
+/// One queued MutationRecord.
+#[derive(Clone)]
+pub struct MutationRecordData {
+    pub type_: String,
+    pub target: Value,
+    pub added: Vec<Value>,
+    pub removed: Vec<Value>,
+    pub previous_sibling: Option<Value>,
+    pub next_sibling: Option<Value>,
+    pub attribute_name: Option<String>,
+    pub attribute_namespace: Option<String>,
+    pub old_value: Option<String>,
+}
+
+#[derive(Clone)]
+pub struct MutationRegistration {
+    pub target_path: String,
+    pub child_list: bool,
+    pub attributes: bool,
+    pub character_data: bool,
+    pub subtree: bool,
+    pub attribute_old_value: bool,
+    pub character_data_old_value: bool,
+    pub attribute_filter: Option<Vec<String>>,
+}
+
+pub struct MutationObserverState {
+    pub id: u64,
+    pub callback: Value,
+    pub observer_obj: Value,
+    pub records: Vec<MutationRecordData>,
+    pub registrations: Vec<MutationRegistration>,
+    pub scheduled: bool,
 }
 
 /// Shared state for one `Promise.all` / `allSettled` call.
@@ -748,11 +874,21 @@ pub struct Scope {
     pub vars: Mutex<BTreeMap<String, Value>>,
     pub consts: Mutex<alloc::collections::BTreeSet<String>>,
     pub parent: Option<Arc<Scope>>,
+    /// Function / global / module scope: `var` declarations
+    /// define here, not in the enclosing block scope (a `var`
+    /// inside an if/else block must survive the block — WPT
+    /// classList tests lost `var res` declared in an else
+    /// branch to block-scope pop).
+    pub is_var_scope: bool,
 }
 
 impl Scope {
     pub fn new(parent: Option<Arc<Scope>>) -> Arc<Scope> {
-        Arc::new(Scope { vars: Mutex::new(BTreeMap::new()), consts: Mutex::new(alloc::collections::BTreeSet::new()), parent })
+        Arc::new(Scope { vars: Mutex::new(BTreeMap::new()), consts: Mutex::new(alloc::collections::BTreeSet::new()), parent, is_var_scope: false })
+    }
+
+    pub fn var_scope(parent: Option<Arc<Scope>>) -> Arc<Scope> {
+        Arc::new(Scope { vars: Mutex::new(BTreeMap::new()), consts: Mutex::new(alloc::collections::BTreeSet::new()), parent, is_var_scope: true })
     }
 
     pub fn get(&self, name: &str) -> Option<Value> {
@@ -1454,6 +1590,9 @@ pub struct JsContext {
     steps: u64,
     /// Strict mode of currently executing code.
     strict: bool,
+    /// While binding a `var` declaration, define() targets the
+    /// nearest var scope instead of the current block scope.
+    var_define: bool,
     /// Intrinsic error prototypes by name (not looked up via
     /// globals, which user code may overwrite).
     error_protos: BTreeMap<String, Arc<Mutex<JsObject>>>,
@@ -1461,6 +1600,9 @@ pub struct JsContext {
     eval_fn: Option<Value>,
     /// Live WebSockets (transport in net::http::websocket).
     websockets: Vec<WsEntry>,
+    /// MutationObservers created in this context.
+    mutation_observers: Vec<MutationObserverState>,
+    next_observer_id: u64,
 }
 
 /// TK2-04: maximum interpreter steps per script block / event
@@ -1479,7 +1621,7 @@ const MAX_STEPS: u64 = 10_000_000;
 
 impl JsContext {
     pub fn new() -> Self {
-        let global = Scope::new(None);
+        let global = Scope::var_scope(None);
         let mut ctx = Self {
             global: global.clone(),
             scopes: vec![global],
@@ -1528,9 +1670,12 @@ impl JsContext {
             pending_loop_label: None,
             last_click_prevented: false,
             strict: false,
+            var_define: false,
             error_protos: BTreeMap::new(),
             eval_fn: None,
             websockets: Vec::new(),
+            mutation_observers: Vec::new(),
+            next_observer_id: 1,
         };
         ctx.install_builtins();
         ctx
@@ -1648,6 +1793,9 @@ impl JsContext {
                 .or_else(|| self.error_protos.get("Error").cloned());
             o.set("message", Value::String(msg.clone()));
             o.set("name", Value::String(String::from(name)));
+            if let Some(c) = self.global.get(name) {
+                o.set("constructor", c);
+            }
             o.set("stack", Value::String(if msg.is_empty() {
                 String::from(name)
             } else {
@@ -1672,6 +1820,12 @@ impl JsContext {
                 .or_else(|| self.error_protos.get("Error").cloned());
             o.set("message", Value::String(msg.clone()));
             o.set("name", Value::String(String::from(name)));
+            // Legacy DOMException.code (assert_throws_dom and
+            // older code read it) and e.constructor identity.
+            o.set("code", Value::Number(dom_exception_code(name) as f64));
+            if let Some(c) = self.global.get("DOMException") {
+                o.set("constructor", c);
+            }
             o.set("stack", Value::String(alloc::format!("{}: {}", name, msg)));
         }
         JsErr::Throw(Value::Object(obj))
@@ -1954,6 +2108,36 @@ impl JsContext {
             "at","match","matchAll","search","padStart","padEnd",
             "replaceAll","trimStart","trimEnd","localeCompare",
             "codePointAt","normalize","substr","lastIndexOf"];
+        // @@iterator and the WebIDL iterable methods of
+        // NodeList/DOMTokenList/HTMLCollection are
+        // Array.prototype's own functions (identity matters).
+        if let Value::Function(array_ctor) = self.get("Array") {
+            let array_proto = function_prototype(&array_ctor);
+            let values_fn = array_proto.lock().properties
+                .get("values").cloned();
+            if let Some(v) = &values_fn {
+                array_proto.lock().set("Symbol(Symbol.iterator)", v.clone());
+            }
+            for iface in ["NodeList", "DOMTokenList", "HTMLCollection"] {
+                if let Value::Function(f) = self.get(iface) {
+                    let proto = f.prototype.clone();
+                    for m in ["forEach", "entries", "keys", "values"] {
+                        if iface == "HTMLCollection" {
+                            break;
+                        }
+                        if let Some(mv) = array_proto.lock().properties
+                            .get(m).cloned()
+                        {
+                            proto.lock().set(m, mv);
+                        }
+                    }
+                    if let Some(v) = &values_fn {
+                        proto.lock().set(
+                            "Symbol(Symbol.iterator)", v.clone());
+                    }
+                }
+            }
+        }
         fill(self, "String", string_names.iter().map(|n| {
             (*n, native_fn(n, string_method_kind(n).unwrap_or(0),
                            native_string_method))
@@ -2105,41 +2289,81 @@ impl JsContext {
         }
         self.define_global("WebSocket", ws_ctor);
         self.define_global("MessageEvent", native_fn("MessageEvent", 83, native_ctor));
-        // DOM interface names for instanceof / feature checks.
+        // DOM interface names: callable constructors (mostly
+        // illegal to construct) with real .prototype objects,
+        // so `HTMLCollection.prototype.item` identity holds.
         for name in [
             "Node", "Element", "HTMLElement", "HTMLCanvasElement",
             "HTMLInputElement", "HTMLTextAreaElement", "HTMLSelectElement",
             "HTMLAnchorElement", "HTMLImageElement", "HTMLButtonElement",
             "HTMLFormElement", "HTMLDivElement", "HTMLSpanElement",
-            "Document", "HTMLDocument", "Window", "Text", "Comment",
-            "DocumentFragment", "NodeList", "HTMLCollection",
-            "CanvasRenderingContext2D", "DOMTokenList", "NamedNodeMap",
+            "HTMLDocument", "Window", "Attr", "CharacterData",
+            "CanvasRenderingContext2D", "NamedNodeMap", "DOMStringMap",
+            "MutationRecord", "EventTarget",
+            "SVGElement", "MathMLElement",
         ] {
-            self.define_global(name, make_object(vec![
-                (String::from("name"), Value::String(String::from(name))),
-            ]));
+            self.define_global(name, native_fn(name, 200, native_ctor));
+        }
+        self.define_global("Document", native_fn("Document", 201, native_ctor));
+        self.define_global("Text", native_fn("Text", 202, native_ctor));
+        self.define_global("Comment", native_fn("Comment", 203, native_ctor));
+        self.define_global("DocumentFragment",
+            native_fn("DocumentFragment", 204, native_ctor));
+        // Collection/token-list interfaces with prototype methods.
+        for (name, methods) in [
+            ("HTMLCollection", vec![
+                ("item", native_fn("item", 0, native_collection_method)),
+                ("namedItem", native_fn("namedItem", 1, native_collection_method)),
+            ]),
+            ("NodeList", vec![
+                ("item", native_fn("item", 0, native_collection_method)),
+                ("forEach", native_fn("forEach", 2, native_collection_method)),
+                ("entries", native_fn("entries", 3, native_collection_method)),
+                ("keys", native_fn("keys", 4, native_collection_method)),
+                ("values", native_fn("values", 5, native_collection_method)),
+            ]),
+            ("DOMTokenList", vec![
+                ("add", native_fn("add", 0, native_classlist_method)),
+                ("remove", native_fn("remove", 1, native_classlist_method)),
+                ("toggle", native_fn("toggle", 2, native_classlist_method)),
+                ("contains", native_fn("contains", 3, native_classlist_method)),
+                ("replace", native_fn("replace", 4, native_classlist_method)),
+                ("item", native_fn("item", 5, native_classlist_method)),
+                ("toString", native_fn("toString", 6, native_classlist_method)),
+                ("forEach", native_fn("forEach", 7, native_classlist_method)),
+                ("entries", native_fn("entries", 8, native_classlist_method)),
+                ("keys", native_fn("keys", 9, native_classlist_method)),
+                ("values", native_fn("values", 10, native_classlist_method)),
+            ]),
+        ] {
+            let f = native_fn(name, 200, native_ctor);
+            if let Value::Function(func) = &f {
+                for (mname, m) in methods {
+                    func.prototype.lock().set(mname, m);
+                }
+            }
+            self.define_global(name, f);
         }
         // Node constants on the Node interface object itself.
-        if let Some(node_iface) = self.global.get("Node") {
-            if let Value::Object(o) = node_iface {
-                for (name, n) in [
-                    ("ELEMENT_NODE", 1.0), ("ATTRIBUTE_NODE", 2.0),
-                    ("TEXT_NODE", 3.0), ("CDATA_SECTION_NODE", 4.0),
-                    ("ENTITY_REFERENCE_NODE", 5.0), ("ENTITY_NODE", 6.0),
-                    ("PROCESSING_INSTRUCTION_NODE", 7.0),
-                    ("COMMENT_NODE", 8.0), ("DOCUMENT_NODE", 9.0),
-                    ("DOCUMENT_TYPE_NODE", 10.0),
-                    ("DOCUMENT_FRAGMENT_NODE", 11.0),
-                    ("NOTATION_NODE", 12.0),
-                    ("DOCUMENT_POSITION_DISCONNECTED", 1.0),
-                    ("DOCUMENT_POSITION_PRECEDING", 2.0),
-                    ("DOCUMENT_POSITION_FOLLOWING", 4.0),
-                    ("DOCUMENT_POSITION_CONTAINS", 8.0),
-                    ("DOCUMENT_POSITION_CONTAINED_BY", 16.0),
-                    ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32.0),
-                ] {
-                    o.lock().set(name, Value::Number(n));
-                }
+        if let Some(Value::Function(node_iface)) = self.global.get("Node") {
+            let mut props = node_iface.props.lock();
+            for (name, n) in [
+                ("ELEMENT_NODE", 1.0), ("ATTRIBUTE_NODE", 2.0),
+                ("TEXT_NODE", 3.0), ("CDATA_SECTION_NODE", 4.0),
+                ("ENTITY_REFERENCE_NODE", 5.0), ("ENTITY_NODE", 6.0),
+                ("PROCESSING_INSTRUCTION_NODE", 7.0),
+                ("COMMENT_NODE", 8.0), ("DOCUMENT_NODE", 9.0),
+                ("DOCUMENT_TYPE_NODE", 10.0),
+                ("DOCUMENT_FRAGMENT_NODE", 11.0),
+                ("NOTATION_NODE", 12.0),
+                ("DOCUMENT_POSITION_DISCONNECTED", 1.0),
+                ("DOCUMENT_POSITION_PRECEDING", 2.0),
+                ("DOCUMENT_POSITION_FOLLOWING", 4.0),
+                ("DOCUMENT_POSITION_CONTAINS", 8.0),
+                ("DOCUMENT_POSITION_CONTAINED_BY", 16.0),
+                ("DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC", 32.0),
+            ] {
+                props.insert(String::from(name), Value::Number(n));
             }
         }
         self.define_global("NodeFilter", make_object(vec![
@@ -2235,6 +2459,22 @@ impl JsContext {
     }
 
     pub fn define(&mut self, name: &str, value: Value) {
+        if self.var_define {
+            let mut scope = self.current_scope();
+            loop {
+                if scope.is_var_scope {
+                    scope.vars.lock().insert(String::from(name), value);
+                    return;
+                }
+                match &scope.parent {
+                    Some(p) => scope = p.clone(),
+                    None => {
+                        scope.vars.lock().insert(String::from(name), value);
+                        return;
+                    }
+                }
+            }
+        }
         self.current_scope().vars.lock().insert(String::from(name), value);
     }
 
@@ -2624,6 +2864,9 @@ impl JsContext {
                     if let Err(JsErr::Throw(v)) = self.call_value(&func, Value::Undefined, args) {
                         self.log(&alloc::format!("Uncaught {}", v.to_string()));
                     }
+                }
+                Microtask::MutationDelivery { observer_id } => {
+                    self.deliver_mutations(observer_id);
                 }
                 Microtask::XhrReadyState { obj, state } => {
                     if let Value::Object(o) = &obj {
@@ -5721,6 +5964,9 @@ impl JsContext {
                 // Stage 63 (spread): a declarator is a plain name
                 // or a pattern (`const {a, b} = obj`,
                 // `let [x, y] = arr`).
+                let prev_var_define = self.var_define;
+                self.var_define = *_is_var;
+                let decl_result = (|| -> Result<Flow, JsErr> {
                 for d in decls {
                     match d {
                         Declarator::Name(name, init) => {
@@ -5753,6 +5999,9 @@ impl JsContext {
                     }
                 }
                 Ok(Flow::Normal(Value::Undefined))
+                })();
+                self.var_define = prev_var_define;
+                decl_result
             }
             Statement::Expr(expr) => {
                 let v = self.eval_expr(expr)?;
@@ -7036,7 +7285,7 @@ impl JsContext {
         let prev_gen = self.gen_run.take();
         self.depth += 1;
         let parent = func.captured.clone().unwrap_or_else(|| self.global.clone());
-        let call_scope = Scope::new(Some(parent));
+        let call_scope = Scope::var_scope(Some(parent));
         call_scope.vars.lock().insert(String::from("this"), this_val);
         call_scope
             .vars
@@ -7467,6 +7716,53 @@ impl JsContext {
             Value::Array(a) => a.lock().clone(),
             Value::String(s) => s.chars().map(|c| Value::String(c.to_string())).collect(),
             Value::Object(o) => {
+                let dom = o.lock().dom.clone();
+                match &dom {
+                    Some(DomRef::Collection(spec)) => {
+                        let spec = spec.clone();
+                        return self.collection_entries(&spec);
+                    }
+                    Some(DomRef::ClassList(path)) => {
+                        let path = path.clone();
+                        return self.class_list(&path).into_iter()
+                            .map(Value::String).collect();
+                    }
+                    _ => {}
+                }
+                let iter = o.lock().iter.clone();
+                if let Some(it) = iter {
+                    let is_live = {
+                        let b = it.lock();
+                        b.live.is_some() || b.live_class_list.is_some()
+                    };
+                    if is_live {
+                        let mut out = Vec::new();
+                        loop {
+                            let r = native_iterator_method(
+                                self, 0, v.clone(), Vec::new());
+                            match r {
+                                Ok(res) => {
+                                    let done = self.get_member(&res, "done")
+                                        .map(|d| d.is_truthy())
+                                        .unwrap_or(true);
+                                    if done {
+                                        break;
+                                    }
+                                    if let Ok(val) =
+                                        self.get_member(&res, "value")
+                                    {
+                                        out.push(val);
+                                    }
+                                    if out.len() > 1_000_000 {
+                                        break;
+                                    }
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        return out;
+                    }
+                }
                 let borrowed = o.lock();
                 if let Some(t) = &borrowed.typed {
                     if t.elem != 255 {
@@ -7551,7 +7847,7 @@ impl JsContext {
         self.in_async_fn = false;
         self.depth += 1;
         let parent = func.captured.clone().unwrap_or_else(|| self.global.clone());
-        let call_scope = Scope::new(Some(parent));
+        let call_scope = Scope::var_scope(Some(parent));
         call_scope.vars.lock().insert(String::from("this"), this_val);
         call_scope.vars.lock().insert(String::from("arguments"), make_array(args.clone()));
         self.scopes.push(call_scope.clone());
@@ -7686,7 +7982,7 @@ impl JsContext {
         }));
         self.modules.insert(String::from(url), rec.clone());
         let prev_module = self.current_module.replace(rec.clone());
-        let scope = Scope::new(Some(self.global.clone()));
+        let scope = Scope::var_scope(Some(self.global.clone()));
         self.scopes.push(scope);
         let prev_strict = self.strict;
         self.strict = true; // modules are strict
@@ -7789,6 +8085,58 @@ impl JsContext {
     /// The target's own keys (properties for objects, indices for
     /// arrays and strings). A proxy's keys come from its ownKeys
     /// trap when it has one.
+    /// getOwnPropertyDescriptor with synthesized DOM views
+    /// (collection indices/named, classList indices, dataset).
+    fn describe_own_ctx(&mut self, target: &Value, key: &str) -> Value {
+        if let Value::Object(o) = target {
+            let dom = o.lock().dom.clone();
+            let desc = |value: Value, enumerable: bool| make_object(vec![
+                (String::from("value"), value),
+                (String::from("writable"), Value::Boolean(false)),
+                (String::from("enumerable"), Value::Boolean(enumerable)),
+                (String::from("configurable"), Value::Boolean(true)),
+            ]);
+            match &dom {
+                Some(DomRef::Collection(spec)) => {
+                    let spec = spec.clone();
+                    if let Some(i) = canonical_index(key) {
+                        let entries = self.collection_entries(&spec);
+                        if let Some(v) = entries.get(i) {
+                            return desc(v.clone(), true);
+                        }
+                        return Value::Undefined;
+                    }
+                    if spec.is_html_collection()
+                        && !is_object_proto_prop(key)
+                        && !matches!(key, "item" | "namedItem" | "length")
+                    {
+                        if let Some(v) = self.collection_named(&spec, key) {
+                            // Named properties are not enumerable.
+                            return desc(v, false);
+                        }
+                    }
+                }
+                Some(DomRef::ClassList(path)) => {
+                    if let Some(i) = canonical_index(key) {
+                        let tokens = self.class_list(path);
+                        if let Some(t) = tokens.get(i) {
+                            return desc(Value::String(t.clone()), true);
+                        }
+                        return Value::Undefined;
+                    }
+                }
+                Some(DomRef::Dataset(path)) => {
+                    let v = self.dataset_get(path, key);
+                    if !matches!(v, Value::Undefined) {
+                        return desc(v, true);
+                    }
+                }
+                _ => {}
+            }
+        }
+        describe_own_property(target, key)
+    }
+
     pub fn own_keys(&mut self, v: &Value) -> Result<Vec<String>, JsErr> {
         if let Some(p) = value_proxy(v) {
             return self.proxy_own_keys(&p);
@@ -7832,6 +8180,59 @@ impl JsContext {
                         drop(borrowed);
                         let len = self.class_list(&path).len();
                         return Ok((0..len).map(|i| alloc::format!("{}", i)).collect());
+                    }
+                    Some(DomRef::Collection(spec)) => {
+                        let spec = spec.clone();
+                        let mut keys: Vec<String> = borrowed.properties.keys()
+                            .filter(|k| !k.starts_with("__"))
+                            .cloned().collect();
+                        drop(borrowed);
+                        let entries = self.collection_entries(&spec);
+                        let mut out: Vec<String> = (0..entries.len())
+                            .map(|i| alloc::format!("{}", i)).collect();
+                        if spec.is_html_collection() {
+                            for entry in &entries {
+                                if let Value::Object(eo) = entry {
+                                    if let Some(DomRef::Element(ep)) =
+                                        &eo.lock().dom
+                                    {
+                                        let ep = ep.clone();
+                                        let is_html = self.element_namespace(&ep)
+                                            .as_deref()
+                                            == Some("http://www.w3.org/1999/xhtml");
+                                        let names = self.with_element(&ep, |e| {
+                                            let mut v = Vec::new();
+                                            if let Some(id) = e.get_attr("id") {
+                                                if !id.is_empty() {
+                                                    v.push(String::from(id));
+                                                }
+                                            }
+                                            if let Some(n) = e.get_attr("name") {
+                                                if is_html && !n.is_empty()
+                                                    && !v.iter().any(|x| x == n)
+                                                {
+                                                    v.push(String::from(n));
+                                                }
+                                            }
+                                            v
+                                        }).unwrap_or_default();
+                                        for n in names {
+                                            if canonical_index(&n).is_none()
+                                                && !out.contains(&n)
+                                            {
+                                                out.push(n);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        for k in keys.drain(..) {
+                            if !out.contains(&k) {
+                                out.push(k);
+                            }
+                        }
+                        return Ok(out);
                     }
                     _ => {}
                 }
@@ -7908,6 +8309,11 @@ impl JsContext {
                 return Ok(v.is_truthy());
             }
             return self.has_property(&p.target, key);
+        }
+        if key == "Symbol(Symbol.iterator)" {
+            let v = self.get_index(obj,
+                &Value::Symbol(String::from("Symbol.iterator"), 0))?;
+            return Ok(!matches!(v, Value::Undefined));
         }
         Ok(match obj {
             Value::Object(o) => {
@@ -8154,6 +8560,8 @@ impl JsContext {
                 let b = o.lock();
                 if b.map.is_some() || b.set.is_some() || b.iter.is_some() || b.generator.is_some()
                     || b.typed.as_ref().map(|t| t.elem != 255).unwrap_or(false)
+                    || matches!(b.dom, Some(DomRef::Collection(_))
+                        | Some(DomRef::ClassList(_)))
                 {
                     drop(b);
                     Ok(self.iterable_values(value))
@@ -8489,10 +8897,51 @@ impl JsContext {
                 // live views of the element, synthesized per read.
                 match &dom_ref {
                     Some(DomRef::ClassList(path)) => {
-                        return Ok(self.class_list_get(path, prop));
+                        // Own props (length/value/index) win over
+                        // expandos; expandos shadow prototype
+                        // methods; Object.prototype falls through.
+                        let own = matches!(prop, "length" | "value")
+                            || canonical_index(prop).is_some();
+                        if own {
+                            return Ok(self.class_list_get(path, prop));
+                        }
+                        if !is_object_proto_prop(prop)
+                            && o.lock().properties.get(prop).is_none()
+                        {
+                            let v = self.class_list_get(path, prop);
+                            if !matches!(v, Value::Undefined) {
+                                return Ok(v);
+                            }
+                        }
                     }
                     Some(DomRef::Dataset(path)) => {
-                        return Ok(self.dataset_get(path, prop));
+                        let v = self.dataset_get(path, prop);
+                        if !matches!(v, Value::Undefined) {
+                            return Ok(v);
+                        }
+                        if !is_object_proto_prop(prop)
+                            && prop != "toString"
+                        {
+                            return Ok(Value::Undefined);
+                        }
+                    }
+                    Some(DomRef::Collection(spec)) => {
+                        let spec = spec.clone();
+                        let own = prop == "length"
+                            || canonical_index(prop).is_some();
+                        if own {
+                            return Ok(self.collection_get(&spec, prop));
+                        }
+                        // An expando added before a named
+                        // property appeared keeps winning until
+                        // deleted; otherwise named access.
+                        if o.lock().properties.get(prop).is_none() {
+                            if let Some(v) =
+                                self.collection_named(&spec, prop)
+                            {
+                                return Ok(v);
+                            }
+                        }
                     }
                     Some(DomRef::TextNode(path)) => {
                         if let Some(v) = self.text_node_get(path, prop) {
@@ -8606,7 +9055,8 @@ impl JsContext {
                             }
                         }
                         DomRef::Style(_) | DomRef::ClassList(_)
-                        | DomRef::Dataset(_) | DomRef::TextNode(_) => {}
+                        | DomRef::Dataset(_) | DomRef::TextNode(_)
+                        | DomRef::Collection(_) => {}
                     }
                 }
                 // Stage 61 (classes): accessors, then the prototype
@@ -8804,14 +9254,47 @@ impl JsContext {
                     Some(DomRef::ClassList(path)) => {
                         if prop == "value" {
                             let v = value.to_string();
-                            self.with_element_mut(path, |e| html::set_attr(e, "class", &v));
-                            self.needs_rerender = true;
+                            let path = path.clone();
+                            self.set_attr_mutating(&path, "class", &v);
+                            return Ok(());
                         }
-                        return Ok(());
+                        if prop == "length"
+                            || canonical_index(prop).is_some()
+                        {
+                            if self.strict {
+                                return Err(self.throw_error("TypeError",
+                                    alloc::format!(
+                                        "Cannot set property {} of DOMTokenList",
+                                        prop)));
+                            }
+                            return Ok(());
+                        }
+                        // Expando: fall through to stored props.
+                    }
+                    Some(DomRef::Collection(spec)) => {
+                        let spec = spec.clone();
+                        if prop == "length"
+                            || canonical_index(prop).is_some()
+                            || self.collection_named(&spec, prop).is_some()
+                        {
+                            if self.strict {
+                                return Err(self.throw_error("TypeError",
+                                    alloc::format!(
+                                        "Cannot set property {} of collection",
+                                        prop)));
+                            }
+                            return Ok(());
+                        }
+                        // Expando: fall through to stored props.
                     }
                     Some(DomRef::TextNode(path)) => {
                         if matches!(prop, "textContent" | "nodeValue" | "data") {
-                            self.text_node_set(path, &value.to_string());
+                            let v = if matches!(value, Value::Null) {
+                                String::new()
+                            } else {
+                                value.to_string()
+                            };
+                            self.text_node_set(path, &v);
                             return Ok(());
                         }
                     }
@@ -8856,6 +9339,31 @@ impl JsContext {
                             &self.base_url.clone(),
                             &value.to_string(),
                         );
+                        return Ok(());
+                    }
+                    // Read-only document accessors: ignore the
+                    // write rather than shadowing the getter
+                    // with a stored property (same poisoning
+                    // as element classList). document.body is
+                    // writable in spec but replacing the body
+                    // element is not implemented; ignoring is
+                    // closer than shadowing.
+                    if matches!(prop,
+                        "documentElement" | "head" | "body" | "forms"
+                        | "images" | "links" | "scripts" | "anchors"
+                        | "embeds" | "plugins" | "styleSheets"
+                        | "fonts" | "activeElement" | "readyState"
+                        | "hidden" | "visibilityState" | "URL"
+                        | "documentURI" | "referrer" | "domain"
+                        | "location" | "defaultView" | "nodeType"
+                        | "nodeName" | "characterSet" | "charset"
+                        | "compatMode" | "childNodes" | "children"
+                        | "firstChild" | "lastChild" | "doctype"
+                        | "implementation" | "fullscreenElement"
+                        | "pointerLockElement" | "currentScript"
+                        | "ownerDocument" | "isConnected"
+                        | "parentNode" | "baseURI")
+                    {
                         return Ok(());
                     }
                 }
@@ -8909,6 +9417,48 @@ impl JsContext {
     }
 
     pub fn get_index(&mut self, obj: &Value, idx: &Value) -> Result<Value, JsErr> {
+        // obj[Symbol.iterator]
+        if let Value::Symbol(_, 0) = idx {
+            // User-defined / prototype @@iterator wins.
+            if let Value::Object(o) = obj {
+                let mut cur = Some(o.clone());
+                while let Some(c) = cur {
+                    if let Some(v) = c.lock().properties
+                        .get("Symbol(Symbol.iterator)").cloned()
+                    {
+                        return Ok(v);
+                    }
+                    cur = c.lock().proto.clone();
+                }
+            }
+            if let Value::Array(_) = obj {
+                if let Value::Function(f) = self.get("Array") {
+                    let proto = function_prototype(&f);
+                    let v = proto.lock().properties
+                        .get("Symbol(Symbol.iterator)").cloned();
+                    if let Some(v) = v {
+                        return Ok(v);
+                    }
+                }
+            }
+            let iterable = match obj {
+                Value::Array(_) | Value::String(_) => true,
+                Value::Object(o) => {
+                    let b = o.lock();
+                    b.map.is_some() || b.set.is_some() || b.iter.is_some()
+                        || b.generator.is_some()
+                        || b.typed.as_ref().map(|t| t.elem != 255).unwrap_or(false)
+                        || matches!(b.dom, Some(DomRef::Collection(_))
+                            | Some(DomRef::ClassList(_)))
+                }
+                _ => false,
+            };
+            return Ok(if iterable {
+                native_fn("values", 0, native_symbol_iterator)
+            } else {
+                Value::Undefined
+            });
+        }
         // TK2-20: indexing `null` / `undefined` throws, as in
         // get_member above — `undefinedVar[0]` is a TypeError, not
         // Undefined.
@@ -9018,6 +9568,31 @@ impl JsContext {
                 self.needs_rerender = true;
                 return Ok(true);
             }
+            // Indexed/named properties of collections and
+            // classList are non-configurable own properties.
+            match &dom_ref {
+                Some(DomRef::Collection(spec)) => {
+                    let spec = spec.clone();
+                    if o.lock().properties.contains_key(prop) {
+                        // Expando: deletable even if a named
+                        // property has since appeared.
+                    } else if let Some(i) = canonical_index(prop) {
+                        if i < self.collection_entries(&spec).len() {
+                            return Ok(false);
+                        }
+                    } else if self.collection_named(&spec, prop).is_some() {
+                        return Ok(false);
+                    }
+                }
+                Some(DomRef::ClassList(path)) => {
+                    if let Some(i) = canonical_index(prop) {
+                        if i < self.class_list(path).len() {
+                            return Ok(false);
+                        }
+                    }
+                }
+                _ => {}
+            }
             {
                 let borrowed = o.lock();
                 let exists = borrowed.properties.contains_key(prop)
@@ -9090,9 +9665,44 @@ impl JsContext {
         o
     }
 
-    fn style_wrapper(&self, path: &str) -> Value {
+    fn style_wrapper(&mut self, path: &str) -> Value {
+        // [SameObject]: el.style === el.style (likewise
+        // classList/dataset below). Cached under "{path}#style"
+        // so rekey_wrappers moves it with the element.
+        let key = alloc::format!("{}#style", path);
+        if let Some(w) = self.wrappers.get(&key) {
+            return Value::Object(w.clone());
+        }
         let o = Arc::new(Mutex::new(JsObject::new()));
         o.lock().dom = Some(DomRef::Style(String::from(path)));
+        o.lock().ctor = Some(String::from("CSSStyleDeclaration"));
+        self.wrappers.insert(key, o.clone());
+        Value::Object(o)
+    }
+
+    fn classlist_wrapper(&mut self, path: &str) -> Value {
+        let key = alloc::format!("{}#classlist", path);
+        if let Some(w) = self.wrappers.get(&key) {
+            return Value::Object(w.clone());
+        }
+        let o = Arc::new(Mutex::new(JsObject::new()));
+        o.lock().dom = Some(DomRef::ClassList(String::from(path)));
+        o.lock().ctor = Some(String::from("DOMTokenList"));
+        self.set_interface_proto(&o, "DOMTokenList");
+        self.wrappers.insert(key, o.clone());
+        Value::Object(o)
+    }
+
+    fn dataset_wrapper(&mut self, path: &str) -> Value {
+        let key = alloc::format!("{}#dataset", path);
+        if let Some(w) = self.wrappers.get(&key) {
+            return Value::Object(w.clone());
+        }
+        let o = Arc::new(Mutex::new(JsObject::new()));
+        o.lock().dom = Some(DomRef::Dataset(String::from(path)));
+        o.lock().ctor = Some(String::from("DOMStringMap"));
+        self.set_interface_proto(&o, "DOMStringMap");
+        self.wrappers.insert(key, o.clone());
         Value::Object(o)
     }
 
@@ -9156,27 +9766,164 @@ impl JsContext {
                     .unwrap_or(0.0)),
             "complete" => Value::Boolean(
                 self.with_element(path, |e| e.tag != "img" || e.image.is_some()).unwrap_or(true)),
-            "tagName" | "nodeName" => Value::String(tag.to_ascii_uppercase()),
-            "localName" => Value::String(tag.clone()),
+            "tagName" | "nodeName" => {
+                // HTML-namespace elements in an HTML document
+                // uppercase the qualified name; others keep it.
+                if tag.starts_with('#') {
+                    Value::String(match tag.as_str() {
+                        "#document-fragment" => String::from("#document-fragment"),
+                        "#text" => String::from("#text"),
+                        "#comment" => String::from("#comment"),
+                        "#document" => String::from("#document"),
+                        "#pi" => attr(self, "target"),
+                        "#doctype" => attr(self, "name"),
+                        _ => tag.to_ascii_uppercase(),
+                    })
+                } else if self.is_html_element(path) {
+                    Value::String(tag.to_ascii_uppercase())
+                } else {
+                    Value::String(tag.clone())
+                }
+            }
+            "localName" => {
+                let prefix = self.with_element(path, |e| e.prefix.clone())
+                    .flatten();
+                match prefix {
+                    Some(p) => Value::String(
+                        tag.strip_prefix(&p)
+                            .and_then(|r| r.strip_prefix(':'))
+                            .unwrap_or(&tag)
+                            .to_string()),
+                    None => Value::String(tag.clone()),
+                }
+            }
             "nodeType" => Value::Number(match tag.as_str() {
                 "#document-fragment" => 11.0,
                 "#text" => 3.0,
                 "#comment" => 8.0,
+                "#document" => 9.0,
+                "#doctype" => 10.0,
+                "#pi" => 7.0,
                 _ => 1.0,
             }),
-            "nodeValue" => Value::Null,
+            "target" if tag == "#pi" => Value::String(attr(self, "target")),
+            "name" if tag == "#doctype" => Value::String(attr(self, "name")),
+            "publicId" if tag == "#doctype" => {
+                Value::String(attr(self, "publicId"))
+            }
+            "systemId" if tag == "#doctype" => {
+                Value::String(attr(self, "systemId"))
+            }
+            "documentElement" if tag == "#document" => {
+                match self.child_entries(path, false).first() {
+                    Some((p, _)) => self.element_wrapper(&p.clone()),
+                    None => Value::Null,
+                }
+            }
+            "doctype" if tag == "#document" => {
+                let found = self.with_element(path, |e| {
+                    e.children.iter().position(|c| matches!(c,
+                        html::Node::Element(el) if el.tag == "#doctype"))
+                }).flatten();
+                match found {
+                    Some(i) => self.element_wrapper(&child_path(path, i)),
+                    None => Value::Null,
+                }
+            }
+            "implementation" if tag == "#document" => {
+                self.implementation_object()
+            }
+            "createElement" if tag == "#document" => {
+                native_fn("createElement", 5, native_dom_method)
+            }
+            "createElementNS" if tag == "#document" => {
+                native_fn("createElementNS", 67, native_dom_method)
+            }
+            "createTextNode" if tag == "#document" => {
+                native_fn("createTextNode", 65, native_dom_method)
+            }
+            "createComment" if tag == "#document" => {
+                native_fn("createComment", 69, native_dom_method)
+            }
+            "createDocumentFragment" if tag == "#document" => {
+                native_fn("createDocumentFragment", 68, native_dom_method)
+            }
+            "createAttribute" if tag == "#document" => {
+                native_fn("createAttribute", 92, native_dom_method)
+            }
+            "createAttributeNS" if tag == "#document" => {
+                native_fn("createAttributeNS", 98, native_dom_method)
+            }
+            "createProcessingInstruction" if tag == "#document" => {
+                native_fn("createProcessingInstruction", 100, native_dom_method)
+            }
+            "getElementById" if tag == "#document" => {
+                native_fn("getElementById", 0, native_dom_method)
+            }
+            "body" | "head" if tag == "#document" => {
+                // Find in detached tree.
+                let want = prop;
+                fn find(e: &html::Element, base: &str, want: &str)
+                    -> Option<String>
+                {
+                    for (i, c) in e.children.iter().enumerate() {
+                        if let html::Node::Element(el) = c {
+                            let p = child_path(base, i);
+                            if el.tag == want {
+                                return Some(p);
+                            }
+                            if let Some(f) = find(el, &p, want) {
+                                return Some(f);
+                            }
+                        }
+                    }
+                    None
+                }
+                match self.with_element(path, |e| find(e, path, want))
+                    .flatten()
+                {
+                    Some(p) => self.element_wrapper(&p),
+                    None => Value::Null,
+                }
+            }
+            "nodeValue" | "data" => {
+                if tag == "#text" || tag == "#comment" || tag == "#pi" {
+                    Value::String(self.text_node_text(path))
+                } else if prop == "data" {
+                    return Ok(None);
+                } else {
+                    Value::Null
+                }
+            }
+            "length" if tag == "#text" || tag == "#comment" => {
+                Value::Number(
+                    self.text_node_text(path).encode_utf16().count() as f64)
+            }
+            "appendData" if tag == "#text" || tag == "#comment" => {
+                native_fn("appendData", 0, native_character_data_method)
+            }
+            "insertData" if tag == "#text" || tag == "#comment" => {
+                native_fn("insertData", 1, native_character_data_method)
+            }
+            "deleteData" if tag == "#text" || tag == "#comment" => {
+                native_fn("deleteData", 2, native_character_data_method)
+            }
+            "replaceData" if tag == "#text" || tag == "#comment" => {
+                native_fn("replaceData", 3, native_character_data_method)
+            }
+            "substringData" if tag == "#text" || tag == "#comment" => {
+                native_fn("substringData", 4, native_character_data_method)
+            }
+            "splitText" if tag == "#text" => {
+                native_fn("splitText", 2, native_text_node_method)
+            }
+            "replaceChildren" => {
+                native_fn("replaceChildren", 99, native_dom_method)
+            }
             "id" => Value::String(attr(self, "id")),
             "className" => Value::String(attr(self, "class")),
-            "classList" => {
-                let o = Arc::new(Mutex::new(JsObject::new()));
-                o.lock().dom = Some(DomRef::ClassList(String::from(path)));
-                Value::Object(o)
-            }
-            "dataset" => {
-                let o = Arc::new(Mutex::new(JsObject::new()));
-                o.lock().dom = Some(DomRef::Dataset(String::from(path)));
-                Value::Object(o)
-            }
+            "classList" => self.classlist_wrapper(path),
+            "dataset" => self.dataset_wrapper(path),
             "value" => {
                 // textarea/select value is their text/selected
                 // option; input value is the value attribute
@@ -9244,24 +9991,24 @@ impl JsContext {
                 });
                 Value::Number(n)
             }
-            "textContent" | "innerText" => Value::String(
-                self.with_element(path, |e| html::text_content(e)).unwrap_or_default()),
+            "textContent" | "innerText" => {
+                if tag == "#text" || tag == "#comment" || tag == "#pi" {
+                    Value::String(self.text_node_text(path))
+                } else if tag == "#document" || tag == "#doctype" {
+                    Value::Null
+                } else {
+                    Value::String(self.with_element(path, |e| {
+                        html::text_content(e)
+                    }).unwrap_or_default())
+                }
+            }
             "innerHTML" => Value::String(
                 self.with_element(path, |e| html::serialize_children(e)).unwrap_or_default()),
             "outerHTML" => Value::String(
                 self.with_element(path, |e| html::serialize_element(e)).unwrap_or_default()),
             "style" => self.style_wrapper(path),
             "children" | "childNodes" => {
-                let entries = self.child_entries(path, prop == "childNodes");
-                let mut wrappers = Vec::new();
-                for (p, is_text) in entries {
-                    wrappers.push(if is_text {
-                        self.text_wrapper(&p)
-                    } else {
-                        self.element_wrapper(&p)
-                    });
-                }
-                make_array(wrappers)
+                self.child_collection_wrapper(path, prop == "childNodes")
             }
             "childElementCount" => Value::Number(self.child_entries(path, false).len() as f64),
             "firstChild" | "lastChild" | "firstElementChild" | "lastElementChild" => {
@@ -9372,6 +10119,7 @@ impl JsContext {
             "toggleAttribute" => native_fn("toggleAttribute", 58, native_dom_method),
             "getAttributeNames" => native_fn("getAttributeNames", 59, native_dom_method),
             "getElementsByTagName" => native_fn("getElementsByTagName", 3, native_dom_method),
+            "getElementsByTagNameNS" => native_fn("getElementsByTagNameNS", 96, native_dom_method),
             "getElementsByClassName" => native_fn("getElementsByClassName", 4, native_dom_method),
             "querySelector" => native_fn("querySelector", 1, native_dom_method),
             "querySelectorAll" => native_fn("querySelectorAll", 2, native_dom_method),
@@ -9388,13 +10136,14 @@ impl JsContext {
             | "setCustomValidity" | "showModal" | "close" | "show" | "play" | "pause" => {
                 native_fn(prop, 64, native_dom_method)
             }
-            "namespaceURI" => Value::String(String::from(
-                if tag == "svg" || attr(self, "xmlns").contains("svg") {
-                    "http://www.w3.org/2000/svg"
-                } else {
-                    "http://www.w3.org/1999/xhtml"
-                })),
-            "prefix" => Value::Null,
+            "namespaceURI" => match self.element_namespace(path) {
+                Some(ns) => Value::String(ns),
+                None => Value::Null,
+            },
+            "prefix" => match self.with_element(path, |e| e.prefix.clone()).flatten() {
+                Some(p) => Value::String(p),
+                None => Value::Null,
+            },
             "baseURI" => Value::String(self.base_url.clone()),
             "shadowRoot" | "assignedSlot" => Value::Null,
             "ELEMENT_NODE" => Value::Number(1.0),
@@ -9415,17 +10164,14 @@ impl JsContext {
             "DOCUMENT_POSITION_CONTAINS" => Value::Number(8.0),
             "DOCUMENT_POSITION_CONTAINED_BY" => Value::Number(16.0),
             "DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC" => Value::Number(32.0),
-            "attributes" => {
-                let attrs = self.with_element(path, |e| e.attributes.clone())
-                    .unwrap_or_default();
-                make_named_node_map(&attrs)
-            }
+            "attributes" => make_named_node_map(self, path),
             "compareDocumentPosition" => native_fn("compareDocumentPosition", 80, native_dom_method),
             "getRootNode" => native_fn("getRootNode", 81, native_dom_method),
             "normalize" => native_fn("normalize", 82, native_dom_method),
             "isEqualNode" => native_fn("isEqualNode", 83, native_dom_method),
             "hasAttributes" => native_fn("hasAttributes", 84, native_dom_method),
             "getAttributeNode" => native_fn("getAttributeNode", 85, native_dom_method),
+            "getAttributeNodeNS" => native_fn("getAttributeNodeNS", 97, native_dom_method),
             "setAttributeNode" => native_fn("setAttributeNode", 86, native_dom_method),
             "removeAttributeNode" => native_fn("removeAttributeNode", 87, native_dom_method),
             "getAttributeNS" => native_fn("getAttributeNS", 88, native_dom_method),
@@ -9504,6 +10250,7 @@ impl JsContext {
                 .filter_map(|(i, n)| match n {
                     html::Node::Element(_) => Some((child_path(path, i), false)),
                     html::Node::Text(_) if all_nodes => Some((child_path(path, i), true)),
+                    html::Node::Comment(_) if all_nodes => Some((child_path(path, i), true)),
                     _ => None,
                 })
                 .collect::<Vec<(String, bool)>>()
@@ -9760,21 +10507,54 @@ impl JsContext {
                 }
                 Ok(true)
             }
+            "data" | "nodeValue" => {
+                let tag = self.with_element(path, |e| e.tag.clone())
+                    .unwrap_or_default();
+                if tag == "#text" || tag == "#comment" || tag == "#pi" {
+                    // [LegacyNullToEmptyString]
+                    let v = if matches!(value, Value::Null) {
+                        String::new()
+                    } else {
+                        value.to_string()
+                    };
+                    self.text_node_set(path, &v);
+                    Ok(true)
+                } else {
+                    Ok(true)
+                }
+            }
             "textContent" | "innerText" => {
-                let v = if matches!(value, Value::Null | Value::Undefined) {
+                let v = if matches!(value, Value::Null) {
                     String::new()
                 } else {
                     value.to_string()
                 };
+                let tag = self.with_element(path, |e| e.tag.clone())
+                    .unwrap_or_default();
+                if tag == "#text" || tag == "#comment" || tag == "#pi" {
+                    self.text_node_set(path, &v);
+                    return Ok(true);
+                }
+                if tag == "#document" || tag == "#doctype" {
+                    return Ok(true);
+                }
+                let removed = self.all_child_wrappers(path);
                 self.with_element_mut(path, |e| html::set_text_content(e, &v));
                 self.needs_rerender = true;
+                let added = self.all_child_wrappers(path);
+                let path = String::from(path);
+                self.queue_child_list_mutation(&path, added, removed, None, None);
                 Ok(true)
             }
             "innerHTML" => {
                 let v = value.to_string();
                 let nodes = html::parse_fragment(&v);
+                let removed = self.all_child_wrappers(path);
                 self.with_element_mut(path, |e| e.children = nodes);
                 self.needs_rerender = true;
+                let added = self.all_child_wrappers(path);
+                let path = String::from(path);
+                self.queue_child_list_mutation(&path, added, removed, None, None);
                 Ok(true)
             }
             "outerHTML" => {
@@ -9794,6 +10574,33 @@ impl JsContext {
                 Ok(true)
             }
             "scrollTop" | "scrollLeft" => Ok(true),
+            // [PutForwards=cssText] readonly attribute style.
+            "style" => {
+                self.style_set_css_text(path, &value.to_string());
+                Ok(true)
+            }
+            // Read-only accessors (no setter in WebIDL): the
+            // assignment is a no-op in sloppy mode and must NOT
+            // fall through to a stored property, which would
+            // shadow the synthesized getter forever after
+            // (`e.classList = "foo"` poisoned every later
+            // classList read — 1,410 WPT subtests in one file).
+            "classList" | "dataset" | "children" | "childNodes"
+            | "tagName" | "nodeName" | "nodeType" | "localName"
+            | "namespaceURI" | "prefix" | "parentNode"
+            | "parentElement" | "firstChild" | "lastChild"
+            | "firstElementChild" | "lastElementChild"
+            | "nextSibling" | "previousSibling"
+            | "nextElementSibling" | "previousElementSibling"
+            | "ownerDocument" | "isConnected" | "childElementCount"
+            | "attributes" | "baseURI" | "shadowRoot"
+            | "assignedSlot" | "offsetWidth" | "offsetHeight"
+            | "offsetLeft" | "offsetTop" | "offsetParent"
+            | "clientWidth" | "clientHeight" | "naturalWidth"
+            | "naturalHeight" | "complete" | "content"
+            | "contentWindow" | "contentDocument"
+            | "isContentEditable" | "selectionDirection"
+            | "scrollWidth" | "scrollHeight" => Ok(true),
             _ => Ok(false),
         }
     }
@@ -9858,10 +10665,22 @@ impl JsContext {
             "characterSet" | "charset" => Value::String(String::from("UTF-8")),
             "compatMode" => Value::String(String::from("CSS1Compat")),
             "designMode" => Value::String(String::from("off")),
-            "forms" => self.elements_by_tag_value("form"),
-            "images" => self.elements_by_tag_value("img"),
-            "links" => self.elements_by_tag_value("a"),
-            "scripts" => self.elements_by_tag_value("script"),
+            "forms" => self.collection_wrapper(
+                CollectionSpec::DocumentKind(String::from("forms"))),
+            "images" => self.collection_wrapper(
+                CollectionSpec::DocumentKind(String::from("images"))),
+            "links" => self.collection_wrapper(
+                CollectionSpec::DocumentKind(String::from("links"))),
+            "scripts" => self.collection_wrapper(
+                CollectionSpec::DocumentKind(String::from("scripts"))),
+            "anchors" => self.collection_wrapper(
+                CollectionSpec::DocumentKind(String::from("anchors"))),
+            "embeds" | "plugins" => self.collection_wrapper(
+                CollectionSpec::DocumentKind(String::from("embeds"))),
+            "childNodes" => self.collection_wrapper(
+                CollectionSpec::DocumentChildNodes(true)),
+            "children" => self.collection_wrapper(
+                CollectionSpec::DocumentChildNodes(false)),
             "styleSheets" => make_array(vec![]),
             "fonts" => make_object(vec![
                 (String::from("ready"), {
@@ -9876,6 +10695,7 @@ impl JsContext {
             "querySelector" => native_fn("querySelector", 1, native_dom_method),
             "querySelectorAll" => native_fn("querySelectorAll", 2, native_dom_method),
             "getElementsByTagName" => native_fn("getElementsByTagName", 3, native_dom_method),
+            "getElementsByTagNameNS" => native_fn("getElementsByTagNameNS", 96, native_dom_method),
             "getElementsByClassName" => native_fn("getElementsByClassName", 4, native_dom_method),
             "getElementsByName" => native_fn("getElementsByName", 66, native_dom_method),
             "createElement" => native_fn("createElement", 5, native_dom_method),
@@ -9883,6 +10703,16 @@ impl JsContext {
             "createTextNode" => native_fn("createTextNode", 65, native_dom_method),
             "createDocumentFragment" => native_fn("createDocumentFragment", 68, native_dom_method),
             "createComment" => native_fn("createComment", 69, native_dom_method),
+            "createProcessingInstruction" => native_fn(
+                "createProcessingInstruction", 100, native_dom_method),
+            "append" => native_fn("append", 30, native_dom_method),
+            "prepend" => native_fn("prepend", 31, native_dom_method),
+            "replaceChildren" => native_fn(
+                "replaceChildren", 99, native_dom_method),
+            "appendChild" => native_fn("appendChild", 6, native_dom_method),
+            "insertBefore" => native_fn("insertBefore", 33, native_dom_method),
+            "removeChild" => native_fn("removeChild", 7, native_dom_method),
+            "replaceChild" => native_fn("replaceChild", 34, native_dom_method),
             "createRange" => native_fn("createRange", 70, native_dom_method),
             "createTreeWalker" => native_fn("createTreeWalker", 71, native_dom_method),
             "getSelection" => native_fn("getSelection", 72, native_dom_method),
@@ -9902,19 +10732,12 @@ impl JsContext {
             "hasFocus" => native_fn("hasFocus", 79, native_dom_method),
             "doctype" => Value::Null,
             "parentNode" | "ownerDocument" | "textContent" => Value::Null,
-            "childNodes" => make_array(vec![self.element_wrapper("")]),
-            "firstChild" | "lastChild" => self.element_wrapper(""),
-            "implementation" => make_object(vec![
-                (String::from("hasFeature"),
-                 native_fn("hasFeature", 0, native_noop_bool)),
-                (String::from("createDocumentType"),
-                 native_fn("createDocumentType", 0, native_noop)),
-                (String::from("createDocument"),
-                 native_fn("createDocument", 0, native_noop)),
-                (String::from("createHTMLDocument"),
-                 native_fn("createHTMLDocument", 0, native_noop)),
-            ]),
+            "firstChild" | "lastChild" | "firstElementChild"
+            | "lastElementChild" => self.element_wrapper(""),
+            "childElementCount" => Value::Number(1.0),
+            "implementation" => self.implementation_object(),
             "createAttribute" => native_fn("createAttribute", 92, native_dom_method),
+            "createAttributeNS" => native_fn("createAttributeNS", 98, native_dom_method),
             "adoptNode" => native_fn("adoptNode", 93, native_dom_method),
             "importNode" => native_fn("importNode", 94, native_dom_method),
             "compareDocumentPosition" => native_fn("compareDocumentPosition", 80, native_dom_method),
@@ -9929,6 +10752,27 @@ impl JsContext {
             _ => return Ok(None),
         };
         Ok(Some(v))
+    }
+
+    fn implementation_object(&mut self) -> Value {
+        make_object(vec![
+            (String::from("hasFeature"),
+             native_fn("hasFeature", 0, native_noop_bool)),
+            (String::from("createDocumentType"),
+             native_fn("createDocumentType", 101, native_dom_method)),
+            (String::from("createDocument"),
+             native_fn("createDocument", 102, native_dom_method)),
+            (String::from("createHTMLDocument"),
+             native_fn("createHTMLDocument", 103, native_dom_method)),
+        ])
+    }
+
+    /// Wrap a detached element tree as a node value.
+    fn detached_wrapper(&mut self, elem: html::Element) -> Value {
+        let id = self.next_detached;
+        self.next_detached += 1;
+        self.detached.insert(id, elem);
+        self.element_wrapper(&alloc::format!("d{}", id))
     }
 
     fn elements_by_tag_value(&mut self, tag: &str) -> Value {
@@ -10245,6 +11089,12 @@ impl JsContext {
 
     /// Write one `style` property and mark the page for re-layout.
     fn style_set(&mut self, path: &str, prop: &str, value: &str) {
+        if !self.mutation_observers.is_empty() {
+            let old = self.with_element(path, |e| {
+                e.get_attr("style").map(String::from)
+            }).flatten();
+            self.queue_attribute_mutation(path, "style", None, old);
+        }
         let css = css_prop_name(prop);
         let v = String::from(value);
         self.with_element_mut(path, |e| {
@@ -11238,6 +12088,23 @@ pub fn describe_own_property(target: &Value, key: &str) -> Value {
 }
 
 /// Object.keys / values / entries / assign (kind 0/1/2/3).
+/// Object.getPrototypeOf(fn): the parent constructor for
+/// classes / error subtypes, else Function (whose own
+/// prototype chain ends here rather than looping).
+fn function_proto_of(ctx: &JsContext, f: &Function) -> Value {
+    if let Some(parent) = &f.parent_ctor {
+        return parent.clone();
+    }
+    match f.name.as_str() {
+        "Function" => Value::Null,
+        "TypeError" | "RangeError" | "SyntaxError" | "ReferenceError"
+        | "EvalError" | "URIError" | "AggregateError" | "DOMException" => {
+            ctx.global.get("Error").unwrap_or(Value::Null)
+        }
+        _ => ctx.global.get("Function").unwrap_or(Value::Null),
+    }
+}
+
 fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let target = args.first().cloned().unwrap_or(Value::Undefined);
     match kind {
@@ -11382,7 +12249,7 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
                 Some(proto) => Value::Object(proto),
                 None => Value::Null,
             },
-            Value::Function(f) => Value::Object(f.prototype.clone()),
+            Value::Function(f) => function_proto_of(ctx, f),
             _ => Value::Null,
         }),
         11 => {
@@ -11405,6 +12272,29 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
         }
         12 => {
             let key = arg_str(&args, 1);
+            // WebIDL [[DefineOwnProperty]]: indexed/named
+            // properties of collections and token lists cannot
+            // be (re)defined.
+            if let Value::Object(o) = &target {
+                let dom = o.lock().dom.clone();
+                let blocked = match &dom {
+                    Some(DomRef::Collection(spec)) => {
+                        let spec = spec.clone();
+                        canonical_index(&key).is_some()
+                            || ctx.collection_named(&spec, &key).is_some()
+                    }
+                    Some(DomRef::ClassList(_)) => {
+                        canonical_index(&key).is_some()
+                    }
+                    _ => false,
+                };
+                if blocked {
+                    return Err(ctx.throw_error("TypeError",
+                        alloc::format!(
+                            "Cannot define property {} on collection",
+                            key)));
+                }
+            }
             let desc = args.get(2).cloned().unwrap_or(Value::Undefined);
             if !matches!(desc, Value::Object(_) | Value::Function(_)) {
                 return Err(ctx.throw_error("TypeError",
@@ -11509,7 +12399,7 @@ fn native_object(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
         }
         14 => {
             let key = arg_str(&args, 1);
-            Ok(describe_own_property(&target, &key))
+            Ok(ctx.describe_own_ctx(&target, &key))
         }
         15 => {
             let out = make_object(vec![]);
@@ -11745,9 +12635,10 @@ fn native_reflect(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
                 if let Some(v) = ctx.call_trap(&p, "getOwnPropertyDescriptor", vec![Value::String(prop(1))])? {
                     return Ok(v);
                 }
-                return Ok(describe_own_property(&p.target, &prop(1)));
+                let t = p.target.clone();
+                return Ok(ctx.describe_own_ctx(&t, &prop(1)));
             }
-            Ok(describe_own_property(&target, &prop(1)))
+            Ok(ctx.describe_own_ctx(&target, &prop(1)))
         }
         8 => {
             // defineProperty(target, prop, descriptor)
@@ -11787,7 +12678,7 @@ fn native_reflect(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
                     Some(p) => Value::Object(p),
                     None => Value::Null,
                 },
-                Value::Function(f) => Value::Object(f.prototype.clone()),
+                Value::Function(f) => function_proto_of(ctx, f),
                 _ => Value::Null,
             })
         }
@@ -12692,7 +13583,24 @@ impl JsContext {
 /// Stage 61 — make an iterator object over `items`.
 fn make_iterator(items: Vec<Value>) -> Value {
     let o = Arc::new(Mutex::new(JsObject::new()));
-    o.lock().iter = Some(Arc::new(Mutex::new(IteratorData { items, pos: 0 })));
+    o.lock().iter = Some(Arc::new(Mutex::new(IteratorData {
+        items, pos: 0, live: None, live_class_list: None })));
+    Value::Object(o)
+}
+
+fn make_live_iterator(spec: CollectionSpec, kind: u8) -> Value {
+    let o = Arc::new(Mutex::new(JsObject::new()));
+    o.lock().iter = Some(Arc::new(Mutex::new(IteratorData {
+        items: Vec::new(), pos: 0,
+        live: Some((spec, kind)), live_class_list: None })));
+    Value::Object(o)
+}
+
+fn make_live_class_list_iterator(path: String, kind: u8) -> Value {
+    let o = Arc::new(Mutex::new(JsObject::new()));
+    o.lock().iter = Some(Arc::new(Mutex::new(IteratorData {
+        items: Vec::new(), pos: 0,
+        live: None, live_class_list: Some((path, kind)) })));
     Value::Object(o)
 }
 
@@ -13170,32 +14078,57 @@ fn native_set_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
 }
 
 /// Stage 61 — iterator.next(): {value, done}.
-fn native_iterator_method(_ctx: &mut JsContext, _kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+fn native_iterator_method(ctx: &mut JsContext, _kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    let done = |v: Value, d: bool| make_object(vec![
+        (String::from("value"), v),
+        (String::from("done"), Value::Boolean(d)),
+    ]);
     let Value::Object(o) = &this else {
-        return Ok(make_object(vec![
-            (String::from("value"), Value::Undefined),
-            (String::from("done"), Value::Boolean(true)),
-        ]));
+        return Ok(done(Value::Undefined, true));
     };
     let Some(it) = o.lock().iter.clone() else {
-        return Ok(make_object(vec![
-            (String::from("value"), Value::Undefined),
-            (String::from("done"), Value::Boolean(true)),
-        ]));
+        return Ok(done(Value::Undefined, true));
     };
+    let (live, live_cl, pos) = {
+        let b = it.lock();
+        (b.live.clone(), b.live_class_list.clone(), b.pos)
+    };
+    if let Some((spec, kind)) = live {
+        let entries = ctx.collection_entries(&spec);
+        if pos < entries.len() {
+            it.lock().pos += 1;
+            let v = match kind {
+                1 => Value::Number(pos as f64),
+                2 => make_array(vec![
+                    Value::Number(pos as f64), entries[pos].clone()]),
+                _ => entries[pos].clone(),
+            };
+            return Ok(done(v, false));
+        }
+        return Ok(done(Value::Undefined, true));
+    }
+    if let Some((path, kind)) = live_cl {
+        let tokens = ctx.class_list(&path);
+        if pos < tokens.len() {
+            it.lock().pos += 1;
+            let v = match kind {
+                1 => Value::Number(pos as f64),
+                2 => make_array(vec![
+                    Value::Number(pos as f64),
+                    Value::String(tokens[pos].clone())]),
+                _ => Value::String(tokens[pos].clone()),
+            };
+            return Ok(done(v, false));
+        }
+        return Ok(done(Value::Undefined, true));
+    }
     let mut it = it.lock();
     if it.pos < it.items.len() {
         let v = it.items[it.pos].clone();
         it.pos += 1;
-        Ok(make_object(vec![
-            (String::from("value"), v),
-            (String::from("done"), Value::Boolean(false)),
-        ]))
+        Ok(done(v, false))
     } else {
-        Ok(make_object(vec![
-            (String::from("value"), Value::Undefined),
-            (String::from("done"), Value::Boolean(true)),
-        ]))
+        Ok(done(Value::Undefined, true))
     }
 }
 
@@ -13349,12 +14282,26 @@ fn parse_float_js(s: &str) -> f64 {
 
 /// Object.prototype: toString (0), valueOf (1), hasOwnProperty (2),
 /// isPrototypeOf (3), propertyIsEnumerable (4).
-fn native_object_proto(_ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+fn native_object_proto(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     match kind {
         0 => Ok(Value::String(this.to_string())),
         1 => Ok(this),
         2 | 4 => {
             let key = arg_str(&args, 0);
+            // Synthesized DOM views (collections etc.).
+            if let Value::Object(o) = &this {
+                if o.lock().dom.is_some() {
+                    let d = ctx.describe_own_ctx(&this, &key);
+                    if matches!(d, Value::Undefined) {
+                        return Ok(Value::Boolean(false));
+                    }
+                    if kind == 2 {
+                        return Ok(Value::Boolean(true));
+                    }
+                    let e = ctx.get_member(&d, "enumerable")?;
+                    return Ok(Value::Boolean(e.is_truthy()));
+                }
+            }
             let own = match &this {
                 Value::Object(o) => { let o=o.lock(); o.properties.contains_key(&key)||o.getters.contains_key(&key)||o.setters.contains_key(&key) }
                 Value::Array(a) => key == "length"
@@ -14191,7 +15138,119 @@ fn array_method_kind(prop: &str) -> Option<u32> {
 fn native_array_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let arr = match &this {
         Value::Array(a) => a.clone(),
-        _ => return Ok(Value::Undefined),
+        _ => {
+            // Generic over array-likes (NodeList, arguments,
+            // {length: n}): materialize, run, write back for
+            // mutating methods.
+            if matches!(this, Value::Null | Value::Undefined) {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("Array method called on null or undefined")));
+            }
+            let len = ctx.get_member(&this, "length")?
+                .to_number();
+            let len = if len.is_nan() || len < 0.0 {
+                0
+            } else {
+                (len as usize).min(1_000_000)
+            };
+            let mut items = Vec::new();
+            for i in 0..len {
+                items.push(ctx.get_member(&this,
+                    &alloc::format!("{}", i))?);
+            }
+            // Callback methods: the callback's third argument
+            // is the original array-like, not the materialized
+            // copy (NodeList.forEach identity).
+            if matches!(kind, 8 | 9 | 10 | 15 | 16 | 17 | 18 | 24) {
+                let f = args.first().cloned().unwrap_or(Value::Undefined);
+                if !matches!(f, Value::Function(_)) {
+                    return Err(ctx.throw_error("TypeError",
+                        String::from("callback is not a function")));
+                }
+                let this_arg = args.get(1).cloned()
+                    .unwrap_or(Value::Undefined);
+                let mut mapped = Vec::new();
+                for (i, item) in items.iter().enumerate() {
+                    // Holes read as undefined here; presence
+                    // check for sparse array-likes.
+                    let r = ctx.call_value(&f, this_arg.clone(), vec![
+                        item.clone(), Value::Number(i as f64),
+                        this.clone()])?;
+                    match kind {
+                        8 => mapped.push(r),
+                        9 => {
+                            if r.is_truthy() {
+                                mapped.push(item.clone());
+                            }
+                        }
+                        24 => {
+                            mapped.extend(ctx.iterable_values(&r));
+                        }
+                        15 => {
+                            if r.is_truthy() {
+                                return Ok(item.clone());
+                            }
+                        }
+                        16 => {
+                            if r.is_truthy() {
+                                return Ok(Value::Number(i as f64));
+                            }
+                        }
+                        17 => {
+                            if r.is_truthy() {
+                                return Ok(Value::Boolean(true));
+                            }
+                        }
+                        18 => {
+                            if !r.is_truthy() {
+                                return Ok(Value::Boolean(false));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                return Ok(match kind {
+                    8 | 9 | 24 => make_array(mapped),
+                    15 => Value::Undefined,
+                    16 => Value::Number(-1.0),
+                    17 => Value::Boolean(false),
+                    18 => Value::Boolean(true),
+                    _ => Value::Undefined,
+                });
+            }
+            // entries/keys/values over a live DOM collection
+            // stay live.
+            if matches!(kind, 31 | 32 | 33) {
+                let ikind = match kind { 31 => 2, 32 => 1, _ => 0 };
+                if let Value::Object(o) = &this {
+                    match &o.lock().dom {
+                        Some(DomRef::Collection(spec)) => {
+                            return Ok(make_live_iterator(
+                                spec.clone(), ikind));
+                        }
+                        Some(DomRef::ClassList(path)) => {
+                            return Ok(make_live_class_list_iterator(
+                                path.clone(), ikind));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let tmp = make_array(items);
+            let result = native_array_method(ctx, kind, tmp.clone(), args)?;
+            if matches!(kind, 0 | 1 | 2 | 3 | 12 | 14 | 22 | 26 | 27) {
+                if let Value::Array(a) = &tmp {
+                    let items = a.lock().clone();
+                    for (i, v) in items.iter().enumerate() {
+                        let _ = ctx.set_member(&this,
+                            &alloc::format!("{}", i), v.clone());
+                    }
+                    let _ = ctx.set_member(&this, "length",
+                        Value::Number(items.len() as f64));
+                }
+            }
+            return Ok(result);
+        }
     };
     let v = match kind {
         0 => {
@@ -14611,16 +15670,29 @@ fn take_element_out(ctx: &mut JsContext, path: &str) -> Option<html::Element> {
         }
     }
     let (pp, idx) = split_parent_index(path)?;
-    ctx.with_element_mut(&pp, |parent| {
+    if !ctx.mutation_observers.is_empty() {
+        let removed = ctx.element_wrapper(path);
+        let prev = if idx > 0 { ctx.child_wrapper_at(&pp, idx - 1) } else { None };
+        let next = ctx.child_wrapper_at(&pp, idx + 1);
+        ctx.queue_child_list_mutation(&pp, Vec::new(), vec![removed], prev, next);
+    }
+    let elem = ctx.with_element_mut(&pp, |parent| {
         if idx >= parent.children.len() {
             return None;
         }
         match parent.children.remove(idx) {
             html::Node::Element(e) => Some(e),
-            _ => None,
+            other => {
+                parent.children.insert(idx, other);
+                None
+            }
         }
     })
-    .flatten()
+    .flatten();
+    if elem.is_some() {
+        shift_sibling_wrappers(ctx, &pp, idx + 1, -1, None);
+    }
+    elem
 }
 
 /// Rekey every cached wrapper in the subtree rooted at `old`
@@ -14677,6 +15749,9 @@ fn rekey_wrappers(ctx: &mut JsContext, old: &str, new: &str) {
                         Some(DomRef::ClassList(p)) => remap(p).map(DomRef::ClassList),
                         Some(DomRef::Dataset(p)) => remap(p).map(DomRef::Dataset),
                         Some(DomRef::TextNode(p)) => remap(p).map(DomRef::TextNode),
+                        Some(DomRef::Collection(spec)) => {
+                            spec.remap(old, new).map(DomRef::Collection)
+                        }
                         _ => None,
                     };
                     if moved.is_some() {
@@ -14727,23 +15802,58 @@ fn dom_append_child(ctx: &mut JsContext, parent_this: &Value, child_val: &Value)
 }
 
 fn dom_remove_child(ctx: &mut JsContext, parent_this: &Value, child_val: &Value) -> Result<Value, JsErr> {
+    if !is_dom_node(child_val) {
+        return Err(ctx.throw_error("TypeError",
+            String::from("parameter 1 is not of type 'Node'")));
+    }
     let parent_p = match dom_scope_of(parent_this) {
         Some(DomScope::Elem(p)) => p,
-        _ => return Ok(Value::Undefined),
+        Some(DomScope::Doc) => {
+            // Only the root element is a child in this model;
+            // removing it is not supported.
+            return Err(ctx.dom_exception("NotFoundError",
+                String::from("The object can not be found here.")));
+        }
+        _ => {
+            return Err(ctx.dom_exception("HierarchyRequestError",
+                String::from("The operation would yield an incorrect node tree.")));
+        }
     };
-    let child_p = match child_val {
-        Value::Object(o) => match &o.lock().dom {
-            Some(DomRef::Element(p)) => p.clone(),
-            _ => return Ok(Value::Undefined),
-        },
-        _ => return Ok(Value::Undefined),
-    };
+    let child_p = dom_node_path(child_val).unwrap_or_default();
     if parent_path(&child_p).as_deref() != Some(parent_p.as_str()) {
-        return Ok(Value::Undefined);
+        return Err(ctx.dom_exception("NotFoundError",
+            String::from("The object can not be found here.")));
+    }
+    // Text/comment child?
+    let is_text = matches!(child_val, Value::Object(o)
+        if matches!(o.lock().dom, Some(DomRef::TextNode(_))));
+    if is_text {
+        if let Some((parent, idx)) = split_parent_index(&child_p) {
+            let is_comment = ctx.is_comment_path(&child_p);
+            let data = ctx.text_node_text(&child_p);
+            let removed = ctx.child_wrapper_at(&parent, idx)
+                .map(|w| vec![w]).unwrap_or_default();
+            let prev = if idx > 0 {
+                ctx.child_wrapper_at(&parent, idx - 1)
+            } else { None };
+            let next = ctx.child_wrapper_at(&parent, idx + 1);
+            ctx.with_element_mut(&parent, |par| {
+                if idx < par.children.len() {
+                    par.children.remove(idx);
+                }
+            });
+            shift_sibling_wrappers(ctx, &parent, idx + 1, -1, None);
+            ctx.queue_child_list_mutation(
+                &parent, Vec::new(), removed, prev, next);
+            ctx.needs_rerender = true;
+            detach_text_wrapper(ctx, child_val, is_comment, data);
+        }
+        return Ok(child_val.clone());
     }
     let elem = match take_element_out(ctx, &child_p) {
         Some(e) => e,
-        None => return Ok(Value::Undefined),
+        None => return Err(ctx.dom_exception("NotFoundError",
+            String::from("The object can not be found here."))),
     };
     let id = ctx.next_detached;
     ctx.next_detached += 1;
@@ -14757,37 +15867,107 @@ fn dom_remove_child(ctx: &mut JsContext, parent_this: &Value, child_val: &Value)
     Ok(child_val.clone())
 }
 
-/// DOM methods (kind per `dom_element_get` / `dom_document_get`):
-/// 0 getElementById, 1 querySelector, 2 querySelectorAll,
-/// 3 getElementsByTagName, 4 getElementsByClassName,
-/// 5 createElement, 6 appendChild, 7 removeChild,
-/// 8 setAttribute, 9 getAttribute, 10 removeAttribute,
-/// 11 hasAttribute, 12 addEventListener, 13 removeEventListener.
+fn find_attr_ns(ctx: &JsContext, path: &str, ns: Option<&str>,
+                local: &str) -> Option<String> {
+    ctx.with_element(path, |e| {
+        for (qname, _) in &e.attributes {
+            let meta = e.attr_namespaces.iter().find(|(q, _, _)| q == qname);
+            let (attr_ns, attr_local) = match meta {
+                Some((_, m_ns, prefix)) => {
+                    let local = match prefix {
+                        Some(p) => qname.strip_prefix(p.as_str())
+                            .and_then(|r| r.strip_prefix(':'))
+                            .unwrap_or(qname),
+                        None => qname.as_str(),
+                    };
+                    (m_ns.as_deref(), local)
+                }
+                None => (None, qname.as_str()),
+            };
+            if attr_ns == ns && attr_local == local {
+                return Some(qname.clone());
+            }
+        }
+        None
+    }).flatten()
+}
 
 /// Attr object (nodeType 2) for getAttributeNode/createAttribute.
 fn make_attr(name: &str, value: &str) -> Value {
-    make_object(vec![
+    make_attr_full(name, value, None, None, None, Value::Null)
+}
+
+fn make_attr_full(name: &str, value: &str,
+                  prefix: Option<String>, local: Option<String>,
+                  namespace: Option<String>, owner: Value) -> Value {
+    let local_name = local.unwrap_or_else(|| match &prefix {
+        Some(p) => name.strip_prefix(p.as_str())
+            .and_then(|r| r.strip_prefix(':'))
+            .unwrap_or(name)
+            .to_string(),
+        None => String::from(name),
+    });
+    let obj = make_object(vec![
         (String::from("name"), Value::String(String::from(name))),
         (String::from("value"), Value::String(String::from(value))),
         (String::from("nodeName"), Value::String(String::from(name))),
         (String::from("nodeValue"), Value::String(String::from(value))),
+        (String::from("textContent"), Value::String(String::from(value))),
         (String::from("nodeType"), Value::Number(2.0)),
-        (String::from("localName"), Value::String(String::from(name))),
-        (String::from("prefix"), Value::Null),
-        (String::from("namespaceURI"), Value::Null),
+        (String::from("localName"), Value::String(local_name)),
+        (String::from("prefix"), match prefix {
+            Some(p) => Value::String(p),
+            None => Value::Null,
+        }),
+        (String::from("namespaceURI"), match namespace {
+            Some(n) => Value::String(n),
+            None => Value::Null,
+        }),
         (String::from("specified"), Value::Boolean(true)),
-        (String::from("ownerElement"), Value::Null),
-    ])
+        (String::from("ownerElement"), owner),
+        (String::from("parentNode"), Value::Null),
+        (String::from("parentElement"), Value::Null),
+        (String::from("firstChild"), Value::Null),
+        (String::from("lastChild"), Value::Null),
+        (String::from("nextSibling"), Value::Null),
+        (String::from("previousSibling"), Value::Null),
+        (String::from("childNodes"), make_array(vec![])),
+        (String::from("isConnected"), Value::Boolean(false)),
+    ]);
+    if let Value::Object(o) = &obj {
+        o.lock().ctor = Some(String::from("Attr"));
+    }
+    obj
+}
+
+/// Attr for the attribute `name` on the element at `path`,
+/// with namespace metadata and ownerElement filled in.
+fn attr_for(ctx: &mut JsContext, path: &str, name: &str) -> Option<Value> {
+    let (value, meta) = ctx.with_element(path, |e| {
+        let v = e.get_attr(name).map(String::from)?;
+        let meta = e.attr_namespaces.iter()
+            .find(|(q, _, _)| q == name)
+            .map(|(_, ns, p)| (ns.clone(), p.clone()));
+        Some((v, meta))
+    }).flatten()?;
+    let (ns, prefix) = meta.unwrap_or((None, None));
+    let owner = ctx.element_wrapper(path);
+    Some(make_attr_full(name, &value, prefix, None, ns, owner))
 }
 
 /// NamedNodeMap snapshot: array-like with item()/getNamedItem().
-fn make_named_node_map(attrs: &[(String, String)]) -> Value {
+/// (Live-ness is approximated by re-reading `el.attributes`.)
+fn make_named_node_map(ctx: &mut JsContext, path: &str) -> Value {
+    let attrs = ctx.with_element(path, |e| e.attributes.clone())
+        .unwrap_or_default();
     let mut pairs: Vec<(String, Value)> = Vec::new();
     pairs.push((String::from("length"),
                 Value::Number(attrs.len() as f64)));
-    for (i, (k, v)) in attrs.iter().enumerate() {
-        pairs.push((alloc::format!("{}", i), make_attr(k, v)));
-        pairs.push((k.clone(), make_attr(k, v)));
+    for (i, (k, _)) in attrs.iter().enumerate() {
+        if let Some(attr) = attr_for(ctx, path, k) {
+            pairs.push((alloc::format!("{}", i), attr.clone()));
+            pairs.push((k.clone(), attr));
+        }
     }
     let obj = make_object(pairs);
     if let Value::Object(o) = &obj {
@@ -14796,7 +15976,15 @@ fn make_named_node_map(attrs: &[(String, String)]) -> Value {
         o.lock().set("getNamedItem",
                      native_fn("getNamedItem", 1, native_named_node_map));
         o.lock().set("getNamedItemNS",
-                     native_fn("getNamedItemNS", 1, native_named_node_map));
+                     native_fn("getNamedItemNS", 2, native_named_node_map));
+        o.lock().set("setNamedItem",
+                     native_fn("setNamedItem", 3, native_named_node_map));
+        o.lock().set("setNamedItemNS",
+                     native_fn("setNamedItemNS", 3, native_named_node_map));
+        o.lock().set("removeNamedItem",
+                     native_fn("removeNamedItem", 4, native_named_node_map));
+        o.lock().set("removeNamedItemNS",
+                     native_fn("removeNamedItemNS", 5, native_named_node_map));
     }
     obj
 }
@@ -14943,6 +16131,241 @@ fn nodes_equal(ctx: &mut JsContext, a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Collection scope for a getElementsBy* call: None for
+/// document, Some(path) for an element.
+fn collection_scope(this: &Value) -> Option<String> {
+    match dom_scope_of(this) {
+        Some(DomScope::Elem(p)) => Some(p),
+        _ => None,
+    }
+}
+
+/// All descendant elements of the scope root (document or
+/// element), as (path, tag, prefix, namespace). For document
+/// scope the root element itself is included (getElementsBy*
+/// on document matches <html>); for element scope it is not.
+fn descendant_elements(ctx: &JsContext, this: &Value)
+    -> Vec<(String, String, Option<String>, Option<String>)>
+{
+    let (root, base, include_root) = match dom_scope_of(this) {
+        Some(DomScope::Doc) => {
+            match &ctx.dom {
+                Some(d) => (d.lock().root.clone(), String::new(), true),
+                None => return Vec::new(),
+            }
+        }
+        Some(DomScope::Elem(p)) => {
+            match ctx.with_element(&p, |e| e.clone()) {
+                Some(e) => (e, p, false),
+                None => return Vec::new(),
+            }
+        }
+        None => return Vec::new(),
+    };
+    fn ns_of(e: &html::Element) -> Option<String> {
+        if e.namespace_null {
+            None
+        } else if let Some(ns) = &e.namespace {
+            Some(ns.clone())
+        } else if e.tag == "svg" {
+            Some(String::from("http://www.w3.org/2000/svg"))
+        } else if e.tag == "math" {
+            Some(String::from("http://www.w3.org/1998/Math/MathML"))
+        } else {
+            Some(String::from("http://www.w3.org/1999/xhtml"))
+        }
+    }
+    fn walk(e: &html::Element, base: &str, include: bool,
+            out: &mut Vec<(String, String, Option<String>, Option<String>)>) {
+        if include {
+            out.push((String::from(base), e.tag.clone(),
+                      e.prefix.clone(), ns_of(e)));
+        }
+        for (i, child) in e.children.iter().enumerate() {
+            if let html::Node::Element(c) = child {
+                walk(c, &child_path(base, i), true, out);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root, &base, include_root, &mut out);
+    out
+}
+
+/// Is `value` a DOM node (element/text/comment/fragment/
+/// document/doctype/PI)?
+fn is_dom_node(value: &Value) -> bool {
+    match value {
+        Value::Object(o) => matches!(o.lock().dom,
+            Some(DomRef::Element(_)) | Some(DomRef::TextNode(_))
+            | Some(DomRef::Document)),
+        _ => false,
+    }
+}
+
+/// Validate inserting `nodes` into parent at `parent_path`
+/// (None = the Document). HierarchyRequestError for ancestor
+/// insertion, document/doctype into element, text/comment
+/// parent; TypeError for non-nodes when `strings_ok` is false.
+fn validate_insert(ctx: &mut JsContext, parent_path: Option<&str>,
+                   nodes: &[Value], strings_ok: bool) -> Result<(), JsErr> {
+    validate_insert_replacing(ctx, parent_path, nodes, strings_ok, false)
+}
+
+fn validate_insert_replacing(ctx: &mut JsContext, parent_path: Option<&str>,
+                   nodes: &[Value], strings_ok: bool,
+                   replacing: bool) -> Result<(), JsErr> {
+    let parent_tag = parent_path.map(|p| {
+        ctx.with_element(p, |e| e.tag.clone()).unwrap_or_default()
+    });
+    if let Some(tag) = &parent_tag {
+        if tag == "#text" || tag == "#comment" || tag == "#pi" {
+            return Err(ctx.dom_exception("HierarchyRequestError",
+                String::from("The operation would yield an incorrect node tree.")));
+        }
+    }
+    // Document parent rules: at most one element, at most
+    // one doctype (before the element), no text.
+    let parent_is_document = parent_path.is_none()
+        || parent_tag.as_deref() == Some("#document");
+    if parent_is_document {
+        // Existing child kinds: main document has the root
+        // element; detached document lists its children.
+        let mut kinds: Vec<String> = if replacing {
+            Vec::new()
+        } else {
+            match parent_path {
+            None => vec![String::from("element")],
+            Some(p) => ctx.with_element(p, |e| {
+                e.children.iter().map(|c| match c {
+                    html::Node::Element(el) => el.tag.clone(),
+                    html::Node::Text(_) => String::from("#text"),
+                    html::Node::Comment(_) => {
+                        String::from("#comment")
+                    }
+                }).collect::<Vec<_>>()
+            }).unwrap_or_default(),
+            }
+        };
+        // Incoming kinds, expanding fragments.
+        let mut incoming: Vec<String> = Vec::new();
+        for n in nodes {
+            if !is_dom_node(n) {
+                incoming.push(String::from("#text"));
+                continue;
+            }
+            match n {
+                Value::Object(o) => match &o.lock().dom {
+                    Some(DomRef::TextNode(p)) => {
+                        incoming.push(if ctx.is_comment_path(p) {
+                            String::from("#comment")
+                        } else {
+                            String::from("#text")
+                        });
+                    }
+                    Some(DomRef::Element(p)) => {
+                        let tag = ctx.with_element(p, |e| {
+                            e.tag.clone()
+                        }).unwrap_or_default();
+                        if tag == "#document-fragment" {
+                            let child_kinds = ctx.with_element(p, |e| {
+                                e.children.iter().map(|c| match c {
+                                    html::Node::Element(el) => {
+                                        el.tag.clone()
+                                    }
+                                    html::Node::Text(_) => {
+                                        String::from("#text")
+                                    }
+                                    html::Node::Comment(_) => {
+                                        String::from("#comment")
+                                    }
+                                }).collect::<Vec<_>>()
+                            }).unwrap_or_default();
+                            incoming.extend(child_kinds);
+                        } else {
+                            incoming.push(tag);
+                        }
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        kinds.extend(incoming);
+        let elements = kinds.iter()
+            .filter(|k| !k.starts_with('#')).count();
+        let doctypes = kinds.iter()
+            .filter(|k| *k == "#doctype").count();
+        let texts = kinds.iter()
+            .filter(|k| *k == "#text").count();
+        let doctype_after_element = {
+            let first_el = kinds.iter()
+                .position(|k| !k.starts_with('#'));
+            let last_dt = kinds.iter()
+                .rposition(|k| k == "#doctype");
+            matches!((first_el, last_dt),
+                (Some(e), Some(d)) if d > e)
+        };
+        if elements > 1 || doctypes > 1 || texts > 0
+            || doctype_after_element
+        {
+            return Err(ctx.dom_exception("HierarchyRequestError",
+                String::from("The operation would yield an incorrect node tree.")));
+        }
+    }
+    for node in nodes {
+        if !is_dom_node(node) {
+            // ParentNode/ChildNode convert non-nodes to strings.
+            if strings_ok {
+                continue;
+            }
+            return Err(ctx.throw_error("TypeError",
+                String::from("parameter 1 is not of type 'Node'")));
+        }
+        // Document / doctype insertion.
+        let node_tag = match node {
+            Value::Object(o) => match &o.lock().dom {
+                Some(DomRef::Document) => Some(String::from("#document")),
+                Some(DomRef::Element(p)) => {
+                    ctx.with_element(p, |e| e.tag.clone())
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        if node_tag.as_deref() == Some("#document") {
+            return Err(ctx.dom_exception("HierarchyRequestError",
+                String::from("The operation would yield an incorrect node tree.")));
+        }
+        if node_tag.as_deref() == Some("#doctype")
+            && parent_tag.as_deref() != Some("#document")
+            && parent_path.is_some()
+        {
+            return Err(ctx.dom_exception("HierarchyRequestError",
+                String::from("The operation would yield an incorrect node tree.")));
+        }
+        // Ancestor-or-self insertion (same tree paths).
+        if let (Some(parent), Some(node_p)) =
+            (parent_path, dom_node_path(node))
+        {
+            let same_tree = parent.starts_with('d')
+                == node_p.starts_with('d')
+                && (!parent.starts_with('d')
+                    || parent.split('/').next()
+                        == node_p.split('/').next());
+            if same_tree
+                && (parent == node_p
+                    || parent.starts_with(&alloc::format!("{}/", node_p))
+                    || node_p.is_empty())
+            {
+                return Err(ctx.dom_exception("HierarchyRequestError",
+                    String::from("The operation would yield an incorrect node tree.")));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     match kind {
         0 => {
@@ -14999,55 +16422,43 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
                 for p in paths {
                     out.push(ctx.element_wrapper(&p));
                 }
-                Ok(make_array(out))
+                Ok(ctx.collection_wrapper(CollectionSpec::Snapshot(out)))
             }
         }
         3 => {
+            // getElementsByTagName(tag): live HTMLCollection.
             let tag = arg_str(&args, 0);
-            let paths: Vec<String> = match dom_scope_of(&this) {
-                Some(DomScope::Doc) => {
-                    let dom = match &ctx.dom {
-                        Some(d) => d.clone(),
-                        None => return Ok(make_array(vec![])),
-                    };
-                    let doc = dom.lock();
-                    html::get_by_tag(&doc, &tag)
+            Ok(ctx.collection_wrapper(CollectionSpec::TagName(
+                collection_scope(&this), tag)))
+        }
+        96 => {
+            // getElementsByTagNameNS(ns, localName)
+            let ns = match args.first() {
+                Some(Value::Null) | Some(Value::Undefined) | None => None,
+                Some(other) => {
+                    let v = other.to_string();
+                    if v.is_empty() { None } else { Some(v) }
                 }
-                Some(DomScope::Elem(p)) => ctx
-                    .with_element(&p, |e| html::get_by_tag_from(e, &p, &tag))
-                    .unwrap_or_default(),
-                None => Vec::new(),
             };
-            let mut out = Vec::new();
-            for p in paths {
-                out.push(ctx.element_wrapper(&p));
-            }
-            Ok(make_array(out))
+            let local = arg_str(&args, 1);
+            Ok(ctx.collection_wrapper(CollectionSpec::TagNameNs(
+                collection_scope(&this), ns, local)))
         }
         4 => {
+            // getElementsByClassName(class)
             let class = arg_str(&args, 0);
-            let paths: Vec<String> = match dom_scope_of(&this) {
-                Some(DomScope::Doc) => {
-                    let dom = match &ctx.dom {
-                        Some(d) => d.clone(),
-                        None => return Ok(make_array(vec![])),
-                    };
-                    let doc = dom.lock();
-                    html::get_by_class(&doc, &class)
-                }
-                Some(DomScope::Elem(p)) => ctx
-                    .with_element(&p, |e| html::get_by_class_from(e, &p, &class))
-                    .unwrap_or_default(),
-                None => Vec::new(),
-            };
-            let mut out = Vec::new();
-            for p in paths {
-                out.push(ctx.element_wrapper(&p));
-            }
-            Ok(make_array(out))
+            Ok(ctx.collection_wrapper(CollectionSpec::ClassName(
+                collection_scope(&this), class)))
         }
         5 => {
-            let tag = arg_str(&args, 0).to_ascii_lowercase();
+            // createElement(tag): Name production, ASCII-lowercased
+            // in an HTML document.
+            let raw = arg_str(&args, 0);
+            if !is_xml_name(&raw) {
+                return Err(ctx.dom_exception("InvalidCharacterError",
+                    String::from("The string did not match the expected pattern.")));
+            }
+            let tag = raw.to_ascii_lowercase();
             let elem = html::Element::new(&tag);
             let id = ctx.next_detached;
             ctx.next_detached += 1;
@@ -15056,8 +16467,45 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         }
         6 => {
             let child = args.first().cloned().unwrap_or(Value::Undefined);
-            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
-                dom_insert(ctx, &p, None, &[child.clone()]);
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => {
+                    validate_insert(ctx, Some(&p),
+                        core::slice::from_ref(&child), false)?;
+                    dom_insert(ctx, &p, None, &[child.clone()]);
+                }
+                Some(DomScope::Doc) => {
+                    validate_insert(ctx, None,
+                        core::slice::from_ref(&child), false)?;
+                    // Document already has a root element in
+                    // this model; appending another element is
+                    // a HierarchyRequestError, comments/PIs are
+                    // dropped.
+                    let is_element = match &child {
+                        Value::Object(o) => match &o.lock().dom {
+                            Some(DomRef::Element(p)) => ctx
+                                .with_element(p, |e| {
+                                    !e.tag.starts_with('#')
+                                }).unwrap_or(false),
+                            _ => false,
+                        },
+                        _ => false,
+                    };
+                    if is_element {
+                        return Err(ctx.dom_exception(
+                            "HierarchyRequestError",
+                            String::from("The operation would yield an incorrect node tree.")));
+                    }
+                }
+                None => {
+                    // Text/comment parent.
+                    if let Value::Object(o) = &this {
+                        if let Some(DomRef::TextNode(p)) = &o.lock().dom {
+                            let p = p.clone();
+                            validate_insert(ctx, Some(&p),
+                                core::slice::from_ref(&child), false)?;
+                        }
+                    }
+                }
             }
             Ok(child)
         }
@@ -15068,14 +16516,24 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         8 => {
             let name = arg_str(&args, 0);
             let value = arg_str(&args, 1);
+            if name.is_empty()
+                || name.bytes().any(|b| b.is_ascii_whitespace()
+                    || matches!(b, b'"' | b'\'' | b'>' | b'/' | b'='))
+            {
+                return Err(ctx.dom_exception("InvalidCharacterError",
+                    String::from("The string did not match the expected pattern.")));
+            }
             if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
-                ctx.with_element_mut(&p, |e| html::set_attr(e, &name, &value));
-                ctx.needs_rerender = true;
+                let name = ctx.html_attr_name(&p, &name);
+                ctx.set_attr_mutating(&p, &name, &value);
             }
             Ok(Value::Undefined)
         }
         9 => {
-            let name = arg_str(&args, 0);
+            let name = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => ctx.html_attr_name(&p, &arg_str(&args, 0)),
+                _ => arg_str(&args, 0),
+            };
             let v = match dom_scope_of(&this) {
                 Some(DomScope::Elem(p)) => ctx
                     .with_element(&p, |e| e.get_attr(&name).map(String::from))
@@ -15090,15 +16548,16 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         10 => {
             let name = arg_str(&args, 0);
             if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
-                ctx.with_element_mut(&p, |e| {
-                    e.attributes.retain(|(k, _)| k != &name);
-                });
-                ctx.needs_rerender = true;
+                let name = ctx.html_attr_name(&p, &name);
+                ctx.remove_attr_mutating(&p, &name);
             }
             Ok(Value::Undefined)
         }
         11 => {
-            let name = arg_str(&args, 0);
+            let name = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => ctx.html_attr_name(&p, &arg_str(&args, 0)),
+                _ => arg_str(&args, 0),
+            };
             let has = match dom_scope_of(&this) {
                 Some(DomScope::Elem(p)) => ctx
                     .with_element(&p, |e| e.get_attr(&name).is_some())
@@ -15149,12 +16608,53 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             ctx.needs_rerender = true;
             Ok(Value::Undefined)
         }
-        30 | 31 => {
-            // append(...nodes) / prepend(...nodes): strings
+        30 | 31 | 99 => {
+            // append/prepend/replaceChildren(...nodes): strings
             // become text nodes; fragments splice their children.
-            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
-                let index = if kind == 31 { Some(0) } else { None };
-                dom_insert(ctx, &p, index, &args);
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => {
+                    validate_insert_replacing(ctx, Some(&p), &args,
+                        true, kind == 99)?;
+                    if kind == 99 {
+                        // Remove all children first (one
+                        // childList record via textContent path
+                        // is approximated by direct removal).
+                        let removed = ctx.all_child_wrappers(&p);
+                        ctx.with_element_mut(&p, |e| e.children.clear());
+                        ctx.needs_rerender = true;
+                        if !removed.is_empty() {
+                            ctx.queue_child_list_mutation(
+                                &p, Vec::new(), removed, None, None);
+                        }
+                        dom_insert(ctx, &p, None, &args);
+                    } else {
+                        let index = if kind == 31 { Some(0) } else { None };
+                        dom_insert(ctx, &p, index, &args);
+                    }
+                }
+                Some(DomScope::Doc) => {
+                    validate_insert(ctx, None, &args, true)?;
+                    // Document append/prepend of an element when
+                    // a root exists: HierarchyRequestError.
+                    for a in &args {
+                        let is_element = match a {
+                            Value::Object(o) => match &o.lock().dom {
+                                Some(DomRef::Element(p)) => ctx
+                                    .with_element(p, |e| {
+                                        !e.tag.starts_with('#')
+                                    }).unwrap_or(false),
+                                _ => false,
+                            },
+                            _ => false,
+                        };
+                        if is_element || matches!(a, Value::String(_)) {
+                            return Err(ctx.dom_exception(
+                                "HierarchyRequestError",
+                                String::from("The operation would yield an incorrect node tree.")));
+                        }
+                    }
+                }
+                None => {}
             }
             Ok(Value::Undefined)
         }
@@ -15179,9 +16679,39 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             // insertBefore(newNode, refNode)
             let child = args.first().cloned().unwrap_or(Value::Undefined);
             let ref_node = args.get(1).cloned().unwrap_or(Value::Null);
-            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
-                let index = node_index_of(ctx, &ref_node);
-                dom_insert(ctx, &p, index, &[child.clone()]);
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => {
+                    validate_insert(ctx, Some(&p),
+                        core::slice::from_ref(&child), false)?;
+                    let index = if matches!(ref_node,
+                        Value::Null | Value::Undefined)
+                    {
+                        None
+                    } else {
+                        // Reference must be a child of parent.
+                        let ref_parent = dom_node_path(&ref_node)
+                            .and_then(|rp| parent_path(&rp));
+                        if ref_parent.as_deref() != Some(p.as_str()) {
+                            return Err(ctx.dom_exception("NotFoundError",
+                                String::from("The object can not be found here.")));
+                        }
+                        node_index_of(ctx, &ref_node)
+                    };
+                    dom_insert(ctx, &p, index, &[child.clone()]);
+                }
+                Some(DomScope::Doc) => {
+                    validate_insert(ctx, None,
+                        core::slice::from_ref(&child), false)?;
+                }
+                None => {
+                    if let Value::Object(o) = &this {
+                        if let Some(DomRef::TextNode(p)) = &o.lock().dom {
+                            let p = p.clone();
+                            validate_insert(ctx, Some(&p),
+                                core::slice::from_ref(&child), false)?;
+                        }
+                    }
+                }
             }
             Ok(child)
         }
@@ -15190,20 +16720,30 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             let child = args.first().cloned().unwrap_or(Value::Undefined);
             let old_node = args.get(1).cloned().unwrap_or(Value::Undefined);
             if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                validate_insert(ctx, Some(&p),
+                    core::slice::from_ref(&child), false)?;
+                let old_parent = dom_node_path(&old_node)
+                    .and_then(|rp| parent_path(&rp));
+                if old_parent.as_deref() != Some(p.as_str()) {
+                    return Err(ctx.dom_exception("NotFoundError",
+                        String::from("The object can not be found here.")));
+                }
                 if let Some(idx) = node_index_of(ctx, &old_node) {
-                    dom_insert(ctx, &p, Some(idx), &[child]);
-                    // The old node shifted right by the insert.
-                    if let Some(DomScope::Elem(old_p)) = dom_scope_of(&old_node) {
-                        let _ = old_p;
-                    }
-                    // Remove the node now after the inserted one(s)
-                    // by path: recompute from parent children.
-                    ctx.with_element_mut(&p, |parent| {
-                        let at = idx + 1;
-                        if at < parent.children.len() {
-                            parent.children.remove(at);
+                    let inserted = dom_insert(ctx, &p, Some(idx), &[child]);
+                    // The old node shifted right by the insert;
+                    // remove it properly (mutation record,
+                    // detached store, wrapper rekey).
+                    let old_path = child_path(&p, idx + inserted);
+                    if let Some(elem) = take_element_out(ctx, &old_path) {
+                        let id = ctx.next_detached;
+                        ctx.next_detached += 1;
+                        ctx.detached.insert(id, elem);
+                        let new_key = alloc::format!("d{}", id);
+                        if let Value::Object(o) = &old_node {
+                            o.lock().dom = Some(DomRef::Element(new_key.clone()));
                         }
-                    });
+                        rekey_wrappers(ctx, &old_path, &new_key);
+                    }
                     ctx.needs_rerender = true;
                 }
             }
@@ -15211,18 +16751,62 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         }
         35 | 36 | 37 => {
             // replaceWith(...nodes) / before(...nodes) / after(...nodes)
-            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+            let self_path = match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => Some(p),
+                _ => match &this {
+                    Value::Object(o) => match &o.lock().dom {
+                        Some(DomRef::TextNode(p)) => Some(p.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+            };
+            if let Some(p) = self_path {
+                if let Some((parent, _)) = split_parent_index(&p) {
+                    // Validate against the parent (ancestor
+                    // insertion etc.), excluding self for
+                    // replaceWith.
+                    let check: Vec<Value> = args.iter()
+                        .filter(|a| !values_same_object(a, &this))
+                        .cloned().collect();
+                    validate_insert(ctx, Some(&parent), &check, true)?;
+                }
                 if let Some((parent, idx)) = split_parent_index(&p) {
                     let insert_at = if kind == 37 { idx + 1 } else { idx };
-                    dom_insert(ctx, &parent, Some(insert_at), &args);
+                    let inserted = dom_insert(ctx, &parent, Some(insert_at), &args);
                     if kind == 35 {
                         // Remove self, now shifted by inserted count.
-                        let self_at = idx + args.len();
-                        ctx.with_element_mut(&parent, |par| {
-                            if self_at < par.children.len() {
-                                par.children.remove(self_at);
+                        let self_path = child_path(&parent, idx + inserted);
+                        let self_is_text = ctx.with_element(&parent, |par| {
+                            matches!(par.children.get(idx + inserted),
+                                Some(html::Node::Text(_))
+                                | Some(html::Node::Comment(_)))
+                        }).unwrap_or(false);
+                        if self_is_text {
+                            let at = idx + inserted;
+                            let self_p = child_path(&parent, at);
+                            let is_comment = ctx.is_comment_path(&self_p);
+                            let data = ctx.text_node_text(&self_p);
+                            ctx.with_element_mut(&parent, |par| {
+                                if at < par.children.len() {
+                                    par.children.remove(at);
+                                }
+                            });
+                            shift_sibling_wrappers(
+                                ctx, &parent, at + 1, -1, None);
+                            detach_text_wrapper(
+                                ctx, &this, is_comment, data);
+                            ctx.needs_rerender = true;
+                        } else if let Some(elem) = take_element_out(ctx, &self_path) {
+                            let id = ctx.next_detached;
+                            ctx.next_detached += 1;
+                            ctx.detached.insert(id, elem);
+                            let new_key = alloc::format!("d{}", id);
+                            if let Value::Object(o) = &this {
+                                o.lock().dom = Some(DomRef::Element(new_key.clone()));
                             }
-                        });
+                            rekey_wrappers(ctx, &self_path, &new_key);
+                        }
                         ctx.needs_rerender = true;
                     }
                 }
@@ -15500,17 +17084,22 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         58 => {
             // toggleAttribute(name, force?)
             let name = arg_str(&args, 0);
+            if name.is_empty()
+                || name.bytes().any(|b| b.is_ascii_whitespace()
+                    || matches!(b, b'"' | b'\'' | b'>' | b'/' | b'='))
+            {
+                return Err(ctx.dom_exception("InvalidCharacterError",
+                    String::from("The string did not match the expected pattern.")));
+            }
             if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                let name = ctx.html_attr_name(&p, &name);
                 let has = ctx.with_element(&p, |e| e.get_attr(&name).is_some()).unwrap_or(false);
                 let want = args.get(1).map(|v| v.is_truthy()).unwrap_or(!has);
-                ctx.with_element_mut(&p, |e| {
-                    if want {
-                        html::set_attr(e, &name, "");
-                    } else {
-                        e.attributes.retain(|(k, _)| k != &name);
-                    }
-                });
-                ctx.needs_rerender = true;
+                if want && !has {
+                    ctx.set_attr_mutating(&p, &name, "");
+                } else if !want && has {
+                    ctx.remove_attr_mutating(&p, &name);
+                }
                 return Ok(Value::Boolean(want));
             }
             Ok(Value::Boolean(false))
@@ -15571,24 +17160,28 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
         }
         66 => {
-            // getElementsByName(name)
+            // getElementsByName(name): live NodeList.
             let name = arg_str(&args, 0);
-            let sel = alloc::format!("[name=\"{}\"]", name.replace('"', ""));
-            let paths = match &ctx.dom {
-                Some(dom) => html::query_all(&dom.lock(), &sel),
-                None => Vec::new(),
-            };
-            let mut out = Vec::new();
-            for p in paths {
-                out.push(ctx.element_wrapper(&p));
-            }
-            Ok(make_array(out))
+            Ok(ctx.collection_wrapper(CollectionSpec::ByName(name)))
         }
         67 => {
-            // createElementNS(ns, tag)
-            let tag = arg_str(&args, 1).to_ascii_lowercase();
-            let mut elem = html::Element::new(&tag);
-            elem.attributes.push((String::from("xmlns"), arg_str(&args, 0)));
+            // createElementNS(ns, qualifiedName)
+            let ns = args.first().cloned().unwrap_or(Value::Null);
+            let qualified = arg_str(&args, 1);
+            let (prefix, _local) = validate_qualified_name(ctx, &ns, &qualified)?;
+            let mut elem = html::Element::new(&qualified);
+            match &ns {
+                Value::Null | Value::Undefined => elem.namespace_null = true,
+                other => {
+                    let v = other.to_string();
+                    if v.is_empty() {
+                        elem.namespace_null = true;
+                    } else {
+                        elem.namespace = Some(v);
+                    }
+                }
+            }
+            elem.prefix = prefix;
             let id = ctx.next_detached;
             ctx.next_detached += 1;
             ctx.detached.insert(id, elem);
@@ -15610,6 +17203,92 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             ctx.next_detached += 1;
             ctx.detached.insert(id, elem);
             Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
+        }
+        100 => {
+            // createProcessingInstruction(target, data)
+            let target = arg_str(&args, 0);
+            let data = arg_str(&args, 1);
+            if !is_xml_name(&target)
+                || target.eq_ignore_ascii_case("xml")
+                || data.contains("?>")
+            {
+                return Err(ctx.dom_exception("InvalidCharacterError",
+                    String::from("The string did not match the expected pattern.")));
+            }
+            let mut elem = html::Element::new("#pi");
+            html::set_attr(&mut elem, "target", &target);
+            elem.children.push(html::Node::Text(data));
+            Ok(ctx.detached_wrapper(elem))
+        }
+        101 => {
+            // implementation.createDocumentType(name, public, system)
+            let name = arg_str(&args, 0);
+            if !is_xml_name(&name) {
+                return Err(ctx.dom_exception("InvalidCharacterError",
+                    String::from("The string did not match the expected pattern.")));
+            }
+            let mut elem = html::Element::new("#doctype");
+            html::set_attr(&mut elem, "name", &name);
+            html::set_attr(&mut elem, "publicId", &arg_str(&args, 1));
+            html::set_attr(&mut elem, "systemId", &arg_str(&args, 2));
+            Ok(ctx.detached_wrapper(elem))
+        }
+        102 => {
+            // implementation.createDocument(ns, qualified, doctype)
+            let ns = args.first().cloned().unwrap_or(Value::Null);
+            let qualified = match args.get(1) {
+                Some(Value::Null) | Some(Value::Undefined) | None => {
+                    String::new()
+                }
+                Some(v) => v.to_string(),
+            };
+            let mut doc = html::Element::new("#document");
+            if let Some(dt) = args.get(2) {
+                if is_dom_node(dt) {
+                    if let Some((nodes, _)) = take_node(ctx, dt) {
+                        doc.children.extend(nodes);
+                    }
+                }
+            }
+            if !qualified.is_empty() {
+                let (prefix, _local) =
+                    validate_qualified_name(ctx, &ns, &qualified)?;
+                let mut root = html::Element::new(&qualified);
+                match &ns {
+                    Value::Null | Value::Undefined => {
+                        root.namespace_null = true;
+                    }
+                    other => {
+                        let v = other.to_string();
+                        if v.is_empty() {
+                            root.namespace_null = true;
+                        } else {
+                            root.namespace = Some(v);
+                        }
+                    }
+                }
+                root.prefix = prefix;
+                doc.children.push(html::Node::Element(root));
+            }
+            Ok(ctx.detached_wrapper(doc))
+        }
+        103 => {
+            // implementation.createHTMLDocument(title?)
+            let mut doc = html::Element::new("#document");
+            let mut html_el = html::Element::new("html");
+            let mut head = html::Element::new("head");
+            if let Some(t) = args.first() {
+                if !matches!(t, Value::Undefined) {
+                    let mut title = html::Element::new("title");
+                    title.children.push(html::Node::Text(t.to_string()));
+                    head.children.push(html::Node::Element(title));
+                }
+            }
+            html_el.children.push(html::Node::Element(head));
+            html_el.children.push(html::Node::Element(
+                html::Element::new("body")));
+            doc.children.push(html::Node::Element(html_el));
+            Ok(ctx.detached_wrapper(doc))
         }
         70 => Ok(ctx.make_range(None)),
         71 => {
@@ -15700,17 +17379,34 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         }
         85 => {
             // getAttributeNode(name) -> Attr | null
-            let name = arg_str(&args, 0).to_ascii_lowercase();
-            let found = match dom_scope_of(&this) {
-                Some(DomScope::Elem(p)) => ctx.with_element(&p, |e| {
-                    e.get_attr(&name).map(|v| v.to_string())
-                }).flatten(),
-                _ => None,
-            };
-            Ok(match found {
-                Some(v) => make_attr(&name, &v),
-                None => Value::Null,
-            })
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => {
+                    let name = ctx.html_attr_name(&p, &arg_str(&args, 0));
+                    Ok(attr_for(ctx, &p, &name).unwrap_or(Value::Null))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+        97 => {
+            // getAttributeNodeNS(ns, localName) -> Attr | null
+            match dom_scope_of(&this) {
+                Some(DomScope::Elem(p)) => {
+                    let ns = match args.first() {
+                        Some(Value::Null) | Some(Value::Undefined) | None => None,
+                        Some(other) => {
+                            let v = other.to_string();
+                            if v.is_empty() { None } else { Some(v) }
+                        }
+                    };
+                    let local = arg_str(&args, 1);
+                    Ok(match find_attr_ns(ctx, &p, ns.as_deref(), &local) {
+                        Some(qname) => attr_for(ctx, &p, &qname)
+                            .unwrap_or(Value::Null),
+                        None => Value::Null,
+                    })
+                }
+                _ => Ok(Value::Null),
+            }
         }
         86 => {
             // setAttributeNode(attr) -> old Attr | null
@@ -15747,21 +17443,37 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             Ok(attr)
         }
         88 | 90 | 91 => {
-            // get/remove/hasAttributeNS(ns, localName): HTML
-            // attributes live in no namespace; match local name.
-            let name = arg_str(&args, 1).to_ascii_lowercase();
+            // get/remove/hasAttributeNS(ns, localName)
+            let ns = match args.first() {
+                Some(Value::Null) | Some(Value::Undefined) | None => None,
+                Some(other) => {
+                    let v = other.to_string();
+                    if v.is_empty() { None } else { Some(v) }
+                }
+            };
+            let local = arg_str(&args, 1);
             match dom_scope_of(&this) {
                 Some(DomScope::Elem(p)) => {
+                    let qname = find_attr_ns(ctx, &p, ns.as_deref(), &local);
                     if kind == 90 {
-                        ctx.with_element_mut(&p, |e| {
-                            e.attributes.retain(|(k, _)| k != &name)
-                        });
-                        ctx.needs_rerender = true;
+                        if let Some(q) = qname {
+                            let old = ctx.with_element(&p, |e| {
+                                e.get_attr(&q).map(String::from)
+                            }).flatten();
+                            ctx.queue_attribute_mutation(&p, &q, ns.clone(), old);
+                            ctx.with_element_mut(&p, |e| {
+                                e.attributes.retain(|(k, _)| k != &q);
+                                e.attr_namespaces.retain(|(qq, _, _)| qq != &q);
+                            });
+                            ctx.needs_rerender = true;
+                        }
                         Ok(Value::Undefined)
                     } else {
-                        let found = ctx.with_element(&p, |e| {
-                            e.get_attr(&name).map(|v| v.to_string())
-                        }).flatten();
+                        let found = qname.and_then(|q| {
+                            ctx.with_element(&p, |e| {
+                                e.get_attr(&q).map(String::from)
+                            }).flatten()
+                        });
                         Ok(if kind == 91 {
                             Value::Boolean(found.is_some())
                         } else {
@@ -15781,25 +17493,55 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
         }
         89 => {
             // setAttributeNS(ns, qualifiedName, value)
-            let name = arg_str(&args, 1).to_ascii_lowercase();
+            let ns = args.first().cloned().unwrap_or(Value::Null);
+            let name = arg_str(&args, 1);
             let value = arg_str(&args, 2);
+            let (prefix, _local) = validate_qualified_name(ctx, &ns, &name)?;
             if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
-                ctx.with_element_mut(&p, |e| html::set_attr(e, &name, &value));
+                let old = ctx.with_element(&p, |e| {
+                    e.get_attr(&name).map(String::from)
+                }).flatten();
+                let ns_opt = match &ns {
+                    Value::Null | Value::Undefined => None,
+                    other => {
+                        let v = other.to_string();
+                        if v.is_empty() { None } else { Some(v) }
+                    }
+                };
+                ctx.queue_attribute_mutation(&p, &name, ns_opt.clone(), old);
+                ctx.with_element_mut(&p, |e| {
+                    html::set_attr(e, &name, &value);
+                    e.attr_namespaces.retain(|(q, _, _)| q != &name);
+                    e.attr_namespaces.push((name.clone(), ns_opt, prefix));
+                });
                 ctx.needs_rerender = true;
             }
             Ok(Value::Undefined)
         }
         92 => {
-            // document.createAttribute(name)
-            let name = arg_str(&args, 0).to_ascii_lowercase();
-            if name.is_empty()
-                || name.bytes().any(|b| b.is_ascii_whitespace()
-                    || matches!(b, b'"' | b'\'' | b'>' | b'/' | b'='))
-            {
+            // document.createAttribute(name): HTML document
+            // lowercases; only the empty name throws in practice.
+            let raw = arg_str(&args, 0);
+            if raw.is_empty() {
                 return Err(ctx.dom_exception("InvalidCharacterError",
                     String::from("The string did not match the expected pattern.")));
             }
-            Ok(make_attr(&name, ""))
+            Ok(make_attr(&raw.to_ascii_lowercase(), ""))
+        }
+        98 => {
+            // document.createAttributeNS(ns, qualifiedName)
+            let ns = args.first().cloned().unwrap_or(Value::Null);
+            let qualified = arg_str(&args, 1);
+            let (prefix, local) = validate_qualified_name(ctx, &ns, &qualified)?;
+            let ns_opt = match &ns {
+                Value::Null | Value::Undefined => None,
+                other => {
+                    let v = other.to_string();
+                    if v.is_empty() { None } else { Some(v) }
+                }
+            };
+            Ok(make_attr_full(&qualified, "", prefix, Some(local),
+                              ns_opt, Value::Null))
         }
         93 => {
             // document.adoptNode(node): detach from parent, return node.
@@ -17160,6 +18902,35 @@ fn native_websocket_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
         }
     }
 }
+/// Legacy DOMException code for a name (0 when none assigned).
+fn dom_exception_code(name: &str) -> u32 {
+    match name {
+        "IndexSizeError" => 1,
+        "HierarchyRequestError" => 3,
+        "WrongDocumentError" => 4,
+        "InvalidCharacterError" => 5,
+        "NoModificationAllowedError" => 7,
+        "NotFoundError" => 8,
+        "NotSupportedError" => 9,
+        "InUseAttributeError" => 10,
+        "InvalidStateError" => 11,
+        "SyntaxError" => 12,
+        "InvalidModificationError" => 13,
+        "NamespaceError" => 14,
+        "InvalidAccessError" => 15,
+        "TypeMismatchError" => 17,
+        "SecurityError" => 18,
+        "NetworkError" => 19,
+        "AbortError" => 20,
+        "URLMismatchError" => 21,
+        "QuotaExceededError" => 22,
+        "TimeoutError" => 23,
+        "InvalidNodeTypeError" => 24,
+        "DataCloneError" => 25,
+        _ => 0,
+    }
+}
+
 fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let instance = |ctx: &mut JsContext, name: &str| -> Value {
         match &this {
@@ -17193,6 +18964,15 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
                     if let Some(n) = args.get(1) {
                         borrowed.set("name", Value::String(n.to_string()));
                     }
+                    let ename = borrowed.get("name").to_string();
+                    let ename = if ename.is_empty() || ename == "undefined" {
+                        String::from("Error")
+                    } else { ename };
+                    borrowed.set("code",
+                        Value::Number(dom_exception_code(&ename) as f64));
+                }
+                if let Some(c) = ctx.global.get(name) {
+                    borrowed.set("constructor", c);
                 }
                 if kind == 7 {
                     borrowed.set("errors", args.first().cloned().unwrap_or(make_array(vec![])));
@@ -17538,9 +19318,42 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
                 (String::from("getWriter"), native_fn("getWriter", 0, native_noop)),
             ])),
         ])),
+        200 => Err(ctx.throw_error("TypeError",
+            String::from("Illegal constructor"))),
+        201 => {
+            // new Document(): detached empty document backed by
+            // a #document detached element.
+            let elem = html::Element::new("#document");
+            let id = ctx.next_detached;
+            ctx.next_detached += 1;
+            ctx.detached.insert(id, elem);
+            let v = ctx.element_wrapper(&alloc::format!("d{}", id));
+            if let Value::Object(o) = &v {
+                o.lock().ctor = Some(String::from("Document"));
+            }
+            Ok(v)
+        }
+        202 | 203 => {
+            // new Text(data) / new Comment(data)
+            let tag = if kind == 202 { "#text" } else { "#comment" };
+            let mut elem = html::Element::new(tag);
+            elem.children.push(html::Node::Text(arg_str(&args, 0)));
+            let id = ctx.next_detached;
+            ctx.next_detached += 1;
+            ctx.detached.insert(id, elem);
+            Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
+        }
+        204 => {
+            // new DocumentFragment()
+            let elem = html::Element::new("#document-fragment");
+            let id = ctx.next_detached;
+            ctx.next_detached += 1;
+            ctx.detached.insert(id, elem);
+            Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
+        }
         70 => Ok(make_audio_context(ctx)),
-        71..=73 => {
-            let names = ["IntersectionObserver", "ResizeObserver", "MutationObserver"];
+        71 | 72 => {
+            let names = ["IntersectionObserver", "ResizeObserver"];
             let obj = instance(ctx, names[(kind - 71) as usize]);
             if let Value::Object(o) = &obj {
                 let mut borrowed = o.lock();
@@ -17549,6 +19362,33 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
                 borrowed.set("disconnect", native_fn("disconnect", 0, native_noop));
                 borrowed.set("takeRecords", native_fn("takeRecords", 0, native_empty_array));
             }
+            Ok(obj)
+        }
+        73 => {
+            // MutationObserver(callback)
+            let callback = args.first().cloned().unwrap_or(Value::Undefined);
+            if !matches!(callback, Value::Function(_)) {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("Failed to construct 'MutationObserver': parameter 1 is not of type 'Function'")));
+            }
+            let obj = instance(ctx, "MutationObserver");
+            let id = ctx.next_observer_id;
+            ctx.next_observer_id += 1;
+            if let Value::Object(o) = &obj {
+                let mut borrowed = o.lock();
+                borrowed.set("__observer_id", Value::Number(id as f64));
+                borrowed.set("observe", native_fn("observe", 0, native_mutation_observer_method));
+                borrowed.set("disconnect", native_fn("disconnect", 1, native_mutation_observer_method));
+                borrowed.set("takeRecords", native_fn("takeRecords", 2, native_mutation_observer_method));
+            }
+            ctx.mutation_observers.push(MutationObserverState {
+                id,
+                callback,
+                observer_obj: obj.clone(),
+                records: Vec::new(),
+                registrations: Vec::new(),
+                scheduled: false,
+            });
             Ok(obj)
         }
         90 => {
@@ -18476,40 +20316,273 @@ fn adler32(data: &[u8]) -> u32 {
 
 impl JsContext {
     fn class_list(&self, path: &str) -> Vec<String> {
+        // DOMTokenList token set: ASCII-whitespace split,
+        // deduplicated, first occurrence wins.
         self.with_element(path, |e| {
-            e.get_attr("class").unwrap_or("")
-                .split_whitespace().map(String::from).collect()
+            let mut out: Vec<String> = Vec::new();
+            for tok in e.get_attr("class").unwrap_or("")
+                .split(|c: char| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r'))
+                .filter(|t| !t.is_empty())
+            {
+                if !out.iter().any(|x| x == tok) {
+                    out.push(String::from(tok));
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+
+    fn class_attr_raw(&self, path: &str) -> String {
+        self.with_element(path, |e| {
+            e.get_attr("class").unwrap_or("").to_string()
         })
         .unwrap_or_default()
     }
 
     fn set_class_list(&mut self, path: &str, classes: &[String]) {
         let joined = classes.join(" ");
-        self.with_element_mut(path, |e| html::set_attr(e, "class", &joined));
-        self.needs_rerender = true;
+        self.set_attr_mutating(path, "class", &joined);
+    }
+
+    fn collection_wrapper(&mut self, spec: CollectionSpec) -> Value {
+        let o = Arc::new(Mutex::new(JsObject::new()));
+        let iface = if spec.is_html_collection() {
+            "HTMLCollection"
+        } else {
+            "NodeList"
+        };
+        o.lock().ctor = Some(String::from(iface));
+        if let Value::Function(f) = self.get(iface) {
+            o.lock().proto = Some(f.prototype.clone());
+        }
+        o.lock().dom = Some(DomRef::Collection(spec));
+        Value::Object(o)
+    }
+
+    fn set_interface_proto(&self, o: &Arc<Mutex<JsObject>>, iface: &str) {
+        if let Value::Function(f) = self.get(iface) {
+            o.lock().proto = Some(f.prototype.clone());
+        }
+    }
+
+    /// [SameObject] childNodes/children per element.
+    fn child_collection_wrapper(&mut self, path: &str, all_nodes: bool) -> Value {
+        let key = alloc::format!("{}#{}",
+            path, if all_nodes { "childnodes" } else { "children" });
+        if let Some(w) = self.wrappers.get(&key) {
+            return Value::Object(w.clone());
+        }
+        let spec = if all_nodes {
+            CollectionSpec::ChildNodes(String::from(path))
+        } else {
+            CollectionSpec::Children(String::from(path))
+        };
+        let v = self.collection_wrapper(spec);
+        if let Value::Object(o) = &v {
+            self.wrappers.insert(key, o.clone());
+        }
+        v
+    }
+
+    /// Live entries of a collection, recomputed per read.
+    fn collection_entries(&mut self, spec: &CollectionSpec) -> Vec<Value> {
+        match spec {
+            CollectionSpec::Snapshot(values) => values.clone(),
+            CollectionSpec::DocumentChildNodes(_) => {
+                vec![self.element_wrapper("")]
+            }
+            CollectionSpec::ChildNodes(path) | CollectionSpec::Children(path) => {
+                let all = matches!(spec, CollectionSpec::ChildNodes(_));
+                self.child_entries(path, all).iter().map(|(p, is_text)| {
+                    if *is_text {
+                        self.text_wrapper(p)
+                    } else {
+                        self.element_wrapper(p)
+                    }
+                }).collect()
+            }
+            CollectionSpec::TagName(scope, tag) => {
+                let lower = tag.to_ascii_lowercase();
+                let mut out = Vec::new();
+                for (path, etag, _prefix, ns) in
+                    self.scoped_descendants(scope.as_deref())
+                {
+                    let is_html = ns.as_deref()
+                        == Some("http://www.w3.org/1999/xhtml");
+                    if tag == "*"
+                        || (is_html && etag == lower)
+                        || (!is_html && etag == *tag)
+                    {
+                        out.push(self.element_wrapper(&path));
+                    }
+                }
+                out
+            }
+            CollectionSpec::TagNameNs(scope, ns_want, local) => {
+                let mut out = Vec::new();
+                for (path, etag, prefix, ns) in
+                    self.scoped_descendants(scope.as_deref())
+                {
+                    let elocal = match &prefix {
+                        Some(p) => etag.strip_prefix(p.as_str())
+                            .and_then(|r| r.strip_prefix(':'))
+                            .unwrap_or(&etag)
+                            .to_string(),
+                        None => etag.clone(),
+                    };
+                    let ns_ok = match ns_want {
+                        Some(v) if v == "*" => true,
+                        None => ns.is_none(),
+                        Some(v) => ns.as_deref() == Some(v.as_str()),
+                    };
+                    if ns_ok && (local == "*" || elocal == *local) {
+                        out.push(self.element_wrapper(&path));
+                    }
+                }
+                out
+            }
+            CollectionSpec::ClassName(scope, class) => {
+                let want: Vec<&str> = class.split_ascii_whitespace().collect();
+                if want.is_empty() {
+                    return Vec::new();
+                }
+                let mut out = Vec::new();
+                for (path, _tag, _prefix, _ns) in
+                    self.scoped_descendants(scope.as_deref())
+                {
+                    let have = self.with_element(&path, |e| {
+                        e.get_attr("class").unwrap_or("").to_string()
+                    }).unwrap_or_default();
+                    let have: Vec<&str> =
+                        have.split_ascii_whitespace().collect();
+                    if want.iter().all(|w| have.contains(w)) {
+                        out.push(self.element_wrapper(&path));
+                    }
+                }
+                out
+            }
+            CollectionSpec::ByName(name) => {
+                let mut out = Vec::new();
+                for (path, _tag, _prefix, _ns) in self.scoped_descendants(None) {
+                    let matches = self.with_element(&path, |e| {
+                        e.get_attr("name") == Some(name.as_str())
+                    }).unwrap_or(false);
+                    if matches {
+                        out.push(self.element_wrapper(&path));
+                    }
+                }
+                out
+            }
+            CollectionSpec::DocumentKind(kind) => {
+                let mut out = Vec::new();
+                for (path, tag, _prefix, _ns) in self.scoped_descendants(None) {
+                    let matched = match kind.as_str() {
+                        "forms" => tag == "form",
+                        "images" => tag == "img",
+                        "scripts" => tag == "script",
+                        "embeds" | "plugins" => tag == "embed",
+                        "links" => (tag == "a" || tag == "area")
+                            && self.with_element(&path, |e| {
+                                e.get_attr("href").is_some()
+                            }).unwrap_or(false),
+                        "anchors" => tag == "a"
+                            && self.with_element(&path, |e| {
+                                e.get_attr("name").is_some()
+                            }).unwrap_or(false),
+                        _ => false,
+                    };
+                    if matched {
+                        out.push(self.element_wrapper(&path));
+                    }
+                }
+                out
+            }
+        }
+    }
+
+    /// Descendant elements for a collection scope: None =
+    /// document (root included), Some(path) = element subtree
+    /// (root excluded).
+    fn scoped_descendants(&self, scope: Option<&str>)
+        -> Vec<(String, String, Option<String>, Option<String>)>
+    {
+        let this = match scope {
+            None => match self.document_obj.clone() {
+                Some(d) => Value::Object(d),
+                None => return Vec::new(),
+            },
+            Some(p) => {
+                // Build a throwaway wrapper value for dom_scope_of.
+                let o = Arc::new(Mutex::new(JsObject::new()));
+                o.lock().dom = Some(DomRef::Element(String::from(p)));
+                Value::Object(o)
+            }
+        };
+        descendant_elements(self, &this)
+    }
+
+    /// HTMLCollection named access: first element with matching
+    /// id (any namespace) or name (HTML namespace only).
+    /// Empty names are never supported.
+    fn collection_named(&mut self, spec: &CollectionSpec, prop: &str) -> Option<Value> {
+        if prop.is_empty() || !spec.is_html_collection() {
+            return None;
+        }
+        for entry in self.collection_entries(spec) {
+            let entry_path = match &entry {
+                Value::Object(o) => match &o.lock().dom {
+                    Some(DomRef::Element(p)) => Some(p.clone()),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(p) = entry_path {
+                let ns = self.element_namespace(&p);
+                let hit = self.with_element(&p, |e| {
+                    e.get_attr("id") == Some(prop)
+                        || (ns.as_deref()
+                                == Some("http://www.w3.org/1999/xhtml")
+                            && e.get_attr("name") == Some(prop))
+                }).unwrap_or(false);
+                if hit {
+                    return Some(entry);
+                }
+            }
+        }
+        None
+    }
+
+    fn collection_get(&mut self, spec: &CollectionSpec, prop: &str) -> Value {
+        // Own properties only; item/namedItem/forEach/... live
+        // on the interface prototype.
+        if prop == "length" {
+            return Value::Number(self.collection_entries(spec).len() as f64);
+        }
+        if let Some(i) = canonical_index(prop) {
+            let entries = self.collection_entries(spec);
+            return entries.get(i).cloned().unwrap_or(Value::Undefined);
+        }
+        if let Some(v) = self.collection_named(spec, prop) {
+            return v;
+        }
+        Value::Undefined
     }
 
     fn class_list_get(&mut self, path: &str, prop: &str) -> Value {
-        let classes = self.class_list(path);
+        // Own properties only; methods live on
+        // DOMTokenList.prototype.
         match prop {
-            "length" => Value::Number(classes.len() as f64),
-            "value" => Value::String(classes.join(" ")),
-            "add" => native_fn("add", 0, native_classlist_method),
-            "remove" => native_fn("remove", 1, native_classlist_method),
-            "toggle" => native_fn("toggle", 2, native_classlist_method),
-            "contains" => native_fn("contains", 3, native_classlist_method),
-            "replace" => native_fn("replace", 4, native_classlist_method),
-            "item" => native_fn("item", 5, native_classlist_method),
-            "toString" => native_fn("toString", 6, native_classlist_method),
-            "forEach" => native_fn("forEach", 7, native_classlist_method),
-            "entries" | "keys" | "values" => native_fn(prop, 8, native_classlist_method),
-            _ => {
-                if let Ok(i) = prop.parse::<usize>() {
-                    return classes.get(i).map(|c| Value::String(c.clone()))
-                        .unwrap_or(Value::Undefined);
-                }
-                Value::Undefined
-            }
+            "length" => Value::Number(self.class_list(path).len() as f64),
+            // value reflects the raw attribute, not the
+            // deduplicated serialization.
+            "value" => Value::String(self.class_attr_raw(path)),
+            _ => match canonical_index(prop) {
+                Some(i) => self.class_list(path).get(i)
+                    .map(|c| Value::String(c.clone()))
+                    .unwrap_or(Value::Undefined),
+                None => Value::Undefined,
+            },
         }
     }
 
@@ -18524,12 +20597,300 @@ impl JsContext {
     fn dataset_set(&mut self, path: &str, prop: &str, value: &Value) {
         let attr = alloc::format!("data-{}", css_prop_name(prop));
         if matches!(value, Value::Undefined | Value::Null) {
-            self.with_element_mut(path, |e| e.attributes.retain(|(k, _)| k != &attr));
+            self.remove_attr_mutating(path, &attr);
         } else {
             let v = value.to_string();
-            self.with_element_mut(path, |e| html::set_attr(e, &attr, &v));
+            self.set_attr_mutating(path, &attr, &v);
         }
+    }
+
+    /// Is `path` the registration target or (with subtree) a
+    /// descendant of it? Paths are "0/2/1" from the root (""),
+    /// or detached "d3/0".
+    fn mutation_target_matches(reg: &MutationRegistration, path: &str) -> bool {
+        if reg.target_path == path {
+            return true;
+        }
+        if !reg.subtree {
+            return false;
+        }
+        if reg.target_path.is_empty() {
+            // Document/root registration: everything in the
+            // document (not detached trees).
+            return !path.starts_with('d');
+        }
+        match path.strip_prefix(&reg.target_path) {
+            Some(rest) => rest.starts_with('/'),
+            None => false,
+        }
+    }
+
+    /// Namespace URI of the element at `path` (None = null
+    /// namespace). Parsed elements default to XHTML; svg/math
+    /// subtrees are approximated by tag.
+    fn element_namespace(&self, path: &str) -> Option<String> {
+        self.with_element(path, |e| {
+            if e.namespace_null {
+                None
+            } else if let Some(ns) = &e.namespace {
+                Some(ns.clone())
+            } else if e.tag == "svg" {
+                Some(String::from("http://www.w3.org/2000/svg"))
+            } else if e.tag == "math" {
+                Some(String::from("http://www.w3.org/1998/Math/MathML"))
+            } else {
+                Some(String::from("http://www.w3.org/1999/xhtml"))
+            }
+        }).flatten()
+    }
+
+    fn is_html_element(&self, path: &str) -> bool {
+        self.element_namespace(path).as_deref()
+            == Some("http://www.w3.org/1999/xhtml")
+    }
+
+    /// Attribute name as stored: HTML elements in an HTML
+    /// document lowercase attribute names in the
+    /// get/set/remove/hasAttribute APIs.
+    fn html_attr_name(&self, path: &str, name: &str) -> String {
+        if self.is_html_element(path) {
+            name.to_ascii_lowercase()
+        } else {
+            String::from(name)
+        }
+    }
+
+    fn all_child_wrappers(&mut self, parent_path: &str) -> Vec<Value> {
+        if self.mutation_observers.is_empty() {
+            return Vec::new();
+        }
+        let len = self.with_element(parent_path, |e| e.children.len())
+            .unwrap_or(0);
+        let mut out = Vec::new();
+        for i in 0..len {
+            if let Some(w) = self.child_wrapper_at(parent_path, i) {
+                out.push(w);
+            }
+        }
+        out
+    }
+
+    /// Wrapper for the raw child at `idx` of `parent_path`
+    /// (element or text; comments approximate as text).
+    fn child_wrapper_at(&mut self, parent_path: &str, idx: usize) -> Option<Value> {
+        let is_text = self.with_element(parent_path, |e| {
+            e.children.get(idx).map(|n| !matches!(n, html::Node::Element(_)))
+        }).flatten()?;
+        let p = child_path(parent_path, idx);
+        Some(if is_text {
+            self.text_wrapper(&p)
+        } else {
+            self.element_wrapper(&p)
+        })
+    }
+
+    /// Queue a mutation record for every interested observer.
+    /// `kind` is "childList" / "attributes" / "characterData";
+    /// old_value is included only for observers that asked.
+    fn queue_mutation(&mut self, kind: &str, target_path: &str,
+                      mut record: MutationRecordData) {
+        if self.mutation_observers.is_empty() {
+            return;
+        }
+        let mut schedule: Vec<u64> = Vec::new();
+        for obs in self.mutation_observers.iter_mut() {
+            let mut interested = false;
+            let mut want_old = false;
+            for reg in &obs.registrations {
+                let kind_ok = match kind {
+                    "childList" => reg.child_list,
+                    "attributes" => reg.attributes
+                        && match (&reg.attribute_filter, &record.attribute_name) {
+                            (Some(filter), Some(name)) => filter.iter().any(|f| f == name),
+                            _ => true,
+                        },
+                    _ => reg.character_data,
+                };
+                if kind_ok && Self::mutation_target_matches(reg, target_path) {
+                    interested = true;
+                    if (kind == "attributes" && reg.attribute_old_value)
+                        || (kind == "characterData" && reg.character_data_old_value)
+                    {
+                        want_old = true;
+                    }
+                }
+            }
+            if interested {
+                let mut rec = record.clone();
+                if !want_old {
+                    rec.old_value = None;
+                }
+                obs.records.push(rec);
+                if !obs.scheduled {
+                    obs.scheduled = true;
+                    schedule.push(obs.id);
+                }
+            }
+        }
+        let _ = &mut record;
+        for id in schedule {
+            self.microtasks.push_back(Microtask::MutationDelivery { observer_id: id });
+        }
+    }
+
+    fn queue_attribute_mutation(&mut self, path: &str, name: &str,
+                                namespace: Option<String>,
+                                old_value: Option<String>) {
+        if self.mutation_observers.is_empty() {
+            return;
+        }
+        let target = self.element_wrapper(path);
+        self.queue_mutation("attributes", path, MutationRecordData {
+            type_: String::from("attributes"),
+            target,
+            added: Vec::new(),
+            removed: Vec::new(),
+            previous_sibling: None,
+            next_sibling: None,
+            attribute_name: Some(String::from(name)),
+            attribute_namespace: namespace,
+            old_value,
+        });
+    }
+
+    fn queue_child_list_mutation(&mut self, parent_path: &str,
+                                 added: Vec<Value>, removed: Vec<Value>,
+                                 previous_sibling: Option<Value>,
+                                 next_sibling: Option<Value>) {
+        if self.mutation_observers.is_empty()
+            || (added.is_empty() && removed.is_empty())
+        {
+            return;
+        }
+        let target = if parent_path.is_empty() {
+            match self.document_obj.clone() {
+                Some(d) => Value::Object(d),
+                None => self.element_wrapper(parent_path),
+            }
+        } else {
+            self.element_wrapper(parent_path)
+        };
+        self.queue_mutation("childList", parent_path, MutationRecordData {
+            type_: String::from("childList"),
+            target,
+            added,
+            removed,
+            previous_sibling,
+            next_sibling,
+            attribute_name: None,
+            attribute_namespace: None,
+            old_value: None,
+        });
+    }
+
+    fn queue_character_data_mutation(&mut self, path: &str,
+                                     old_value: String, target: Value) {
+        if self.mutation_observers.is_empty() {
+            return;
+        }
+        self.queue_mutation("characterData", path, MutationRecordData {
+            type_: String::from("characterData"),
+            target,
+            added: Vec::new(),
+            removed: Vec::new(),
+            previous_sibling: None,
+            next_sibling: None,
+            attribute_name: None,
+            attribute_namespace: None,
+            old_value: Some(old_value),
+        });
+    }
+
+    /// Set an attribute, queueing the mutation record (old
+    /// value captured first). Returns the old value.
+    fn set_attr_mutating(&mut self, path: &str, name: &str, value: &str) -> Option<String> {
+        let old = self.with_element(path, |e| {
+            e.get_attr(name).map(String::from)
+        }).flatten();
+        self.queue_attribute_mutation(path, name, None, old.clone());
+        let v = String::from(value);
+        self.with_element_mut(path, |e| {
+            html::set_attr(e, name, &v);
+            e.attr_namespaces.retain(|(q, _, _)| q != name);
+        });
         self.needs_rerender = true;
+        old
+    }
+
+    /// Remove an attribute if present, queueing the record.
+    fn remove_attr_mutating(&mut self, path: &str, name: &str) -> Option<String> {
+        let old = self.with_element(path, |e| {
+            e.get_attr(name).map(String::from)
+        }).flatten();
+        if old.is_some() {
+            self.queue_attribute_mutation(path, name, None, old.clone());
+            self.with_element_mut(path, |e| {
+                e.attributes.retain(|(k, _)| k != name);
+                e.attr_namespaces.retain(|(q, _, _)| q != name);
+            });
+            self.needs_rerender = true;
+        }
+        old
+    }
+
+    fn mutation_record_value(&mut self, rec: &MutationRecordData) -> Value {
+        let o = Arc::new(Mutex::new(JsObject::new()));
+        {
+            let mut b = o.lock();
+            b.ctor = Some(String::from("MutationRecord"));
+            b.set("type", Value::String(rec.type_.clone()));
+            b.set("target", rec.target.clone());
+            b.set("addedNodes", self.collection_wrapper(
+                CollectionSpec::Snapshot(rec.added.clone())));
+            b.set("removedNodes", self.collection_wrapper(
+                CollectionSpec::Snapshot(rec.removed.clone())));
+            b.set("previousSibling",
+                rec.previous_sibling.clone().unwrap_or(Value::Null));
+            b.set("nextSibling",
+                rec.next_sibling.clone().unwrap_or(Value::Null));
+            b.set("attributeName", match &rec.attribute_name {
+                Some(n) => Value::String(n.clone()),
+                None => Value::Null,
+            });
+            b.set("attributeNamespace", match &rec.attribute_namespace {
+                Some(n) => Value::String(n.clone()),
+                None => Value::Null,
+            });
+            b.set("oldValue", match &rec.old_value {
+                Some(v) => Value::String(v.clone()),
+                None => Value::Null,
+            });
+        }
+        Value::Object(o)
+    }
+
+    fn deliver_mutations(&mut self, observer_id: u64) {
+        let (callback, observer_obj, records) = {
+            let Some(obs) = self.mutation_observers.iter_mut()
+                .find(|o| o.id == observer_id)
+            else {
+                return;
+            };
+            obs.scheduled = false;
+            if obs.records.is_empty() {
+                return;
+            }
+            (obs.callback.clone(), obs.observer_obj.clone(),
+             core::mem::take(&mut obs.records))
+        };
+        let values: Vec<Value> = records.iter()
+            .map(|r| self.mutation_record_value(r)).collect();
+        if let Err(JsErr::Throw(v)) = self.call_value(
+            &callback, observer_obj.clone(),
+            vec![make_array(values), observer_obj],
+        ) {
+            self.log(&alloc::format!("Uncaught {}", v.to_string()));
+        }
     }
 
     fn text_wrapper(&mut self, path: &str) -> Value {
@@ -18553,6 +20914,7 @@ impl JsContext {
         if let Some((parent, idx)) = split_parent_index(path) {
             return self.with_element(&parent, |p| match p.children.get(idx) {
                 Some(html::Node::Text(t)) => t.clone(),
+                Some(html::Node::Comment(t)) => t.clone(),
                 _ => String::new(),
             })
             .unwrap_or_default();
@@ -18561,26 +20923,59 @@ impl JsContext {
     }
 
     fn text_node_set(&mut self, path: &str, text: &str) {
-        let is_detached_text = self.with_element(path, |e| e.tag == "#text")
-            .unwrap_or(false);
-        if is_detached_text {
+        if !self.mutation_observers.is_empty() {
+            let old = self.text_node_text(path);
+            if old != text {
+                let target = self.text_wrapper(path);
+                let path_owned = String::from(path);
+                self.queue_character_data_mutation(&path_owned, old, target);
+            }
+        }
+        let detached_tag = self.with_element(path, |e| e.tag.clone())
+            .filter(|t| t == "#text" || t == "#comment" || t == "#pi");
+        if detached_tag.is_some() {
             let t = String::from(text);
-            self.with_element_mut(path, |e| html::set_text_content(e, &t));
+            self.with_element_mut(path, |e| {
+                e.children = alloc::vec![html::Node::Text(t)];
+            });
         } else if let Some((parent, idx)) = split_parent_index(path) {
             let t = String::from(text);
             self.with_element_mut(&parent, |p| {
                 if idx < p.children.len() {
-                    p.children[idx] = html::Node::Text(t);
+                    p.children[idx] = match &p.children[idx] {
+                        html::Node::Comment(_) => html::Node::Comment(t),
+                        _ => html::Node::Text(t),
+                    };
                 }
             });
         }
         self.needs_rerender = true;
     }
 
+    /// Is the text-node wrapper at `path` a comment?
+    fn is_comment_path(&self, path: &str) -> bool {
+        if let Some(tag) = self.with_element(path, |e| e.tag.clone()) {
+            if tag == "#comment" {
+                return true;
+            }
+            if tag == "#text" {
+                return false;
+            }
+        }
+        if let Some((parent, idx)) = split_parent_index(path) {
+            return self.with_element(&parent, |p| {
+                matches!(p.children.get(idx), Some(html::Node::Comment(_)))
+            }).unwrap_or(false);
+        }
+        false
+    }
+
     fn text_node_get(&mut self, path: &str, prop: &str) -> Option<Value> {
+        let is_comment = self.is_comment_path(path);
         let v = match prop {
-            "nodeType" => Value::Number(3.0),
-            "nodeName" => Value::String(String::from("#text")),
+            "nodeType" => Value::Number(if is_comment { 8.0 } else { 3.0 }),
+            "nodeName" => Value::String(String::from(
+                if is_comment { "#comment" } else { "#text" })),
             "textContent" | "nodeValue" | "data" => {
                 Value::String(self.text_node_text(path))
             }
@@ -18605,13 +21000,60 @@ impl JsContext {
             "remove" => native_fn("remove", 0, native_text_node_method),
             "cloneNode" => native_fn("cloneNode", 1, native_text_node_method),
             "splitText" => native_fn("splitText", 2, native_text_node_method),
+            "appendData" => native_fn("appendData", 0, native_character_data_method),
+            "insertData" => native_fn("insertData", 1, native_character_data_method),
+            "deleteData" => native_fn("deleteData", 2, native_character_data_method),
+            "replaceData" => native_fn("replaceData", 3, native_character_data_method),
+            "substringData" => native_fn("substringData", 4, native_character_data_method),
+            "before" => native_fn("before", 36, native_dom_method),
+            "after" => native_fn("after", 37, native_dom_method),
+            "replaceWith" => native_fn("replaceWith", 35, native_dom_method),
+            "appendChild" => native_fn("appendChild", 6, native_dom_method),
+            "insertBefore" => native_fn("insertBefore", 33, native_dom_method),
+            "removeChild" => native_fn("removeChild", 7, native_dom_method),
+            "replaceChild" => native_fn("replaceChild", 34, native_dom_method),
+            "hasChildNodes" => native_fn("hasChildNodes", 54, native_dom_method),
+            "contains" => native_fn("contains", 53, native_dom_method),
+            "wholeText" => {
+                if is_comment {
+                    return None;
+                }
+                // Concatenate adjacent text siblings.
+                let mut out = String::new();
+                if let Some((parent, idx)) = split_parent_index(path) {
+                    let texts = self.with_element(&parent, |p| {
+                        p.children.iter().map(|c| match c {
+                            html::Node::Text(t) => Some(t.clone()),
+                            _ => None,
+                        }).collect::<Vec<_>>()
+                    }).unwrap_or_default();
+                    let mut start = idx;
+                    while start > 0 && texts.get(start - 1)
+                        .map(|t| t.is_some()).unwrap_or(false)
+                    {
+                        start -= 1;
+                    }
+                    let mut i = start;
+                    while let Some(Some(t)) = texts.get(i) {
+                        out.push_str(t);
+                        i += 1;
+                    }
+                    Value::String(out)
+                } else {
+                    Value::String(self.text_node_text(path))
+                }
+            }
             "addEventListener" => native_fn("addEventListener", 12, native_dom_method),
             "removeEventListener" => native_fn("removeEventListener", 13, native_dom_method),
             "compareDocumentPosition" => native_fn("compareDocumentPosition", 80, native_dom_method),
             "getRootNode" => native_fn("getRootNode", 81, native_dom_method),
             "normalize" => native_fn("normalize", 82, native_dom_method),
             "isEqualNode" => native_fn("isEqualNode", 83, native_dom_method),
-            "childNodes" => make_array(vec![]),
+            "childNodes" => self.collection_wrapper(
+                CollectionSpec::Snapshot(Vec::new())),
+            "children" => self.collection_wrapper(
+                CollectionSpec::Snapshot(Vec::new())),
+            "childElementCount" => Value::Number(0.0),
             "firstChild" | "lastChild" => Value::Null,
             "baseURI" => Value::String(self.base_url.clone()),
             "ELEMENT_NODE" => Value::Number(1.0),
@@ -18645,6 +21087,242 @@ impl JsContext {
     }
 }
 
+/// DOM Name production as browsers enforce it for
+/// createElement/createElementNS: NameStartChar is a letter,
+/// '_' or ':' or non-ASCII; NameChar adds digits, '-', '.'
+/// and (per WPT) '}' and '<' inside the name.
+fn is_xml_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_alphabetic() || c == '_' || c == ':'
+            || (c as u32) >= 0x80 => {}
+        _ => return false,
+    }
+    chars.all(|c| c.is_alphanumeric()
+        || matches!(c, '-' | '.' | '_' | ':' | '}' | '<')
+        || (c as u32) >= 0x80)
+}
+
+/// Validate (namespace, qualifiedName) per DOM "validate and
+/// extract"; returns (prefix, localName). The prefix itself is
+/// only checked for emptiness and NameChars ("0:a" is valid);
+/// the local part must match the Name production.
+fn validate_qualified_name(ctx: &JsContext, ns: &Value, qualified: &str)
+    -> Result<(Option<String>, String), JsErr>
+{
+    let invalid = |ctx: &JsContext| ctx.dom_exception("InvalidCharacterError",
+        String::from("The string did not match the expected pattern."));
+    if qualified.is_empty() {
+        return Err(invalid(ctx));
+    }
+    let (prefix, local) = match qualified.split_once(':') {
+        Some((p, l)) => {
+            if p.is_empty() || l.is_empty()
+                || !p.chars().all(|c| c.is_alphanumeric()
+                    || matches!(c, '-' | '.' | '_' | ':' | '}' | '<')
+                    || (c as u32) >= 0x80)
+            {
+                return Err(invalid(ctx));
+            }
+            (Some(String::from(p)), String::from(l))
+        }
+        None => (None, String::from(qualified)),
+    };
+    if !is_xml_name(&local) {
+        return Err(invalid(ctx));
+    }
+    let ns_str: Option<String> = match ns {
+        Value::Null | Value::Undefined => None,
+        other => {
+            let v = other.to_string();
+            if v.is_empty() { None } else { Some(v) }
+        }
+    };
+    if prefix.is_some() && ns_str.is_none() {
+        return Err(ctx.dom_exception("NamespaceError",
+            String::from("The namespace is empty but the prefix is not.")));
+    }
+    if prefix.as_deref() == Some("xml")
+        && ns_str.as_deref() != Some("http://www.w3.org/XML/1998/namespace")
+    {
+        return Err(ctx.dom_exception("NamespaceError",
+            String::from("The prefix 'xml' must be bound to the XML namespace.")));
+    }
+    if (qualified == "xmlns" || prefix.as_deref() == Some("xmlns"))
+        && ns_str.as_deref() != Some("http://www.w3.org/2000/xmlns/")
+    {
+        return Err(ctx.dom_exception("NamespaceError",
+            String::from("The prefix 'xmlns' must be bound to the xmlns namespace.")));
+    }
+    if ns_str.as_deref() == Some("http://www.w3.org/2000/xmlns/")
+        && qualified != "xmlns" && prefix.as_deref() != Some("xmlns")
+    {
+        return Err(ctx.dom_exception("NamespaceError",
+            String::from("The xmlns namespace must be bound to the 'xmlns' prefix.")));
+    }
+    Ok((prefix, local))
+}
+
+/// NodeList/HTMLCollection methods: item (0), namedItem (1),
+/// forEach (2), entries (3), keys (4), values (5).
+fn native_collection_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let spec = match &this {
+        Value::Object(o) => match &o.lock().dom {
+            Some(DomRef::Collection(spec)) => spec.clone(),
+            _ => return Err(ctx.throw_error("TypeError",
+                String::from("Collection method called on a non-collection"))),
+        },
+        _ => return Err(ctx.throw_error("TypeError",
+            String::from("Collection method called on a non-collection"))),
+    };
+    let entries = ctx.collection_entries(&spec);
+    let v = match kind {
+        0 => {
+            let n = arg_num(&args, 0, 0.0);
+            let i = if n.is_nan() || n.is_infinite() {
+                0u32
+            } else {
+                (trunc_f64(n) as i64).rem_euclid(4294967296) as u32
+            };
+            entries.get(i as usize).cloned().unwrap_or(Value::Null)
+        }
+        1 => {
+            let name = arg_str(&args, 0);
+            ctx.collection_named(&spec, &name).unwrap_or(Value::Null)
+        }
+        2 => {
+            let f = args.first().cloned().unwrap_or(Value::Undefined);
+            if !matches!(f, Value::Function(_)) {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("forEach callback is not a function")));
+            }
+            let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
+            for (i, entry) in entries.iter().enumerate() {
+                ctx.call_value(&f, this_arg.clone(), vec![
+                    entry.clone(), Value::Number(i as f64), this.clone()])?;
+            }
+            Value::Undefined
+        }
+        3 => make_live_iterator(spec, 2),
+        4 => make_live_iterator(spec, 1),
+        _ => make_live_iterator(spec, 0),
+    };
+    Ok(v)
+}
+
+/// Symbol.iterator method: drains iterable_values(this).
+fn native_symbol_iterator(ctx: &mut JsContext, _kind: u32, this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
+    if let Value::Object(o) = &this {
+        match &o.lock().dom {
+            Some(DomRef::Collection(spec)) => {
+                return Ok(make_live_iterator(spec.clone(), 0));
+            }
+            Some(DomRef::ClassList(path)) => {
+                return Ok(make_live_class_list_iterator(path.clone(), 0));
+            }
+            _ => {}
+        }
+    }
+    Ok(make_iterator(ctx.iterable_values(&this)))
+}
+
+/// MutationObserver methods: observe (0), disconnect (1),
+/// takeRecords (2).
+fn native_mutation_observer_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let id = match &this {
+        Value::Object(o) => match o.lock().get("__observer_id") {
+            Value::Number(n) => n as u64,
+            _ => return Err(ctx.throw_error("TypeError",
+                String::from("MutationObserver method called on a non-MutationObserver"))),
+        },
+        _ => return Err(ctx.throw_error("TypeError",
+            String::from("MutationObserver method called on a non-MutationObserver"))),
+    };
+    match kind {
+        0 => {
+            // observe(target, options)
+            let target = args.first().cloned().unwrap_or(Value::Undefined);
+            let target_path = match &target {
+                Value::Object(o) => match &o.lock().dom {
+                    Some(DomRef::Element(p)) => p.clone(),
+                    Some(DomRef::TextNode(p)) => p.clone(),
+                    Some(DomRef::Document) => String::new(),
+                    _ => return Err(ctx.throw_error("TypeError",
+                        String::from("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'"))),
+                },
+                _ => return Err(ctx.throw_error("TypeError",
+                    String::from("Failed to execute 'observe' on 'MutationObserver': parameter 1 is not of type 'Node'"))),
+            };
+            let options = args.get(1).cloned().unwrap_or(Value::Undefined);
+            if !matches!(options, Value::Object(_)) {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("Failed to execute 'observe' on 'MutationObserver': parameter 2 is not of type 'MutationObserverInit'")));
+            }
+            let flag = |ctx: &mut JsContext, name: &str| -> bool {
+                matches!(ctx.get_member(&options, name), Ok(Value::Boolean(true)))
+            };
+            let attribute_filter = match ctx.get_member(&options, "attributeFilter") {
+                Ok(Value::Array(a)) => Some(
+                    a.lock().iter().map(|v| v.to_string()).collect::<Vec<String>>()),
+                _ => None,
+            };
+            let mut reg = MutationRegistration {
+                target_path: target_path.clone(),
+                child_list: flag(ctx, "childList"),
+                attributes: flag(ctx, "attributes"),
+                character_data: flag(ctx, "characterData"),
+                subtree: flag(ctx, "subtree"),
+                attribute_old_value: flag(ctx, "attributeOldValue"),
+                character_data_old_value: flag(ctx, "characterDataOldValue"),
+                attribute_filter,
+            };
+            if reg.attribute_old_value || reg.attribute_filter.is_some() {
+                reg.attributes = true;
+            }
+            if reg.character_data_old_value {
+                reg.character_data = true;
+            }
+            if !reg.child_list && !reg.attributes && !reg.character_data {
+                return Err(ctx.throw_error("TypeError",
+                    String::from("Failed to execute 'observe' on 'MutationObserver': The options object must set at least one of 'attributes', 'characterData', or 'childList' to true.")));
+            }
+            if let Some(obs) = ctx.mutation_observers.iter_mut().find(|o| o.id == id) {
+                obs.registrations.retain(|r| r.target_path != target_path);
+                obs.registrations.push(reg);
+            }
+            Ok(Value::Undefined)
+        }
+        1 => {
+            if let Some(obs) = ctx.mutation_observers.iter_mut().find(|o| o.id == id) {
+                obs.registrations.clear();
+                obs.records.clear();
+            }
+            Ok(Value::Undefined)
+        }
+        _ => {
+            let records = match ctx.mutation_observers.iter_mut().find(|o| o.id == id) {
+                Some(obs) => core::mem::take(&mut obs.records),
+                None => Vec::new(),
+            };
+            let values: Vec<Value> = records.iter()
+                .map(|r| ctx.mutation_record_value(r)).collect();
+            Ok(make_array(values))
+        }
+    }
+}
+
+fn validate_token(ctx: &JsContext, tok: &str) -> Result<(), JsErr> {
+    if tok.is_empty() {
+        return Err(ctx.dom_exception("SyntaxError",
+            String::from("The token provided must not be empty.")));
+    }
+    if tok.chars().any(|c| matches!(c, ' ' | '\t' | '\n' | '\x0c' | '\r')) {
+        return Err(ctx.dom_exception("InvalidCharacterError",
+            alloc::format!("The token provided ('{}') contains HTML space characters, which are not valid in tokens.", tok)));
+    }
+    Ok(())
+}
+
 fn native_classlist_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let path = match &this {
         Value::Object(o) => match &o.lock().dom {
@@ -18654,43 +21332,92 @@ fn native_classlist_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
         _ => return Ok(Value::Undefined),
     };
     let mut classes = ctx.class_list(&path);
+    // DOMTokenList update steps: serialize the token set into
+    // the attribute (add/remove do this even when the set did
+    // not change, normalising duplicates/spacing), except
+    // when there is no attribute and the set is empty.
+    // toggle() with a force matching current presence is the
+    // exception: it returns without running update.
+    macro_rules! update {
+        () => {
+            let has_attr = ctx.with_element(&path, |e| {
+                e.get_attr("class").is_some()
+            }).unwrap_or(false);
+            if has_attr || !classes.is_empty() {
+                ctx.set_class_list(&path, &classes);
+            }
+        };
+    }
     let v = match kind {
         0 => {
-            for a in &args {
-                let c = a.to_string();
-                if !c.is_empty() && !classes.contains(&c) {
+            // add(...tokens): validate all before mutating.
+            let toks: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            for t in &toks { validate_token(ctx, t)?; }
+            for c in toks {
+                if !classes.contains(&c) {
                     classes.push(c);
                 }
             }
-            ctx.set_class_list(&path, &classes);
+            update!();
             Value::Undefined
         }
         1 => {
-            for a in &args {
-                let c = a.to_string();
-                classes.retain(|x| x != &c);
+            let toks: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            for t in &toks { validate_token(ctx, t)?; }
+            for c in &toks {
+                classes.retain(|x| x != c);
             }
-            ctx.set_class_list(&path, &classes);
+            update!();
             Value::Undefined
         }
         2 => {
             let c = arg_str(&args, 0);
+            validate_token(ctx, &c)?;
             let has = classes.contains(&c);
-            let want = args.get(1).map(|v| v.is_truthy()).unwrap_or(!has);
+            let force = args.get(1).map(|v| v.is_truthy());
+            if let Some(want) = force {
+                if want == has {
+                    // No-op force toggle: no update steps, the
+                    // raw attribute (spacing/duplicates) stays.
+                    return Ok(Value::Boolean(want));
+                }
+            }
+            let want = force.unwrap_or(!has);
             if want && !has {
                 classes.push(c);
             } else if !want && has {
                 classes.retain(|x| x != &c);
             }
-            ctx.set_class_list(&path, &classes);
+            update!();
             Value::Boolean(want)
         }
         3 => Value::Boolean(classes.contains(&arg_str(&args, 0))),
         4 => {
             let old = arg_str(&args, 0);
             let new = arg_str(&args, 1);
+            // Empty-token SyntaxError precedes whitespace
+            // InvalidCharacterError for replace().
+            if old.is_empty() || new.is_empty() {
+                return Err(ctx.dom_exception("SyntaxError",
+                    String::from("The token provided must not be empty.")));
+            }
+            validate_token(ctx, &old)?;
+            validate_token(ctx, &new)?;
             if let Some(pos) = classes.iter().position(|x| x == &old) {
+                // Replace in place, then the token set dedupes
+                // keeping first occurrence ("c b a" c->a = "a b").
                 classes[pos] = new;
+                let mut seen: Vec<String> = Vec::new();
+                classes.retain(|c| {
+                    if seen.contains(c) {
+                        false
+                    } else {
+                        seen.push(c.clone());
+                        true
+                    }
+                });
+                // replace() returning true always writes, even
+                // when old == new (mutation record expected).
                 ctx.set_class_list(&path, &classes);
                 Value::Boolean(true)
             } else {
@@ -18698,21 +21425,110 @@ fn native_classlist_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
             }
         }
         5 => {
-            let i = arg_num(&args, 0, 0.0) as usize;
-            classes.get(i).map(|c| Value::String(c.clone())).unwrap_or(Value::Null)
+            // WebIDL unsigned long: -1 -> 4294967295.
+            let n = arg_num(&args, 0, 0.0);
+            let i = if n.is_nan() || n.is_infinite() {
+                0u32
+            } else {
+                (trunc_f64(n) as i64).rem_euclid(4294967296) as u32
+            };
+            classes.get(i as usize)
+                .map(|c| Value::String(c.clone())).unwrap_or(Value::Null)
         }
-        6 => Value::String(classes.join(" ")),
+        6 => Value::String(ctx.class_attr_raw(&path)),
         7 => {
             let f = args.first().cloned().unwrap_or(Value::Undefined);
+            let this_arg = args.get(1).cloned().unwrap_or(Value::Undefined);
             for (i, c) in classes.iter().enumerate() {
-                ctx.call_value(&f, Value::Undefined, vec![
+                ctx.call_value(&f, this_arg.clone(), vec![
                     Value::String(c.clone()), Value::Number(i as f64), this.clone()])?;
             }
             Value::Undefined
         }
-        _ => make_iterator(classes.iter().map(|c| Value::String(c.clone())).collect()),
+        8 => make_iterator(classes.iter().enumerate()
+            .map(|(i, c)| make_array(vec![
+                Value::Number(i as f64), Value::String(c.clone())]))
+            .collect()),
+        9 => make_iterator((0..classes.len())
+            .map(|i| Value::Number(i as f64)).collect()),
+        _ => make_iterator(classes.iter()
+            .map(|c| Value::String(c.clone())).collect()),
     };
     Ok(v)
+}
+
+/// CharacterData methods: appendData (0), insertData (1),
+/// deleteData (2), replaceData (3), substringData (4).
+/// Offsets/counts are UTF-16 code units.
+fn native_character_data_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let path = match &this {
+        Value::Object(o) => match &o.lock().dom {
+            Some(DomRef::TextNode(p)) => p.clone(),
+            Some(DomRef::Element(p)) => p.clone(),
+            _ => return Err(ctx.throw_error("TypeError",
+                String::from("CharacterData method on non-CharacterData"))),
+        },
+        _ => return Err(ctx.throw_error("TypeError",
+            String::from("CharacterData method on non-CharacterData"))),
+    };
+    let text = ctx.text_node_text(&path);
+    let mut units: Vec<u16> = text.encode_utf16().collect();
+    let len = units.len();
+    let to_offset = |v: &Value| -> usize {
+        let n = v.to_number();
+        if n.is_nan() || n.is_infinite() {
+            0
+        } else {
+            (trunc_f64(n) as i64).rem_euclid(4294967296) as usize
+        }
+    };
+    let index_size = |ctx: &mut JsContext| ctx.dom_exception(
+        "IndexSizeError",
+        String::from("The index is not in the allowed range."));
+    match kind {
+        0 => {
+            let data = arg_str(&args, 0);
+            units.extend(data.encode_utf16());
+        }
+        1 => {
+            let offset = to_offset(args.first().unwrap_or(&Value::Undefined));
+            if offset > len {
+                return Err(index_size(ctx));
+            }
+            let data: Vec<u16> = arg_str(&args, 1).encode_utf16().collect();
+            for (i, u) in data.iter().enumerate() {
+                units.insert(offset + i, *u);
+            }
+        }
+        2 | 3 => {
+            let offset = to_offset(args.first().unwrap_or(&Value::Undefined));
+            if offset > len {
+                return Err(index_size(ctx));
+            }
+            let count = to_offset(args.get(1).unwrap_or(&Value::Undefined));
+            let end = (offset + count).min(len);
+            units.drain(offset..end);
+            if kind == 3 {
+                let data: Vec<u16> =
+                    arg_str(&args, 2).encode_utf16().collect();
+                for (i, u) in data.iter().enumerate() {
+                    units.insert(offset + i, *u);
+                }
+            }
+        }
+        _ => {
+            let offset = to_offset(args.first().unwrap_or(&Value::Undefined));
+            if offset > len {
+                return Err(index_size(ctx));
+            }
+            let count = to_offset(args.get(1).unwrap_or(&Value::Undefined));
+            let end = (offset + count).min(len);
+            return Ok(Value::String(
+                String::from_utf16_lossy(&units[offset..end])));
+        }
+    }
+    ctx.text_node_set(&path, &String::from_utf16_lossy(&units));
+    Ok(Value::Undefined)
 }
 
 fn native_text_node_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
@@ -18728,19 +21544,45 @@ fn native_text_node_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
         0 => {
             // remove()
             if let Some((parent, idx)) = split_parent_index(&path) {
-                ctx.with_element_mut(&parent, |p| {
-                    if idx < p.children.len() {
+                let is_comment = ctx.is_comment_path(&path);
+                let data = ctx.text_node_text(&path);
+                let removed = ctx.child_wrapper_at(&parent, idx)
+                    .map(|w| vec![w]).unwrap_or_default();
+                let prev = if idx > 0 {
+                    ctx.child_wrapper_at(&parent, idx - 1)
+                } else { None };
+                let next = ctx.child_wrapper_at(&parent, idx + 1);
+                let did = ctx.with_element_mut(&parent, |p| {
+                    if idx < p.children.len()
+                        && matches!(p.children[idx],
+                            html::Node::Text(_)
+                            | html::Node::Comment(_))
+                    {
                         p.children.remove(idx);
+                        true
+                    } else {
+                        false
                     }
-                });
-                ctx.needs_rerender = true;
+                }).unwrap_or(false);
+                if did {
+                    shift_sibling_wrappers(ctx, &parent, idx + 1, -1, None);
+                    ctx.queue_child_list_mutation(
+                        &parent, Vec::new(), removed, prev, next);
+                    detach_text_wrapper(ctx, &this, is_comment, data);
+                    ctx.needs_rerender = true;
+                }
             }
             Ok(Value::Undefined)
         }
         1 => {
             // cloneNode()
             let text = ctx.text_node_text(&path);
-            let mut elem = html::Element::new("#text");
+            let tag = if ctx.is_comment_path(&path) {
+                "#comment"
+            } else {
+                "#text"
+            };
+            let mut elem = html::Element::new(tag);
             elem.children.push(html::Node::Text(text));
             let id = ctx.next_detached;
             ctx.next_detached += 1;
@@ -18750,12 +21592,29 @@ fn native_text_node_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
         _ => {
             // splitText(offset): returns the new second node.
             let text = ctx.text_node_text(&path);
-            let chars: Vec<char> = text.chars().collect();
-            let offset = (arg_num(&args, 0, 0.0).max(0.0) as usize).min(chars.len());
-            let first: String = chars[..offset].iter().collect();
-            let second: String = chars[offset..].iter().collect();
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let n = arg_num(&args, 0, 0.0);
+            let offset = if n.is_nan() || n.is_infinite() {
+                0
+            } else {
+                (trunc_f64(n) as i64).rem_euclid(4294967296) as usize
+            };
+            if offset > units.len() {
+                return Err(ctx.dom_exception("IndexSizeError",
+                    String::from("The index is not in the allowed range.")));
+            }
+            let first = String::from_utf16_lossy(&units[..offset]);
+            let second = String::from_utf16_lossy(&units[offset..]);
             ctx.text_node_set(&path, &first);
-            if let Some((parent, idx)) = split_parent_index(&path) {
+            // In-tree text node: insert sibling after.
+            let in_tree = split_parent_index(&path).map(|(parent, idx)| {
+                ctx.with_element(&parent, |p| {
+                    matches!(p.children.get(idx),
+                        Some(html::Node::Text(_)))
+                }).unwrap_or(false)
+            }).unwrap_or(false);
+            if in_tree {
+                let (parent, idx) = split_parent_index(&path).unwrap();
                 let s = second.clone();
                 ctx.with_element_mut(&parent, |p| {
                     let at = (idx + 1).min(p.children.len());
@@ -18764,8 +21623,50 @@ fn native_text_node_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
                 ctx.needs_rerender = true;
                 return Ok(ctx.text_wrapper(&child_path(&parent, idx + 1)));
             }
-            Ok(Value::Null)
+            // Detached: new detached text node.
+            let mut elem = html::Element::new("#text");
+            elem.children.push(html::Node::Text(second));
+            let id = ctx.next_detached;
+            ctx.next_detached += 1;
+            ctx.detached.insert(id, elem);
+            Ok(ctx.element_wrapper(&alloc::format!("d{}", id)))
         }
+    }
+}
+
+/// Shift cached wrappers of siblings at index >= `from` in
+/// `parent` by `delta` after an insertion/removal, so their
+/// paths stay pointing at the same nodes. `exclude` is a path
+/// whose wrapper must not move (the node being inserted).
+fn shift_sibling_wrappers(ctx: &mut JsContext, parent: &str,
+                          from: usize, delta: i64,
+                          exclude: Option<&str>) {
+    if delta == 0 {
+        return;
+    }
+    // Distinct sibling indices present in the wrapper cache.
+    let mut indices: Vec<usize> = Vec::new();
+    for key in ctx.wrappers.keys() {
+        let bare = key.strip_prefix("text:").unwrap_or(key);
+        let path = bare.split('#').next().unwrap_or(bare);
+        if let Some((pp, idx)) = split_parent_index(path) {
+            if pp == parent && idx >= from && !indices.contains(&idx) {
+                indices.push(idx);
+            }
+        }
+    }
+    indices.sort_unstable();
+    if delta > 0 {
+        indices.reverse();
+    }
+    for idx in indices {
+        let old_path = child_path(parent, idx);
+        if Some(old_path.as_str()) == exclude {
+            continue;
+        }
+        let new_idx = (idx as i64 + delta) as usize;
+        let new_path = child_path(parent, new_idx);
+        rekey_wrappers(ctx, &old_path, &new_path);
     }
 }
 
@@ -18778,6 +21679,9 @@ fn native_text_node_method(ctx: &mut JsContext, kind: u32, this: Value, args: Ve
 fn take_node(ctx: &mut JsContext, value: &Value) -> Option<(Vec<html::Node>, Option<Value>)> {
     match value {
         Value::String(s) => Some((vec![html::Node::Text(s.clone())], None)),
+        v if !is_dom_node(v) => {
+            Some((vec![html::Node::Text(v.to_string())], None))
+        }
         Value::Object(o) => {
             let dom = o.lock().dom.clone();
             match dom {
@@ -18785,8 +21689,12 @@ fn take_node(ctx: &mut JsContext, value: &Value) -> Option<(Vec<html::Node>, Opt
                     let elem = take_element_out(ctx, &path)?;
                     if elem.tag == "#document-fragment" {
                         Some((elem.children, None))
-                    } else if elem.tag == "#text" || elem.tag == "#comment" {
-                        Some((vec![html::Node::Text(html::text_content(&elem))], None))
+                    } else if elem.tag == "#text" {
+                        Some((vec![html::Node::Text(html::text_content(&elem))],
+                              Some(value.clone())))
+                    } else if elem.tag == "#comment" {
+                        Some((vec![html::Node::Comment(html::text_content(&elem))],
+                              Some(value.clone())))
                     } else {
                         Some((vec![html::Node::Element(elem)], Some(value.clone())))
                     }
@@ -18796,7 +21704,12 @@ fn take_node(ctx: &mut JsContext, value: &Value) -> Option<(Vec<html::Node>, Opt
                         let text = ctx.with_element_mut(&parent, |p| {
                             if idx < p.children.len() {
                                 match p.children.remove(idx) {
-                                    html::Node::Text(t) => Some(t),
+                                    html::Node::Text(t) => {
+                                        Some(html::Node::Text(t))
+                                    }
+                                    html::Node::Comment(t) => {
+                                        Some(html::Node::Comment(t))
+                                    }
                                     other => {
                                         p.children.insert(idx, other);
                                         None
@@ -18806,7 +21719,7 @@ fn take_node(ctx: &mut JsContext, value: &Value) -> Option<(Vec<html::Node>, Opt
                                 None
                             }
                         }).flatten()?;
-                        Some((vec![html::Node::Text(text)], None))
+                        Some((vec![text], Some(value.clone())))
                     } else {
                         None
                     }
@@ -18823,64 +21736,161 @@ fn take_node(ctx: &mut JsContext, value: &Value) -> Option<(Vec<html::Node>, Opt
 /// inserted. Wrapper paths of moved single elements are updated.
 fn dom_insert(ctx: &mut JsContext, parent_path: &str, index: Option<usize>,
               values: &[Value]) -> usize {
-    let mut insert_at = index;
-    let mut total = 0usize;
+    // Phase 1: convert nodes to a fragment — take every node
+    // out of its current parent first (spec order; moving
+    // several siblings in one call depends on it). The same
+    // node twice keeps only its last position.
+    let mut taken: Vec<(Vec<html::Node>, Option<Value>)> = Vec::new();
+    let mut removed_before_index = 0usize;
     for value in values {
-        // Same-parent move adjustment: removing a node before
-        // the insertion point shifts it left by one.
-        if let (Some(at), Value::Object(o)) = (insert_at, value) {
-            if let Some(DomRef::Element(child_path)) = o.lock().dom.clone() {
-                if let Some((cp, ci)) = split_parent_index(&child_path) {
-                    if cp == parent_path && ci < at {
-                        insert_at = Some(at - 1);
+        if let Some(pos) = taken.iter().position(|(_, w)| {
+            w.as_ref().map(|w| values_same_object(w, value))
+                .unwrap_or(false)
+        }) {
+            // Same node again: move its taken entry to the end
+            // (it is already out of the tree).
+            let entry = taken.remove(pos);
+            taken.push(entry);
+            continue;
+        }
+        if let (Some(at), Value::Object(o)) = (index, value) {
+            let dom = o.lock().dom.clone();
+            let child_p = match &dom {
+                Some(DomRef::Element(p)) => Some(p.clone()),
+                Some(DomRef::TextNode(p)) => Some(p.clone()),
+                _ => None,
+            };
+            if let Some(cp) = child_p {
+                if let Some((pp, ci)) = split_parent_index(&cp) {
+                    if pp == parent_path && ci < at {
+                        removed_before_index += 1;
                     }
                 }
             }
         }
-        let Some((nodes, wrapper)) = take_node(ctx, value) else {
-            continue;
-        };
-        let count = nodes.len();
-        let new_index = ctx.with_element_mut(parent_path, |parent| {
-            let at = insert_at.unwrap_or(parent.children.len())
-                .min(parent.children.len());
-            for (j, node) in nodes.into_iter().enumerate() {
-                parent.children.insert(at + j, node);
-            }
-            at
-        });
-        let Some(at) = new_index else {
-            continue;
-        };
-        if let Some(wrapper) = wrapper {
-            let new_path = child_path(parent_path, at);
-            if let Value::Object(o) = &wrapper {
-                // Extract old_path and drop the guard before
-                // rekeying: rekey_wrappers locks the same wrapper,
-                // and a scrutinee temporary guard would still be
-                // held across the if-let block (spin deadlock).
-                let old_path = match &o.lock().dom {
-                    Some(DomRef::Element(p)) => Some(p.clone()),
-                    _ => None,
-                };
-                if let Some(old_path) = old_path {
-                    rekey_wrappers(ctx, &old_path, &new_path);
+        if let Some(pair) = take_node(ctx, value) {
+            taken.push(pair);
+        }
+    }
+    let total: usize = taken.iter().map(|(n, _)| n.len()).sum();
+    if total == 0 {
+        return 0;
+    }
+    // Phase 2: insert all nodes at the (adjusted) index.
+    let parent_len = ctx.with_element(parent_path, |p| p.children.len())
+        .unwrap_or(0);
+    let at = match index {
+        Some(i) => i.saturating_sub(removed_before_index).min(parent_len),
+        None => parent_len,
+    };
+    shift_sibling_wrappers(ctx, parent_path, at, total as i64, None);
+    let mut wrappers_at: Vec<(usize, Value)> = Vec::new();
+    let mut offset = 0usize;
+    let mut all_nodes: Vec<html::Node> = Vec::new();
+    for (nodes, wrapper) in taken {
+        if let Some(w) = wrapper {
+            wrappers_at.push((offset, w));
+        }
+        offset += nodes.len();
+        all_nodes.extend(nodes);
+    }
+    let inserted = ctx.with_element_mut(parent_path, |parent| {
+        let at = at.min(parent.children.len());
+        for (j, node) in all_nodes.into_iter().enumerate() {
+            parent.children.insert(at + j, node);
+        }
+        at
+    });
+    let Some(at) = inserted else {
+        return 0;
+    };
+    // Phase 3: wrapper paths for inserted single nodes.
+    for (off, wrapper) in wrappers_at {
+        let new_path = child_path(parent_path, at + off);
+        if let Value::Object(o) = &wrapper {
+            let old_dom = o.lock().dom.clone();
+            let is_text = ctx.with_element(parent_path, |parent| {
+                matches!(parent.children.get(at + off),
+                    Some(html::Node::Text(_))
+                    | Some(html::Node::Comment(_)))
+            }).unwrap_or(false);
+            if is_text {
+                if let Some(DomRef::Element(old_path)) = &old_dom {
+                    ctx.wrappers.remove(old_path);
+                }
+                if let Some(DomRef::TextNode(old_path)) = &old_dom {
+                    ctx.wrappers.remove(
+                        &alloc::format!("text:{}", old_path));
+                }
+                o.lock().dom = Some(DomRef::TextNode(new_path.clone()));
+                ctx.wrappers.insert(
+                    alloc::format!("text:{}", new_path), o.clone());
+            } else {
+                if let Some(DomRef::Element(old_path)) = &old_dom {
+                    rekey_wrappers(ctx, old_path, &new_path);
                 }
                 o.lock().dom = Some(DomRef::Element(new_path));
             }
         }
-        if let Some(at_now) = insert_at {
-            insert_at = Some(at_now + count);
-        }
-        total += count;
     }
-    if total > 0 {
-        ctx.needs_rerender = true;
+    ctx.needs_rerender = true;
+    if !ctx.mutation_observers.is_empty() {
+        let mut added = Vec::new();
+        for j in 0..total {
+            if let Some(w) = ctx.child_wrapper_at(parent_path, at + j) {
+                added.push(w);
+            }
+        }
+        let prev = if at > 0 {
+            ctx.child_wrapper_at(parent_path, at - 1)
+        } else {
+            None
+        };
+        let next = ctx.child_wrapper_at(parent_path, at + total);
+        ctx.queue_child_list_mutation(parent_path, added, Vec::new(), prev, next);
     }
     total
 }
 
+/// Detach a removed text/comment wrapper into the detached
+/// store so later appendChild(child) re-inserts the same node.
+fn detach_text_wrapper(ctx: &mut JsContext, value: &Value,
+                       is_comment: bool, data: String) {
+    if let Value::Object(o) = value {
+        let old = o.lock().dom.clone();
+        if let Some(DomRef::TextNode(old_path)) = &old {
+            ctx.wrappers.remove(&alloc::format!("text:{}", old_path));
+        }
+        let mut elem = html::Element::new(
+            if is_comment { "#comment" } else { "#text" });
+        elem.children.push(html::Node::Text(data));
+        let id = ctx.next_detached;
+        ctx.next_detached += 1;
+        ctx.detached.insert(id, elem);
+        let key = alloc::format!("d{}", id);
+        o.lock().dom = Some(DomRef::Element(key.clone()));
+        ctx.wrappers.insert(key, o.clone());
+    }
+}
+
 fn insert_adjacent(ctx: &mut JsContext, path: &str, position: &str, nodes: Vec<html::Node>) {
+    let count = nodes.len();
+    let (parent_path, at) = match position {
+        "beforebegin" => match split_parent_index(path) {
+            Some((p, i)) => (p, i),
+            None => return,
+        },
+        "afterbegin" => (String::from(path), 0),
+        "beforeend" => {
+            let len = ctx.with_element(path, |e| e.children.len()).unwrap_or(0);
+            (String::from(path), len)
+        }
+        "afterend" => match split_parent_index(path) {
+            Some((p, i)) => (p, i + 1),
+            None => return,
+        },
+        _ => return,
+    };
     match position {
         "beforebegin" => {
             if let Some((parent, idx)) = split_parent_index(path) {
@@ -18913,6 +21923,17 @@ fn insert_adjacent(ctx: &mut JsContext, path: &str, position: &str, nodes: Vec<h
         _ => return,
     }
     ctx.needs_rerender = true;
+    if count > 0 && !ctx.mutation_observers.is_empty() {
+        let mut added = Vec::new();
+        for j in 0..count {
+            if let Some(w) = ctx.child_wrapper_at(&parent_path, at + j) {
+                added.push(w);
+            }
+        }
+        let prev = if at > 0 { ctx.child_wrapper_at(&parent_path, at - 1) } else { None };
+        let next = ctx.child_wrapper_at(&parent_path, at + count);
+        ctx.queue_child_list_mutation(&parent_path, added, Vec::new(), prev, next);
+    }
 }
 
 /// Child index of a node value within its parent (for

@@ -548,7 +548,14 @@ pub fn parse(input: &str) -> Result<Stylesheet, BrowserError> {
 }
 
 pub fn parse_viewport(input: &str, vw: f32, vh: f32) -> Result<Stylesheet, BrowserError> {
-    let text = strip_comments(input);
+    // XHTML style blocks wrap CSS in CDATA; legacy HTML uses
+    // <!-- --> (CDO/CDC tokens, ignored at the top level).
+    let cleaned = input
+        .replace("<![CDATA[", " ")
+        .replace("]]>", " ")
+        .replace("<!--", " ")
+        .replace("-->", " ");
+    let text = strip_comments(&cleaned);
     let mut sheet = Stylesheet { rules: Vec::new(), vars: Vec::new() };
     parse_rule_list(&text, vw, vh, &mut sheet);
     // Collect :root custom properties.

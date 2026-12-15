@@ -49,6 +49,22 @@ pub struct Element {
     /// makes this stale, which is exactly what the sweep keys
     /// on for timer/click-added images.
     pub image_src: Option<String>,
+    /// Namespace URI (createElementNS / parsed SVG/MathML);
+    /// None = HTML namespace for ordinary parsed elements,
+    /// Some("") is not used — null namespace is `namespace`
+    /// Some with `namespace_null`... see below.
+    pub namespace: Option<String>,
+    /// True when explicitly created with a null namespace
+    /// (createElementNS(null, ...)): namespaceURI is null,
+    /// not the HTML namespace.
+    pub namespace_null: bool,
+    /// Namespace prefix (createElementNS qualified name), if any.
+    pub prefix: Option<String>,
+    /// Per-attribute namespace metadata, keyed by qualified
+    /// name: (qualified name, namespace URI, prefix). Only
+    /// attributes set via setAttributeNS/setAttributeNodeNS
+    /// appear; plain attributes are in no namespace.
+    pub attr_namespaces: Vec<(String, Option<String>, Option<String>)>,
 }
 
 impl Element {
@@ -61,6 +77,10 @@ impl Element {
             computed_styles: Vec::new(),
             image: None,
             image_src: None,
+            namespace: None,
+            namespace_null: false,
+            prefix: None,
+            attr_namespaces: Vec::new(),
         }
     }
 
@@ -186,11 +206,56 @@ impl<'a> Tokenizer<'a> {
                         // Doctype or comment
                         self.next(); // consume '!'
                         if self.peek() == Some(b'-') && self.input.get(self.pos + 1) == Some(&b'-') {
-                            // Comment
+                            // Comment: scan to the closing "-->"
+                            // (or "--!>"). The old code stopped at
+                            // the first '-' and skipped only two
+                            // bytes, leaving the closing '>' as a
+                            // stray text node in the body — every
+                            // page containing a comment (including
+                            // WPT's blank.html reference) rendered
+                            // a spurious '>' glyph.
                             self.pos += 2; // skip '--'
-                            let comment = self.consume_until(b'-');
-                            self.pos += 2; // skip '-->'
-                            tokens.push(Token::Comment(comment));
+                            let start = self.pos;
+                            // Abrupt closings "<!-->" and "<!--->".
+                            if self.peek() == Some(b'>') {
+                                self.next();
+                                tokens.push(Token::Comment(String::new()));
+                            } else if self.peek() == Some(b'-')
+                                && self.input.get(self.pos + 1) == Some(&b'>')
+                            {
+                                self.pos += 2;
+                                tokens.push(Token::Comment(String::new()));
+                            } else {
+                                let mut end = self.input.len();
+                                let mut i = self.pos;
+                                while i + 1 < self.input.len() {
+                                    if self.input[i] == b'-'
+                                        && self.input[i + 1] == b'-'
+                                    {
+                                        if self.input.get(i + 2) == Some(&b'>') {
+                                            end = i;
+                                            self.pos = i + 3;
+                                            break;
+                                        }
+                                        if self.input.get(i + 2) == Some(&b'!')
+                                            && self.input.get(i + 3) == Some(&b'>')
+                                        {
+                                            end = i;
+                                            self.pos = i + 4;
+                                            break;
+                                        }
+                                    }
+                                    i += 1;
+                                }
+                                if end == self.input.len() {
+                                    self.pos = self.input.len();
+                                }
+                                let comment = String::from_utf8_lossy(
+                                    &self.input[start..end],
+                                )
+                                .into_owned();
+                                tokens.push(Token::Comment(comment));
+                            }
                         } else {
                             // Doctype (consume the closing '>'
                             // too — leaving it made a stray ">"
@@ -705,7 +770,14 @@ impl DomBuilder {
                         self.orphans.push(Node::Text(text.clone()));
                     }
                 }
-                Token::Comment(_) => {}
+                Token::Comment(c) => {
+                    // Comments are DOM nodes (childNodes,
+                    // innerHTML); layout/render skip them.
+                    if let Some(parent) = self.stack.last_mut() {
+                        parent.children.push(Node::Comment(c.clone()));
+                    }
+                }
+
                 Token::EOF => break,
             }
         }
@@ -913,8 +985,13 @@ pub fn text_content(elem: &Element) -> String {
     for child in &elem.children {
         match child {
             Node::Text(t) => out.push_str(t),
-            Node::Element(e) => out.push_str(&text_content(e)),
+            // #-tagged pseudo-elements (PI, doctype, comment
+            // holders) do not contribute to textContent.
+            Node::Element(e) if !e.tag.starts_with('#') => {
+                out.push_str(&text_content(e))
+            }
             Node::Comment(_) => {}
+            Node::Element(_) => {}
         }
     }
     out
@@ -922,7 +999,11 @@ pub fn text_content(elem: &Element) -> String {
 
 /// Replace an element's children with a single text node.
 pub fn set_text_content(elem: &mut Element, text: &str) {
-    elem.children = alloc::vec![Node::Text(String::from(text))];
+    elem.children = if text.is_empty() {
+        Vec::new()
+    } else {
+        alloc::vec![Node::Text(String::from(text))]
+    };
 }
 
 /// Serialize an element (with its children) to HTML.
@@ -1872,5 +1953,9 @@ pub fn clone_element(elem: &Element, deep: bool) -> Element {
         computed_styles: Vec::new(),
         image: None,
         image_src: None,
+        namespace: elem.namespace.clone(),
+        namespace_null: elem.namespace_null,
+        prefix: elem.prefix.clone(),
+        attr_namespaces: elem.attr_namespaces.clone(),
     }
 }
