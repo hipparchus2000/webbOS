@@ -112,6 +112,27 @@
         #editor .toc-title { font-weight:bold; font-size:1.2em; margin:0 0 8px; }
         #editor .toc-1 { margin:2px 0; } #editor .toc-2 { margin:2px 0 2px 20px; }
         #editor .toc-3 { margin:2px 0 2px 40px; }
+        #editor .citation { background:#eaf2f8; border-bottom:1px dotted #2e86c1;
+            border-radius:2px; padding:0 1px; cursor:pointer; white-space:nowrap; }
+        html[data-theme="dark"] #editor .citation { background:#1d3550; }
+        #editor .bibliography { border-top:2px solid var(--border);
+            margin:1.2em 0 0.8em; padding-top:0.6em; }
+        #editor .bibliography-title { font-weight:bold; font-size:1.25em; margin:0 0 10px; }
+        #editor .bibliography-entry { margin:0 0 0.55em 1.6em; text-indent:-1.6em; }
+        #editor .bibliography-empty { color:var(--muted); font-style:italic; }
+        #bibliographyModal .modal-content { max-width:880px; max-height:92vh; overflow-y:auto; }
+        .bib-layout { display:flex; gap:16px; flex-wrap:wrap; }
+        .bib-list-col { flex:0 0 230px; display:flex; flex-direction:column; gap:8px; }
+        .bib-list-col select { width:100%; flex:1; min-height:180px; padding:6px;
+            background:var(--btn-bg); color:var(--text);
+            border:1px solid var(--border); border-radius:4px; font-size:13px; }
+        .bib-form { flex:1 1 380px; min-width:300px; }
+        .bib-form textarea { width:100%; margin-top:4px; padding:9px;
+            background:var(--btn-bg); color:var(--text);
+            border:1px solid var(--border); border-radius:4px; font-size:14px;
+            font-family:inherit; }
+        .bib-hint { font-size:12px; color:var(--muted); margin-bottom:12px; }
+        .bib-actions { display:flex; gap:8px; flex-wrap:wrap; margin-top:10px; }
         #editor {
             min-height: 500px;
             padding: var(--page-margin-top) var(--page-margin-right)
@@ -230,7 +251,7 @@
         <div class="toolbar" role="toolbar" aria-label="Formatting toolbar">
             <div class="toolbar-group file-actions">
                 <button type="button" onclick="newDocument()" title="New document">New</button>
-                <button type="button" onclick="triggerLoad()" title="Load / import document (.jdoc, legacy .json, TXT, Markdown, HTML, ODT)">Load</button>
+                <button type="button" onclick="triggerLoad()" title="Load / import document (.jdoc, legacy .json, TXT, Markdown, HTML, ODT; a .bib file merges BibTeX entries into the bibliography)">Load</button>
                 <button type="button" onclick="saveDocument()" title="Save document (.jdoc) (Ctrl/Cmd+S)">Save</button>
                 <select id="exportSelect" aria-label="Export document" title="Export document" onchange="exportDocument(this.value); this.value=''">
                     <option value="">Export…</option>
@@ -239,10 +260,11 @@
                     <option value="txt">Plain text (.txt)</option>
                     <option value="odt">OpenDocument (.odt)</option>
                     <option value="pdf">PDF (.pdf)</option>
+                    <option value="bib">Bibliography BibTeX (.bib)</option>
                 </select>
                 <button type="button" onclick="printDocument()" title="Print document (Ctrl/Cmd+P)">Print</button>
                 <button type="button" onclick="openPageSetup()" title="Page size, orientation, margins, header and footer">Page setup</button>
-                <input type="file" id="fileInput" accept=".jdoc,.json,.txt,.md,.markdown,.html,.htm,.odt" onchange="loadDocument(event)">
+                <input type="file" id="fileInput" accept=".jdoc,.json,.txt,.md,.markdown,.html,.htm,.odt,.bib" onchange="loadDocument(event)">
                 <input type="file" id="imageInput" accept="image/*" onchange="insertImageFile(event)">
             </div>
 
@@ -306,6 +328,8 @@
                 <button type="button" onclick="openTableModal()" title="Insert table">Table</button>
                 <button type="button" onclick="openFind(false)" title="Find and replace (Ctrl/Cmd+F)">Find</button>
                 <button type="button" onclick="insertTOC()" title="Insert/update table of contents from headings">Contents</button>
+                <button type="button" onclick="openBibliography('cite')" title="Insert a citation from the bibliography">Cite</button>
+                <button type="button" onclick="openBibliography('manage')" title="Bibliography entries, citation style, insert/update bibliography section">Bibliography</button>
                 <button type="button" id="trackToggle" onclick="toggleTracking()" title="Track changes: typed text becomes insertions, deletions are marked">Track</button>
                 <button type="button" onclick="resolveNextTracked(true)" title="Accept the next tracked change">Accept next</button>
                 <button type="button" onclick="resolveNextTracked(false)" title="Reject the next tracked change">Reject next</button>
@@ -523,6 +547,127 @@
         </div>
     </div>
 
+    <div id="bibliographyModal" class="modal">
+        <div class="modal-content" role="dialog" aria-modal="true" aria-labelledby="bibliographyTitle">
+            <h2 id="bibliographyTitle">Bibliography &amp; citations</h2>
+            <p class="bib-hint">Entries are stored in the document (.jdoc). Insert a citation
+               at the cursor, then insert/update the bibliography section (at the end of the
+               document, or in place if one already exists). Changing an entry, the style or
+               the scope updates citations and the section. Click a citation in the text to
+               edit its entry.</p>
+            <div class="modal-row">
+                <label>Citation style
+                    <select id="bibliographyStyle" onchange="bibliographyStyleChanged()">
+                        <option value="author-year">Author&ndash;year, e.g. (Smith, 2020)</option>
+                        <option value="numbered">Numbered, e.g. [1]</option>
+                    </select>
+                </label>
+                <label>Bibliography includes
+                    <select id="bibliographyScope" onchange="bibliographyStyleChanged()">
+                        <option value="cited">Cited entries only</option>
+                        <option value="all">All entries</option>
+                    </select>
+                </label>
+            </div>
+            <div class="bib-layout">
+                <div class="bib-list-col">
+                    <label for="bibliographyList" style="font-size:13px;color:var(--muted)">Entries</label>
+                    <select id="bibliographyList" size="10" aria-label="Bibliography entries"
+                            onchange="selectBibliographyEntry()"></select>
+                    <button type="button" onclick="newBibliographyEntry()">New entry</button>
+                    <button type="button" onclick="deleteBibliographyEntry()">Delete entry</button>
+                    <button type="button" onclick="document.getElementById('bibFileInput').click()"
+                            title="Merge entries from a BibTeX file">Import BibTeX&hellip;</button>
+                    <input type="file" id="bibFileInput" accept=".bib,.txt" onchange="importBibTeXFile(event)">
+                    <button type="button" onclick="exportBibTeX()">Export BibTeX</button>
+                </div>
+                <div class="bib-form">
+                    <div class="modal-row">
+                        <label class="grow">Author(s) <span title="Separate authors with 'and', e.g. Smith, Jane and Jones, Bob">(separate with &ldquo;and&rdquo;)</span>
+                            <input type="text" id="bibAuthor" placeholder="Smith, Jane and Jones, Bob">
+                        </label>
+                        <label>Year
+                            <input type="text" id="bibYear" placeholder="2020">
+                        </label>
+                    </div>
+                    <label>Title
+                        <input type="text" id="bibTitle" placeholder="Title of the work">
+                    </label>
+                    <div class="modal-row">
+                        <label>Type
+                            <select id="bibType">
+                                <option value="book">Book</option>
+                                <option value="article">Journal article</option>
+                                <option value="chapter">Book chapter</option>
+                                <option value="conference">Conference paper</option>
+                                <option value="report">Report</option>
+                                <option value="thesis">Thesis</option>
+                                <option value="web">Web page</option>
+                                <option value="misc">Other</option>
+                            </select>
+                        </label>
+                        <label class="grow">Journal / book / site (container)
+                            <input type="text" id="bibContainer" placeholder="Journal of Examples">
+                        </label>
+                    </div>
+                    <div class="modal-row">
+                        <label class="grow">Publisher / institution
+                            <input type="text" id="bibPublisher" placeholder="Acme Press">
+                        </label>
+                        <label>Place
+                            <input type="text" id="bibPlace" placeholder="London">
+                        </label>
+                        <label>Edition
+                            <input type="text" id="bibEdition" placeholder="2nd">
+                        </label>
+                    </div>
+                    <div class="modal-row">
+                        <label>Volume
+                            <input type="text" id="bibVolume" placeholder="3">
+                        </label>
+                        <label>Issue
+                            <input type="text" id="bibIssue" placeholder="2">
+                        </label>
+                        <label class="grow">Pages
+                            <input type="text" id="bibPages" placeholder="10-20">
+                        </label>
+                        <label class="grow">Editor(s)
+                            <input type="text" id="bibEditor" placeholder="Editor, Ed">
+                        </label>
+                    </div>
+                    <div class="modal-row">
+                        <label class="grow">URL
+                            <input type="url" id="bibUrl" placeholder="https://example.org/work">
+                        </label>
+                        <label class="grow">DOI
+                            <input type="text" id="bibDoi" placeholder="10.1000/xyz123">
+                        </label>
+                    </div>
+                    <div class="modal-row">
+                        <label class="grow">ISBN / ISSN
+                            <input type="text" id="bibIsbn" placeholder="978-0-00-000000-0">
+                        </label>
+                        <label>Accessed (web)
+                            <input type="text" id="bibAccessed" placeholder="2026-01-01">
+                        </label>
+                        <label class="grow">Citation key (BibTeX)
+                            <input type="text" id="bibKey" placeholder="auto, e.g. Smith2020">
+                        </label>
+                    </div>
+                    <label>Note
+                        <textarea id="bibNote" rows="2" placeholder="Optional note shown at the end of the entry"></textarea>
+                    </label>
+                </div>
+            </div>
+            <div class="bib-actions">
+                <button type="button" class="btn-primary" onclick="saveBibliographyEntry()">Save entry</button>
+                <button type="button" onclick="insertCitation()">Insert citation at cursor</button>
+                <button type="button" onclick="insertBibliographySection()">Insert / update bibliography section</button>
+                <button type="button" onclick="closeModal()">Close</button>
+            </div>
+        </div>
+    </div>
+
     <script>
         'use strict';
         /* ================= Pure helpers (also exposed for tests) ================= */
@@ -564,7 +709,9 @@
         };
         var ALLOWED_CLASSES = { 'checklist':1, 'checked':1, 'check-box':1,
             'track-ins':1, 'track-del':1, 'comment':1,
-            'toc':1, 'toc-title':1, 'toc-1':1, 'toc-2':1, 'toc-3':1 };
+            'toc':1, 'toc-title':1, 'toc-1':1, 'toc-2':1, 'toc-3':1,
+            'citation':1, 'bibliography':1, 'bibliography-title':1,
+            'bibliography-entry':1, 'bibliography-empty':1 };
         var ALLOWED_STYLE_PROPS = {
             'color':1, 'background-color':1, 'font-family':1, 'font-size':1,
             'font-weight':1, 'font-style':1, 'text-decoration':1,
@@ -624,7 +771,17 @@
                             name === 'data-replies')) {
                     keep = value.length <= (name === 'data-replies' ? 8000 : 2000);
                 } else if (name === 'id' && /^(H[1-6]|DIV)$/.test(tag)) {
-                    keep = /^toc-[\w-]+$/.test(value);
+                    keep = /^toc-[\w-]+$/.test(value) || value === 'bibliography';
+                } else if (tag === 'SPAN' && name === 'data-cite') {
+                    keep = /^[A-Za-z0-9_-]{1,80}$/.test(value);
+                } else if (tag === 'SPAN' && name === 'title') {
+                    keep = value.length <= 200;
+                } else if (tag === 'P' && name === 'data-cite-entry') {
+                    keep = /^[A-Za-z0-9_-]{1,80}$/.test(value);
+                } else if (tag === 'DIV' && name === 'data-bibliography-style') {
+                    keep = value === 'author-year' || value === 'numbered';
+                } else if (tag === 'DIV' && name === 'data-bibliography-scope') {
+                    keep = value === 'cited' || value === 'all';
                 } else if (name === 'contenteditable') {
                     keep = value === 'false';
                 } else if (tag === 'FONT' && name === 'size') {
@@ -786,6 +943,575 @@
                 return withIds.replace(
                     /<div\b[^>]*class="[^"]*\btoc\b[^"]*"[^>]*>[\s\S]*?<\/div>/i, toc);
             return toc + withIds;
+        }
+
+        /* ---- Bibliography & citations (pure helpers) ----
+           Model (stored in .jdoc v3 and the autosave draft):
+           { style: 'author-year'|'numbered', scope: 'cited'|'all',
+             entries: [{id, key, type, author, editor, title, container,
+                        publisher, place, year, volume, issue, pages,
+                        edition, url, doi, isbn, accessed, note}] }
+           In the document a citation is
+             <span class="citation" data-cite="ENTRY_ID"
+                   contenteditable="false">(Smith, 2020)</span>
+           and the generated section is a div.bibliography (like the TOC)
+           whose entry paragraphs carry data-cite-entry="ENTRY_ID".
+           Labels/section are regenerated from the model, so editing an
+           entry or switching style/scope updates the whole document.
+           Author-year lists sort by author/year/title; numbered lists
+           follow first-citation order (uncited entries, when scope is
+           'all', follow alphabetically). Same author+year works get
+           2020a/2020b suffixes. */
+        var BIBLIOGRAPHY_TYPES = { book:1, article:1, chapter:1,
+            conference:1, report:1, thesis:1, web:1, misc:1 };
+        var BIBLIOGRAPHY_TYPE_ALIASES = { inbook:'chapter',
+            incollection:'chapter', inproceedings:'conference',
+            proceedings:'conference', techreport:'report',
+            phdthesis:'thesis', mastersthesis:'thesis', www:'web',
+            online:'web', journal:'article', booklet:'misc',
+            manual:'misc', unpublished:'misc', email:'misc' };
+        var BIBLIOGRAPHY_FIELDS = ['author', 'editor', 'title', 'container',
+            'publisher', 'place', 'year', 'volume', 'issue', 'pages',
+            'edition', 'url', 'doi', 'isbn', 'accessed', 'note'];
+        function defaultBibliography() {
+            return { style: 'author-year', scope: 'cited', entries: [] };
+        }
+        function cleanBibField(value, max) {
+            return String(value == null ? '' : value)
+                .replace(/\s+/g, ' ').trim().slice(0, max || 1000);
+        }
+        function bibAuthors(author) {
+            return cleanBibField(author).split(/\s+and\s+|;/i)
+                .map(function (a) { return a.trim(); })
+                .filter(function (a) { return a; });
+        }
+        function bibSurname(name) {
+            var clean = cleanBibField(name).replace(/[{}]/g, '');
+            if (!clean) return '';
+            if (clean.indexOf(',') !== -1) return clean.split(',')[0].trim();
+            var parts = clean.split(/\s+/);
+            return parts[parts.length - 1];
+        }
+        function bibAuthorLabel(entry) {
+            var authors = bibAuthors(entry.author || entry.editor);
+            if (!authors.length) {
+                var title = cleanBibField(entry.title);
+                return title ? title.split(/\s+/).slice(0, 3).join(' ')
+                             : (entry.key || 'Anonymous');
+            }
+            var names = authors.map(bibSurname).filter(function (n) { return n; });
+            if (names.length <= 1) return names[0] || 'Anonymous';
+            if (names.length === 2) return names[0] + ' & ' + names[1];
+            return names[0] + ' et al.';
+        }
+        function bibGeneratedKey(entry) {
+            var base = bibSurname(bibAuthors(entry.author || entry.editor)[0] || '')
+                .replace(/[^A-Za-z0-9]/g, '');
+            if (!base) {
+                base = cleanBibField(entry.title).split(/\s+/)[0]
+                    .replace(/[^A-Za-z0-9]/g, '') || 'ref';
+            }
+            var year = String(entry.year || '').match(/\d{4}/);
+            return base + (year ? year[0] : '');
+        }
+        function uniqueBibValue(base, taken, isKey) {
+            var value = base, n = 1;
+            function clash(v) { return taken[isKey ? v.toLowerCase() : v]; }
+            while (clash(value)) {
+                n++;
+                value = base + (isKey && n <= 27
+                    ? String.fromCharCode(96 + n) : '-' + n);
+            }
+            taken[isKey ? value.toLowerCase() : value] = 1;
+            return value;
+        }
+        // Validate one entry; takenIds/takenKeys (objects) are updated so a
+        // whole list can be normalised with unique ids and keys. Returns
+        // null for an entry with nothing worth keeping.
+        function normaliseBibliographyEntry(input, takenIds, takenKeys) {
+            if (!input || typeof input !== 'object') return null;
+            takenIds = takenIds || {}; takenKeys = takenKeys || {};
+            var entry = {};
+            BIBLIOGRAPHY_FIELDS.forEach(function (field) {
+                entry[field] = cleanBibField(input[field],
+                    field === 'note' ? 2000 : 1000);
+            });
+            var yearMatch = entry.year.match(/\d{4}/);
+            entry.year = yearMatch ? yearMatch[0] : entry.year.slice(0, 12);
+            entry.pages = entry.pages.replace(/--/g, '\u2013');
+            entry.doi = entry.doi.replace(/^https?:\/\/(dx\.)?doi\.org\//i, '')
+                                 .replace(/^doi:\s*/i, '');
+            var type = cleanBibField(input.type).toLowerCase();
+            entry.type = BIBLIOGRAPHY_TYPES[type] ? type
+                : (BIBLIOGRAPHY_TYPE_ALIASES[type] || 'misc');
+            if (!entry.author && !entry.title && !entry.editor) return null;
+            var key = cleanBibField(input.key, 80)
+                .replace(/[\s{},#%"'\\]/g, '');
+            entry.key = uniqueBibValue(key || bibGeneratedKey(entry),
+                                       takenKeys, true);
+            var id = cleanBibField(input.id, 80);
+            if (!/^[A-Za-z0-9_-]{1,80}$/.test(id)) {
+                id = entry.key.replace(/[^A-Za-z0-9_-]/g, '-');
+            }
+            entry.id = uniqueBibValue(id, takenIds, false);
+            // Stable field order for readable .jdoc files.
+            var out = { id: entry.id, key: entry.key, type: entry.type };
+            BIBLIOGRAPHY_FIELDS.forEach(function (field) {
+                out[field] = entry[field];
+            });
+            return out;
+        }
+        function normaliseBibliography(input) {
+            var out = defaultBibliography();
+            if (!input || typeof input !== 'object') return out;
+            if (input.style === 'numbered' || input.style === 'author-year') {
+                out.style = input.style;
+            }
+            if (input.scope === 'all' || input.scope === 'cited') {
+                out.scope = input.scope;
+            }
+            var takenIds = {}, takenKeys = {};
+            (Array.isArray(input.entries) ? input.entries : [])
+                .slice(0, 500).forEach(function (raw) {
+                    var entry = normaliseBibliographyEntry(raw,
+                                                           takenIds, takenKeys);
+                    if (entry) out.entries.push(entry);
+                });
+            return out;
+        }
+        function bibliographyEntryById(bib) {
+            var map = {};
+            bib.entries.forEach(function (e) { map[e.id] = e; });
+            return map;
+        }
+        // Entry ids cited in the document, in first-citation order.
+        function citedBibliographyIds(html) {
+            var out = [], seen = {}, m;
+            var re = /data-cite="([A-Za-z0-9_-]+)"/g;
+            while ((m = re.exec(String(html))) !== null) {
+                if (!seen[m[1]]) { seen[m[1]] = 1; out.push(m[1]); }
+            }
+            return out;
+        }
+        function bibSortKey(entry) {
+            return (bibSurname(bibAuthors(entry.author || entry.editor)[0] || '')
+                    || entry.title || entry.key).toLowerCase() + '|' +
+                (entry.year || '9999') + '|' + entry.title.toLowerCase();
+        }
+        function bibCompareEntries(a, b) {
+            var ka = bibSortKey(a), kb = bibSortKey(b);
+            return ka < kb ? -1 : ka > kb ? 1 : 0;
+        }
+        // Entries for the bibliography section, in display order, each
+        // {entry, number} where number is the citation number (numbered
+        // style; uncited entries continue after the cited ones).
+        function bibliographyListEntries(bib, html) {
+            bib = normaliseBibliography(bib);
+            var byId = bibliographyEntryById(bib);
+            var cited = citedBibliographyIds(html || '')
+                .filter(function (id) { return byId[id]; });
+            var selected;
+            if (bib.style === 'numbered') {
+                selected = cited.map(function (id) { return byId[id]; });
+                if (bib.scope === 'all') {
+                    var citedSet = {};
+                    cited.forEach(function (id) { citedSet[id] = 1; });
+                    selected = selected.concat(bib.entries
+                        .filter(function (e) { return !citedSet[e.id]; })
+                        .sort(bibCompareEntries));
+                }
+            } else {
+                selected = (bib.scope === 'all' ? bib.entries.slice()
+                    : cited.map(function (id) { return byId[id]; }))
+                    .sort(bibCompareEntries);
+            }
+            return selected.map(function (entry, i) {
+                return { entry: entry, number: i + 1 };
+            });
+        }
+        // 2020a/2020b suffixes for works sharing author label + year.
+        function bibYearSuffixes(bib) {
+            var groups = {};
+            bib.entries.forEach(function (entry) {
+                var group = bibAuthorLabel(entry).toLowerCase() + '|' +
+                    (entry.year || '');
+                (groups[group] = groups[group] || []).push(entry);
+            });
+            var suffixes = {};
+            Object.keys(groups).forEach(function (group) {
+                var entries = groups[group];
+                if (entries.length < 2) return;
+                entries.slice().sort(bibCompareEntries)
+                    .forEach(function (entry, i) {
+                        suffixes[entry.id] = String.fromCharCode(97 + i);
+                    });
+            });
+            return suffixes;
+        }
+        function bibCitationCore(entry, suffix) {
+            return bibAuthorLabel(entry) + ', ' +
+                (entry.year || 'n.d.') + (suffix || '');
+        }
+        function bibCitationLabel(entry, bib, number, suffix) {
+            return bib.style === 'numbered' ? '[' + number + ']'
+                : '(' + bibCitationCore(entry, suffix) + ')';
+        }
+        function bibSentence(parts) {
+            var text = parts.filter(function (p) { return p; }).join(' ');
+            if (text && !/[.!?]$/.test(text)) text += '.';
+            return text;
+        }
+        // Formatted reference as HTML (title/container italicised, URL and
+        // DOI linked when safe). opts: {style, number, yearSuffix}.
+        function formatBibliographyEntryHTML(entry, opts) {
+            opts = opts || {};
+            var year = '(' + (entry.year || 'n.d.') +
+                (opts.yearSuffix || '') + ')';
+            var author = entry.author ||
+                (entry.editor ? entry.editor + ' (Ed.)' : '');
+            var title = entry.title
+                ? (/^(book|web|report|thesis)$/.test(entry.type)
+                    ? '<em>' + escapeHTML(entry.title) + '</em>'
+                    : escapeHTML(entry.title))
+                : '';
+            if (entry.edition && entry.type === 'book') {
+                title += ' (' + escapeHTML(entry.edition) + ' ed.)';
+            }
+            var container = '';
+            if (entry.container) {
+                container = (entry.type === 'chapter' && entry.editor &&
+                             entry.author
+                    ? 'In ' + escapeHTML(entry.editor) + ' (Ed.), '
+                    : '') + '<em>' + escapeHTML(entry.container) + '</em>';
+                if (entry.volume) {
+                    container += ', ' + escapeHTML(entry.volume) +
+                        (entry.issue ? '(' + escapeHTML(entry.issue) + ')' : '');
+                } else if (entry.issue) {
+                    container += ', (' + escapeHTML(entry.issue) + ')';
+                }
+                if (entry.pages) container += ', ' + escapeHTML(entry.pages);
+            } else if (entry.pages && entry.type !== 'book') {
+                container = escapeHTML(entry.pages);
+            }
+            var publisher = entry.publisher
+                ? (entry.place ? escapeHTML(entry.place) + ': ' : '') +
+                  escapeHTML(entry.publisher)
+                : escapeHTML(entry.place);
+            if (entry.edition && entry.type !== 'book') {
+                publisher = (publisher ? publisher + ', ' : '') +
+                    escapeHTML(entry.edition) + ' ed.';
+            }
+            var link = '';
+            if (entry.doi) {
+                var doiUrl = 'https://doi.org/' + entry.doi;
+                link = isSafeUrl(doiUrl, false)
+                    ? '<a href="' + escapeHTML(doiUrl) + '">' +
+                      escapeHTML(doiUrl) + '</a>'
+                    : escapeHTML(doiUrl);
+            } else if (entry.url) {
+                link = isSafeUrl(entry.url, false)
+                    ? '<a href="' + escapeHTML(entry.url) + '">' +
+                      escapeHTML(entry.url) + '</a>'
+                    : escapeHTML(entry.url);
+            }
+            var accessed = entry.accessed
+                ? 'Accessed ' + escapeHTML(entry.accessed) : '';
+            var isbn = entry.isbn ? 'ISBN ' + escapeHTML(entry.isbn) : '';
+            var body = bibSentence([
+                author ? escapeHTML(author) + ' ' + year + '.' : year + '.',
+                title ? bibSentence([title]) : '',
+                container ? bibSentence([container]) : '',
+                publisher ? bibSentence([publisher]) : '',
+                link ? bibSentence([link]) : '',
+                accessed ? bibSentence([accessed]) : '',
+                isbn ? bibSentence([isbn]) : '',
+                entry.note ? bibSentence([escapeHTML(entry.note)]) : ''
+            ]);
+            return (opts.style === 'numbered'
+                ? '[' + opts.number + '] ' : '') + body;
+        }
+        function formatBibliographyEntry(entry, opts) {
+            return formatBibliographyEntryHTML(entry, opts)
+                .replace(/<[^>]+>/g, '')
+                .replace(/&amp;/g, '&').replace(/&lt;/g, '<')
+                .replace(/&gt;/g, '>').replace(/&quot;/g, '"')
+                .replace(/&#39;/g, "'");
+        }
+        function buildBibliographyHTML(bib, html) {
+            bib = normaliseBibliography(bib);
+            var suffixes = bibYearSuffixes(bib);
+            var items = bibliographyListEntries(bib, html).map(function (item) {
+                return '<p class="bibliography-entry" data-cite-entry="' +
+                    escapeHTML(item.entry.id) + '">' +
+                    formatBibliographyEntryHTML(item.entry, {
+                        style: bib.style, number: item.number,
+                        yearSuffix: suffixes[item.entry.id] }) + '</p>';
+            }).join('');
+            if (!items) {
+                items = '<p class="bibliography-empty">' +
+                    (bib.entries.length
+                        ? 'No cited references yet.'
+                        : 'No references yet.') + '</p>';
+            }
+            return '<div class="bibliography" id="bibliography" ' +
+                'data-bibliography-style="' + bib.style + '" ' +
+                'data-bibliography-scope="' + bib.scope + '" ' +
+                'contenteditable="false">' +
+                '<p class="bibliography-title">Bibliography</p>' +
+                items + '</div>';
+        }
+        var BIBLIOGRAPHY_DIV_RE =
+            /<div\b[^>]*class="[^"]*\bbibliography\b[^"]*"[^>]*>[\s\S]*?<\/div>/i;
+        // Regenerate citation labels and (if present) the bibliography
+        // section from the model. Citations whose entry was deleted keep
+        // their existing label text.
+        function refreshBibliographyHTML(html, bib) {
+            bib = normaliseBibliography(bib);
+            var byId = bibliographyEntryById(bib);
+            var suffixes = bibYearSuffixes(bib);
+            var numbers = {};
+            citedBibliographyIds(html).forEach(function (id, i) {
+                numbers[id] = i + 1;
+            });
+            var out = String(html).replace(
+                /<span\b([^>]*\bclass="[^"]*\bcitation\b[^"]*"[^>]*)>([\s\S]*?)<\/span>/gi,
+                function (whole, attrs, inner) {
+                    var m = /data-cite="([A-Za-z0-9_-]+)"/.exec(attrs);
+                    var entry = m && byId[m[1]];
+                    if (!entry) return whole;
+                    return '<span' + attrs + '>' + escapeHTML(
+                        bibCitationLabel(entry, bib, numbers[entry.id],
+                                         suffixes[entry.id])) + '</span>';
+                });
+            if (BIBLIOGRAPHY_DIV_RE.test(out)) {
+                out = out.replace(BIBLIOGRAPHY_DIV_RE,
+                                  buildBibliographyHTML(bib, out));
+            }
+            return out;
+        }
+        // Insert the bibliography section at the end of the document, or
+        // update it in place if one already exists.
+        function upsertBibliography(html, bib) {
+            var out = refreshBibliographyHTML(html, bib);
+            if (BIBLIOGRAPHY_DIV_RE.test(out)) return out;
+            return out + buildBibliographyHTML(bib, out);
+        }
+        function citationHTML(entry, bib, number, suffix) {
+            return '<span class="citation" data-cite="' +
+                escapeHTML(entry.id) + '" title="' + escapeHTML(entry.key) +
+                '" contenteditable="false">' + escapeHTML(
+                    bibCitationLabel(entry, bib, number, suffix)) + '</span>';
+        }
+        // Best-effort model from document HTML alone (exports called
+        // without the model, e.g. older .jdoc content): entries come from
+        // the generated section's paragraphs as plain-text titles.
+        function deriveBibliographyFromHTML(html) {
+            var src = String(html || '');
+            var bib = defaultBibliography();
+            var div = /<div\b[^>]*class="[^"]*\bbibliography\b[^"]*"[^>]*>/i
+                .exec(src);
+            if (div) {
+                if (/data-bibliography-style="numbered"/.test(div[0])) {
+                    bib.style = 'numbered';
+                }
+                if (/data-bibliography-scope="all"/.test(div[0])) {
+                    bib.scope = 'all';
+                }
+            }
+            var takenIds = {}, takenKeys = {}, m;
+            var re = /<p\b[^>]*data-cite-entry="([A-Za-z0-9_-]+)"[^>]*>([\s\S]*?)<\/p>/gi;
+            while ((m = re.exec(src)) !== null) {
+                var text = m[2].replace(/<[^>]+>/g, '')
+                    .replace(/&amp;/g, '&').replace(/&lt;/g, '<')
+                    .replace(/&gt;/g, '>').trim()
+                    .replace(/^\[\d+\]\s*/, '');
+                var entry = normaliseBibliographyEntry(
+                    { id: m[1], key: m[1], type: 'misc', title: text },
+                    takenIds, takenKeys);
+                if (entry) bib.entries.push(entry);
+            }
+            citedBibliographyIds(src).forEach(function (id) {
+                if (!takenIds[id]) {
+                    var entry = normaliseBibliographyEntry(
+                        { id: id, key: id, type: 'misc', title: id },
+                        takenIds, takenKeys);
+                    if (entry) bib.entries.push(entry);
+                }
+            });
+            return bib;
+        }
+
+        /* ---- BibTeX import / export ---- */
+        var BIBTEX_TYPE_OUT = { book:'book', article:'article',
+            chapter:'incollection', conference:'inproceedings',
+            report:'techreport', thesis:'phdthesis', web:'online',
+            misc:'misc' };
+        function bibtexEscape(value) {
+            return String(value).replace(/\\/g, '\\textbackslash{}')
+                .replace(/([&%$#_{}])/g, '\\$1')
+                .replace(/\u2013/g, '--').replace(/\u2014/g, '---');
+        }
+        function bibliographyToBibTeX(bib) {
+            bib = normaliseBibliography(bib);
+            return bib.entries.map(function (entry) {
+                var fields = [];
+                function add(name, value) {
+                    if (value) fields.push('  ' + name + ' = {' +
+                        bibtexEscape(value) + '}');
+                }
+                add('author', entry.author);
+                add('editor', entry.editor);
+                add('title', entry.title);
+                add(entry.type === 'article' ? 'journal' : 'booktitle',
+                    entry.container);
+                add('publisher', entry.publisher);
+                add('address', entry.place);
+                add('year', entry.year);
+                add('volume', entry.volume);
+                add('number', entry.issue);
+                add('pages', entry.pages);
+                add('edition', entry.edition);
+                add('url', entry.url);
+                add('doi', entry.doi);
+                add('isbn', entry.isbn);
+                add('urldate', entry.accessed);
+                add('note', entry.note);
+                return '@' + (BIBTEX_TYPE_OUT[entry.type] || 'misc') +
+                    '{' + entry.key + ',\n' + fields.join(',\n') + '\n}';
+            }).join('\n\n') + (bib.entries.length ? '\n' : '');
+        }
+        function bibtexUnescape(value) {
+            return String(value)
+                .replace(/\\textbackslash\{\}/g, '\\')
+                .replace(/\\([&%$#_{}])/g, '$1')
+                .replace(/\\url\{([^}]*)\}/g, '$1')
+                .replace(/[{}]/g, '')
+                .replace(/\s+/g, ' ').trim();
+        }
+        // Parse BibTeX (brace- or quote-delimited values, nested braces,
+        // bare numbers; @string/@preamble/@comment are skipped).
+        // Returns normalised entries (unique ids/keys).
+        function parseBibTeX(text) {
+            var src = String(text || '');
+            var entries = [], takenIds = {}, takenKeys = {};
+            var pos = 0;
+            while (pos < src.length) {
+                var at = src.indexOf('@', pos);
+                if (at === -1) break;
+                var head = /^@([A-Za-z]+)\s*([{(])/.exec(src.slice(at));
+                if (!head) { pos = at + 1; continue; }
+                var type = head[1].toLowerCase();
+                var open = head[2], close = open === '{' ? '}' : ')';
+                var start = at + head[0].length, depth = 1, i = start;
+                while (i < src.length && depth > 0) {
+                    if (src[i] === '\\') { i += 2; continue; }
+                    if (src[i] === open) depth++;
+                    else if (src[i] === close) depth--;
+                    i++;
+                }
+                var body = src.slice(start, depth === 0 ? i - 1 : i);
+                pos = i;
+                if (/^(string|preamble|comment)$/.test(type)) continue;
+                var comma = body.indexOf(',');
+                if (comma === -1) continue;
+                var raw = { key: body.slice(0, comma).trim(), type: type };
+                var rest = body.slice(comma + 1), j = 0;
+                while (j < rest.length) {
+                    var fm = /^\s*([A-Za-z][A-Za-z0-9_-]*)\s*=\s*/
+                        .exec(rest.slice(j));
+                    if (!fm) {
+                        var nextComma = rest.indexOf(',', j);
+                        if (nextComma === -1) break;
+                        j = nextComma + 1;
+                        continue;
+                    }
+                    j += fm[0].length;
+                    var value = '';
+                    if (rest[j] === '{') {
+                        var d = 1; j++;
+                        var vStart = j;
+                        while (j < rest.length && d > 0) {
+                            if (rest[j] === '\\') { j += 2; continue; }
+                            if (rest[j] === '{') d++;
+                            else if (rest[j] === '}') d--;
+                            j++;
+                        }
+                        value = rest.slice(vStart, d === 0 ? j - 1 : j);
+                    } else if (rest[j] === '"') {
+                        j++;
+                        var qStart = j, qDepth = 0;
+                        while (j < rest.length &&
+                               (rest[j] !== '"' || qDepth > 0)) {
+                            if (rest[j] === '\\') { j += 2; continue; }
+                            if (rest[j] === '{') qDepth++;
+                            else if (rest[j] === '}') qDepth--;
+                            j++;
+                        }
+                        value = rest.slice(qStart, j);
+                        j++;
+                    } else {
+                        var bare = /^[^,\s}]+/.exec(rest.slice(j));
+                        value = bare ? bare[0] : '';
+                        j += value.length;
+                    }
+                    // Concatenated values (a # b): keep the first part.
+                    var hash = /^\s*#/.exec(rest.slice(j));
+                    if (hash) {
+                        var nc = rest.indexOf(',', j);
+                        j = nc === -1 ? rest.length : nc;
+                    }
+                    var field = fm[1].toLowerCase();
+                    var clean = bibtexUnescape(value);
+                    if (field === 'journal' || field === 'booktitle') {
+                        raw.container = clean;
+                    } else if (field === 'address') raw.place = clean;
+                    else if (field === 'number') raw.issue = clean;
+                    else if (field === 'urldate') raw.accessed = clean;
+                    else if (field === 'school' || field === 'institution' ||
+                             field === 'organization') {
+                        if (!raw.publisher) raw.publisher = clean;
+                    } else if (BIBLIOGRAPHY_FIELDS.indexOf(field) !== -1) {
+                        raw[field] = clean;
+                    }
+                    var sep = /^\s*,/.exec(rest.slice(j));
+                    if (sep) j += sep[0].length;
+                }
+                var entry = normaliseBibliographyEntry(raw,
+                                                       takenIds, takenKeys);
+                if (entry) entries.push(entry);
+            }
+            return entries;
+        }
+        // Merge imported entries into a bibliography, skipping ones that
+        // are already there (same key, DOI, or author+title).
+        function mergeBibliographyEntries(bib, incoming) {
+            var out = normaliseBibliography(bib);
+            var seen = {};
+            out.entries.forEach(function (e) {
+                seen['key:' + e.key.toLowerCase()] = 1;
+                if (e.doi) seen['doi:' + e.doi.toLowerCase()] = 1;
+                seen['work:' + (e.author + '|' + e.title).toLowerCase()] = 1;
+            });
+            var added = 0, skipped = 0;
+            (incoming || []).forEach(function (raw) {
+                var probe = normaliseBibliographyEntry(raw, {}, {});
+                if (!probe) { skipped++; return; }
+                if (seen['key:' + probe.key.toLowerCase()] ||
+                    (probe.doi && seen['doi:' + probe.doi.toLowerCase()]) ||
+                    seen['work:' + (probe.author + '|' + probe.title)
+                        .toLowerCase()]) {
+                    skipped++;
+                    return;
+                }
+                out.entries.push(raw);
+                seen['key:' + probe.key.toLowerCase()] = 1;
+                if (probe.doi) seen['doi:' + probe.doi.toLowerCase()] = 1;
+                seen['work:' + (probe.author + '|' + probe.title)
+                    .toLowerCase()] = 1;
+                added++;
+            });
+            return { bibliography: normaliseBibliography(out),
+                     added: added, skipped: skipped };
         }
 
         /* ---- HTML -> plain text ---- */
@@ -1197,10 +1923,13 @@
             return css;
         }
 
-        // Validate + convert a loaded file's text. Returns {html, pageSetup}
-        // or throws. Nothing is renamed/applied by the caller unless this
-        // succeeds. Formats without page setup get the default layout, so a
-        // previous document's header/footer never leaks into an import.
+        // Validate + convert a loaded file's text. Returns
+        // {html, pageSetup, bibliography} or throws. Nothing is
+        // renamed/applied by the caller unless this succeeds. Formats
+        // without page setup/bibliography get the defaults, so a previous
+        // document's header/footer/entries never leak into an import.
+        // A .bib file is flagged bibTeXOnly: its entries merge into the
+        // current document instead of replacing it.
         function parseDocumentFile(filename, text) {
             var ext = (String(filename).split('.').pop() || '').toLowerCase();
             if (ext === 'jdoc' || ext === 'json') {
@@ -1210,27 +1939,47 @@
                 }
                 // .jdoc files carry a format marker; legacy .json saves have
                 // none (version was the string '1.0'). Reject other formats.
-                // v1 has no pageSetup; v2 adds layout/header/footer.
+                // v1 has no pageSetup; v2 adds layout/header/footer;
+                // v3 adds the bibliography (entries/citation style).
                 if (data.format !== undefined && data.format !== 'jdoc') {
                     throw new Error('Unsupported document format: ' + data.format);
                 }
                 if (data.version !== undefined && data.version !== 1 &&
-                    data.version !== '1.0' && data.version !== 2) {
+                    data.version !== '1.0' && data.version !== 2 &&
+                    data.version !== 3) {
                     throw new Error('Unsupported document version: ' + data.version);
                 }
-                return { html: sanitizeHTML(data.content),
-                         pageSetup: normalisePageSetup(data.pageSetup) };
+                var loadedBib = normaliseBibliography(data.bibliography);
+                return { html: refreshBibliographyHTML(
+                             sanitizeHTML(data.content), loadedBib),
+                         pageSetup: normalisePageSetup(data.pageSetup),
+                         bibliography: loadedBib };
+            }
+            if (ext === 'bib') {
+                var bibEntries = parseBibTeX(text);
+                if (!bibEntries.length) {
+                    throw new Error('No BibTeX entries found in that file');
+                }
+                var bibOnly = defaultBibliography();
+                bibOnly.entries = bibEntries;
+                return { html: '', pageSetup: defaultPageSetup(),
+                         bibliography: bibOnly, bibTeXOnly: true };
             }
             if (ext === 'txt') {
-                return { html: textToHTML(text), pageSetup: defaultPageSetup() };
+                return { html: textToHTML(text), pageSetup: defaultPageSetup(),
+                         bibliography: defaultBibliography() };
             }
             if (ext === 'md' || ext === 'markdown') {
-                return { html: markdownToHTML(text), pageSetup: defaultPageSetup() };
+                return { html: markdownToHTML(text), pageSetup: defaultPageSetup(),
+                         bibliography: defaultBibliography() };
             }
             if (ext === 'html' || ext === 'htm') {
                 var doc = new DOMParser().parseFromString(String(text), 'text/html');
-                return { html: sanitizeHTML(doc.body.innerHTML),
-                         pageSetup: defaultPageSetup() };
+                var importedHtml = sanitizeHTML(doc.body.innerHTML);
+                var derivedBib = deriveBibliographyFromHTML(importedHtml);
+                return { html: refreshBibliographyHTML(importedHtml, derivedBib),
+                         pageSetup: defaultPageSetup(),
+                         bibliography: derivedBib };
             }
             throw new Error('Unsupported file type: .' + ext);
         }
@@ -2791,6 +3540,15 @@
                 'style:class="text"><style:paragraph-properties fo:background-color="#f4f4f4" ' +
                 'fo:padding="0.15cm"/><style:text-properties fo:font-size="11pt" ' +
                 'style:font-name="Courier New"/></style:style>' +
+                '<style:style style:name="Bibliography_20_Heading" ' +
+                'style:display-name="Bibliography Heading" style:family="paragraph" ' +
+                'style:parent-style-name="Heading" style:class="index">' +
+                '<style:text-properties fo:font-size="16pt"/></style:style>' +
+                '<style:style style:name="Bibliography_20_1" ' +
+                'style:display-name="Bibliography 1" style:family="paragraph" ' +
+                'style:parent-style-name="Text_20_Body" style:class="index">' +
+                '<style:paragraph-properties fo:margin-left="1cm" ' +
+                'fo:text-indent="-1cm" fo:margin-bottom="0.15cm"/></style:style>' +
                 '<style:style style:name="Internet_20_Link" style:display-name="Internet Link" ' +
                 'style:family="text" style:class="text"><style:text-properties fo:color="#0563c1" ' +
                 'style:text-underline-style="solid" style:text-underline-width="auto" ' +
@@ -2813,7 +3571,126 @@
             return xml + '</office:font-face-decls>';
         }
 
-        function buildOdtEntries(html, title, pageSetup) {
+        /* Bibliography in ODF: citations are text:bibliography-mark
+           elements carrying the full entry as attributes (so the data
+           survives a round trip), the section is a text:bibliography
+           index with entry templates, and office:styles carries a
+           text:bibliography-configuration. LibreOffice renders a
+           citation from the configuration, not the mark's text:
+           numbered style shows [n] by position; author-year shows
+           (identifier), so the identifier is the author-year label
+           ("Smith, 2020") and the BibTeX key/DOI/accessed date ride in
+           custom1/custom2/custom3 (ODF has no DOI field; LibreOffice
+           preserves the custom fields). Verified against LibreOffice
+           headless conversion. */
+        var ODT_BIBLIOGRAPHY_TYPE = { book:'book', article:'article',
+            chapter:'incollection', conference:'inproceedings',
+            report:'techreport', thesis:'phdthesis', web:'www',
+            misc:'misc' };
+        function odtBibliographyMarkXML(entry, bib, label, core) {
+            var attrs = ' text:identifier="' + escapeXML(
+                    bib.style === 'numbered' ? entry.key : core) + '"' +
+                ' text:bibliography-type="' +
+                    (ODT_BIBLIOGRAPHY_TYPE[entry.type] || 'misc') + '"';
+            function attr(name, value) {
+                if (value) attrs += ' text:' + name + '="' +
+                    escapeXML(value) + '"';
+            }
+            attr('author', entry.author);
+            attr('editor', entry.editor);
+            attr('title', entry.title);
+            attr('year', entry.year);
+            attr('publisher', entry.publisher);
+            attr('address', entry.place);
+            attr('journal', entry.container);
+            attr('volume', entry.volume);
+            attr('number', entry.issue);
+            attr('pages', entry.pages);
+            attr('edition', entry.edition);
+            attr('url', entry.url);
+            attr('isbn', entry.isbn);
+            attr('note', entry.note);
+            attr('custom1', 'key:' + entry.key);
+            if (entry.doi) attr('custom2', 'doi:' + entry.doi);
+            if (entry.accessed) attr('custom3', 'accessed:' + entry.accessed);
+            return '<text:bibliography-mark' + attrs + '>' +
+                escapeXML(label) + '</text:bibliography-mark>';
+        }
+        function odtBibliographyConfigurationXML(bib) {
+            return bib.style === 'numbered'
+                ? '<text:bibliography-configuration text:sort-by="position" ' +
+                  'text:numbered-entries="true" text:prefix="[" text:suffix="]"/>'
+                : '<text:bibliography-configuration text:sort-by="author" ' +
+                  'text:numbered-entries="false" text:prefix="(" text:suffix=")"/>';
+        }
+        // Entry templates so LibreOffice can regenerate the index in
+        // roughly our format if the user updates it there.
+        function odtBibliographyTemplatesXML() {
+            function field(name) {
+                return '<text:index-entry-bibliography ' +
+                    'text:bibliography-data-field="' + name + '"/>';
+            }
+            function span(text) {
+                return '<text:index-entry-span>' + escapeXML(text) +
+                    '</text:index-entry-span>';
+            }
+            function template(type, parts) {
+                return '<text:bibliography-entry-template ' +
+                    'text:bibliography-type="' + type + '" ' +
+                    'text:style-name="Bibliography_20_1">' +
+                    parts.join('') + '</text:bibliography-entry-template>';
+            }
+            var head = [field('author'), span(' ('), field('year'),
+                        span('). '), field('title')];
+            return '<text:index-title-template ' +
+                    'text:style-name="Bibliography_20_Heading">' +
+                    'Bibliography</text:index-title-template>' +
+                template('book', head.concat([span('. '), field('address'),
+                    span(': '), field('publisher'), span('.')])) +
+                template('article', head.concat([span('. '), field('journal'),
+                    span(', '), field('volume'), span('('), field('number'),
+                    span('), '), field('pages'), span('.')])) +
+                template('incollection', head.concat([span('. In '),
+                    field('editor'), span(' (Ed.), '), field('journal'),
+                    span(', '), field('pages'), span('. '),
+                    field('publisher'), span('.')])) +
+                template('inproceedings', head.concat([span('. '),
+                    field('journal'), span(', '), field('pages'), span('.')])) +
+                template('techreport', head.concat([span('. '),
+                    field('publisher'), span('.')])) +
+                template('phdthesis', head.concat([span('. '),
+                    field('publisher'), span('.')])) +
+                template('www', head.concat([span('. '), field('journal'),
+                    span('. '), field('url'), span('.')])) +
+                template('misc', head.concat([span('. '), field('publisher'),
+                    span('. '), field('url'), span('.')]));
+        }
+        function odtBibliographySectionXML(bib, html) {
+            var suffixes = bibYearSuffixes(bib);
+            var entries = bibliographyListEntries(bib, html)
+                .map(function (item) {
+                    return '<text:p text:style-name="Bibliography_20_1">' +
+                        escapeXML(formatBibliographyEntry(item.entry, {
+                            style: bib.style, number: item.number,
+                            yearSuffix: suffixes[item.entry.id] })) +
+                        '</text:p>';
+                }).join('');
+            if (!entries) {
+                entries = '<text:p text:style-name="Bibliography_20_1">' +
+                    (bib.entries.length ? 'No cited references yet.'
+                                        : 'No references yet.') + '</text:p>';
+            }
+            return '<text:bibliography text:name="Bibliography" ' +
+                'text:protected="true"><text:bibliography-source>' +
+                odtBibliographyTemplatesXML() +
+                '</text:bibliography-source><text:index-body>' +
+                '<text:index-title><text:p ' +
+                'text:style-name="Bibliography_20_Heading">Bibliography' +
+                '</text:p></text:index-title>' + entries +
+                '</text:index-body></text:bibliography>';
+        }
+
+        function buildOdtEntries(html, title, pageSetup, bibliography) {
             var doc = new DOMParser().parseFromString(sanitizeHTML(html), 'text/html');
             var ctx = {
                 fonts: { 'Courier New': 1 },
@@ -2823,6 +3700,20 @@
                 pictures: [], counters: { T: 0, P: 0, L: 0, Table: 0, Cell: 0, Image: 0 },
                 tracked: [], commentSeq: 0
             };
+            var bib = normaliseBibliography(bibliography &&
+                Array.isArray(bibliography.entries) &&
+                bibliography.entries.length
+                ? bibliography : deriveBibliographyFromHTML(html));
+            if (bibliography && (bibliography.style || bibliography.scope)) {
+                bib.style = normaliseBibliography(bibliography).style;
+                bib.scope = normaliseBibliography(bibliography).scope;
+            }
+            var bibById = bibliographyEntryById(bib);
+            var bibSuffixes = bibYearSuffixes(bib);
+            var bibNumbers = {};
+            citedBibliographyIds(html).forEach(function (id, i) {
+                bibNumbers[id] = i + 1;
+            });
 
             function textStyleName(fmt) {
                 var props = '';
@@ -2985,6 +3876,31 @@
                                 '<text:change-end text:change-id="' + cid + '"/>';
                         else
                             out += '<text:change text:change-id="' + cid + '"/>';
+                        return;
+                    }
+                    if (tag === 'SPAN' && child.classList &&
+                        child.classList.contains('citation')) {
+                        var citeId = child.getAttribute('data-cite') || '';
+                        var citeEntry = bibById[citeId];
+                        if (citeEntry) {
+                            out += odtBibliographyMarkXML(citeEntry, bib,
+                                bibCitationLabel(citeEntry, bib,
+                                    bibNumbers[citeId],
+                                    bibSuffixes[citeId]),
+                                bibCitationCore(citeEntry,
+                                    bibSuffixes[citeId]));
+                        } else {
+                            // Entry deleted: keep the visible label as a
+                            // mark so the citation is not silently lost.
+                            var orphan = normaliseBibliographyEntry({
+                                id: citeId || 'missing', key: citeId || 'missing',
+                                type: 'misc',
+                                title: child.textContent || citeId }, {}, {});
+                            out += odtBibliographyMarkXML(orphan, bib,
+                                child.textContent || '',
+                                (child.textContent || '')
+                                    .replace(/^\(|\)$/g, ''));
+                        }
                         return;
                     }
                     if (tag === 'SPAN' && child.classList &&
@@ -3240,6 +4156,9 @@
                         out += paraToOdf(child, { pre: true, baseFmt: opts.baseFmt,
                                                   prefix: childOpts.prefix });
                     } else if (tag === 'DIV' && child.classList &&
+                               child.classList.contains('bibliography')) {
+                        out += odtBibliographySectionXML(bib, html);
+                    } else if (tag === 'DIV' && child.classList &&
                                child.classList.contains('toc')) {
                         var entries = '';
                         Array.prototype.forEach.call(child.querySelectorAll('p'), function (pp) {
@@ -3297,7 +4216,10 @@
             var contentXml = '<?xml version="1.0" encoding="UTF-8"?>\n' +
                 '<office:document-content ' + ns + ' office:version="1.2">' +
                 odtFontFaceDeclsXML(ctx.fonts) +
-                '<office:styles>' + odtNamedStylesXML() + '</office:styles>' +
+                '<office:styles>' + odtNamedStylesXML() +
+                (bib.entries.length
+                    ? odtBibliographyConfigurationXML(bib) : '') +
+                '</office:styles>' +
                 '<office:automatic-styles>' + automaticStyles + '</office:automatic-styles>' +
                 '<office:body><office:text>' + bodyXml + '</office:text></office:body>' +
                 '</office:document-content>';
@@ -3318,6 +4240,13 @@
                 (title ? '<dc:title>' + escapeXML(title) + '</dc:title>' : '') +
                 '<meta:creation-date xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0">' +
                 nowIso + '</meta:creation-date>' +
+                (bib.entries.length
+                    ? '<meta:user-defined ' +
+                      'xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" ' +
+                      'meta:name="LenaOSBibliography">' +
+                      escapeXML(JSON.stringify(bib)) +
+                      '</meta:user-defined>'
+                    : '') +
                 '</office:meta></office:document-meta>';
             var manifest = '<?xml version="1.0" encoding="UTF-8"?>\n' +
                 '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" ' +
@@ -3345,13 +4274,13 @@
         }
         // Synchronous stored-entry ODT (kept for callers/tests that need
         // bytes immediately); the Export menu uses the compressed variant.
-        function htmlToOdt(html, title, pageSetup) {
-            return zipStore(buildOdtEntries(html, title, pageSetup));
+        function htmlToOdt(html, title, pageSetup, bibliography) {
+            return zipStore(buildOdtEntries(html, title, pageSetup, bibliography));
         }
         // Compressed ODT: deflated entries, mimetype stored first, stored
         // fallback when CompressionStream is unavailable. Promise<Uint8Array>.
-        function htmlToOdtCompressed(html, title, pageSetup) {
-            return zipDeflate(buildOdtEntries(html, title, pageSetup));
+        function htmlToOdtCompressed(html, title, pageSetup, bibliography) {
+            return zipDeflate(buildOdtEntries(html, title, pageSetup, bibliography));
         }
 
         /* ---- ODT -> HTML ---- */
@@ -3714,7 +4643,8 @@
             return out;
         }
 
-        // Resolves to {html, notes:[strings], pageSetup}; html is sanitised.
+        // Resolves to {html, notes:[strings], pageSetup, bibliography};
+        // html is sanitised.
         function odtToHtml(buffer) {
             return readZipEntries(buffer).then(function (zip) {
                 if (!zip.files['content.xml']) {
@@ -3776,6 +4706,172 @@
                         text: bodyParas.join('\n')
                     };
                 });
+
+                // Bibliography: entries are collected from
+                // text:bibliography-mark attributes (citations carry the
+                // full entry); the text:bibliography index gives the
+                // section and its entry order/scope. Style comes from
+                // text:bibliography-configuration when present.
+                var bibConfig = odfDescendants(contentDoc,
+                    'bibliography-configuration')[0] || null;
+                var bibMetaModel = null;
+                if (zip.files['meta.xml']) {
+                    try {
+                        var metaDoc = parseOdfXml(zip.files['meta.xml'],
+                                                  'meta.xml');
+                        odfDescendants(metaDoc, 'user-defined')
+                            .forEach(function (el) {
+                                if (odfAttr(el, 'name') ===
+                                        'LenaOSBibliography') {
+                                    bibMetaModel = normaliseBibliography(
+                                        JSON.parse(el.textContent));
+                                }
+                            });
+                    } catch (err) { bibMetaModel = null; }
+                }
+                var bibImported = { entries: [], byMark: {},
+                                    sectionIds: [], hasSection: false };
+                var ODT_BIB_TYPE_IN = { book:'book', article:'article',
+                    incollection:'chapter', inbook:'chapter',
+                    inproceedings:'conference', conference:'conference',
+                    techreport:'report', phdthesis:'thesis',
+                    mastersthesis:'thesis', www:'web', journal:'article' };
+                function bibCustomField(mark, name, prefix) {
+                    var value = odfAttr(mark, name) || '';
+                    return value.indexOf(prefix) === 0
+                        ? value.slice(prefix.length) : '';
+                }
+                function registerBibEntry(raw) {
+                    var probe = normaliseBibliographyEntry(raw, {}, {});
+                    if (!probe) return null;
+                    var existing = null;
+                    bibImported.entries.forEach(function (e) {
+                        if (e.key.toLowerCase() === probe.key.toLowerCase() ||
+                            (probe.doi && e.doi &&
+                             e.doi.toLowerCase() === probe.doi.toLowerCase())) {
+                            existing = e;
+                        }
+                    });
+                    if (existing) {
+                        // Fill any fields the first sighting lacked.
+                        BIBLIOGRAPHY_FIELDS.forEach(function (field) {
+                            if (!existing[field] && probe[field]) {
+                                existing[field] = probe[field];
+                            }
+                        });
+                        return existing;
+                    }
+                    bibImported.entries.push(probe);
+                    return probe;
+                }
+                function bibEntryFromMark(mark) {
+                    var identifier = odfAttr(mark, 'identifier') || '';
+                    var key = bibCustomField(mark, 'custom1', 'key:') ||
+                        (/^[^\s,()[\]]+$/.test(identifier) ? identifier : '');
+                    return registerBibEntry({
+                        key: key,
+                        type: ODT_BIB_TYPE_IN[odfAttr(mark,
+                            'bibliography-type')] || 'misc',
+                        author: odfAttr(mark, 'author') || '',
+                        editor: odfAttr(mark, 'editor') || '',
+                        title: odfAttr(mark, 'title') || identifier,
+                        container: odfAttr(mark, 'journal') || '',
+                        publisher: odfAttr(mark, 'publisher') ||
+                            odfAttr(mark, 'institution') ||
+                            odfAttr(mark, 'school') || '',
+                        place: odfAttr(mark, 'address') || '',
+                        year: odfAttr(mark, 'year') || '',
+                        volume: odfAttr(mark, 'volume') || '',
+                        issue: odfAttr(mark, 'number') || '',
+                        pages: odfAttr(mark, 'pages') || '',
+                        edition: odfAttr(mark, 'edition') || '',
+                        url: odfAttr(mark, 'url') || '',
+                        doi: bibCustomField(mark, 'custom2', 'doi:') ||
+                            odfAttr(mark, 'doi') || '',
+                        isbn: odfAttr(mark, 'isbn') || '',
+                        accessed: bibCustomField(mark, 'custom3',
+                                                 'accessed:'),
+                        note: odfAttr(mark, 'note') || ''
+                    });
+                }
+                function bibSectionEntryMatch(paraText) {
+                    var text = paraText.replace(/^\[\d+\]\s*/, '');
+                    var found = null;
+                    bibImported.entries.forEach(function (entry) {
+                        if (found) return;
+                        ['', 'a', 'b', 'c', 'd'].forEach(function (suffix) {
+                            if (!found && text === formatBibliographyEntry(
+                                    entry, { yearSuffix: suffix })) {
+                                found = entry;
+                            }
+                        });
+                        if (!found && entry.title &&
+                            text.indexOf(entry.title) !== -1 &&
+                            (!entry.year || text.indexOf(entry.year) !== -1)) {
+                            found = entry;
+                        }
+                    });
+                    return found;
+                }
+                function bibliographyFromOdf(html) {
+                    if (bibMetaModel) {
+                        // Supplement with entries that have no citation
+                        // mark (uncited ones); marks already collected
+                        // win, so edits made in another editor stick.
+                        var knownKeys = {};
+                        bibImported.entries.forEach(function (e) {
+                            knownKeys[e.key.toLowerCase()] = 1;
+                        });
+                        bibMetaModel.entries.forEach(function (e) {
+                            if (!knownKeys[e.key.toLowerCase()]) {
+                                bibImported.entries.push(e);
+                            }
+                        });
+                    }
+                    // Drop text-only section entries that duplicate a
+                    // real entry (section seen before its citations),
+                    // remapping section ids onto the real entries.
+                    var real = bibImported.entries.filter(function (e) {
+                        return e.author || e.year || e.container;
+                    });
+                    var remap = {};
+                    bibImported.entries = bibImported.entries
+                        .filter(function (entry) {
+                            if (entry.author || entry.year ||
+                                entry.container) return true;
+                            var match = null;
+                            real.forEach(function (other) {
+                                if (!match && other !== entry &&
+                                    other.title &&
+                                    entry.title.indexOf(other.title) !== -1) {
+                                    match = other;
+                                }
+                            });
+                            if (match) remap[entry.id] = match.id;
+                            return !match;
+                        });
+                    bibImported.sectionIds = bibImported.sectionIds
+                        .map(function (id) { return remap[id] || id; })
+                        .filter(function (id, i, all) {
+                            return all.indexOf(id) === i;
+                        });
+                    var style = 'author-year';
+                    if (bibConfig) {
+                        style = odfAttr(bibConfig, 'numbered-entries') ===
+                            'true' ? 'numbered' : 'author-year';
+                    } else if (/class="citation"[^>]*>\[\d+\]</.test(html)) {
+                        style = 'numbered';
+                    }
+                    var cited = citedBibliographyIds(html);
+                    var scope = bibImported.sectionIds.some(function (id) {
+                        return cited.indexOf(id) === -1;
+                    }) || (bibMetaModel && bibMetaModel.scope === 'all' &&
+                           bibImported.hasSection)
+                        ? 'all' : 'cited';
+                    return normaliseBibliography({
+                        style: style, scope: scope,
+                        entries: bibImported.entries });
+                }
 
                 function imageHtml(frame) {
                     var images = odfDescendants(frame, 'image');
@@ -3878,6 +4974,17 @@
                                     escapeHTML(reg2.author || '') + '" data-date="' +
                                     escapeHTML(reg2.date || '') + '">' +
                                     escapeHTML(reg2.deletedText || '') + '</del>';
+                        } else if (local === 'bibliography-mark') {
+                            var bibEntry = bibEntryFromMark(child);
+                            var markText = child.textContent ||
+                                odfAttr(child, 'identifier') || '';
+                            out += bibEntry
+                                ? '<span class="citation" data-cite="' +
+                                  escapeHTML(bibEntry.id) + '" title="' +
+                                  escapeHTML(bibEntry.key) +
+                                  '" contenteditable="false">' +
+                                  escapeHTML(markText) + '</span>'
+                                : escapeHTML(markText);
                         } else if (local === 'object' || local === 'object-ole' ||
                                    local === 'plugin') {
                             skipped.objects++;
@@ -4069,6 +5176,53 @@
                             out += tableFromOdf(child);
                         } else if (local === 'tracked-changes') {
                             // Mapped to ins/del inline; not content itself.
+                        } else if (local === 'bibliography') {
+                            bibImported.hasSection = true;
+                            var bibItems = '';
+                            var indexBodies = odfChildren(child, 'index-body');
+                            var bibRoot = indexBodies.length
+                                ? indexBodies[0] : child;
+                            Array.prototype.forEach.call(bibRoot.childNodes,
+                                function (para) {
+                                    if (para.nodeType !== 1) return;
+                                    var paraLocal = odfLocal(para);
+                                    if (paraLocal !== 'p' && paraLocal !== 'h') {
+                                        return;
+                                    }
+                                    var marks = odfDescendants(para,
+                                        'bibliography-mark');
+                                    var entry = marks.length
+                                        ? bibEntryFromMark(marks[0]) : null;
+                                    var paraText = para.textContent.trim()
+                                        .replace(/^\[\d+\]\s*/, '');
+                                    if (marks.length && marks[0].textContent &&
+                                        paraText.indexOf(
+                                            marks[0].textContent) === 0) {
+                                        paraText = paraText.slice(
+                                            marks[0].textContent.length)
+                                            .replace(/^[\s:.-]+/, '');
+                                    }
+                                    if (!entry && paraText) {
+                                        entry = bibSectionEntryMatch(paraText) ||
+                                            registerBibEntry({
+                                                type: 'misc',
+                                                title: paraText });
+                                    }
+                                    if (!entry) return;
+                                    if (bibImported.sectionIds
+                                            .indexOf(entry.id) === -1) {
+                                        bibImported.sectionIds.push(entry.id);
+                                    }
+                                    bibItems += '<p class="bibliography-entry" ' +
+                                        'data-cite-entry="' +
+                                        escapeHTML(entry.id) + '">' +
+                                        escapeHTML(paraText || entry.title) +
+                                        '</p>';
+                                });
+                            out += '<div class="bibliography" ' +
+                                'id="bibliography" contenteditable="false">' +
+                                '<p class="bibliography-title">Bibliography</p>' +
+                                bibItems + '</div>';
                         } else if (local === 'table-of-content') {
                             var tocEntries = '';
                             odfDescendants(child, 'a').forEach(function (a) {
@@ -4086,7 +5240,11 @@
                                    local === 'illustration-index' || local === 'user-index') {
                             out += blocksFromOdf(child);
                         } else if (local === 'forms' || local === 'sequence-decls' ||
-                                   local === 'settings') {
+                                   local === 'settings' ||
+                                   local === 'bibliography-source' ||
+                                   local === 'bibliography-configuration' ||
+                                   local === 'bibliography-entry-template' ||
+                                   local === 'index-title-template') {
                             // Not document content.
                         } else if (/^(custom-shape|shape|line|rect|ellipse|path|polygon|polyline|connector|measure|caption|g)$/.test(local)) {
                             var boxes = odfDescendants(child, 'text-box');
@@ -4126,8 +5284,14 @@
                     html = '';
                 }
                 var page = extractOdfPageSetup([stylesDoc, contentDoc], styles);
-                return { html: sanitizeHTML(html), notes: notes.concat(page.notes),
-                         pageSetup: page.pageSetup };
+                var cleanHtml = sanitizeHTML(html);
+                var importedBib = bibliographyFromOdf(cleanHtml);
+                if (importedBib.entries.length) {
+                    cleanHtml = refreshBibliographyHTML(cleanHtml, importedBib);
+                }
+                return { html: cleanHtml, notes: notes.concat(page.notes),
+                         pageSetup: page.pageSetup,
+                         bibliography: importedBib };
             });
         }
 
@@ -4154,7 +5318,19 @@
                 addCommentReply: addCommentReply,
                 stripComments: stripComments,
                 extractHeadings: extractHeadings,
-                buildTocHTML: buildTocHTML, upsertTOC: upsertTOC
+                buildTocHTML: buildTocHTML, upsertTOC: upsertTOC,
+                defaultBibliography: defaultBibliography,
+                normaliseBibliography: normaliseBibliography,
+                bibliographyListEntries: bibliographyListEntries,
+                citedBibliographyIds: citedBibliographyIds,
+                formatBibliographyEntry: formatBibliographyEntry,
+                buildBibliographyHTML: buildBibliographyHTML,
+                refreshBibliographyHTML: refreshBibliographyHTML,
+                upsertBibliography: upsertBibliography,
+                deriveBibliographyFromHTML: deriveBibliographyFromHTML,
+                bibliographyToBibTeX: bibliographyToBibTeX,
+                parseBibTeX: parseBibTeX,
+                mergeBibliographyEntries: mergeBibliographyEntries
             };
         }
 
@@ -4219,6 +5395,7 @@
                 localStorage.setItem(DRAFT_KEY, JSON.stringify({
                     content: editor.innerHTML,
                     pageSetup: pageSetup,
+                    bibliography: bibliography,
                     filename: currentFileName,
                     dirty: dirty,
                     savedAt: new Date().toISOString()
@@ -4544,6 +5721,290 @@
             editor.innerHTML = upsertTOC(sanitizeHTML(editor.innerHTML));
             markDirty(); setStatus('Table of contents updated');
         }
+        /* ---- Bibliography / citations UI ---- */
+        var bibliography = defaultBibliography();
+        var editingBibliographyId = null;
+        var BIB_FORM_FIELDS = { bibAuthor:'author', bibEditor:'editor',
+            bibTitle:'title', bibContainer:'container',
+            bibPublisher:'publisher', bibPlace:'place', bibYear:'year',
+            bibVolume:'volume', bibIssue:'issue', bibPages:'pages',
+            bibEdition:'edition', bibUrl:'url', bibDoi:'doi',
+            bibIsbn:'isbn', bibAccessed:'accessed', bibNote:'note',
+            bibKey:'key', bibType:'type' };
+        function bibliographyEntryLabel(entry) {
+            return bibAuthorLabel(entry) + ' (' + (entry.year || 'n.d.') +
+                ') — ' + (entry.title || entry.key) + ' [' + entry.key + ']';
+        }
+        function fillBibliographyForm(entry) {
+            Object.keys(BIB_FORM_FIELDS).forEach(function (id) {
+                document.getElementById(id).value =
+                    entry ? (entry[BIB_FORM_FIELDS[id]] || '') : '';
+            });
+            if (!entry) document.getElementById('bibType').value = 'book';
+        }
+        function bibliographyFormEntry() {
+            var entry = { id: editingBibliographyId || '' };
+            Object.keys(BIB_FORM_FIELDS).forEach(function (id) {
+                entry[BIB_FORM_FIELDS[id]] =
+                    document.getElementById(id).value.trim();
+            });
+            return entry;
+        }
+        function bibliographyFormIsDirty() {
+            var form = bibliographyFormEntry();
+            var current = editingBibliographyId
+                ? bibliographyEntryById(bibliography)[editingBibliographyId]
+                : null;
+            if (!current) {
+                return !!(form.author || form.title || form.editor);
+            }
+            return Object.keys(BIB_FORM_FIELDS).some(function (id) {
+                var field = BIB_FORM_FIELDS[id];
+                return (form[field] || '') !== (current[field] || '');
+            });
+        }
+        function renderBibliographyModal() {
+            document.getElementById('bibliographyStyle').value =
+                bibliography.style;
+            document.getElementById('bibliographyScope').value =
+                bibliography.scope;
+            var list = document.getElementById('bibliographyList');
+            list.innerHTML = '';
+            bibliography.entries.slice().sort(bibCompareEntries)
+                .forEach(function (entry) {
+                    var option = document.createElement('option');
+                    option.value = entry.id;
+                    option.textContent = bibliographyEntryLabel(entry);
+                    list.appendChild(option);
+                });
+            if (editingBibliographyId &&
+                bibliographyEntryById(bibliography)[editingBibliographyId]) {
+                list.value = editingBibliographyId;
+            } else if (bibliography.entries.length) {
+                editingBibliographyId =
+                    bibliography.entries.slice().sort(bibCompareEntries)[0].id;
+                list.value = editingBibliographyId;
+            } else {
+                editingBibliographyId = null;
+            }
+            fillBibliographyForm(editingBibliographyId
+                ? bibliographyEntryById(bibliography)[editingBibliographyId]
+                : null);
+        }
+        function openBibliography(mode) {
+            saveSelection();
+            renderBibliographyModal();
+            openModal('bibliographyModal');
+            setTimeout(function () {
+                var target = mode === 'cite' && bibliography.entries.length
+                    ? document.getElementById('bibliographyList')
+                    : document.getElementById('bibAuthor');
+                if (target) target.focus();
+            }, 80);
+        }
+        function selectBibliographyEntry() {
+            editingBibliographyId =
+                document.getElementById('bibliographyList').value || null;
+            fillBibliographyForm(editingBibliographyId
+                ? bibliographyEntryById(bibliography)[editingBibliographyId]
+                : null);
+        }
+        function newBibliographyEntry() {
+            editingBibliographyId = null;
+            document.getElementById('bibliographyList').value = '';
+            fillBibliographyForm(null);
+            document.getElementById('bibAuthor').focus();
+        }
+        function refreshBibliographyDocument() {
+            editor.innerHTML = refreshBibliographyHTML(editor.innerHTML,
+                                                       bibliography);
+        }
+        // Save the form into the model. Returns the entry or null (with a
+        // status message) when the form has nothing usable.
+        function saveBibliographyForm() {
+            var form = bibliographyFormEntry();
+            if (!form.author && !form.title && !form.editor) {
+                setStatus('Enter at least an author or a title for the entry');
+                return null;
+            }
+            var others = bibliography.entries.filter(function (e) {
+                return e.id !== editingBibliographyId;
+            });
+            var takenIds = {}, takenKeys = {};
+            others.forEach(function (e) {
+                takenIds[e.id] = 1; takenKeys[e.key.toLowerCase()] = 1;
+            });
+            var entry = normaliseBibliographyEntry(form, takenIds, takenKeys);
+            if (!entry) {
+                setStatus('Enter at least an author or a title for the entry');
+                return null;
+            }
+            bibliography.entries = others.concat([entry]);
+            bibliography = normaliseBibliography(bibliography);
+            editingBibliographyId = entry.id;
+            refreshBibliographyDocument();
+            markDirty();
+            return bibliographyEntryById(bibliography)[entry.id];
+        }
+        function saveBibliographyEntry() {
+            var entry = saveBibliographyForm();
+            if (!entry) return;
+            renderBibliographyModal();
+            setStatus('Bibliography entry saved: ' +
+                      bibliographyEntryLabel(entry));
+        }
+        function deleteBibliographyEntry() {
+            if (!editingBibliographyId) {
+                setStatus('Select an entry to delete first');
+                return;
+            }
+            var entry = bibliographyEntryById(bibliography)
+                [editingBibliographyId];
+            if (!entry) return;
+            var cited = citedBibliographyIds(editor.innerHTML)
+                .indexOf(entry.id) !== -1;
+            if (!confirm('Delete bibliography entry "' +
+                    bibliographyEntryLabel(entry) + '"?' +
+                    (cited ? '\n\nIt is cited in the document; those ' +
+                             'citations will keep their label text but ' +
+                             'lose their entry.' : ''))) {
+                return;
+            }
+            bibliography.entries = bibliography.entries.filter(function (e) {
+                return e.id !== entry.id;
+            });
+            editingBibliographyId = null;
+            refreshBibliographyDocument();
+            markDirty();
+            renderBibliographyModal();
+            setStatus('Bibliography entry deleted: ' + entry.key);
+        }
+        function bibliographyStyleChanged() {
+            bibliography.style =
+                document.getElementById('bibliographyStyle').value;
+            bibliography.scope =
+                document.getElementById('bibliographyScope').value;
+            bibliography = normaliseBibliography(bibliography);
+            refreshBibliographyDocument();
+            markDirty();
+            setStatus('Citation style: ' +
+                (bibliography.style === 'numbered'
+                    ? 'numbered' : 'author–year') + ', bibliography: ' +
+                (bibliography.scope === 'all'
+                    ? 'all entries' : 'cited entries only'));
+        }
+        function caretInBibliographySection() {
+            var node = savedRange && savedRange.startContainer;
+            var el = node && node.nodeType === 1 ? node
+                : node && node.parentElement;
+            return !!(el && el.closest && el.closest('.bibliography'));
+        }
+        function insertCitation() {
+            var entry = null;
+            if (bibliographyFormIsDirty() || !editingBibliographyId) {
+                entry = saveBibliographyForm();
+                if (!entry) return;
+            } else {
+                entry = bibliographyEntryById(bibliography)
+                    [editingBibliographyId];
+            }
+            if (!entry) {
+                setStatus('Add a bibliography entry first');
+                return;
+            }
+            if (caretInBibliographySection()) {
+                setStatus('Place the cursor in the document text (not in ' +
+                          'the bibliography section) to insert a citation');
+                return;
+            }
+            closeModal();
+            var cited = citedBibliographyIds(editor.innerHTML);
+            var number = cited.indexOf(entry.id) !== -1
+                ? cited.indexOf(entry.id) + 1 : cited.length + 1;
+            insertHTMLAtCaret(citationHTML(entry, bibliography, number,
+                                           bibYearSuffixes(bibliography)
+                                               [entry.id]));
+            // Renumber / resort everything now the citation is in.
+            refreshBibliographyDocument();
+            markDirty();
+            setStatus('Citation inserted: ' + bibCitationLabel(entry,
+                bibliography, number,
+                bibYearSuffixes(bibliography)[entry.id]));
+            editor.focus();
+        }
+        function insertBibliographySection() {
+            if (bibliographyFormIsDirty()) {
+                if (!saveBibliographyForm()) return;
+            }
+            if (!bibliography.entries.length) {
+                setStatus('Add a bibliography entry first');
+                return;
+            }
+            var existed = BIBLIOGRAPHY_DIV_RE.test(editor.innerHTML);
+            closeModal();
+            editor.innerHTML = upsertBibliography(editor.innerHTML,
+                                                  bibliography);
+            markDirty();
+            setStatus(existed ? 'Bibliography section updated'
+                              : 'Bibliography section inserted at the end');
+            editor.focus();
+        }
+        function exportBibTeX() {
+            if (!bibliography.entries.length) {
+                setStatus('No bibliography entries to export');
+                return;
+            }
+            download(baseName(currentFileName) + '.bib',
+                     bibliographyToBibTeX(bibliography),
+                     'application/x-bibtex');
+            setStatus('Exported ' + bibliography.entries.length +
+                      ' BibTeX entr' +
+                      (bibliography.entries.length === 1 ? 'y' : 'ies'));
+        }
+        function importBibTeXText(text, sourceName) {
+            var entries = parseBibTeX(text);
+            if (!entries.length) {
+                setStatus('No BibTeX entries found in ' + sourceName);
+                alert('No BibTeX entries found in ' + sourceName);
+                return;
+            }
+            var result = mergeBibliographyEntries(bibliography, entries);
+            bibliography = result.bibliography;
+            refreshBibliographyDocument();
+            markDirty();
+            if (document.getElementById('bibliographyModal')
+                    .classList.contains('active')) {
+                renderBibliographyModal();
+            }
+            setStatus('BibTeX import from ' + sourceName + ': ' +
+                result.added + ' added' +
+                (result.skipped
+                    ? ', ' + result.skipped + ' already present' : ''));
+        }
+        function importBibTeXFile(event) {
+            var file = event.target.files[0];
+            event.target.value = '';
+            if (!file) return;
+            var reader = new FileReader();
+            reader.onload = function (e) {
+                importBibTeXText(String(e.target.result), file.name);
+            };
+            reader.onerror = function () {
+                setStatus('Error reading ' + file.name);
+            };
+            reader.readAsText(file);
+        }
+        // Clicking a citation opens its entry for editing.
+        editor.addEventListener('click', function (e) {
+            var cite = e.target.closest ? e.target.closest('.citation') : null;
+            if (!cite) return;
+            var id = cite.getAttribute('data-cite');
+            if (id && bibliographyEntryById(bibliography)[id]) {
+                editingBibliographyId = id;
+            }
+            openBibliography('manage');
+        });
+
         function toggleChecklist() {
             restoreSelection();
             var sel = window.getSelection();
@@ -4733,7 +6194,7 @@
             lastFocusedBeforeModal = document.activeElement;
             var modal = document.getElementById(id);
             modal.classList.add('active');
-            var focusable = modal.querySelectorAll('input, button:not([style*="display:none"]), select');
+            var focusable = modal.querySelectorAll('input, textarea, button:not([style*="display:none"]), select');
             setTimeout(function () {
                 var target = modal.querySelector('input') || focusable[0];
                 if (target) target.focus();
@@ -4773,7 +6234,7 @@
                 if (e.key !== 'Tab') return;
                 // Focus trap.
                 var focusable = Array.prototype.filter.call(
-                    modal.querySelectorAll('input, button, select'),
+                    modal.querySelectorAll('input, textarea, button, select'),
                     function (el) { return el.offsetParent !== null || el === document.activeElement; });
                 if (!focusable.length) return;
                 var first = focusable[0], last = focusable[focusable.length - 1];
@@ -4810,7 +6271,9 @@
             setTimeout(function () { URL.revokeObjectURL(url); }, 1000);
         }
         function cleanedContent() {
-            return isEditorEmpty() ? '' : sanitizeHTML(editor.innerHTML);
+            return isEditorEmpty() ? ''
+                : refreshBibliographyHTML(sanitizeHTML(editor.innerHTML),
+                                          bibliography);
         }
         function newDocument() {
             if (isEditorEmpty() && !dirty) { confirmNewDocument(); return; }
@@ -4822,6 +6285,8 @@
             editor.innerHTML = '';
             currentFileName = 'untitled.jdoc';
             pageSetup = defaultPageSetup();
+            bibliography = defaultBibliography();
+            editingBibliographyId = null;
             applyPageSetup();
             clipboardData = '';
             savedRange = null;
@@ -4845,11 +6310,16 @@
             if (!filename) { setStatus('Please enter a filename'); return; }
             if (!/\.jdoc$/i.test(filename)) filename = baseName(filename) + '.jdoc';
             currentFileName = filename;
+            var content = cleanedContent();
             var data = {
                 format: 'jdoc',
-                version: 2,
-                content: cleanedContent(),
+                // v3 when the bibliography model/citations are in use,
+                // so plain documents stay readable by older versions.
+                version: bibliography.entries.length ||
+                    content.indexOf('data-cite=') !== -1 ? 3 : 2,
+                content: content,
                 pageSetup: normalisePageSetup(pageSetup),
+                bibliography: normaliseBibliography(bibliography),
                 timestamp: new Date().toISOString()
             };
             download(currentFileName, JSON.stringify(data, null, 2), 'application/json'); // .jdoc is JSON content
@@ -4875,6 +6345,9 @@
                     'img{max-width:100%;height:auto}\n' +
                     'ul.checklist{list-style:none;padding-left:0.4em}' +
                     'li.checked{color:#777;text-decoration:line-through}\n' +
+                    '.bibliography{border-top:2px solid #bbb;margin-top:1.2em;padding-top:0.6em}' +
+                    '.bibliography-title{font-weight:bold;font-size:1.25em}' +
+                    '.bibliography-entry{margin:0 0 0.55em 1.6em;text-indent:-1.6em}\n' +
                     printCssForPageSetup(pageSetup) +
                     '@media print{body{margin:0;max-width:none;padding:0}}\n</style>\n</head>\n<body>\n' +
                     content + '\n</body>\n</html>\n';
@@ -4897,10 +6370,12 @@
                     setStatus('PDF export failed: ' + err.message);
                     alert('PDF export failed: ' + err.message);
                 }
+            } else if (format === 'bib') {
+                exportBibTeX();
             } else if (format === 'odt') {
                 // Compressed entries (mimetype stored first); zipDeflate
                 // itself falls back to stored when compression is unavailable.
-                htmlToOdtCompressed(content, base, pageSetup).then(function (bytes) {
+                htmlToOdtCompressed(content, base, pageSetup, bibliography).then(function (bytes) {
                     download(base + '.odt', bytes, ODT_MIME);
                     setStatus('Exported as ' + base + '.odt');
                 }, function (err) {
@@ -4918,9 +6393,12 @@
             if (!file) return;
             // Validate + convert BEFORE touching the document or its name,
             // then confirm replacement (warning about unsaved changes).
-            function offerLoaded(html, notes, loadedPageSetup) {
+            function offerLoaded(html, notes, loadedPageSetup, loadedBib) {
                 function apply() {
-                    editor.innerHTML = html;
+                    bibliography = normaliseBibliography(loadedBib);
+                    editingBibliographyId = null;
+                    editor.innerHTML = refreshBibliographyHTML(html,
+                                                               bibliography);
                     pageSetup = normalisePageSetup(loadedPageSetup);
                     applyPageSetup();
                     currentFileName = file.name;
@@ -4949,7 +6427,8 @@
             if (/\.odt$/i.test(file.name)) {
                 reader.onload = function (e) {
                     odtToHtml(e.target.result).then(function (result) {
-                        offerLoaded(result.html, result.notes, result.pageSetup);
+                        offerLoaded(result.html, result.notes, result.pageSetup,
+                                    result.bibliography);
                     }, loadFailed);
                 };
                 reader.readAsArrayBuffer(file);
@@ -4957,7 +6436,16 @@
                 reader.onload = function (e) {
                     try {
                         var parsed = parseDocumentFile(file.name, String(e.target.result));
-                        offerLoaded(parsed.html, null, parsed.pageSetup);
+                        if (parsed.bibTeXOnly) {
+                            // A .bib file merges into the current
+                            // document's bibliography; it does not
+                            // replace the document.
+                            importBibTeXText(String(e.target.result),
+                                             file.name);
+                            return;
+                        }
+                        offerLoaded(parsed.html, null, parsed.pageSetup,
+                                    parsed.bibliography);
                     } catch (err) {
                         loadFailed(err);
                     }
@@ -5438,13 +6926,18 @@
             try {
                 var draft = JSON.parse(localStorage.getItem(DRAFT_KEY) || 'null');
                 if (draft && typeof draft === 'object') {
+                    if (draft.bibliography) {
+                        bibliography =
+                            normaliseBibliography(draft.bibliography);
+                    }
                     if (draft.pageSetup) {
                         pageSetup = normalisePageSetup(draft.pageSetup);
                         applyPageSetup();
                     }
                     if (typeof draft.content === 'string' && draft.content.trim() &&
                         sanitizeHTML(draft.content) !== '<p>Start typing your rich text document here...</p>') {
-                        editor.innerHTML = sanitizeHTML(draft.content);
+                        editor.innerHTML = refreshBibliographyHTML(
+                            sanitizeHTML(draft.content), bibliography);
                         if (typeof draft.filename === 'string' && draft.filename) {
                             currentFileName = draft.filename;
                         }

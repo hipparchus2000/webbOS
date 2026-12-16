@@ -45,6 +45,9 @@
   .props input[type="number"] { width:62px; padding:4px; border:1px solid #b8b8c4; border-radius:4px; }
   .props input[type="color"] { width:36px; height:26px; border:none; padding:0; background:none; cursor:pointer; }
   .props textarea { width:100%; height:90px; padding:6px; border:1px solid #b8b8c4; border-radius:4px; font:inherit; font-size:13px; }
+  .props textarea.chart-data { height:150px; font-family:ui-monospace,Menlo,Consolas,monospace; font-size:12px; white-space:pre; }
+  .props input[type="text"] { width:100%; padding:5px 6px; border:1px solid #b8b8c4; border-radius:4px; font:inherit; font-size:13px; }
+  .props select { padding:4px; border:1px solid #b8b8c4; border-radius:4px; font:inherit; font-size:13px; }
   .props .hint { color:#666; font-size:12px; line-height:1.5; }
   /* A slide surface: 960x540 logical units. Element geometry is in
      percent; font/border sizes use container-query units so the same
@@ -61,6 +64,8 @@
   .el-table table { width:100%; height:100%; border-collapse:collapse; table-layout:fixed; background:#fff; }
   .el-table th, .el-table td { border:1px solid #8e7cc3; padding:0.4cqw 0.8cqw; overflow:hidden; word-break:break-word; vertical-align:top; }
   .el-table th { color:#fff; font-weight:bold; }
+  .el-chart { cursor:move; overflow:hidden; }
+  .el-chart svg { width:100%; height:100%; display:block; }
   .anim-hidden { visibility:hidden; }
   @keyframes anim-fade { from { opacity:0; } to { opacity:1; } }
   @keyframes anim-fly-in { from { transform:translateY(60px); opacity:0; } to { transform:none; opacity:1; } }
@@ -122,6 +127,7 @@
   <button id="btnAddArrow">➜ Arrow</button>
   <button id="btnAddImage">🖼 Image…</button>
   <button id="btnAddTable">▦ Table</button>
+  <button id="btnAddChart" title="Insert chart (bar / line / pie)">📊 Chart</button>
   <div class="sep"></div>
   <label for="themeSelect">Theme</label>
   <select id="themeSelect"></select>
@@ -159,7 +165,9 @@
 'use strict';
 /* ============================================================
    Slides — single-file Impress-style presentation app.
-   No libraries, no eval. Native .jslides JSON; hand-rolled
+   No libraries, no eval. Text/shape/image/table/chart elements
+   (bar/line/pie, TSV-edited, SVG-rendered). Native .jslides
+   JSON; hand-rolled
    OpenDocument (.odp) zip+XML import/export (mimetype stored
    first, other entries deflated via CompressionStream with a
    stored fallback; reader via central directory +
@@ -271,6 +279,123 @@ function createTableElement(theme, rows, cols) {
     rows: data, header: true, fontSize: 22,
     headerFill: theme.accent, fill: '#ffffff', color: '#222222' };
 }
+/* Charts: {type:'chart', chartType:'bar'|'line'|'pie', title,
+   categories:[String], series:[{name, values:[Number], color}],
+   fill (panel background), color (text/axes), fontSize}.
+   Pie renders the first series, one palette colour per category.
+   Edited in the props panel as TSV (see parseChartTSV). */
+const CHART_TYPES = ['bar', 'line', 'pie'];
+const CHART_COLORS = ['#7d3c98', '#2980b9', '#27ae60', '#e67e22',
+  '#c0392b', '#16a085', '#b7950b', '#8e44ad'];
+function formatChartNumber(v) {
+  const n = typeof v === 'number' ? v : parseFloat(v);
+  if (!isFinite(n)) return '0';
+  return String(Math.round(n * 100) / 100);
+}
+/* Coerce raw categories/series into a rectangular, capped shape:
+   at most 50 categories and 8 series, every series padded with
+   zeros (or truncated) to the category count. */
+function normalizeChartData(categories, series) {
+  const rawCats = Array.isArray(categories) ? categories : [];
+  const rawSeries = Array.isArray(series) ? series.slice(0, 8) : [];
+  let n = rawCats.length;
+  for (const s of rawSeries)
+    if (s && Array.isArray(s.values)) n = Math.max(n, s.values.length);
+  n = Math.min(50, Math.max(1, n));
+  const cats = [];
+  for (let i = 0; i < n; i++)
+    cats.push(String(rawCats[i] == null || rawCats[i] === ''
+      ? 'Category ' + (i + 1) : rawCats[i]).slice(0, 200));
+  const out = rawSeries.map((s, si) => {
+    s = (s && typeof s === 'object') ? s : {};
+    const values = [];
+    for (let i = 0; i < n; i++)
+      values.push(clampNum(Array.isArray(s.values) ? s.values[i] : 0,
+        -1e12, 1e12, 0));
+    return { name: String(s.name == null || s.name === ''
+               ? 'Series ' + (si + 1) : s.name).slice(0, 200),
+             values: values,
+             color: validColor(s.color, CHART_COLORS[si % CHART_COLORS.length]) };
+  });
+  if (!out.length)
+    out.push({ name: 'Series 1', values: cats.map(() => 0),
+               color: CHART_COLORS[0] });
+  return { categories: cats, series: out };
+}
+function createChartElement(theme, chartType) {
+  theme = theme || THEMES[0];
+  const colors = CHART_COLORS.slice();
+  // Theme accent leads unless it is too pale to read as a series.
+  if (validColor(theme.accent, null) &&
+      ['#ffffff', '#f9e79f'].indexOf(theme.accent) < 0)
+    colors[0] = theme.accent;
+  const data = normalizeChartData(['Q1', 'Q2', 'Q3', 'Q4'], [
+    { name: 'Sales', values: [12, 19, 15, 25], color: colors[0] },
+    { name: 'Costs', values: [8, 11, 10, 14], color: colors[1] } ]);
+  return { id: uid('el'), type: 'chart',
+    chartType: CHART_TYPES.includes(chartType) ? chartType : 'bar',
+    x: 180, y: 120, w: 600, h: 370, title: 'Chart title',
+    categories: data.categories, series: data.series,
+    fill: '#ffffff', color: '#222222', fontSize: 20 };
+}
+/* TSV form: a header row (empty corner cell, then series names)
+   and one row per category (label, then one value per series):
+       <TAB>Sales<TAB>Costs
+       Q1<TAB>12<TAB>8
+   A header row is also recognised by non-numeric series names;
+   without one, series are named Series 1, Series 2, ... A single
+   numeric column gets generated category labels. Returns null
+   when there is no data row at all. */
+function chartDataToTSV(chart) {
+  const data = normalizeChartData(chart.categories, chart.series);
+  const lines = ['\t' + data.series.map(s => s.name).join('\t')];
+  data.categories.forEach((cat, i) => {
+    lines.push(cat + '\t' +
+      data.series.map(s => formatChartNumber(s.values[i])).join('\t'));
+  });
+  return lines.join('\n');
+}
+function parseChartTSV(text) {
+  const lines = String(text == null ? '' : text).split(/\r?\n/)
+    .filter(line => line.trim() !== '');
+  if (!lines.length) return null;
+  const rows = lines.map(line => line.split('\t'));
+  const isNum = cell => cell != null && String(cell).trim() !== '' &&
+    isFinite(parseFloat(cell));
+  let names = null, dataRows = rows;
+  const first = rows[0];
+  if (first.length > 1 && (String(first[0]).trim() === '' ||
+      first.slice(1).some(cell => !isNum(cell)))) {
+    names = first.slice(1).map((cell, i) =>
+      String(cell).trim() || ('Series ' + (i + 1)));
+    dataRows = rows.slice(1);
+  } else if (first.length === 1 && !isNum(first[0]) && rows.length > 1) {
+    names = [String(first[0]).trim() || 'Series 1'];
+    dataRows = rows.slice(1);
+  }
+  if (!dataRows.length) return null;
+  const singleColumn = dataRows.every(r => r.length === 1);
+  const categories = [], columns = [];
+  dataRows.forEach((r, ri) => {
+    if (singleColumn) {
+      categories.push('Category ' + (ri + 1));
+      if (!columns[0]) columns[0] = [];
+      columns[0].push(isNum(r[0]) ? parseFloat(r[0]) : 0);
+      return;
+    }
+    categories.push(String(r[0] == null ? '' : r[0]).trim() ||
+      ('Category ' + (ri + 1)));
+    for (let c = 1; c < r.length; c++) {
+      if (!columns[c - 1]) columns[c - 1] = [];
+      columns[c - 1][ri] = isNum(r[c]) ? parseFloat(r[c]) : 0;
+    }
+  });
+  if (!columns.length) return null;
+  const series = columns.map((values, i) => ({
+    name: (names && names[i]) || ('Series ' + (i + 1)),
+    values: values, color: CHART_COLORS[i % CHART_COLORS.length] }));
+  return normalizeChartData(categories, series);
+}
 /* Animation groups for present mode: click-triggered elements
    start a group; with/after-previous join the current group (or
    form an auto-playing first group). */
@@ -348,6 +473,16 @@ function normalizeElement(raw) {
       headerFill: validColor(raw.headerFill, '#7d3c98'),
       fill: validColor(raw.fill, '#ffffff'),
       color: validColor(raw.color, '#222222') });
+  }
+  if (raw.type === 'chart') {
+    const data = normalizeChartData(raw.categories, raw.series);
+    return Object.assign(base, { type:'chart',
+      chartType: CHART_TYPES.includes(raw.chartType) ? raw.chartType : 'bar',
+      title: String(raw.title == null ? '' : raw.title).slice(0, 300),
+      categories: data.categories, series: data.series,
+      fill: validColor(raw.fill, '#ffffff'),
+      color: validColor(raw.color, '#222222'),
+      fontSize: clampNum(raw.fontSize, 10, 48, 20) });
   }
   if (raw.type === 'image') {
     if (!validImageSrc(raw.src)) return null;
@@ -841,6 +976,7 @@ function buildODPEntries(d) {
   d = normalizeDeck(d || deck);
   const theme = themeById(d.theme);
   const pictures = [];       // {path, bytes, mime}
+  const chartObjects = [];   // {path, contentXml} embedded charts
   const autoStyles = [];
   let styleSeq = 0;
   function graphicStyle(props) {
@@ -974,6 +1110,113 @@ function buildODPEntries(d) {
       'presentation:node-type="main-sequence" smil:concurrent="true">' +
       seq + '</anim:seq></anim:par>';
   }
+  /* Embedded chart object (Object N/content.xml), the form
+     LibreOffice Impress writes: chart:chart over a cached
+     local-table (header row = series names, first column =
+     categories), series/categories pointing into that table.
+     chart:bar is a column chart with chart:vertical="false"
+     (verified in LibreOffice: "true" renders horizontal bars);
+     pie is chart:circle. */
+  function chartObjectXml(el) {
+    const classMap = { bar:'chart:bar', line:'chart:line', pie:'chart:circle' };
+    const chartClass = classMap[el.chartType] || 'chart:bar';
+    const n = el.categories.length;
+    const addr = (col, r1, r2) => "'local-table'.$" +
+      String.fromCharCode(65 + col) + '$' + r1 +
+      ":'local-table'.$" + String.fromCharCode(65 + col) + '$' + r2;
+    const plotAddr = "'local-table'.$A$1:'local-table'.$" +
+      String.fromCharCode(65 + el.series.length) + '$' + (n + 1);
+    let styles = '<style:style style:name="ch1" style:family="chart">' +
+      '<style:chart-properties chart:include-hidden-cells="true"/></style:style>' +
+      '<style:style style:name="ch2" style:family="chart">' +
+      (el.chartType === 'bar'
+        ? '<style:chart-properties chart:vertical="false"/>' : '') +
+      '</style:style>' +
+      '<style:style style:name="chAxis" style:family="chart">' +
+      '<style:chart-properties chart:display-label="true"/></style:style>';
+    el.series.forEach((s, i) => {
+      styles += '<style:style style:name="chS' + i + '" style:family="chart">' +
+        '<style:graphic-properties draw:fill="solid" draw:fill-color="' + s.color +
+        '" draw:stroke="solid" svg:stroke-color="' + s.color +
+        '" svg:stroke-width="0.05cm"/></style:style>';
+    });
+    if (el.chartType === 'pie')
+      el.categories.forEach((cat, i) => {
+        const c = CHART_COLORS[i % CHART_COLORS.length];
+        styles += '<style:style style:name="chP' + i + '" style:family="chart">' +
+          '<style:graphic-properties draw:fill="solid" draw:fill-color="' + c +
+          '" draw:stroke="solid" svg:stroke-color="#ffffff" ' +
+          'svg:stroke-width="0.03cm"/></style:style>';
+      });
+    const headerRow = '<table:table-row><table:table-cell ' +
+      'office:value-type="string"><text:p>Categories</text:p></table:table-cell>' +
+      el.series.map(s => '<table:table-cell office:value-type="string"><text:p>' +
+        xmlEscape(s.name) + '</text:p></table:table-cell>').join('') +
+      '</table:table-row>';
+    let localRows = '';
+    el.categories.forEach((cat, i) => {
+      localRows += '<table:table-row><table:table-cell ' +
+        'office:value-type="string"><text:p>' + xmlEscape(cat) +
+        '</text:p></table:table-cell>' +
+        el.series.map(s => '<table:table-cell office:value-type="float" ' +
+          'office:value="' + String(s.values[i]) + '"><text:p>' +
+          formatChartNumber(s.values[i]) + '</text:p></table:table-cell>').join('') +
+        '</table:table-row>';
+    });
+    const seriesXml = el.series.map((s, i) =>
+      '<chart:series chart:style-name="chS' + i + '" chart:class="' + chartClass +
+      '" chart:values-cell-range-address="' + xmlAttr(addr(i + 1, 2, n + 1)) +
+      '" chart:label-cell-address="' +
+      xmlAttr("'local-table'.$" + String.fromCharCode(66 + i) + '$1') + '">' +
+      (el.chartType === 'pie' && i === 0
+        ? el.categories.map((cat, ci) =>
+            '<chart:data-point chart:style-name="chP' + ci + '"/>').join('')
+        : '<chart:data-point chart:repeated="' + n + '"/>') +
+      '</chart:series>').join('');
+    const ns = 'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' +
+      'xmlns:chart="urn:oasis:names:tc:opendocument:xmlns:chart:1.0" ' +
+      'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" ' +
+      'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" ' +
+      'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" ' +
+      'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" ' +
+      'xmlns:style="urn:oasis:names:tc:opendocument:xmlns:style:1.0" ' +
+      'xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" ' +
+      'xmlns:xlink="http://www.w3.org/1999/xlink" ' +
+      'xmlns:number="urn:oasis:names:tc:opendocument:xmlns:datastyle:1.0"';
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' +
+      '<office:document-content ' + ns + ' office:version="1.2">' +
+      '<office:automatic-styles>' + styles + '</office:automatic-styles>' +
+      '<office:body><office:chart>' +
+      '<chart:chart chart:class="' + chartClass + '" chart:style-name="ch1" ' +
+      'svg:width="' + cm(el.w) + '" svg:height="' + cm(el.h) + '">' +
+      (el.title ? '<chart:title><text:p>' + xmlEscape(el.title) +
+        '</text:p></chart:title>' : '') +
+      (el.chartType === 'pie' || el.series.length > 1
+        ? '<chart:legend chart:legend-position="end"/>' : '') +
+      '<chart:plot-area chart:style-name="ch2" table:cell-range-address="' +
+      xmlAttr(plotAddr) +
+      '" chart:data-source-has-labels="both" ' +
+      'chart:series-source="columns">' +
+      '<chart:axis chart:dimension="x" chart:name="primary-x" ' +
+      'chart:style-name="chAxis">' +
+      '<chart:categories table:cell-range-address="' +
+      xmlAttr(addr(0, 2, n + 1)) + '"/></chart:axis>' +
+      '<chart:axis chart:dimension="y" chart:name="primary-y" ' +
+      'chart:style-name="chAxis"/>' +
+      seriesXml + '</chart:plot-area>' +
+      // Header column/rows marked as LibreOffice writes them, so
+      // it reads column A as categories, not as a data series.
+      '<table:table table:name="local-table">' +
+      '<table:table-header-columns><table:table-column/>' +
+      '</table:table-header-columns>' +
+      '<table:table-columns><table:table-column ' +
+      'table:number-columns-repeated="' + el.series.length + '"/>' +
+      '</table:table-columns>' +
+      '<table:table-header-rows>' + headerRow + '</table:table-header-rows>' +
+      '<table:table-rows>' + localRows + '</table:table-rows>' +
+      '</table:table>' +
+      '</chart:chart></office:chart></office:body></office:document-content>';
+  }
   function elementXML(el) {
     const geom = 'svg:x="' + cm(el.x) + '" svg:y="' + cm(el.y) +
       '" svg:width="' + cm(el.w) + '" svg:height="' + cm(el.h) + '"';
@@ -996,6 +1239,14 @@ function buildODPEntries(d) {
       return '<draw:frame' + idAttr + ' draw:style-name="' + g + '" ' + geom +
         '><draw:image xlink:href="' + path + '" xlink:type="simple" xlink:show="embed" ' +
         'xlink:actuate="onLoad"/></draw:frame>';
+    }
+    if (el.type === 'chart') {
+      const path = 'Object ' + (chartObjects.length + 1);
+      chartObjects.push({ path: path, contentXml: chartObjectXml(el) });
+      const g = graphicStyle('draw:fill="none" draw:stroke="none"');
+      return '<draw:frame' + idAttr + ' draw:style-name="' + g + '" ' + geom +
+        '><draw:object xlink:href="./' + path + '" xlink:type="simple" ' +
+        'xlink:show="embed" xlink:actuate="onLoad"/></draw:frame>';
     }
     // shapes
     if (el.shape === 'line' || el.shape === 'arrow') {
@@ -1116,6 +1367,15 @@ function buildODPEntries(d) {
   for (const p of pictures)
     manifest += '<manifest:file-entry manifest:full-path="' + p.path +
       '" manifest:media-type="' + p.mime + '"/>';
+  for (const obj of chartObjects)
+    manifest += '<manifest:file-entry manifest:full-path="' + obj.path +
+      '/" manifest:media-type="application/vnd.oasis.opendocument.chart"/>' +
+      '<manifest:file-entry manifest:full-path="' + obj.path +
+      '/content.xml" manifest:media-type="text/xml"/>' +
+      '<manifest:file-entry manifest:full-path="' + obj.path +
+      '/styles.xml" manifest:media-type="text/xml"/>' +
+      '<manifest:file-entry manifest:full-path="' + obj.path +
+      '/meta.xml" manifest:media-type="text/xml"/>';
   const manifestXml = '<?xml version="1.0" encoding="UTF-8"?>\n' +
     '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" ' +
     'manifest:version="1.2">' + manifest + '</manifest:manifest>';
@@ -1128,6 +1388,11 @@ function buildODPEntries(d) {
     { name:'META-INF/manifest.xml', data: manifestXml }
   ];
   for (const p of pictures) entries.push({ name: p.path, data: p.bytes });
+  for (const obj of chartObjects) {
+    entries.push({ name: obj.path + '/content.xml', data: obj.contentXml });
+    entries.push({ name: obj.path + '/styles.xml', data: stylesXml });
+    entries.push({ name: obj.path + '/meta.xml', data: metaXml });
+  }
   return entries;
 }
 function buildODPStored(d) { return zipStore(buildODPEntries(d)); }
@@ -1154,12 +1419,13 @@ function collectStyles(rootNode, map) {
     const name = xmlAttrOf(st, 'name');
     if (!name) continue;
     const rec = { family: xmlAttrOf(st, 'family'), parent: xmlAttrOf(st, 'parent-style-name'),
-      graphic: {}, paragraph: {}, text: {}, drawingPage: {} };
+      graphic: {}, paragraph: {}, text: {}, drawingPage: {}, chart: {} };
     for (const child of xmlChildEls(st)) {
       const bucket = child.local === 'graphic-properties' ? rec.graphic
         : child.local === 'paragraph-properties' ? rec.paragraph
         : child.local === 'text-properties' ? rec.text
-        : child.local === 'drawing-page-properties' ? rec.drawingPage : null;
+        : child.local === 'drawing-page-properties' ? rec.drawingPage
+        : child.local === 'chart-properties' ? rec.chart : null;
       if (!bucket) continue;
       for (const k of Object.keys(child.attrs)) bucket[k.split(':').pop()] = child.attrs[k];
     }
@@ -1168,7 +1434,7 @@ function collectStyles(rootNode, map) {
   return map;
 }
 function resolveStyle(map, name, seen) {
-  const merged = { graphic:{}, paragraph:{}, text:{}, drawingPage:{} };
+  const merged = { graphic:{}, paragraph:{}, text:{}, drawingPage:{}, chart:{} };
   seen = seen || new Set();
   const chain = [];
   let cur = name;
@@ -1197,6 +1463,76 @@ function fontSizeToPx(s, fallback) {
   const px = u === 'pt' ? v * 96 / 72 : u === 'px' ? v
     : u === 'cm' ? v * 96 / 2.54 : u === 'mm' ? v * 96 / 25.4 : v * 96;
   return clampNum(px, 8, 200, fallback);
+}
+
+/* Parse an embedded chart object (Object N/content.xml, already
+   run through parseXML) back into chart-element fields. Data
+   comes from the cached local-table (header row = series names,
+   first column = categories), which Impress always writes;
+   series colours come from the series styles. Returns null for
+   non-chart objects or charts with no readable local table. */
+function parseChartObjectXml(rootNode) {
+  if (!rootNode) return null;
+  const chartEl = xmlFindAll(rootNode, 'chart')
+    .find(n => xmlAttrOf(n, 'class'));
+  if (!chartEl) return null;
+  const chartClass = xmlAttrOf(chartEl, 'class') || '';
+  const classMap = { 'chart:bar':'bar', 'chart:column':'bar',
+    'chart:line':'line', 'chart:circle':'pie' };
+  const approxMap = { 'chart:area':'line', 'chart:scatter':'line',
+    'chart:ring':'pie' };
+  const chartType = classMap[chartClass] || approxMap[chartClass];
+  if (!chartType) return null;
+  let title = '';
+  const titleEl = xmlChildEls(chartEl, 'title')[0];
+  if (titleEl)
+    title = xmlChildEls(titleEl, 'p').map(p => xmlTextOf(p)).join(' ').trim();
+  const tables = xmlFindAll(chartEl, 'table');
+  const localTable = tables.find(t => xmlAttrOf(t, 'name') === 'local-table') ||
+    tables[0];
+  if (!localTable) return null;
+  const cellText = td => xmlChildEls(td, 'p').map(p => xmlTextOf(p)).join('\n');
+  // LibreOffice nests rows in table-header-rows / table-rows.
+  const rows = xmlFindAll(localTable, 'table-row').map(tr =>
+    xmlChildEls(tr, 'table-cell')
+      .concat(xmlChildEls(tr, 'covered-table-cell')));
+  if (rows.length < 2 || !rows[0].length) return null;
+  const header = rows[0].map(cellText);
+  const categories = [], columns = [];
+  rows.slice(1).forEach((cells, ri) => {
+    categories.push((cells.length ? cellText(cells[0]).trim() : '') ||
+      ('Category ' + (ri + 1)));
+    for (let c = 1; c < cells.length; c++) {
+      if (!columns[c - 1]) columns[c - 1] = [];
+      const raw = xmlAttrOf(cells[c], 'value');
+      const v = raw != null ? parseFloat(raw) : parseFloat(cellText(cells[c]));
+      columns[c - 1][ri] = isFinite(v) ? v : 0;
+    }
+  });
+  if (!columns.length) return null;
+  const styleMap = collectStyles(rootNode, new Map());
+  const seriesEls = xmlFindAll(chartEl, 'series');
+  const series = columns.map((values, i) => {
+    let color = CHART_COLORS[i % CHART_COLORS.length];
+    if (seriesEls[i]) {
+      const st = resolveStyle(styleMap, xmlAttrOf(seriesEls[i], 'style-name'));
+      color = odfColor(st.graphic['fill-color'], color);
+    }
+    return { name: (header[i + 1] || '').trim() || ('Series ' + (i + 1)),
+             values: values, color: color };
+  });
+  const data = normalizeChartData(categories, series);
+  // A horizontal bar chart (chart:vertical="true") becomes our
+  // vertical bar chart: same data, rotated presentation.
+  let horizontal = false;
+  const plotArea = xmlFindAll(chartEl, 'plot-area')[0];
+  if (chartType === 'bar' && plotArea) {
+    const st = resolveStyle(styleMap, xmlAttrOf(plotArea, 'style-name'));
+    horizontal = st.chart['vertical'] === 'true';
+  }
+  return { chartType: chartType, title: title,
+    categories: data.categories, series: data.series,
+    approximated: !classMap[chartClass] || horizontal };
 }
 
 async function parseODP(bytes) {
@@ -1346,8 +1682,34 @@ async function parseODP(bytes) {
               rows: rows, header: true }));
           return;
         }
-        if (xmlFindAll(node, 'object').length || xmlFindAll(node, 'object-ole').length) {
-          skip('embedded objects/charts'); return;
+        const obj = xmlChildEls(node, 'object')[0] ||
+          xmlFindAll(node, 'object')[0];
+        if (obj || xmlFindAll(node, 'object-ole').length) {
+          // Embedded chart object: recover it as a chart element.
+          // (A fallback draw:image beside it is then ignored.)
+          let chartData = null;
+          const href = obj ? xmlAttrOf(obj, 'href') : null;
+          if (href) {
+            let path = href.replace(/^\.\//, '');
+            try { path = decodeURIComponent(path); } catch (e) { /* keep raw */ }
+            const entry = entries.get(path + '/content.xml') ||
+              (path.endsWith('.xml') ? entries.get(path) : null);
+            if (entry) {
+              try {
+                chartData = parseChartObjectXml(parseXML(
+                  dec.decode(await extractZipEntry(bytes, entry))));
+              } catch (e) { chartData = null; }
+            }
+          }
+          if (chartData) {
+            if (chartData.approximated)
+              skip('chart type approximated as ' + chartData.chartType);
+            slide.elements.push(normalizeElement(Object.assign(
+              { type:'chart', id: xmlAttrOf(node, 'id') || undefined,
+                x: g.x, y: g.y, w: g.w || 600, h: g.h || 370 },
+              chartData)));
+          } else skip('embedded objects/charts');
+          return;
         }
         if (img) {
           const src = await imageSrc(xmlAttrOf(img, 'href'), img);
@@ -1551,6 +1913,167 @@ function slideBackgroundCSS(slide, theme) {
     return 'linear-gradient(' + theme.angle + 'deg,' + theme.bg + ',' + theme.bg2 + ')';
   return theme.bg;
 }
+/* Chart as inline SVG built with createElementNS + textContent
+   (no innerHTML, so user labels can never become markup). The
+   viewBox is the element's logical size, so the same drawing
+   serves thumbnail, stage, present mode and print. */
+function renderChartSVG(node) {
+  const NS = 'http://www.w3.org/2000/svg';
+  const W = Math.max(40, node.w), H = Math.max(40, node.h);
+  const fs = clampNum(node.fontSize, 10, 48, 20);
+  const svg = document.createElementNS(NS, 'svg');
+  svg.setAttribute('viewBox', '0 0 ' + W + ' ' + H);
+  svg.setAttribute('preserveAspectRatio', 'xMidYMid meet');
+  svg.setAttribute('role', 'img');
+  svg.setAttribute('aria-label', node.title || 'Chart');
+  function mk(tag, attrs, text) {
+    const n = document.createElementNS(NS, tag);
+    for (const k of Object.keys(attrs || {})) n.setAttribute(k, attrs[k]);
+    if (text != null) n.textContent = text;
+    svg.appendChild(n);
+    return n;
+  }
+  function label(x, y, text, anchor, size, bold, fill) {
+    return mk('text', { x: x, y: y, 'text-anchor': anchor || 'middle',
+      'font-size': size || fs, 'font-family': 'sans-serif',
+      'font-weight': bold ? 'bold' : 'normal',
+      fill: fill || node.color }, text);
+  }
+  function trunc(text, maxChars) {
+    text = String(text);
+    return text.length > maxChars && maxChars > 3
+      ? text.slice(0, maxChars - 1) + '…' : text;
+  }
+  mk('rect', { x: 0, y: 0, width: W, height: H, fill: node.fill });
+  let top = 8;
+  if (node.title) {
+    label(W / 2, top + fs * 1.25, trunc(node.title, Math.floor(W / (fs * 0.62))),
+      'middle', fs * 1.25, true);
+    top += fs * 1.25 + 10;
+  }
+  // Legend: categories for pie, series (when more than one) else.
+  const legend = node.chartType === 'pie'
+    ? node.categories.map((c, i) => ({ name: c,
+        color: CHART_COLORS[i % CHART_COLORS.length] }))
+    : (node.series.length > 1
+        ? node.series.map(s => ({ name: s.name, color: s.color })) : []);
+  if (legend.length) {
+    let lx = 14, ly = top;
+    for (const item of legend) {
+      const name = trunc(item.name, 24);
+      const itemW = 20 + name.length * fs * 0.62 + 16;
+      if (lx + itemW > W - 8 && lx > 14) { lx = 14; ly += fs + 8; }
+      mk('rect', { x: lx, y: ly, width: fs * 0.8, height: fs * 0.8,
+        fill: item.color });
+      label(lx + fs * 0.8 + 6, ly + fs * 0.8, name, 'start');
+      lx += itemW;
+    }
+    top = ly + fs + 12;
+  }
+  if (node.chartType === 'pie') {
+    const values = node.series[0].values.map(v => Math.max(0, v));
+    const total = values.reduce((a, b) => a + b, 0);
+    const cx = W / 2, cy = top + (H - top) / 2;
+    const r = Math.max(10, Math.min(W, H - top) / 2 - 8);
+    if (!(total > 0)) {
+      label(cx, cy, 'No data', 'middle', fs, false);
+      return svg;
+    }
+    let angle = -Math.PI / 2;
+    values.forEach((v, i) => {
+      if (!(v > 0)) return;
+      const frac = v / total, sweep = frac * Math.PI * 2;
+      const color = CHART_COLORS[i % CHART_COLORS.length];
+      if (frac >= 0.9999) {
+        mk('circle', { cx: cx, cy: cy, r: r, fill: color });
+      } else {
+        const x1 = cx + r * Math.cos(angle), y1 = cy + r * Math.sin(angle);
+        const x2 = cx + r * Math.cos(angle + sweep);
+        const y2 = cy + r * Math.sin(angle + sweep);
+        mk('path', { d: 'M ' + cx + ' ' + cy + ' L ' + x1.toFixed(2) + ' ' +
+            y1.toFixed(2) + ' A ' + r + ' ' + r + ' 0 ' +
+            (sweep > Math.PI ? 1 : 0) + ' 1 ' + x2.toFixed(2) + ' ' +
+            y2.toFixed(2) + ' Z',
+          fill: color, stroke: node.fill, 'stroke-width': 2 });
+      }
+      if (frac >= 0.07) {
+        const mid = angle + sweep / 2;
+        label(cx + r * 0.65 * Math.cos(mid), cy + r * 0.65 * Math.sin(mid) + fs * 0.35,
+          Math.round(frac * 100) + '%', 'middle', fs * 0.95, true, '#ffffff');
+      }
+      angle += sweep;
+    });
+    return svg;
+  }
+  // Bar / line share axes. Domain always includes zero so bars
+  // and negative values read honestly.
+  let minV = 0, maxV = 0;
+  for (const s of node.series)
+    for (const v of s.values) { minV = Math.min(minV, v); maxV = Math.max(maxV, v); }
+  if (maxV === minV) maxV = minV + 1;
+  // Nice axis step (1/2/2.5/5 x 10^k, about four intervals).
+  const rawStep = (maxV - minV) / 4;
+  const mag = Math.pow(10, Math.floor(Math.log(rawStep) / Math.LN10));
+  const norm = rawStep / mag;
+  const step = (norm <= 1 ? 1 : norm <= 2 ? 2 : norm <= 2.5 ? 2.5
+    : norm <= 5 ? 5 : 10) * mag;
+  const lo = Math.floor(minV / step) * step;
+  let hi = Math.ceil(maxV / step) * step;
+  if (hi === lo) hi = lo + step;
+  const ticks = [];
+  for (let v = lo; v <= hi + step / 2; v += step) ticks.push(v);
+  const tickLabels = ticks.map(formatChartNumber);
+  const plotL = Math.max(44,
+    Math.max.apply(null, tickLabels.map(t => t.length)) * fs * 0.62 + 14);
+  const plotR = W - 16, plotT = top + 4, plotB = H - fs - 16;
+  const y = v => plotB - (v - lo) / (hi - lo) * (plotB - plotT);
+  for (let i = 0; i < ticks.length; i++) {
+    const ty = y(ticks[i]);
+    mk('line', { x1: plotL, y1: ty, x2: plotR, y2: ty,
+      stroke: node.color, 'stroke-opacity': 0.18, 'stroke-width': 1 });
+    label(plotL - 8, ty + fs * 0.35, tickLabels[i], 'end', fs * 0.9);
+  }
+  const zeroY = y(0);
+  mk('line', { x1: plotL, y1: plotT, x2: plotL, y2: plotB,
+    stroke: node.color, 'stroke-opacity': 0.55, 'stroke-width': 1.5 });
+  mk('line', { x1: plotL, y1: zeroY, x2: plotR, y2: zeroY,
+    stroke: node.color, 'stroke-opacity': 0.55, 'stroke-width': 1.5 });
+  const n = node.categories.length;
+  const slot = (plotR - plotL) / Math.max(1, n);
+  node.categories.forEach((cat, i) => {
+    const t = label(plotL + slot * (i + 0.5), plotB + fs + 4,
+      trunc(cat, Math.max(3, Math.floor(slot / (fs * 0.6)))),
+      'middle', fs * 0.95);
+    const tip = document.createElementNS(NS, 'title');
+    tip.textContent = cat;
+    t.appendChild(tip);
+  });
+  if (node.chartType === 'line') {
+    for (const s of node.series) {
+      const pts = s.values.map((v, i) =>
+        (plotL + slot * (i + 0.5)).toFixed(2) + ',' + y(v).toFixed(2)).join(' ');
+      mk('polyline', { points: pts, fill: 'none', stroke: s.color,
+        'stroke-width': Math.max(2, fs / 7),
+        'stroke-linejoin': 'round', 'stroke-linecap': 'round' });
+      s.values.forEach((v, i) => {
+        mk('circle', { cx: plotL + slot * (i + 0.5), cy: y(v),
+          r: Math.max(3, fs / 6), fill: s.color,
+          stroke: node.fill, 'stroke-width': 1.5 });
+      });
+    }
+  } else {  // grouped bars
+    const groupW = slot * 0.72, barW = groupW / node.series.length;
+    node.series.forEach((s, si) => {
+      s.values.forEach((v, i) => {
+        const vy = y(v);
+        mk('rect', { x: plotL + slot * i + (slot - groupW) / 2 + barW * si,
+          y: Math.min(vy, zeroY), width: Math.max(1, barW - 2),
+          height: Math.abs(zeroY - vy), fill: s.color });
+      });
+    });
+  }
+  return svg;
+}
 function renderElement(node, interactive, scale, animState) {
   const wrap = el('div', 'el');
   wrap.dataset.id = node.id;
@@ -1600,6 +2123,10 @@ function renderElement(node, interactive, scale, animState) {
     img.alt = node.alt || '';
     img.draggable = false;
     wrap.appendChild(img);
+  } else if (node.type === 'chart') {
+    wrap.classList.add('el-chart');
+    wrap.style.background = node.fill;
+    wrap.appendChild(renderChartSVG(node));
   } else if (node.shape === 'line' || node.shape === 'arrow') {
     wrap.classList.add('el-shape');
     const NS = 'http://www.w3.org/2000/svg';
@@ -1711,7 +2238,8 @@ function renderProps() {
   panel.textContent = '';
   const node = selectedElement();
   panel.appendChild(el('h3', null, node ? 'Selected: ' + node.type +
-    (node.type === 'shape' ? ' (' + node.shape + ')' : node.type === 'text' ? ' (' + node.role + ')' : '')
+    (node.type === 'shape' ? ' (' + node.shape + ')' : node.type === 'text' ? ' (' + node.role + ')'
+      : node.type === 'chart' ? ' (' + node.chartType + ')' : '')
     : 'Nothing selected'));
   if (!node) {
     panel.appendChild(el('div', 'hint',
@@ -1818,6 +2346,66 @@ function renderProps() {
     const hc = el('input'); hc.type = 'color'; hc.value = node.headerFill;
     hc.addEventListener('change', () => mutate(n => { n.headerFill = hc.value; }));
     r2.appendChild(hc);
+  }
+  if (node.type === 'chart') {
+    const titleInput = el('input'); titleInput.type = 'text';
+    titleInput.value = node.title; titleInput.placeholder = 'Chart title';
+    titleInput.title = 'Chart title';
+    titleInput.addEventListener('change', () =>
+      mutate(n => { n.title = titleInput.value; }));
+    panel.appendChild(titleInput);
+    let r = row();
+    r.appendChild(el('label', null, 'Type'));
+    const typeSel = el('select');
+    for (const t of CHART_TYPES) {
+      const o = el('option', null, t[0].toUpperCase() + t.slice(1));
+      o.value = t; typeSel.appendChild(o);
+    }
+    typeSel.value = node.chartType;
+    typeSel.addEventListener('change', () =>
+      mutate(n => { n.chartType = typeSel.value; }));
+    r.appendChild(typeSel);
+    r.appendChild(el('label', null, 'Text size'));
+    const size = el('input'); size.type = 'number'; size.min = 10; size.max = 48;
+    size.value = node.fontSize;
+    size.addEventListener('change', () =>
+      mutate(n => { n.fontSize = clampNum(size.value, 10, 48, 20); }));
+    r.appendChild(size);
+    const ta = el('textarea', 'chart-data');
+    ta.value = chartDataToTSV(node);
+    ta.title = 'Chart data (TSV): header row of series names, then ' +
+      'one row per category — label, Tab, value per series';
+    ta.addEventListener('change', () => {
+      const parsed = parseChartTSV(ta.value);
+      if (!parsed) {
+        setStatus('Chart data unchanged: need a header row plus ' +
+          'at least one category row (Tab between columns)');
+        renderAll();
+        return;
+      }
+      const oldColors = node.series.map(s => s.color);
+      mutate(n => {
+        n.categories = parsed.categories;
+        n.series = parsed.series;
+        n.series.forEach((s, i) => {
+          if (oldColors[i]) s.color = oldColors[i];
+        });
+      });
+    });
+    panel.appendChild(ta);
+    panel.appendChild(el('div', 'hint',
+      'Data as TSV (paste from a spreadsheet): first row series names ' +
+      'after an empty corner cell, then one row per category — label, ' +
+      'Tab, one value per series. Pie uses the first series.'));
+    r = row();
+    r.appendChild(el('label', null, 'Background'));
+    const bg = el('input'); bg.type = 'color'; bg.value = node.fill;
+    bg.addEventListener('change', () => mutate(n => { n.fill = bg.value; }));
+    r.appendChild(bg);
+    r.appendChild(el('label', null, 'Text'));
+    const fg = el('input'); fg.type = 'color'; fg.value = node.color;
+    fg.addEventListener('change', () => mutate(n => { n.color = fg.value; }));
+    r.appendChild(fg);
   }
   // Animation controls for any element.
   {
@@ -2095,6 +2683,7 @@ function init() {
   on('btnSlideDown', 'click', () => moveSlide(currentSlide, currentSlide + 1));
   on('btnAddTitle', 'click', () => addElement(createTextElement('title', themeById(deck.theme))));
   on('btnAddTable', 'click', () => addElement(createTableElement(themeById(deck.theme))));
+  on('btnAddChart', 'click', () => addElement(createChartElement(themeById(deck.theme))));
   on('btnAddBody', 'click', () => addElement(createTextElement('body', themeById(deck.theme))));
   for (const [id, shape] of [['btnAddRect','rect'], ['btnAddEllipse','ellipse'],
                              ['btnAddLine','line'], ['btnAddArrow','arrow']])
@@ -2178,7 +2767,9 @@ globalThis.SlidesApp = {
   get dirty() { return dirty; },
   THEMES, SLIDE_W, SLIDE_H, ODP_MIMETYPE,
   createDeck, createSlide, createTextElement, createShapeElement, createImageElement,
-  createTableElement, animationGroups, normalizeAnim,
+  createTableElement, createChartElement, CHART_TYPES, CHART_COLORS,
+  normalizeChartData, chartDataToTSV, parseChartTSV, parseChartObjectXml,
+  animationGroups, normalizeAnim,
   TRANSITION_EFFECTS, normalizeTransition,
   normalizeDeck, normalizeElement, serializeDeck, parseDeck, slideTitle,
   setDeck, addSlide, duplicateSlide, deleteSlide, moveSlide,

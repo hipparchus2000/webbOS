@@ -37,12 +37,21 @@ body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#dfe3
 .layer { padding:5px 7px; font-size:12px; border-radius:3px; cursor:pointer; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; background:#fff; margin-bottom:3px; border:1px solid #d5dbdb; }
 .layer.sel { background:#aed6f1; border-color:#3498db; }
 #propText { margin:0 8px 8px; padding:6px; font:inherit; font-size:13px; min-height:56px; resize:vertical; }
+.pagetabs { background:#d5dbdb; border-top:1px solid #bdc3c7; padding:4px 8px; display:flex; gap:4px; align-items:center; flex-wrap:wrap; }
+.pagetabs button { background:#fff; border:1px solid #aab7b8; padding:4px 10px; border-radius:3px; cursor:pointer; font-size:12px; }
+.pagetabs button.active { background:#2c3e50; color:#fff; }
+.pagetabs .sep { width:1px; align-self:stretch; background:#aab7b8; margin:2px; }
+.side select, .side textarea.chartdata { margin:0 8px 6px; padding:5px; font:inherit; font-size:12px; }
+.side textarea.chartdata { min-height:74px; resize:vertical; }
+.side button { margin:0 8px 8px; padding:5px 8px; cursor:pointer; }
+.glue { fill:#fff; stroke:#e91e63; stroke-width:1.5; pointer-events:none; }
+.glue.hot { fill:#e91e63; stroke:#880e4f; }
 .status { background:#ecf0f1; border-top:1px solid #bdc3c7; padding:5px 10px; font-size:12px; color:#333; min-height:26px; }
 .handle { fill:#fff; stroke:#2471a3; stroke-width:1.5; }
 .selbox { fill:none; stroke:#2471a3; stroke-width:1.5; stroke-dasharray:5 3; pointer-events:none; }
 #textEdit { position:absolute; display:none; font:inherit; z-index:5; padding:2px; }
 @media print {
-  .toolbar, .tools, .side, .status { display:none !important; }
+  .toolbar, .tools, .side, .status, .pagetabs { display:none !important; }
   body { background:#fff; height:auto; overflow:visible; }
   .main, .canvas-wrap { display:block; overflow:visible; padding:0; }
   .page { box-shadow:none; margin:0; width:100% !important; height:auto !important; }
@@ -72,6 +81,10 @@ body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#dfe3
   <button id="btnZoomOut">−</button><span id="zoomLabel">80%</span><button id="btnZoomIn">+</button>
   <button id="btnPrint">Print</button>
   <span class="sep"></span>
+  <button id="btnInsertImage">Insert image…</button>
+  <input type="file" id="imageInput" accept="image/*" hidden>
+  <button id="btnInsertChart">Insert chart</button>
+  <span class="sep"></span>
   <button id="btnSnap" class="active" title="Snap to grid and to other shapes' edges/centres while drawing, moving and resizing">Snap</button>
   <label>Grid <select id="snapGrid" title="Snap grid size (px)">
     <option value="10">10</option><option value="20" selected>20</option>
@@ -99,6 +112,24 @@ body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#dfe3
     <button data-tool="text">T Text</button>
     <button data-tool="connector">⌁ Connector</button>
     <button data-tool="freehand">✎ Freehand</button>
+    <label style="color:#fff;font-size:12px">Preset shape
+      <select id="presetSelect" style="width:100%">
+        <option value="star">★ Star</option><option value="triangle">▲ Triangle</option>
+        <option value="diamond">◆ Diamond</option><option value="pentagon">⬟ Pentagon</option>
+        <option value="hexagon">⬢ Hexagon</option><option value="octagon">Octagon</option>
+        <option value="parallelogram">▱ Parallelogram</option><option value="trapezoid">Trapezoid</option>
+        <option value="arrow-right">➜ Block arrow</option><option value="chevron">Chevron</option>
+        <option value="cross">✚ Cross</option><option value="heart">♥ Heart</option>
+        <option value="flow-process">Flow: process</option>
+        <option value="flow-decision">Flow: decision</option>
+        <option value="flow-terminator">Flow: terminator</option>
+        <option value="flow-document">Flow: document</option>
+        <option value="flow-data">Flow: data</option>
+        <option value="flow-preparation">Flow: preparation</option>
+        <option value="flow-connector">Flow: connector</option>
+        <option value="flow-delay">Flow: delay</option>
+      </select></label>
+    <button data-tool="preset">⬟ Preset</button>
   </div>
   <div class="canvas-wrap" id="canvasWrap">
     <div class="page" id="page">
@@ -110,10 +141,19 @@ body { font-family:'Segoe UI',Tahoma,Geneva,Verdana,sans-serif; background:#dfe3
     <h3>Layers (top first)</h3>
     <div class="hint">Click to select, Shift-click to add.</div>
     <div id="layers"></div>
-    <h3>Selected text</h3>
+    <h3>Selected text / chart title</h3>
     <textarea id="propText" placeholder="Text of selected shape"></textarea>
+    <h3>Chart</h3>
+    <div class="hint">Select a chart, edit one "Label, value" per line, then Apply.</div>
+    <select id="chartType"><option value="bar">Bar</option>
+      <option value="line">Line</option><option value="pie">Pie</option></select>
+    <textarea id="chartData" class="chartdata">Apples, 12
+Pears, 7
+Plums, 9</textarea>
+    <button id="btnChartApply">Apply chart data</button>
   </div>
 </div>
+<div class="pagetabs" id="pageTabs"></div>
 <div class="status" id="status">Ready.</div>
 <script>
 'use strict';
@@ -136,7 +176,9 @@ function num(v, d) { const n = parseFloat(v); return isFinite(n) ? n : (d || 0);
 function round2(v) { return Math.round(v * 100) / 100; }
 
 const state = {
-  shapes: [],            // z-order: first = back, last = front
+  pages: [{ id: 'p1', name: 'Page 1', shapes: [] }],
+  pageIndex: 0,
+  glueHighlight: null,   // {shapeId, glue, x, y} while connecting
   selection: [],         // array of shape ids
   tool: 'select',
   zoom: 0.8,
@@ -145,7 +187,22 @@ const state = {
   snap: { enabled:true, grid:20, threshold:8 },
   guides: []
 };
-const SHAPE_TYPES = ['rect','rrect','ellipse','line','arrow','text','connector','path','polygon'];
+/* state.shapes always means the current page's shapes (z-order:
+   first = back, last = front), so all pre-pages code keeps
+   working unchanged. */
+Object.defineProperty(state, 'shapes', {
+  get: function () { return state.pages[state.pageIndex].shapes; },
+  set: function (v) { state.pages[state.pageIndex].shapes = v; }
+});
+function currentPage() { return state.pages[state.pageIndex]; }
+const SHAPE_TYPES = ['rect','rrect','ellipse','line','arrow','text','connector','path','polygon','preset','image','chart'];
+const GLUE_NAMES = ['n','e','s','w','c'];
+const PRESET_NAMES = ['star','triangle','diamond','pentagon','hexagon','octagon',
+  'parallelogram','trapezoid','arrow-right','chevron','cross','heart',
+  'flow-process','flow-decision','flow-terminator','flow-document','flow-data',
+  'flow-preparation','flow-connector','flow-delay'];
+const CHART_TYPES = ['bar','line','pie'];
+const CHART_COLORS = ['#3498db','#e74c3c','#27ae60','#f39c12','#8e44ad','#16a085','#d35400','#2c3e50'];
 
 function makeShape(type, props) {
   const s = Object.assign({
@@ -155,21 +212,31 @@ function makeShape(type, props) {
     text: '', fontSize: state.defaults.fontSize, fontColor: '#000000',
     rx: 18, flipX: false, flipY: false, groupId: null,
     fromId: null, toId: null, fromPoint: null, toPoint: null,
+    fromGlue: null, toGlue: null,
+    preset: 'star', src: '', chartType: 'bar', chartTitle: 'Chart',
+    chartData: [{ label: 'Apples', value: 12 }, { label: 'Pears', value: 7 },
+                { label: 'Plums', value: 9 }],
     d: '', points: ''
   }, props || {});
   if (type === 'line' || type === 'arrow' || type === 'connector') {
     if (!props || props.fill === undefined) s.fill = 'none';
   }
   if (type === 'text' && (!props || props.fill === undefined)) s.fill = 'none';
+  if ((type === 'image' || type === 'chart') && (!props || props.fill === undefined)) s.fill = 'none';
   return s;
 }
-function shapeById(id) { return state.shapes.find(s => s.id === id) || null; }
+function shapeById(id, shapes) {
+  // NB: also called via .map(shapeById), where arg 2 is the index
+  const list = Array.isArray(shapes) ? shapes : state.shapes;
+  for (let i = 0; i < list.length; i++) if (list[i].id === id) return list[i];
+  return null;
+}
 function selectedShapes() { return state.selection.map(shapeById).filter(Boolean); }
 
 /* ---------- geometry ---------- */
 function centre(s) { return { x: s.x + s.w / 2, y: s.y + s.h / 2 }; }
-function lineEndpoints(s) {
-  if (s.type === 'connector') return connectorEndpoints(s);
+function lineEndpoints(s, shapes) {
+  if (s.type === 'connector') return connectorEndpoints(s, shapes);
   return {
     p1: { x: s.flipX ? s.x + s.w : s.x,     y: s.flipY ? s.y + s.h : s.y },
     p2: { x: s.flipX ? s.x     : s.x + s.w, y: s.flipY ? s.y     : s.y + s.h }
@@ -192,24 +259,72 @@ function edgePoint(s, towards) {
   if (!isFinite(t) || t > 1) t = 1;
   return { x: c.x + dx * t, y: c.y + dy * t };
 }
-function connectorEndpoints(s) {
-  const a = s.fromId ? shapeById(s.fromId) : null;
-  const b = s.toId ? shapeById(s.toId) : null;
+/* Glue points: N/E/S/W edge midpoints + centre, rotated with
+   the shape. A connector end stored with a glue name sticks to
+   exactly that point as the shape moves/resizes/rotates; ends
+   without glue keep the old edge-towards-other-shape behaviour. */
+function gluePoints(s) {
+  const c = centre(s);
+  const raw = [
+    { glue: 'n', x: c.x, y: s.y }, { glue: 'e', x: s.x + s.w, y: c.y },
+    { glue: 's', x: c.x, y: s.y + s.h }, { glue: 'w', x: s.x, y: c.y },
+    { glue: 'c', x: c.x, y: c.y }
+  ];
+  if (!s.rotation) return raw;
+  return raw.map(function (pt) {
+    const r = rotatePoint(pt, c, s.rotation);
+    return { glue: pt.glue, x: r.x, y: r.y };
+  });
+}
+function gluePoint(s, glue) {
+  const pts = gluePoints(s);
+  for (let i = 0; i < pts.length; i++) if (pts[i].glue === glue) return pts[i];
+  return null;
+}
+/* Nearest glue point to p within threshold px (topmost shape
+   first), or null. excludeId skips the connector being drawn. */
+function findGlueSnap(p, excludeId, threshold) {
+  const th = threshold === undefined ? 16 : threshold;
+  let best = null, bestDist = th;
+  for (let i = state.shapes.length - 1; i >= 0; i--) {
+    const s = state.shapes[i];
+    if (s.id === excludeId || s.type === 'connector' ||
+        s.type === 'line' || s.type === 'arrow') continue;
+    const pts = gluePoints(s);
+    for (let j = 0; j < pts.length; j++) {
+      const d = Math.hypot(p.x - pts[j].x, p.y - pts[j].y);
+      if (d <= bestDist) {
+        bestDist = d;
+        best = { shapeId: s.id, glue: pts[j].glue, x: pts[j].x, y: pts[j].y };
+      }
+    }
+  }
+  return best;
+}
+function connectorEndpoints(s, shapes) {
+  const a = s.fromId ? shapeById(s.fromId, shapes) : null;
+  const b = s.toId ? shapeById(s.toId, shapes) : null;
   const aC = a ? centre(a) : (s.fromPoint || { x: s.x, y: s.y });
   const bC = b ? centre(b) : (s.toPoint || { x: s.x + s.w, y: s.y + s.h });
+  const ga = (a && s.fromGlue) ? gluePoint(a, s.fromGlue) : null;
+  const gb = (b && s.toGlue) ? gluePoint(b, s.toGlue) : null;
   return {
-    p1: a ? edgePoint(a, bC) : aC,
-    p2: b ? edgePoint(b, aC) : bC
+    p1: ga ? { x: ga.x, y: ga.y } : (a ? edgePoint(a, bC) : aC),
+    p2: gb ? { x: gb.x, y: gb.y } : (b ? edgePoint(b, aC) : bC)
   };
 }
-function syncConnector(s) {
+function syncConnector(s, shapes) {
   if (s.type !== 'connector') return;
-  const e = connectorEndpoints(s);
+  const e = connectorEndpoints(s, shapes);
   s.x = Math.min(e.p1.x, e.p2.x); s.y = Math.min(e.p1.y, e.p2.y);
   s.w = Math.abs(e.p2.x - e.p1.x); s.h = Math.abs(e.p2.y - e.p1.y);
   s.flipX = e.p2.x < e.p1.x; s.flipY = e.p2.y < e.p1.y;
 }
-function syncAllConnectors() { state.shapes.forEach(syncConnector); }
+function syncAllConnectors() {
+  state.pages.forEach(function (pg) {
+    pg.shapes.forEach(function (s) { syncConnector(s, pg.shapes); });
+  });
+}
 function bboxOf(shapes) {
   if (!shapes.length) return null;
   let x1 = Infinity, y1 = Infinity, x2 = -Infinity, y2 = -Infinity;
@@ -219,6 +334,247 @@ function bboxOf(shapes) {
   }
   return { x: x1, y: y1, w: x2 - x1, h: y2 - y1 };
 }
+
+/* ---------- preset shapes, images, charts ---------- */
+/* Preset outline as polygon points inside the shape bbox, so
+   resizing/rotation/text/glue all work like any other shape. */
+function presetPoints(s) {
+  const x = s.x, y = s.y, w = s.w, h = s.h, cx = x + w / 2, cy = y + h / 2;
+  function P(fx, fy) { return [round2(x + fx * w), round2(y + fy * h)]; }
+  function poly(list) {
+    return list.map(function (q) { return P(q[0], q[1]).join(','); }).join(' ');
+  }
+  function regular(n, rot) {
+    const out = [];
+    for (let i = 0; i < n; i++) {
+      const a = (rot === undefined ? -Math.PI / 2 : rot) + i * 2 * Math.PI / n;
+      out.push([0.5 + 0.5 * Math.cos(a), 0.5 + 0.5 * Math.sin(a)]);
+    }
+    return poly(out);
+  }
+  switch (s.preset) {
+    case 'triangle': return poly([[0.5,0],[1,1],[0,1]]);
+    case 'diamond': case 'flow-decision': return poly([[0.5,0],[1,0.5],[0.5,1],[0,0.5]]);
+    case 'pentagon': return regular(5);
+    case 'hexagon': return regular(6, 0);
+    case 'octagon': return regular(8, Math.PI / 8);
+    case 'parallelogram': case 'flow-data':
+      return poly([[0.25,0],[1,0],[0.75,1],[0,1]]);
+    case 'trapezoid': return poly([[0.2,0],[0.8,0],[1,1],[0,1]]);
+    case 'arrow-right':
+      return poly([[0,0.3],[0.6,0.3],[0.6,0],[1,0.5],[0.6,1],[0.6,0.7],[0,0.7]]);
+    case 'chevron':
+      return poly([[0,0],[0.7,0],[1,0.5],[0.7,1],[0,1],[0.3,0.5]]);
+    case 'cross':
+      return poly([[0.35,0],[0.65,0],[0.65,0.35],[1,0.35],[1,0.65],[0.65,0.65],
+                   [0.65,1],[0.35,1],[0.35,0.65],[0,0.65],[0,0.35],[0.35,0.35]]);
+    case 'flow-preparation':
+      return poly([[0.2,0],[0.8,0],[1,0.5],[0.8,1],[0.2,1],[0,0.5]]);
+    case 'flow-document': {
+      const pts = [[0,0],[1,0],[1,0.85]];
+      for (let i = 1; i <= 8; i++) {
+        const fx = 1 - i / 8;
+        pts.push([fx, 0.85 + 0.15 * Math.sin(fx * Math.PI * 2 - Math.PI / 2) * 0.5 + 0.075]);
+      }
+      pts.push([0,0.85]);
+      return poly(pts);
+    }
+    case 'flow-delay': {
+      const pts = [[0,0],[0.55,0]];
+      for (let i = 1; i < 8; i++) {
+        const a = -Math.PI / 2 + i * Math.PI / 8;
+        pts.push([0.55 + 0.45 * Math.cos(a), 0.5 + 0.5 * Math.sin(a)]);
+      }
+      pts.push([0.55,1],[0,1]);
+      return poly(pts);
+    }
+    case 'heart': {
+      const pts = [];
+      for (let i = 0; i < 24; i++) {
+        const t = i * 2 * Math.PI / 24;
+        const hx = 16 * Math.pow(Math.sin(t), 3);
+        const hy = 13 * Math.cos(t) - 5 * Math.cos(2 * t) -
+                   2 * Math.cos(3 * t) - Math.cos(4 * t);
+        pts.push([0.5 + hx / 34, 0.52 - hy / 34]);
+      }
+      return poly(pts);
+    }
+    case 'star': default: {
+      const pts = [];
+      for (let i = 0; i < 10; i++) {
+        const a = -Math.PI / 2 + i * Math.PI / 5;
+        const r = i % 2 === 0 ? 0.5 : 0.21;
+        pts.push([0.5 + r * Math.cos(a), 0.5 + r * Math.sin(a)]);
+      }
+      return poly(pts);
+    }
+  }
+}
+/* flow-process / flow-terminator / flow-connector render as
+   rect / rounded rect / ellipse rather than polygons. */
+function presetKind(s) {
+  if (s.preset === 'flow-process') return 'rect';
+  if (s.preset === 'flow-terminator') return 'rrect';
+  if (s.preset === 'flow-connector') return 'ellipse';
+  return 'polygon';
+}
+function insertPreset(name, props) {
+  const preset = PRESET_NAMES.indexOf(name) !== -1 ? name : 'star';
+  const s = addShape('preset', Object.assign(
+    { preset: preset, x: 420, y: 300, w: 200, h: 160 }, props || {}));
+  state.selection = [s.id];
+  return s;
+}
+function insertImage(src, w, h, props) {
+  const s = addShape('image', Object.assign({
+    src: String(src || ''), x: 360, y: 220,
+    w: Math.max(10, num(w, 320)), h: Math.max(10, num(h, 240)),
+    stroke: 'none'
+  }, props || {}));
+  state.selection = [s.id];
+  return s;
+}
+function cleanChartData(data) {
+  const out = [];
+  if (Array.isArray(data)) {
+    data.forEach(function (d, i) {
+      if (d && typeof d === 'object')
+        out.push({ label: String(d.label === undefined ? 'Item ' + (i + 1) : d.label),
+                   value: num(d.value) });
+      else if (d !== null && d !== undefined)
+        out.push({ label: 'Item ' + (i + 1), value: num(d) });
+    });
+  }
+  return out.length ? out : [{ label: 'Item 1', value: 1 }];
+}
+function parseChartData(text) {
+  const out = [];
+  String(text || '').split('\n').forEach(function (line) {
+    const t = line.trim();
+    if (!t) return;
+    const m = /^(.*?)[,:\t]\s*(-?[\d.]+)\s*$/.exec(t) ||
+              /^(.*?)\s+(-?[\d.]+)\s*$/.exec(t);
+    if (m) out.push({ label: m[1].trim() || 'Item ' + (out.length + 1),
+                      value: parseFloat(m[2]) });
+    else if (isFinite(parseFloat(t)))
+      out.push({ label: 'Item ' + (out.length + 1), value: parseFloat(t) });
+  });
+  return cleanChartData(out);
+}
+function formatChartData(data) {
+  return cleanChartData(data).map(function (d) {
+    return d.label + ', ' + d.value;
+  }).join('\n');
+}
+function insertChart(chartType, data, props) {
+  const s = addShape('chart', Object.assign({
+    chartType: CHART_TYPES.indexOf(chartType) !== -1 ? chartType : 'bar',
+    chartData: cleanChartData(data), chartTitle: 'Chart',
+    x: 300, y: 180, w: 460, h: 320, stroke: '#bdc3c7', fill: '#ffffff'
+  }, props || {}));
+  state.selection = [s.id];
+  return s;
+}
+/* A chart as plain drawing primitives (rect/line/ellipse/path/
+   polygon/text, absolute coords). SVG rendering and ODG export
+   both consume this, so a chart exports as real shapes. */
+function chartPrimitives(s) {
+  const data = cleanChartData(s.chartData);
+  const prims = [];
+  const x = s.x, y = s.y, w = s.w, h = s.h;
+  prims.push({ kind: 'rect', x: x, y: y, w: w, h: h,
+    fill: (s.fill && s.fill !== 'none') ? s.fill : '#ffffff',
+    stroke: (s.stroke && s.stroke !== 'none') ? s.stroke : '#bdc3c7',
+    strokeWidth: 1 });
+  if (s.chartTitle)
+    prims.push({ kind: 'text', x: x + w / 2, y: y + 22,
+      text: String(s.chartTitle), fontSize: 17, fill: '#2c3e50' });
+  const top = y + 36, bottom = y + h - 30, left = x + 44, right = x + w - 16;
+  let maxV = 0, minV = 0, total = 0;
+  data.forEach(function (d) {
+    maxV = Math.max(maxV, d.value); minV = Math.min(minV, d.value);
+    total += Math.max(0, d.value);
+  });
+  if (s.chartType === 'pie') {
+    const cx = x + w * 0.36, cy = (top + bottom) / 2;
+    const r = Math.max(10, Math.min(w * 0.3, (bottom - top) / 2));
+    let ang = -Math.PI / 2;
+    data.forEach(function (d, i) {
+      const frac = total > 0 ? Math.max(0, d.value) / total : 1 / data.length;
+      const a2 = ang + frac * 2 * Math.PI;
+      const col = CHART_COLORS[i % CHART_COLORS.length];
+      if (frac >= 0.999) {
+        prims.push({ kind: 'ellipse', x: cx - r, y: cy - r, w: 2 * r, h: 2 * r,
+          fill: col, stroke: '#ffffff', strokeWidth: 1.5 });
+      } else if (frac > 0) {
+        const p1x = cx + r * Math.cos(ang), p1y = cy + r * Math.sin(ang);
+        const p2x = cx + r * Math.cos(a2), p2y = cy + r * Math.sin(a2);
+        prims.push({ kind: 'path', fill: col, stroke: '#ffffff', strokeWidth: 1.5,
+          d: 'M ' + round2(cx) + ' ' + round2(cy) + ' L ' + round2(p1x) + ' ' +
+             round2(p1y) + ' A ' + round2(r) + ' ' + round2(r) + ' 0 ' +
+             (frac > 0.5 ? 1 : 0) + ' 1 ' + round2(p2x) + ' ' + round2(p2y) + ' Z' });
+      }
+      const ly = top + 14 + i * 22;
+      prims.push({ kind: 'rect', x: x + w * 0.72, y: ly - 10, w: 12, h: 12,
+        fill: col, stroke: 'none', strokeWidth: 0 });
+      prims.push({ kind: 'text', x: x + w * 0.72 + 18, y: ly, anchor: 'start',
+        text: d.label + ' (' + d.value + ')', fontSize: 13, fill: '#2c3e50' });
+      ang = a2;
+    });
+    return prims;
+  }
+  if (maxV === minV) maxV = minV + 1;
+  function Y(v) { return bottom - (v - minV) / (maxV - minV) * (bottom - top); }
+  const zeroY = Y(0);
+  // gridlines + axis labels (min / 0 / max)
+  [minV, 0, maxV].forEach(function (v) {
+    if (v !== minV && v !== maxV && (minV === 0 || maxV === 0)) return;
+    prims.push({ kind: 'line', x1: left, y1: Y(v), x2: right, y2: Y(v),
+      stroke: '#d5dbdb', strokeWidth: 1 });
+    prims.push({ kind: 'text', x: left - 6, y: Y(v) + 4, anchor: 'end',
+      text: String(round2(v)), fontSize: 12, fill: '#666666' });
+  });
+  prims.push({ kind: 'line', x1: left, y1: top, x2: left, y2: bottom,
+    stroke: '#7f8c8d', strokeWidth: 1.5 });
+  prims.push({ kind: 'line', x1: left, y1: zeroY, x2: right, y2: zeroY,
+    stroke: '#7f8c8d', strokeWidth: 1.5 });
+  const slot = (right - left) / data.length;
+  if (s.chartType === 'line') {
+    const pts = data.map(function (d, i) {
+      return { x: left + slot * (i + 0.5), y: Y(d.value) };
+    });
+    prims.push({ kind: 'path', fill: 'none', stroke: CHART_COLORS[0],
+      strokeWidth: 2.5,
+      d: pts.map(function (pt, i) {
+        return (i === 0 ? 'M ' : 'L ') + round2(pt.x) + ' ' + round2(pt.y);
+      }).join(' ') });
+    pts.forEach(function (pt, i) {
+      prims.push({ kind: 'ellipse', x: pt.x - 4, y: pt.y - 4, w: 8, h: 8,
+        fill: CHART_COLORS[1], stroke: '#ffffff', strokeWidth: 1 });
+      prims.push({ kind: 'text', x: pt.x, y: pt.y - 10,
+        text: String(data[i].value), fontSize: 12, fill: '#2c3e50' });
+    });
+  } else { // bar
+    data.forEach(function (d, i) {
+      const bw = Math.min(64, slot * 0.62);
+      const bx = left + slot * (i + 0.5) - bw / 2;
+      const by = Math.min(Y(d.value), zeroY);
+      prims.push({ kind: 'rect', x: bx, y: by, w: bw,
+        h: Math.max(1, Math.abs(Y(d.value) - zeroY)),
+        fill: CHART_COLORS[i % CHART_COLORS.length],
+        stroke: 'none', strokeWidth: 0 });
+      prims.push({ kind: 'text', x: bx + bw / 2,
+        y: (d.value >= 0 ? Y(d.value) - 5 : Y(d.value) + 15),
+        text: String(d.value), fontSize: 12, fill: '#2c3e50' });
+    });
+  }
+  data.forEach(function (d, i) {
+    prims.push({ kind: 'text', x: left + slot * (i + 0.5), y: bottom + 18,
+      text: d.label, fontSize: 12, fill: '#2c3e50' });
+  });
+  return prims;
+}
+
 /* ---------- snapping + freehand ---------- */
 /* Snap targets on one axis: grid lines, page edges/centre, and
    other shapes' edges/centres. Shape/page targets win over grid
@@ -494,35 +850,92 @@ function deleteShapes(ids) {
   for (const s of state.shapes) {
     if (s.type !== 'connector') continue;
     const e = connectorEndpoints(s);
-    if (s.fromId && kill.has(s.fromId)) { s.fromId = null; s.fromPoint = e.p1; }
-    if (s.toId && kill.has(s.toId)) { s.toId = null; s.toPoint = e.p2; }
+    if (s.fromId && kill.has(s.fromId)) { s.fromId = null; s.fromGlue = null; s.fromPoint = e.p1; }
+    if (s.toId && kill.has(s.toId)) { s.toId = null; s.toGlue = null; s.toPoint = e.p2; }
   }
   state.selection = state.selection.filter(id => !kill.has(id));
   syncAllConnectors();
 }
-function duplicateShapes(ids) {
-  const src = expandGroup(ids).map(shapeById).filter(Boolean);
+/* Deep-copy a list of shapes with fresh ids; connector ends and
+   groups that pointed inside the list are remapped (glue names
+   ride along), ends pointing outside keep their target. */
+function cloneShapes(src, dx, dy) {
   const idMap = new Map(), groupMap = new Map(), copies = [];
-  for (const s of src) {
-    const c = JSON.parse(JSON.stringify(s));
-    c.id = uid(); idMap.set(s.id, c.id);
+  for (const sh of src) {
+    const c = JSON.parse(JSON.stringify(sh));
+    c.id = uid(); idMap.set(sh.id, c.id);
     if (c.groupId) {
       if (!groupMap.has(c.groupId)) groupMap.set(c.groupId, 'g' + uid());
       c.groupId = groupMap.get(c.groupId);
     }
-    c.x += 24; c.y += 24;
-    if (c.fromPoint) c.fromPoint = { x: c.fromPoint.x + 24, y: c.fromPoint.y + 24 };
-    if (c.toPoint) c.toPoint = { x: c.toPoint.x + 24, y: c.toPoint.y + 24 };
+    c.x += dx; c.y += dy;
+    if (c.fromPoint) c.fromPoint = { x: c.fromPoint.x + dx, y: c.fromPoint.y + dy };
+    if (c.toPoint) c.toPoint = { x: c.toPoint.x + dx, y: c.toPoint.y + dy };
+    if ((dx || dy) && c.type === 'path' && c.d)
+      c.d = shiftPathData(c.d, dx, dy);
+    if ((dx || dy) && c.type === 'polygon' && c.points)
+      c.points = scalePoints(c.points,
+        { x: sh.x, y: sh.y, w: sh.w || 1, h: sh.h || 1 },
+        { x: c.x, y: c.y, w: c.w || 1, h: c.h || 1 });
     copies.push(c);
   }
   for (const c of copies) {
     if (c.fromId && idMap.has(c.fromId)) c.fromId = idMap.get(c.fromId);
     if (c.toId && idMap.has(c.toId)) c.toId = idMap.get(c.toId);
-    state.shapes.push(c);
   }
+  return copies;
+}
+function duplicateShapes(ids) {
+  const src = expandGroup(ids).map(shapeById).filter(Boolean);
+  const copies = cloneShapes(src, 24, 24);
+  copies.forEach(function (c) { state.shapes.push(c); });
   syncAllConnectors();
   state.selection = copies.map(c => c.id);
   return copies;
+}
+/* ---------- pages ---------- */
+let nextPageId = 2;
+function addPage(name) {
+  const pg = { id: 'p' + (nextPageId++),
+    name: String(name || 'Page ' + (state.pages.length + 1)), shapes: [] };
+  state.pages.splice(state.pageIndex + 1, 0, pg);
+  state.pageIndex++;
+  state.selection = [];
+  return pg;
+}
+function duplicatePage(index) {
+  const src = state.pages[index === undefined ? state.pageIndex : index];
+  if (!src) return null;
+  const pg = { id: 'p' + (nextPageId++), name: src.name + ' copy',
+    shapes: cloneShapes(src.shapes, 0, 0) };
+  state.pages.splice(state.pages.indexOf(src) + 1, 0, pg);
+  state.pageIndex = state.pages.indexOf(pg);
+  state.selection = [];
+  syncAllConnectors();
+  return pg;
+}
+function deletePage(index) {
+  if (state.pages.length <= 1) return false;
+  const i = index === undefined ? state.pageIndex : index;
+  if (i < 0 || i >= state.pages.length) return false;
+  state.pages.splice(i, 1);
+  state.pageIndex = clamp(state.pageIndex, 0, state.pages.length - 1);
+  state.selection = [];
+  return true;
+}
+function renamePage(index, name) {
+  const pg = state.pages[index === undefined ? state.pageIndex : index];
+  if (!pg || !String(name || '').trim()) return false;
+  pg.name = String(name).trim();
+  return true;
+}
+function switchPage(index) {
+  if (index < 0 || index >= state.pages.length) return false;
+  state.pageIndex = index;
+  state.selection = [];
+  state.glueHighlight = null;
+  render();
+  return true;
 }
 /* mode: 'front' | 'back' | 'forward' | 'backward' */
 function zOrder(ids, mode) {
@@ -581,16 +994,20 @@ function scalePoints(points, oldBox, newBox) {
 /* ---------- serialisation (.jdraw) ---------- */
 function serialize() {
   return {
-    format: 'jdraw', version: 1, pageWidth: PAGE_W, pageHeight: PAGE_H,
+    format: 'jdraw', version: 2, pageWidth: PAGE_W, pageHeight: PAGE_H,
     snap: Object.assign({}, state.snap),
+    pageIndex: state.pageIndex,
+    pages: state.pages.map(function (pg) {
+      return { id: pg.id, name: pg.name,
+               shapes: JSON.parse(JSON.stringify(pg.shapes)) };
+    }),
+    // current page repeated at top level so v1 readers still open it
     shapes: JSON.parse(JSON.stringify(state.shapes))
   };
 }
-function deserialize(data) {
-  if (!data || data.format !== 'jdraw' || !Array.isArray(data.shapes))
-    throw new Error('Not a .jdraw file');
+function parseShapes(rawShapes) {
   const shapes = [];
-  for (const raw of data.shapes) {
+  for (const raw of rawShapes || []) {
     if (!raw || SHAPE_TYPES.indexOf(raw.type) === -1) continue;
     const s = makeShape(raw.type, {});
     for (const k of Object.keys(s)) if (raw[k] !== undefined) s[k] = raw[k];
@@ -600,12 +1017,44 @@ function deserialize(data) {
     s.strokeWidth = Math.max(0, num(s.strokeWidth, 2));
     s.fontSize = clamp(num(s.fontSize, 20), 4, 400);
     s.text = String(s.text || '');
+    if (GLUE_NAMES.indexOf(s.fromGlue) === -1) s.fromGlue = null;
+    if (GLUE_NAMES.indexOf(s.toGlue) === -1) s.toGlue = null;
+    if (PRESET_NAMES.indexOf(s.preset) === -1) s.preset = 'star';
+    s.src = typeof s.src === 'string' ? s.src : '';
+    if (CHART_TYPES.indexOf(s.chartType) === -1) s.chartType = 'bar';
+    s.chartTitle = String(s.chartTitle || '');
+    s.chartData = cleanChartData(s.chartData);
     shapes.push(s);
     const m = /^s(\d+)$/.exec(s.id);
     if (m) nextId = Math.max(nextId, parseInt(m[1], 10) + 1);
   }
-  state.shapes = shapes;
+  return shapes;
+}
+function deserialize(data) {
+  if (!data || data.format !== 'jdraw' ||
+      (!Array.isArray(data.shapes) && !Array.isArray(data.pages)))
+    throw new Error('Not a .jdraw file');
+  let total = 0;
+  if (Array.isArray(data.pages) && data.pages.length) { // v2
+    state.pages = data.pages.map(function (pg, i) {
+      const shapes = parseShapes(pg && pg.shapes);
+      total += shapes.length;
+      const id = String((pg && pg.id) || 'p' + (i + 1));
+      const m = /^p(\d+)$/.exec(id);
+      if (m) nextPageId = Math.max(nextPageId, parseInt(m[1], 10) + 1);
+      return { id: id, name: String((pg && pg.name) || 'Page ' + (i + 1)),
+               shapes: shapes };
+    });
+    state.pageIndex = clamp(Math.floor(num(data.pageIndex)), 0,
+                             state.pages.length - 1);
+  } else { // v1: one page
+    const shapes = parseShapes(data.shapes);
+    total = shapes.length;
+    state.pages = [{ id: 'p1', name: 'Page 1', shapes: shapes }];
+    state.pageIndex = 0;
+  }
   state.selection = [];
+  state.glueHighlight = null;
   if (data.snap && typeof data.snap === 'object') {
     state.snap = { enabled: data.snap.enabled !== false,
       grid: clamp(num(data.snap.grid, 20), 1, 200),
@@ -613,7 +1062,7 @@ function deserialize(data) {
   }
   syncSnapUI();
   syncAllConnectors();
-  return shapes.length;
+  return total;
 }
 
 /* ---------- undo / redo + autosave ---------- */
@@ -648,7 +1097,7 @@ function restoreAutosave() {
   try {
     const raw = localStorage.getItem(AUTOSAVE_KEY);
     if (!raw) return false;
-    return deserialize(JSON.parse(raw)) >= 0 && state.shapes.length > 0;
+    return deserialize(JSON.parse(raw)) > 0;
   } catch (e) { return false; }
 }
 /* ---------- rendering ---------- */
@@ -663,8 +1112,11 @@ function el(name, attrs, parent) {
 function shapeLabel(s) {
   const names = { rect:'Rectangle', rrect:'Rounded rect', ellipse:'Ellipse',
     line:'Line', arrow:'Arrow', text:'Text', connector:'Connector',
-    path:'Path', polygon:'Polygon' };
-  return (names[s.type] || s.type) + (s.text ? ': ' + s.text.split('\n')[0] : '') +
+    path:'Path', polygon:'Polygon', preset:'Preset', image:'Image', chart:'Chart' };
+  const extra = s.type === 'preset' ? ' (' + s.preset + ')'
+    : s.type === 'chart' ? ' (' + s.chartType + ')' : '';
+  return (names[s.type] || s.type) + extra +
+         (s.text ? ': ' + s.text.split('\n')[0] : '') +
          (s.groupId ? ' (group)' : '');
 }
 function applyStyle(node, s) {
@@ -672,6 +1124,37 @@ function applyStyle(node, s) {
   node.setAttribute('stroke', s.stroke || 'none');
   node.setAttribute('stroke-width', s.strokeWidth);
   if (s.opacity !== 1) node.setAttribute('opacity', s.opacity);
+}
+function renderPrimitive(parent, pr) {
+  let node = null;
+  if (pr.kind === 'rect') {
+    node = el('rect', { x: round2(pr.x), y: round2(pr.y),
+      width: round2(pr.w), height: round2(pr.h) }, parent);
+  } else if (pr.kind === 'ellipse') {
+    node = el('ellipse', { cx: round2(pr.x + pr.w / 2),
+      cy: round2(pr.y + pr.h / 2), rx: round2(pr.w / 2),
+      ry: round2(pr.h / 2) }, parent);
+  } else if (pr.kind === 'line') {
+    node = el('line', { x1: round2(pr.x1), y1: round2(pr.y1),
+      x2: round2(pr.x2), y2: round2(pr.y2) }, parent);
+  } else if (pr.kind === 'path') {
+    node = el('path', { d: pr.d }, parent);
+  } else if (pr.kind === 'polygon') {
+    node = el('polygon', { points: pr.points }, parent);
+  } else if (pr.kind === 'text') {
+    node = el('text', { x: round2(pr.x), y: round2(pr.y),
+      'text-anchor': pr.anchor || 'middle',
+      'font-size': pr.fontSize || 13, 'font-family': 'sans-serif',
+      fill: pr.fill || '#000000' }, parent);
+    node.textContent = pr.text || '';
+    return node;
+  }
+  if (node) {
+    node.setAttribute('fill', pr.fill || 'none');
+    node.setAttribute('stroke', pr.stroke || 'none');
+    node.setAttribute('stroke-width', pr.strokeWidth === undefined ? 1 : pr.strokeWidth);
+  }
+  return node;
 }
 function renderShape(parent, s, forExport) {
   const g = el('g', {}, parent);
@@ -706,9 +1189,44 @@ function renderShape(parent, s, forExport) {
   } else if (s.type === 'polygon') {
     node = el('polygon', { points: s.points || '' }, g);
     applyStyle(node, s);
+  } else if (s.type === 'preset') {
+    const kind = presetKind(s);
+    if (kind === 'ellipse') {
+      const c = centre(s);
+      node = el('ellipse', { cx: round2(c.x), cy: round2(c.y),
+        rx: round2(s.w / 2), ry: round2(s.h / 2) }, g);
+    } else if (kind === 'rect' || kind === 'rrect') {
+      node = el('rect', { x: round2(s.x), y: round2(s.y), width: round2(s.w),
+        height: round2(s.h),
+        rx: kind === 'rrect' ? round2(Math.min(s.w, s.h) / 2) : 0 }, g);
+    } else {
+      node = el('polygon', { points: presetPoints(s) }, g);
+    }
+    applyStyle(node, s);
+  } else if (s.type === 'image') {
+    node = el('image', { x: round2(s.x), y: round2(s.y),
+      width: round2(s.w), height: round2(s.h),
+      preserveAspectRatio: 'none' }, g);
+    node.setAttribute('href', s.src || '');
+    try {
+      node.setAttributeNS('http://www.w3.org/1999/xlink', 'xlink:href', s.src || '');
+    } catch (e) { /* plain href suffices */ }
+    if (s.opacity !== 1) node.setAttribute('opacity', s.opacity);
+    if (!forExport && s.stroke && s.stroke !== 'none') {
+      const frame = el('rect', { x: round2(s.x), y: round2(s.y),
+        width: round2(s.w), height: round2(s.h), fill: 'none',
+        stroke: s.stroke, 'stroke-width': s.strokeWidth }, g);
+      frame.dataset.id = s.id;
+    }
+  } else if (s.type === 'chart') {
+    node = el('rect', { x: round2(s.x), y: round2(s.y),
+      width: round2(s.w), height: round2(s.h), fill: 'none', stroke: 'none' }, g);
+    chartPrimitives(s).forEach(function (pr) { renderPrimitive(g, pr); });
+    if (s.opacity !== 1) g.setAttribute('opacity', s.opacity);
   }
   if (node && !forExport) node.dataset.id = s.id;
-  if (s.text && s.type !== 'line' && s.type !== 'arrow' && s.type !== 'connector') {
+  if (s.text && s.type !== 'line' && s.type !== 'arrow' && s.type !== 'connector' &&
+      s.type !== 'image' && s.type !== 'chart') {
     const lines = String(s.text).split('\n');
     const lh = s.fontSize * 1.25;
     const startY = s.y + s.h / 2 - (lines.length - 1) * lh / 2 + s.fontSize * 0.35;
@@ -757,8 +1275,20 @@ function render() {
         stroke: '#e91e63', 'stroke-width': 1,
         'stroke-dasharray': '6 4' }, svgEl);
   }
+  if (state.glueHighlight) {
+    const host = shapeById(state.glueHighlight.shapeId);
+    if (host) {
+      gluePoints(host).forEach(function (pt) {
+        const hot = pt.glue === state.glueHighlight.glue;
+        el('circle', { cx: round2(pt.x), cy: round2(pt.y),
+          r: hot ? 8 / state.zoom : 5 / state.zoom,
+          'class': hot ? 'glue hot' : 'glue' }, svgEl);
+      });
+    }
+  }
   renderSelection();
   renderLayers();
+  renderPageTabs();
   syncProps();
   updateUndoButtons();
 }
@@ -813,6 +1343,43 @@ function renderLayers() {
     box.appendChild(d);
   }
 }
+function renderPageTabs() {
+  const box = $('pageTabs');
+  if (!box) return;
+  while (box.firstChild) box.removeChild(box.firstChild);
+  state.pages.forEach(function (pg, i) {
+    const b = document.createElement('button');
+    b.textContent = pg.name;
+    b.title = 'Page ' + (i + 1) + ' of ' + state.pages.length +
+      ' — double-click to rename';
+    if (i === state.pageIndex) b.className = 'active';
+    b.addEventListener('click', function () { switchPage(i); });
+    b.addEventListener('dblclick', function () { renamePageUI(i); });
+    box.appendChild(b);
+  });
+  const sep = document.createElement('span'); sep.className = 'sep';
+  box.appendChild(sep);
+  [['+ Page', function () { addPage(); recordHistory(); render(); }],
+   ['Duplicate page', function () { duplicatePage(); recordHistory(); render(); }],
+   ['Rename page', function () { renamePageUI(state.pageIndex); }],
+   ['Delete page', function () {
+      if (state.pages.length <= 1) { setStatus('A drawing needs at least one page.'); return; }
+      if (window.confirm('Delete page "' + currentPage().name + '"?')) {
+        deletePage(); recordHistory(); render();
+      }
+    }]].forEach(function (pair) {
+    const b = document.createElement('button');
+    b.textContent = pair[0];
+    b.addEventListener('click', pair[1]);
+    box.appendChild(b);
+  });
+}
+function renamePageUI(i) {
+  const pg = state.pages[i];
+  if (!pg) return;
+  const name = window.prompt ? window.prompt('Page name:', pg.name) : null;
+  if (name && renamePage(i, name)) { recordHistory(); render(); }
+}
 function setStatus(msg) { const n = $('status'); if (n) n.textContent = msg; }
 function updateUndoButtons() {
   const u = $('btnUndo'), r = $('btnRedo');
@@ -858,6 +1425,21 @@ svgEl.addEventListener('pointerdown', (ev) => {
     return;
   }
   if (state.tool === 'select') {
+    // grabbing a connector endpoint re-glues that end
+    for (let i = state.shapes.length - 1; i >= 0; i--) {
+      const c = state.shapes[i];
+      if (c.type !== 'connector' || state.selection.indexOf(c.id) === -1) continue;
+      const e = connectorEndpoints(c);
+      const ends = [['from', e.p1], ['to', e.p2]];
+      for (let j = 0; j < 2; j++) {
+        if (Math.hypot(p.x - ends[j][1].x, p.y - ends[j][1].y) <= 12) {
+          state.selection = [c.id];
+          drag = { kind: 'endpoint', shape: c, which: ends[j][0], moved: false };
+          render();
+          return;
+        }
+      }
+    }
     const hit = hitTest(p);
     if (hit) {
       if (ev.shiftKey) { select([hit.id], true); drag = null; return; }
@@ -886,28 +1468,44 @@ svgEl.addEventListener('pointerdown', (ev) => {
     return;
   }
   if (state.tool === 'connector') {
-    const hit = hitTest(p);
+    const glue = findGlueSnap(p, null);
+    const hit = glue ? shapeById(glue.shapeId) : hitTest(p);
     const s = addShape('connector', {
       fromId: hit ? hit.id : null,
+      fromGlue: glue ? glue.glue : null,
       fromPoint: hit ? null : { x: p.x, y: p.y },
-      toId: null, toPoint: { x: p.x, y: p.y },
+      toId: null, toGlue: null, toPoint: { x: p.x, y: p.y },
       x: p.x, y: p.y, w: 1, h: 1, strokeWidth: Math.max(2, state.defaults.strokeWidth)
     });
     state.selection = [s.id];
+    state.glueHighlight = glue;
     drag = { kind: 'connector', shape: s, start: p, moved: false };
     render();
     return;
   }
   // shape-drawing tools (start point snapped)
   const sp = snapPoint(p, []);
-  const s = addShape(state.tool, { x: sp.x, y: sp.y, w: 1, h: 1 });
+  const drawProps = { x: sp.x, y: sp.y, w: 1, h: 1 };
+  if (state.tool === 'preset') drawProps.preset = $('presetSelect').value;
+  const s = addShape(state.tool, drawProps);
   state.selection = [s.id];
   drag = { kind: 'draw', shape: s, start: sp, moved: false };
   render();
 });
 svgEl.addEventListener('pointermove', (ev) => {
-  if (!drag) return;
   const p = svgPoint(ev);
+  if (!drag) {
+    if (state.tool === 'connector') {
+      const glue = findGlueSnap(p, null);
+      const cur = state.glueHighlight;
+      const changed = (!glue && cur) || (glue && !cur) ||
+        (glue && cur && (glue.shapeId !== cur.shapeId || glue.glue !== cur.glue));
+      if (changed) { state.glueHighlight = glue; render(); }
+    } else if (state.glueHighlight) {
+      state.glueHighlight = null; render();
+    }
+    return;
+  }
   drag.moved = true;
   if (drag.kind === 'move') {
     const sel = state.selection.slice();
@@ -933,15 +1531,21 @@ svgEl.addEventListener('pointermove', (ev) => {
     s.w = Math.max(1, Math.abs(q.x - a.x)); s.h = Math.max(1, Math.abs(q.y - a.y));
     s.flipX = q.x < a.x; s.flipY = q.y < a.y;
     render();
-  } else if (drag.kind === 'connector') {
-    const hit = hitTest(p);
+  } else if (drag.kind === 'connector' || drag.kind === 'endpoint') {
     const s = drag.shape;
-    if (hit && hit.id !== s.id && hit.id !== s.fromId) {
-      s.toId = hit.id; s.toPoint = null;
-    } else if (hit && hit.id === s.fromId) {
-      s.toId = null; s.toPoint = { x: p.x, y: p.y };
+    const which = drag.kind === 'endpoint' ? drag.which : 'to';
+    const glue = findGlueSnap(p, s.id);
+    const hit = glue ? shapeById(glue.shapeId) : hitTest(p);
+    state.glueHighlight = glue;
+    if (hit && hit.id !== s.id &&
+        (drag.kind === 'endpoint' || hit.id !== s.fromId || glue)) {
+      s[which + 'Id'] = hit.id;
+      s[which + 'Glue'] = glue ? glue.glue : null;
+      s[which + 'Point'] = null;
     } else {
-      s.toId = null; s.toPoint = { x: p.x, y: p.y };
+      s[which + 'Id'] = null;
+      s[which + 'Glue'] = null;
+      s[which + 'Point'] = { x: p.x, y: p.y };
     }
     syncConnector(s); render();
   } else if (drag.kind === 'resize') {
@@ -978,6 +1582,7 @@ function endDrag() {
   if (!drag) return;
   const d = drag; drag = null;
   state.guides = [];
+  state.glueHighlight = null;
   if (d.kind === 'draw') {
     const s = d.shape;
     if (s.w < 4 && s.h < 4) { // click: give it a sensible default size
@@ -1013,7 +1618,10 @@ function endDrag() {
     if (!d.moved || (s.w < 4 && s.h < 4)) {
       setStatus('Connector: drag from one shape to another.');
     } else if (s.fromId && s.toId) {
-      setStatus('Connector attached — it follows both shapes when they move.');
+      setStatus('Connector glued' +
+        (s.fromGlue ? ' (' + s.fromGlue.toUpperCase() + ')' : '') + ' to ' +
+        (s.toGlue ? s.toGlue.toUpperCase() : 'edge') +
+        ' — endpoints follow both shapes. Drag an endpoint to re-glue.');
     }
     setTool('select');
   }
@@ -1023,7 +1631,11 @@ svgEl.addEventListener('pointerup', endDrag);
 svgEl.addEventListener('pointercancel', endDrag);
 svgEl.addEventListener('dblclick', (ev) => {
   const hit = hitTest(svgPoint(ev));
-  if (hit && hit.type !== 'line' && hit.type !== 'arrow' && hit.type !== 'connector') {
+  if (hit && hit.type === 'chart') {
+    state.selection = [hit.id]; render();
+    const cd = $('chartData'); if (cd) { cd.focus(); cd.select(); }
+  } else if (hit && hit.type !== 'line' && hit.type !== 'arrow' &&
+             hit.type !== 'connector' && hit.type !== 'image') {
     state.selection = expandGroup([hit.id]);
     render(); showTextEdit(hit);
   }
@@ -1073,7 +1685,11 @@ function syncProps() {
     set('propOpacity', Math.round(s.opacity * 100));
     set('propFontSize', s.fontSize);
     set('propRotation', Math.round(s.rotation || 0));
-    set('propText', s.text || '');
+    set('propText', s.type === 'chart' ? (s.chartTitle || '') : (s.text || ''));
+    if (s.type === 'chart') {
+      set('chartType', s.chartType);
+      set('chartData', formatChartData(s.chartData));
+    }
   }
 }
 function applyProp(fn) {
@@ -1104,7 +1720,61 @@ $('propRotation').addEventListener('change', e => {
 });
 $('propText').addEventListener('change', e => {
   const s = selectedShapes()[0];
-  if (s) { s.text = e.target.value; recordHistory(); render(); }
+  if (s) {
+    if (s.type === 'chart') s.chartTitle = e.target.value;
+    else s.text = e.target.value;
+    recordHistory(); render();
+  }
+});
+$('btnChartApply').addEventListener('click', () => {
+  const s = selectedShapes()[0];
+  if (!s || s.type !== 'chart') {
+    setStatus('Insert or select a chart first, then Apply chart data.');
+    return;
+  }
+  s.chartType = $('chartType').value;
+  s.chartData = parseChartData($('chartData').value);
+  recordHistory(); render();
+  setStatus('Chart updated (' + s.chartType + ', ' + s.chartData.length + ' values).');
+});
+$('chartType').addEventListener('change', e => {
+  const s = selectedShapes()[0];
+  if (s && s.type === 'chart') {
+    s.chartType = e.target.value; recordHistory(); render();
+  }
+});
+$('btnInsertChart').addEventListener('click', () => {
+  insertChart($('chartType').value, parseChartData($('chartData').value));
+  recordHistory(); render();
+  setStatus('Chart inserted — edit its data in the Chart panel, double-click to jump there.');
+});
+$('btnInsertImage').addEventListener('click', () => $('imageInput').click());
+$('imageInput').addEventListener('change', (ev) => {
+  const file = ev.target.files[0];
+  ev.target.value = '';
+  if (!file) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    const src = String(reader.result || '');
+    const place = (w, h) => {
+      const scale = Math.min(1, 520 / Math.max(1, w), 400 / Math.max(1, h));
+      const iw = Math.max(20, Math.round(w * scale));
+      const ih = Math.max(20, Math.round(h * scale));
+      insertImage(src, iw, ih,
+        { x: Math.round((PAGE_W - iw) / 2), y: Math.round((PAGE_H - ih) / 2) });
+      recordHistory(); render();
+      setStatus('Inserted image ' + file.name + ' (' + iw + 'x' + ih + ').');
+    };
+    if (typeof Image !== 'undefined') {
+      const img = new Image();
+      img.onload = () => place(img.naturalWidth || img.width || 320,
+                               img.naturalHeight || img.height || 240);
+      img.onerror = () => place(320, 240);
+      img.src = src;
+    } else place(320, 240);
+  };
+  reader.onerror = () => setStatus('Could not read ' + file.name + '.');
+  reader.readAsDataURL(file);
 });
 /* ---------- toolbar / keyboard ---------- */
 document.querySelectorAll('#tools button').forEach(b =>
@@ -1141,6 +1811,8 @@ $('snapGrid').addEventListener('change', (ev) => {
 });
 $('btnNew').addEventListener('click', () => {
   if (state.shapes.length && !window.confirm('Start a new drawing? Unsaved work will be lost (autosave is replaced).')) return;
+  state.pages = [{ id: 'p1', name: 'Page 1', shapes: [] }];
+  state.pageIndex = 0;
   state.shapes = []; state.selection = []; state.fileName = 'drawing';
   recordHistory(); render(); setStatus('New drawing.');
 });
@@ -1356,94 +2028,218 @@ function odgTextParas(s, styleName) {
     '<text:p><text:span text:style-name="' + styleName + '">' +
     xmlEscape(line) + '</text:span></text:p>').join('');
 }
+/* Images embedded in ODG as Pictures/imageN.ext (deduped by
+   dataURL). Non-dataURL sources (e.g. from SVG import) keep
+   their href and are not embedded. */
+function dataUrlParts(src) {
+  const m = /^data:([^;,]+)?(;base64)?,([\s\S]*)$/.exec(String(src || ''));
+  if (!m) return null;
+  const mime = m[1] || 'application/octet-stream';
+  let bytes;
+  if (m[2]) {
+    const bin = atob(m[3].replace(/\s/g, ''));
+    bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  } else {
+    bytes = new TextEncoder().encode(decodeURIComponent(m[3]));
+  }
+  return { mime: mime, bytes: bytes };
+}
+function bytesToDataUrl(bytes, mime) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 8192)
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
+  return 'data:' + mime + ';base64,' + btoa(bin);
+}
+function collectOdgImages() {
+  const bySrc = new Map(), list = [];
+  const exts = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif',
+    'image/svg+xml': 'svg', 'image/webp': 'webp', 'image/bmp': 'bmp' };
+  state.pages.forEach(function (pg) {
+    pg.shapes.forEach(function (sh) {
+      if (sh.type !== 'image' || !sh.src || bySrc.has(sh.src)) return;
+      const parts = dataUrlParts(sh.src);
+      if (!parts) return;
+      const name = 'Pictures/image' + (list.length + 1) + '.' +
+        (exts[parts.mime] || 'bin');
+      const entry = { name: name, src: sh.src, mime: parts.mime,
+                      bytes: parts.bytes };
+      bySrc.set(sh.src, entry);
+      list.push(entry);
+    });
+  });
+  return { list: list, bySrc: bySrc };
+}
 function buildOdgContent() {
-  const styles = [], body = [];
+  const styles = [], pagesXml = [];
   let n = 0;
+  const images = collectOdgImages();
   styles.push('<style:style style:name="dp1" style:family="drawing-page">' +
     '<style:drawing-page-properties draw:background-size="border"/></style:style>');
-  // (the "Arrow" marker itself is defined in styles.xml office:styles,
-  // which is where LibreOffice looks for draw:marker definitions)
-  for (const s of state.shapes) {
+  function styleFor(fill, stroke, strokeWidth, opacity, fontSize, fontColor, marker) {
     n++;
     const gName = 'gr' + n, tName = 'tx' + n;
-    const fill = s.fill && s.fill !== 'none'
-      ? 'draw:fill="solid" draw:fill-color="' + xmlAttr(s.fill) + '"'
+    const fillXml = fill && fill !== 'none'
+      ? 'draw:fill="solid" draw:fill-color="' + xmlAttr(fill) + '"'
       : 'draw:fill="none"';
-    const stroke = s.stroke && s.stroke !== 'none'
-      ? 'draw:stroke="solid" svg:stroke-color="' + xmlAttr(s.stroke) +
-        '" svg:stroke-width="' + pxToCm(Math.max(0.1, s.strokeWidth)) + '"'
+    const strokeXml = stroke && stroke !== 'none'
+      ? 'draw:stroke="solid" svg:stroke-color="' + xmlAttr(stroke) +
+        '" svg:stroke-width="' + pxToCm(Math.max(0.1, strokeWidth || 1)) + '"'
       : 'draw:stroke="none"';
-    const opacity = s.opacity !== 1
-      ? ' draw:opacity="' + Math.round(s.opacity * 100) + '%"' +
-        ' svg:stroke-opacity="' + Math.round(s.opacity * 100) + '%"'
+    const opXml = opacity !== undefined && opacity !== 1
+      ? ' draw:opacity="' + Math.round(opacity * 100) + '%"' +
+        ' svg:stroke-opacity="' + Math.round(opacity * 100) + '%"'
       : '';
-    const marker = (s.type === 'arrow' || s.type === 'connector')
-      ? ' draw:marker-end="Arrow"' : '';
     styles.push('<style:style style:name="' + gName + '" style:family="graphic">' +
-      '<style:graphic-properties ' + fill + ' ' + stroke + opacity + marker +
+      '<style:graphic-properties ' + fillXml + ' ' + strokeXml + opXml +
+      (marker ? ' draw:marker-end="Arrow"' : '') +
       ' draw:textarea-horizontal-align="center" draw:textarea-vertical-align="middle"/>' +
       '<style:paragraph-properties fo:text-align="center"/>' +
-      '<style:text-properties fo:font-size="' + s.fontSize + 'pt" fo:color="' +
-        xmlAttr(s.fontColor || '#000000') + '"/></style:style>');
+      '<style:text-properties fo:font-size="' + (fontSize || 20) + 'pt" fo:color="' +
+        xmlAttr(fontColor || '#000000') + '"/></style:style>');
     styles.push('<style:style style:name="' + tName + '" style:family="text">' +
-      '<style:text-properties fo:font-size="' + s.fontSize + 'pt" fo:color="' +
-      xmlAttr(s.fontColor || '#000000') + '"/></style:style>');
-    const common = 'draw:style-name="' + gName + '" draw:layer="layout"';
-    /* LibreOffice's canonical form for a rotated shape is
-         draw:transform="rotate(-θrad) translate(T)"
-       with no svg:x/y, where θ is clockwise degrees and T is the
-       visual position of the shape's top-left corner after
-       rotation about its centre. Verified against LibreOffice
-       24.2: feeding this form back keeps T unchanged and renders
-       the shape rotated about its centre at the right place. */
-    let transform = '', boxXY = 'svg:x="' + pxToCm(s.x) + '" svg:y="' + pxToCm(s.y) + '" ';
-    if (s.rotation) {
-      const t = rotatePoint({ x: s.x, y: s.y }, centre(s), s.rotation);
-      transform = ' draw:transform="rotate(' +
-        (-s.rotation * Math.PI / 180).toFixed(6) + ') translate(' +
-        pxToCm(t.x) + ' ' + pxToCm(t.y) + ')"';
-      boxXY = '';
-    }
-    const box = boxXY + 'svg:width="' + pxToCm(Math.max(1, s.w)) +
-      '" svg:height="' + pxToCm(Math.max(1, s.h)) + '"';
-    if (s.type === 'rect') {
-      body.push('<draw:rect ' + common + ' ' + box + transform + '>' +
-        odgTextParas(s, tName) + '</draw:rect>');
-    } else if (s.type === 'rrect') {
-      body.push('<draw:rect ' + common + ' ' + box + transform +
-        ' draw:corner-radius="' + pxToCm(s.rx || 18) + '">' +
-        odgTextParas(s, tName) + '</draw:rect>');
-    } else if (s.type === 'ellipse') {
-      body.push('<draw:ellipse ' + common + ' ' + box + transform + '>' +
-        odgTextParas(s, tName) + '</draw:ellipse>');
-    } else if (s.type === 'line' || s.type === 'arrow' || s.type === 'connector') {
-      let e = lineEndpoints(s);
-      if (s.rotation) { // bake rotation into the endpoints
-        const c = centre(s);
-        e = { p1: rotatePoint(e.p1, c, s.rotation),
-              p2: rotatePoint(e.p2, c, s.rotation) };
-      }
-      const tag = s.type === 'connector' ? 'draw:connector' : 'draw:line';
-      body.push('<' + tag + ' ' + common +
-        ' svg:x1="' + pxToCm(e.p1.x) + '" svg:y1="' + pxToCm(e.p1.y) +
-        '" svg:x2="' + pxToCm(e.p2.x) + '" svg:y2="' + pxToCm(e.p2.y) + '"/>');
-    } else if (s.type === 'text') {
-      body.push('<draw:frame ' + common + ' ' + box + transform + '>' +
-        '<draw:text-box>' + odgTextParas(s, tName) + '</draw:text-box></draw:frame>');
-    } else if (s.type === 'polygon') {
-      const nums = String(s.points || '').match(/-?\d*\.?\d+/g) || [];
-      const pts = [];
-      for (let i = 0; i + 1 < nums.length; i += 2)
-        pts.push(pxToCm(parseFloat(nums[i])) + ' ' + pxToCm(parseFloat(nums[i + 1])));
-      body.push('<draw:polygon ' + common + ' ' + box + transform +
-        ' draw:points="' + pts.join(',') + '">' + odgTextParas(s, tName) + '</draw:polygon>');
-    } else if (s.type === 'path') {
-      body.push('<draw:path ' + common + ' ' + box + transform +
-        ' svg:viewBox="0 0 ' + Math.max(1, Math.round(s.w)) + ' ' +
-        Math.max(1, Math.round(s.h)) + '" svg:d="' + xmlAttr(shiftPathData(s.d, -s.x, -s.y)) +
-        '">' + odgTextParas(s, tName) + '</draw:path>');
-    }
+      '<style:text-properties fo:font-size="' + (fontSize || 20) + 'pt" fo:color="' +
+      xmlAttr(fontColor || '#000000') + '"/></style:style>');
+    return { g: gName, t: tName };
   }
+  function boxXml(sh) {
+    /* LibreOffice's canonical rotated form (see git history):
+       rotate(-theta) translate(T), T = visual top-left. */
+    if (sh.rotation) {
+      const t = rotatePoint({ x: sh.x, y: sh.y }, centre(sh), sh.rotation);
+      return ' draw:transform="rotate(' +
+        (-sh.rotation * Math.PI / 180).toFixed(6) + ') translate(' +
+        pxToCm(t.x) + ' ' + pxToCm(t.y) + ')" svg:width="' +
+        pxToCm(Math.max(1, sh.w)) + '" svg:height="' +
+        pxToCm(Math.max(1, sh.h)) + '"';
+    }
+    return ' svg:x="' + pxToCm(sh.x) + '" svg:y="' + pxToCm(sh.y) +
+      '" svg:width="' + pxToCm(Math.max(1, sh.w)) +
+      '" svg:height="' + pxToCm(Math.max(1, sh.h)) + '"';
+  }
+  function primXml(pr, opacity) {
+    const st = styleFor(pr.kind === 'text' ? 'none' : pr.fill,
+                        pr.kind === 'text' ? 'none' : pr.stroke,
+                        pr.strokeWidth, opacity, pr.fontSize, pr.fill, false);
+    const common = 'draw:style-name="' + st.g + '" draw:layer="layout"';
+    if (pr.kind === 'rect')
+      return '<draw:rect ' + common + ' svg:x="' + pxToCm(pr.x) + '" svg:y="' +
+        pxToCm(pr.y) + '" svg:width="' + pxToCm(Math.max(1, pr.w)) +
+        '" svg:height="' + pxToCm(Math.max(1, pr.h)) + '"><text:p/></draw:rect>';
+    if (pr.kind === 'ellipse')
+      return '<draw:ellipse ' + common + ' svg:x="' + pxToCm(pr.x) + '" svg:y="' +
+        pxToCm(pr.y) + '" svg:width="' + pxToCm(Math.max(1, pr.w)) +
+        '" svg:height="' + pxToCm(Math.max(1, pr.h)) + '"><text:p/></draw:ellipse>';
+    if (pr.kind === 'line')
+      return '<draw:line ' + common + ' svg:x1="' + pxToCm(pr.x1) + '" svg:y1="' +
+        pxToCm(pr.y1) + '" svg:x2="' + pxToCm(pr.x2) + '" svg:y2="' +
+        pxToCm(pr.y2) + '"/>';
+    if (pr.kind === 'path') {
+      // bbox from M/L endpoints only (arc flags/radii would skew it)
+      const xs = [], ys = [];
+      const re = /[ML]\s*(-?[\d.]+)[ ,]+(-?[\d.]+)/g;
+      let mm;
+      while ((mm = re.exec(String(pr.d)))) {
+        xs.push(parseFloat(mm[1])); ys.push(parseFloat(mm[2]));
+      }
+      if (xs.length) { // arc bulge can exceed endpoints by up to r
+        const pad = /A\s*([\d.]+)/.test(String(pr.d)) ? 4 : 0;
+        xs.push(Math.min.apply(null, xs) - pad, Math.max.apply(null, xs) + pad);
+        ys.push(Math.min.apply(null, ys) - pad, Math.max.apply(null, ys) + pad);
+      }
+      const bx = xs.length ? Math.min.apply(null, xs) : 0;
+      const by = ys.length ? Math.min.apply(null, ys) : 0;
+      const bw = xs.length ? Math.max(1, Math.max.apply(null, xs) - bx) : 1;
+      const bh = ys.length ? Math.max(1, Math.max.apply(null, ys) - by) : 1;
+      return '<draw:path ' + common + ' svg:x="' + pxToCm(bx) + '" svg:y="' +
+        pxToCm(by) + '" svg:width="' + pxToCm(bw) + '" svg:height="' +
+        pxToCm(bh) + '" svg:viewBox="' + round2(bx) + ' ' + round2(by) + ' ' +
+        round2(bw) + ' ' + round2(bh) + '" svg:d="' + xmlAttr(pr.d) +
+        '"><text:p/></draw:path>';
+    }
+    if (pr.kind === 'text') {
+      const wEst = Math.max(30, String(pr.text).length * (pr.fontSize || 13) * 0.62);
+      const tx = pr.anchor === 'start' ? pr.x
+        : pr.anchor === 'end' ? pr.x - wEst : pr.x - wEst / 2;
+      const fake = { text: pr.text };
+      return '<draw:frame ' + common + ' svg:x="' + pxToCm(tx) + '" svg:y="' +
+        pxToCm(pr.y - (pr.fontSize || 13)) + '" svg:width="' + pxToCm(wEst) +
+        '" svg:height="' + pxToCm((pr.fontSize || 13) * 1.5) +
+        '"><draw:text-box>' + odgTextParas(fake, st.t) +
+        '</draw:text-box></draw:frame>';
+    }
+    return '';
+  }
+  state.pages.forEach(function (pg) {
+    const body = [];
+    for (const sh of pg.shapes) {
+      const st = styleFor(sh.fill, sh.stroke, sh.strokeWidth, sh.opacity,
+        sh.fontSize, sh.fontColor,
+        sh.type === 'arrow' || sh.type === 'connector');
+      const common = 'draw:style-name="' + st.g + '" draw:layer="layout"';
+      const box = boxXml(sh);
+      if (sh.type === 'rect' || sh.type === 'rrect' ||
+          (sh.type === 'preset' && presetKind(sh) !== 'polygon' &&
+           presetKind(sh) !== 'ellipse')) {
+        const corner = sh.type === 'rrect' ? (sh.rx || 18)
+          : (sh.type === 'preset' && presetKind(sh) === 'rrect')
+            ? Math.min(sh.w, sh.h) / 2 : 0;
+        body.push('<draw:rect ' + common + box +
+          (corner ? ' draw:corner-radius="' + pxToCm(corner) + '"' : '') +
+          '>' + odgTextParas(sh, st.t) + '</draw:rect>');
+      } else if (sh.type === 'ellipse' ||
+                 (sh.type === 'preset' && presetKind(sh) === 'ellipse')) {
+        body.push('<draw:ellipse ' + common + box + '>' +
+          odgTextParas(sh, st.t) + '</draw:ellipse>');
+      } else if (sh.type === 'preset' || sh.type === 'polygon') {
+        const ptsStr = sh.type === 'preset' ? presetPoints(sh) : (sh.points || '');
+        const nums = String(ptsStr).match(/-?\d*\.?\d+/g) || [];
+        const pts = [];
+        for (let i = 0; i + 1 < nums.length; i += 2)
+          pts.push(pxToCm(parseFloat(nums[i])) + ' ' + pxToCm(parseFloat(nums[i + 1])));
+        body.push('<draw:polygon ' + common + box +
+          ' draw:points="' + pts.join(',') + '">' +
+          odgTextParas(sh, st.t) + '</draw:polygon>');
+      } else if (sh.type === 'line' || sh.type === 'arrow' || sh.type === 'connector') {
+        let e = lineEndpoints(sh, pg.shapes);
+        if (sh.rotation) {
+          const c = centre(sh);
+          e = { p1: rotatePoint(e.p1, c, sh.rotation),
+                p2: rotatePoint(e.p2, c, sh.rotation) };
+        }
+        const tag = sh.type === 'connector' ? 'draw:connector' : 'draw:line';
+        body.push('<' + tag + ' ' + common +
+          ' svg:x1="' + pxToCm(e.p1.x) + '" svg:y1="' + pxToCm(e.p1.y) +
+          '" svg:x2="' + pxToCm(e.p2.x) + '" svg:y2="' + pxToCm(e.p2.y) + '"/>');
+      } else if (sh.type === 'text') {
+        body.push('<draw:frame ' + common + box + '>' +
+          '<draw:text-box>' + odgTextParas(sh, st.t) + '</draw:text-box></draw:frame>');
+      } else if (sh.type === 'image') {
+        const embedded = images.bySrc.get(sh.src);
+        const href = embedded ? embedded.name : (sh.src || '');
+        body.push('<draw:frame ' + common + box + '>' +
+          '<draw:image xlink:href="' + xmlAttr(href) +
+          '" xlink:type="simple" xlink:show="embed" xlink:actuate="onLoad"/>' +
+          '</draw:frame>');
+      } else if (sh.type === 'chart') {
+        // chart as a group of plain shapes; rotation baked by
+        // rotating primitive coords is out of scope, group carries it
+        const prims = chartPrimitives(sh).map(function (pr) {
+          return primXml(pr, sh.opacity);
+        }).join('');
+        body.push('<draw:g>' + prims + '</draw:g>');
+      } else if (sh.type === 'path') {
+        body.push('<draw:path ' + common + box +
+          ' svg:viewBox="0 0 ' + Math.max(1, Math.round(sh.w)) + ' ' +
+          Math.max(1, Math.round(sh.h)) + '" svg:d="' +
+          xmlAttr(shiftPathData(sh.d, -sh.x, -sh.y)) +
+          '">' + odgTextParas(sh, st.t) + '</draw:path>');
+      }
+    }
+    pagesXml.push('<draw:page draw:name="' + xmlAttr(pg.name) +
+      '" draw:style-name="dp1" draw:master-page-name="Default">' +
+      body.join('') + '</draw:page>');
+  });
   return '<?xml version="1.0" encoding="UTF-8"?>\n' +
     '<office:document-content ' +
     'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' +
@@ -1451,13 +2247,12 @@ function buildOdgContent() {
     'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0" ' +
     'xmlns:draw="urn:oasis:names:tc:opendocument:xmlns:drawing:1.0" ' +
     'xmlns:fo="urn:oasis:names:tc:opendocument:xmlns:xsl-fo-compatible:1.0" ' +
+    'xmlns:xlink="http://www.w3.org/1999/xlink" ' +
     'xmlns:svg="urn:oasis:names:tc:opendocument:xmlns:svg-compatible:1.0" ' +
     'office:version="1.2">' +
     '<office:automatic-styles>' + styles.join('') + '</office:automatic-styles>' +
-    '<office:body><office:drawing>' +
-    '<draw:page draw:name="page1" draw:style-name="dp1" draw:master-page-name="Default">' +
-    body.join('') +
-    '</draw:page></office:drawing></office:body></office:document-content>';
+    '<office:body><office:drawing>' + pagesXml.join('') +
+    '</office:drawing></office:body></office:document-content>';
 }
 function shiftPathData(d, dx, dy) {
   let idx = 0;
@@ -1497,25 +2292,34 @@ function buildOdgStyles() {
 }
 async function exportOdgBytes() {
   syncAllConnectors();
+  const images = collectOdgImages();
   const manifest = '<?xml version="1.0" encoding="UTF-8"?>\n' +
     '<manifest:manifest xmlns:manifest="urn:oasis:names:tc:opendocument:xmlns:manifest:1.0" manifest:version="1.2">' +
     '<manifest:file-entry manifest:full-path="/" manifest:media-type="' + ODG_MIMETYPE + '"/>' +
     '<manifest:file-entry manifest:full-path="content.xml" manifest:media-type="text/xml"/>' +
     '<manifest:file-entry manifest:full-path="styles.xml" manifest:media-type="text/xml"/>' +
     '<manifest:file-entry manifest:full-path="meta.xml" manifest:media-type="text/xml"/>' +
+    images.list.map(function (im) {
+      return '<manifest:file-entry manifest:full-path="' + im.name +
+        '" manifest:media-type="' + im.mime + '"/>';
+    }).join('') +
     '</manifest:manifest>';
   const meta = '<?xml version="1.0" encoding="UTF-8"?>\n' +
     '<office:document-meta xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" ' +
     'xmlns:meta="urn:oasis:names:tc:opendocument:xmlns:meta:1.0" office:version="1.2">' +
     '<office:meta><meta:generator>Draw (single-file HTML app)</meta:generator></office:meta>' +
     '</office:document-meta>';
-  return zipDeflate([
+  const entries = [
     { name: 'mimetype', data: ODG_MIMETYPE },
     { name: 'content.xml', data: buildOdgContent() },
     { name: 'styles.xml', data: buildOdgStyles() },
     { name: 'meta.xml', data: meta },
     { name: 'META-INF/manifest.xml', data: manifest }
-  ]);
+  ];
+  images.list.forEach(function (im) {
+    entries.push({ name: im.name, data: im.bytes });
+  });
+  return zipDeflate(entries);
 }
 /* ============================================================
    ODG import. Parses content.xml (+ styles.xml for named
@@ -1646,7 +2450,20 @@ async function importOdgBytes(bytes) {
   const pages = elsByLocal(doc, 'page');
   if (!pages.length) throw new Error('No draw:page in ODG file');
   const skipped = [];
-  const shapes = [];
+  let shapes = [];
+  // embedded pictures -> dataURLs, keyed by zip path
+  const pictureData = new Map();
+  const mimeByExt = { png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg',
+    gif: 'image/gif', svg: 'image/svg+xml', webp: 'image/webp', bmp: 'image/bmp' };
+  for (const entry of dir.values()) {
+    if (!/^(Pictures|media)\//i.test(entry.name)) continue;
+    try {
+      const picBytes = await extractZipEntry(bytes, entry);
+      const ext = entry.name.split('.').pop().toLowerCase();
+      pictureData.set(entry.name,
+        bytesToDataUrl(picBytes, mimeByExt[ext] || 'application/octet-stream'));
+    } catch (e) { skipped.push('picture ' + entry.name + ' (' + e.message + ')'); }
+  }
   let groupCounter = 0;
   function styleProps(el) {
     const st = resolveStyle(styleMap, attr(el, 'style-name'));
@@ -1729,9 +2546,19 @@ async function importOdgBytes(bytes) {
             flipX: x2 < x1, flipY: y2 < y1
           }, groupId);
         }
-      } else if (ln === 'frame') {
-        const textBox = childEls(child, 'text-box')[0];
-        if (textBox) {
+      } else if (ln === 'frame' || ln === 'image') {
+        const textBox = ln === 'frame' ? childEls(child, 'text-box')[0] : null;
+        const imageEl = ln === 'image' ? child : childEls(child, 'image')[0];
+        if (imageEl) {
+          const href = attr(imageEl, 'href') || '';
+          const src = pictureData.get(href) || pictureData.get(
+            href.replace(/^\.\//, '')) ||
+            (/^data:/.test(href) ? href : '');
+          if (src) {
+            addFrom(child, 'image',
+              Object.assign(boxOf(child, tr), { src: src, fill: 'none' }), groupId);
+          } else skipped.push('image (' + (href || 'no href') + ')');
+        } else if (textBox) {
           const s = addFrom(child, 'text',
             Object.assign(boxOf(child, tr), { text: odgTextOf(textBox) }), groupId);
           // text style may live on the frame or the spans
@@ -1760,10 +2587,32 @@ async function importOdgBytes(bytes) {
         } else if (/line/i.test(gtype)) {
           addFrom(child, 'line', Object.assign(box, {}), groupId);
         } else {
-          // other preset shapes (star, arrow, flowchart...) -> rect
-          // placeholder keeping box/text/style, reported as degraded
-          addFrom(child, 'rect', Object.assign(box, { text }), groupId);
-          skipped.push('custom-shape "' + gtype + '" as rectangle');
+          const presetMap = [
+            [/star/i, 'star'], [/diamond/i, 'diamond'],
+            [/pentagon/i, 'pentagon'], [/hexagon/i, 'hexagon'],
+            [/octagon/i, 'octagon'], [/triangle/i, 'triangle'],
+            [/parallelogram/i, 'parallelogram'], [/trapezoid/i, 'trapezoid'],
+            [/chevron/i, 'chevron'], [/cross|plus/i, 'cross'],
+            [/heart/i, 'heart'], [/right-arrow|block-arc/i, 'arrow-right'],
+            [/flowchart.*decision|decision/i, 'flow-decision'],
+            [/flowchart.*document|document/i, 'flow-document'],
+            [/flowchart.*data|data/i, 'flow-data'],
+            [/flowchart.*preparation|preparation/i, 'flow-preparation'],
+            [/flowchart.*terminator|terminator/i, 'flow-terminator'],
+            [/flowchart.*connector/i, 'flow-connector'],
+            [/flowchart.*delay|delay/i, 'flow-delay'],
+            [/flowchart/i, 'flow-process']
+          ];
+          let preset = null;
+          for (let i = 0; i < presetMap.length; i++)
+            if (presetMap[i][0].test(gtype)) { preset = presetMap[i][1]; break; }
+          if (preset) {
+            addFrom(child, 'preset',
+              Object.assign(box, { text: text, preset: preset }), groupId);
+          } else {
+            addFrom(child, 'rect', Object.assign(box, { text }), groupId);
+            skipped.push('custom-shape "' + gtype + '" as rectangle');
+          }
         }
       } else if (ln === 'polygon' || ln === 'polyline') {
         const raw = attr(child, 'points') || '';
@@ -1796,12 +2645,19 @@ async function importOdgBytes(bytes) {
       }
     }
   }
-  walk(pages[0], null);
-  if (pages.length > 1) skipped.push((pages.length - 1) + ' extra page(s)');
-  state.shapes = shapes;
+  let total = 0;
+  state.pages = pages.map(function (pageEl, i) {
+    shapes = [];
+    walk(pageEl, null);
+    total += shapes.length;
+    return { id: 'p' + (nextPageId++),
+             name: attr(pageEl, 'name') || 'Page ' + (i + 1),
+             shapes: shapes };
+  });
+  state.pageIndex = 0;
   state.selection = [];
   syncAllConnectors();
-  return { count: shapes.length, skipped };
+  return { count: total, skipped: skipped, pages: state.pages.length };
 }
 /* ============================================================
    SVG export (standalone) / import (basic shapes).
@@ -1957,6 +2813,15 @@ function importSvgString(text) {
           h: round2(Math.max.apply(null, ys) - Math.min.apply(null, ys)),
           d: scaledD
         }), groupId);
+      } else if (ln === 'image') {
+        const href = child.getAttribute('href') ||
+          child.getAttribute('xlink:href') || '';
+        if (!href) { skipped.push('image (no href)'); continue; }
+        push('image', child, Object.assign(p, {
+          x: X(child.getAttribute('x')), y: Y(child.getAttribute('y')),
+          w: W(child.getAttribute('width')), h: H(child.getAttribute('height')),
+          src: href, fill: 'none'
+        }), groupId);
       } else if (ln === 'text') {
         const tspans = childEls(child, 'tspan');
         let txt;
@@ -2000,7 +2865,8 @@ function importSvgString(text) {
     }
   }
   walk(root, {}, null);
-  state.shapes = shapes;
+  state.pages = [{ id: 'p' + (nextPageId++), name: 'Page 1', shapes: shapes }];
+  state.pageIndex = 0;
   state.selection = [];
   syncAllConnectors();
   return { count: shapes.length, skipped };
@@ -2017,7 +2883,9 @@ function download(name, blob) {
 function saveNative() {
   download(state.fileName + '.jdraw',
     new Blob([JSON.stringify(serialize(), null, 2)], { type: 'application/json' }));
-  setStatus('Saved ' + state.fileName + '.jdraw (' + state.shapes.length + ' shapes).');
+  setStatus('Saved ' + state.fileName + '.jdraw (' + state.pages.length +
+    ' page(s), ' + state.pages.reduce((n, pg) => n + pg.shapes.length, 0) +
+    ' shapes).');
 }
 $('btnSave').addEventListener('click', saveNative);
 $('btnExportSvg').addEventListener('click', () => {
@@ -2053,6 +2921,7 @@ $('fileInput').addEventListener('change', async (ev) => {
     }
     recordHistory(); render();
     setStatus('Opened ' + file.name + ': ' + report.count + ' shape(s)' +
+      (state.pages.length > 1 ? ' on ' + state.pages.length + ' pages' : '') +
       (report.skipped.length
         ? '; skipped/degraded: ' + report.skipped.join(', ') : '') + '.');
   } catch (e) {
@@ -2093,7 +2962,12 @@ window.DrawApp = {
   buildOdgContent, connectorEndpoints, syncAllConnectors, hitTest,
   render, PAGE_W, PAGE_H, ODG_MIMETYPE,
   snapPoint, snapAxis, snapMoveDelta, snapPointWithGuides,
-  freehandPathData, makeFreehandShape, simplifyPoints
+  freehandPathData, makeFreehandShape, simplifyPoints,
+  gluePoints, gluePoint, findGlueSnap, currentPage,
+  addPage, duplicatePage, deletePage, renamePage, switchPage,
+  presetPoints, presetKind, insertPreset, insertImage, insertChart,
+  parseChartData, formatChartData, chartPrimitives, collectOdgImages,
+  PRESET_NAMES, CHART_TYPES
 };
 </script>
 </body>

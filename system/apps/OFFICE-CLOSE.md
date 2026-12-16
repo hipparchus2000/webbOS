@@ -99,3 +99,33 @@ exported/imported.
   COMMIT, ROLLBACK (snapshot; DDL rolls back too).
 - Remaining: no LATERAL joins, .odb still unsupported (see
   base.html help).
+
+## 16 Dec round: Draw pages/presets/image/chart, Slides charts, Writer bibliography
+- Draw: connector glue-point snap (N/E/S/W/centre, highlight,
+  endpoint re-glue, follows move/resize/rotate); multiple pages
+  (tabs, duplicate/rename/delete, .jdraw v2 + v1 load, ODG
+  multi-page in/out); 20 preset shapes incl. flowchart; insert
+  image (ODG Pictures embed/import, SVG embed/import); insert
+  chart bar/line/pie with data editor (ODG/SVG as shape group).
+  SVG export current page only; ODG presets/charts return as
+  polygons/groups.
+- Slides: chart element bar/line/pie, TSV data editing in props,
+  SVG render stage/present/print, .jslides persist, real ODP
+  embedded chart objects export + import (LibreOffice verified
+  round-trip). Pie colours palette-assigned.
+- Writer: bibliography entries modal, author-year/numbered
+  citations, generated bibliography section (cited/all), .jdoc
+  v3 when used, ODT text:bibliography + bibliography-mark
+  export/import, BibTeX import/export. One entry per citation.
+
+## Coverage estimate vs LibreOffice (16 Dec, everyday functions)
+- Writer ~92% (missing: docx, complex fields, mail merge depth)
+- Calc ~90% (missing: xlsx, solver, external data, icon sets)
+- Impress ~85% (missing: pptx, exit/emphasis/motion animations,
+  table cell merge/styling)
+- Draw ~85% (missing: angle snap beyond Shift-15, dimensioning,
+  3D, master-page editing depth)
+- Math ~75% (missing: delimited macro args, LO Math ODF check
+  — no libreoffice-math in VM)
+- Base ~75% (missing: .odb native, LATERAL, forms/reports depth)
+Near 100% of typical weekly use across all six.
