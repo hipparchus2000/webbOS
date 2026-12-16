@@ -1,5 +1,11 @@
 # Stage 75 slice C — later-list platform features
 
+> **Dated stage record.** This describes the work as landed; it is
+> not the current feature/status summary. Current truth:
+> [the book](book/THE-LENAOS-BOOK.md) and the [docs index](README.md).
+> Numbers and limits below are as measured at the time unless a
+> later section says otherwise.
+
 Triage of the HOLES_LATER.md later list against "complete all the
 code you can complete" in emulation. Tiny attack surface, no
 third-party apps, single address space throughout.

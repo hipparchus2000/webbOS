@@ -1,5 +1,11 @@
 # Stage 77 — final completable-code sweep
 
+> **Dated stage record.** This describes the work as landed; it is
+> not the current feature/status summary. Current truth:
+> [the book](book/THE-LENAOS-BOOK.md) and the [docs index](README.md).
+> Numbers and limits below are as measured at the time unless a
+> later section says otherwise.
+
 Everything below is code that can be completed and verified in
 emulation (QEMU x86_64 + raspi3b). Pi 4/5 remain build-only
 (no QEMU model in 8.2.2) and real hardware is untested —

@@ -1,5 +1,11 @@
 # Stage 76 slice B — USB completion
 
+> **Dated stage record.** This describes the work as landed; it is
+> not the current feature/status summary. Current truth:
+> [the book](book/THE-LENAOS-BOOK.md) and the [docs index](README.md).
+> Numbers and limits below are as measured at the time unless a
+> later section says otherwise.
+
 Scope from Jeff: "complete all the code you can complete" in
 emulation; real hardware testing last. Stage 75 left xHCI
 HID-only, DWC2 UAC playback-only, and Bluetooth HCI/L2CAP logic

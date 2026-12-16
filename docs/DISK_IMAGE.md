@@ -1,5 +1,15 @@
 # LenaOS Disk Image Management
 
+> **Current (16 Dec 2026):** development is on Linux;
+> `bash build.sh --target x86_64|pi3|pi4|pi5` from the repo
+> root is the canonical build, and the README
+> [quick start](../README.md#quick-start) is the short path.
+> Windows/macOS notes below are kept for those platforms —
+> Windows 11 was the original development platform, not the
+> current one. See also [BUILD.md](BUILD.md),
+> [RUNNING.md](RUNNING.md), [DISK_IMAGE.md](DISK_IMAGE.md),
+> [TESTING.md](TESTING.md).
+
 This document describes how to create and manage the WebbOS disk image (`webbos.img`), which is a FAT32-formatted bootable disk image.
 
 ## Quick Reference

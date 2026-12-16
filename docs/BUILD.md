@@ -1,10 +1,20 @@
 # Build Instructions for LenaOS
 
+> **Current (16 Dec 2026):** development is on Linux;
+> `bash build.sh --target x86_64|pi3|pi4|pi5` from the repo
+> root is the canonical build, and the README
+> [quick start](../README.md#quick-start) is the short path.
+> Windows/macOS notes below are kept for those platforms —
+> Windows 11 was the original development platform, not the
+> current one. See also [BUILD.md](BUILD.md),
+> [RUNNING.md](RUNNING.md), [DISK_IMAGE.md](DISK_IMAGE.md),
+> [TESTING.md](TESTING.md).
+
 ## Overview
 
-WebbOS requires a cross-compilation toolchain to build the kernel and bootloader. This document provides platform-specific build instructions.
+LenaOS requires a cross-compilation toolchain to build the kernel and bootloader. This document provides platform-specific build instructions.
 
-> **Note:** This project was developed and tested on Windows 11. The build process uses native Windows tools (PowerShell, Python) rather than WSL.
+> **Note:** originally developed on Windows 11 (PowerShell + Python, no WSL); current development is on Linux.
 
 ## Prerequisites
 
@@ -26,9 +36,9 @@ WebbOS requires a cross-compilation toolchain to build the kernel and bootloader
    - Windows: Usually pre-installed or from Microsoft Store
    - Used by `update-image.py` script
 
-## Windows 11 Toolchain (Primary Development Platform)
+## Windows 11 Toolchain
 
-This is the toolchain used for active development:
+The original development platform; commands are the same on Linux:
 
 ### 1. Build the Kernel
 

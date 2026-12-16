@@ -3,11 +3,13 @@
 
 Boots the vendored system/apps + system/games image (same image as
 tests/office_apps_games.py), navigates to each app/game, performs the
-pipeline core action, and captures the browser page; then captures
-native Settings and Paint (blank canvas, then rect+fill, so the two
-Paint shots differ) via QEMU screendump. PNGs replace
-screenshots/lenaos-2026-12-14-<name>.png in place, so README links
-keep working. Fails (exit 1) if any app does not navigate, throws an
+pipeline core action, and captures the browser page. Native
+desktop shots (clean desktop, Browser, File Manager, Notepad —
+the ones that show the dock) are captured first via QEMU
+screendump and mouse clicks on the dock, then native Settings
+and Paint (blank canvas, then rect+fill, so the two Paint shots
+differ). PNGs replace the README-referenced files in
+screenshots/ in place, so README links keep working. Fails (exit 1) if any app does not navigate, throws an
 uncaught JS error, or a shot is missing/blank-identical.
 
 Usage: PATH=~/workspace/tools/qemu/bin:$PATH python3 tests/gallery_screenshots.py
@@ -86,7 +88,8 @@ def fat_extract(img, want):
 
 
 class Mouse:
-    """PS/2 relative mouse; guest pointer starts at (400,300)."""
+    """PS/2 relative mouse; guest pointer starts at (400,300)
+    (verified from the [hb] mouse= heartbeat; movement is 1:1)."""
     def __init__(self, vm):
         self.vm, self.x, self.y = vm, 400, 300
 
@@ -109,11 +112,12 @@ class Mouse:
         self.vm.pump(0.5)
 
 
-def save_png(ppm_bytes, gallery_name):
+def save_png(ppm_bytes, gallery_name, filename=None):
     from PIL import Image
     import io
     im = Image.open(io.BytesIO(ppm_bytes)).convert("RGB")
-    dest = os.path.join(SHOTS, f"lenaos-2026-12-14-{gallery_name}.png")
+    dest = os.path.join(SHOTS, filename or
+                        f"lenaos-2026-12-14-{gallery_name}.png")
     im.save(dest, optimize=True)
     print(f"shot {gallery_name}: {im.size[0]}x{im.size[1]} "
           f"{os.path.getsize(dest)} bytes", flush=True)
@@ -123,7 +127,13 @@ def save_png(ppm_bytes, gallery_name):
 def main():
     os.makedirs(WORK, exist_ok=True)
     img = T.make_image()
-    vm = VM([img], mem="1024M", log_path=os.path.join(WORK, "gallery.log"))
+    # Browser start page (file:///hello.html) for the native
+    # Browser screenshot; not part of the office/games image.
+    T.run([sys.executable,
+           os.path.join(REPO, "scripts", "add-files-to-image.py"),
+           img, "HELLO.HTM", os.path.join(REPO, "hello.html")])
+    vm = VM([img], mem=os.environ.get("QEMU_MEM", "1024M"),
+            log_path=os.path.join(WORK, "gallery.log"))
     failures = []
     try:
         if not T.login(vm):
@@ -131,6 +141,63 @@ def main():
             return 1
         print("login: True", flush=True)
         native_only = "--native-only" in sys.argv
+
+        def exit_desktop():
+            m = vm.mark()
+            for _ in range(10):
+                vm.sendkey("esc")
+                if vm.wait_for("Exited desktop mode", 20, since=m):
+                    break
+                vm.pump(2)
+            vm.pump(3)  # serial typed while desktop is up is discarded
+
+        def dump(name):
+            path = os.path.join(WORK, name + ".ppm")
+            vm.mon(f"screendump {path}")
+            time.sleep(3)  # screendump lags under host load
+            print(f"native shot {name}", flush=True)
+            return path
+
+        # Native desktop + dock shots, on a clean desktop before
+        # the gallery loop opens anything. Dock icon centres from
+        # layout_dock_icons: dock is 592x80, 8 px above the bottom
+        # edge, icons 48 px at dock_x+16+64*i, dock_y+10 — so
+        # centre x = (w-592)//2 + 40 + 64*i, y = h - 54. Screen
+        # size is read from the desktop screendump (1920x1080 on
+        # the current build; was 1280x800 before the HD merge).
+        desktop_ppms = {}
+        vm.cmd("show", wait="Desktop drawn", timeout=60)
+        vm.pump(12)
+        desktop_ppms["desktop"] = dump("desktop")
+        with open(desktop_ppms["desktop"], "rb") as f:
+            header = f.read(64).split()
+        screen_w, screen_h = int(header[1]), int(header[2])
+        dock_cx = (screen_w - 592) // 2 + 40
+        dock_cy = screen_h - 54
+        print(f"screen {screen_w}x{screen_h}, dock centres "
+              f"x={dock_cx}+64*i y={dock_cy}", flush=True)
+        mouse = Mouse(vm)
+        mouse.click(dock_cx + 64, dock_cy)    # Files dock icon
+        vm.pump(12)  # window draws on a timer tick; host may be loaded
+        desktop_ppms["file-manager"] = dump("file-manager")
+        mouse.click(dock_cx, dock_cy)         # Browser dock icon
+        vm.pump(12)
+        mouse.click(1057, 104)   # Go: render file:///hello.html
+        vm.pump(15)
+        desktop_ppms["browser"] = dump("browser")
+        mouse.click(113, 65)     # close Browser window (red dot)
+        vm.pump(4)
+        mouse.click(212, 114)    # close File Manager window
+        vm.pump(4)
+        exit_desktop()
+        ok, _ = vm.cmd("launch notepad", wait="Opened Notepad",
+                       timeout=120)
+        if not ok:
+            failures.append("notepad")
+        vm.cmd("show", wait="Desktop drawn", timeout=60)
+        vm.pump(12)
+        desktop_ppms["notepad"] = dump("notepad")
+        exit_desktop()
         for name, _src in ([] if native_only else T.FILES):
             m = vm.mark()
             ok, _ = vm.cmd(f"navigate file:///{name}",
@@ -163,10 +230,10 @@ def main():
             vm.cmd(f"jobs add {spec} :: Summarise my todo list",
                    wait="[jobs] #", timeout=60)
         ok, _ = vm.cmd("launch settings", wait="Opened Settings",
-                       timeout=60)
+                       timeout=120)
         m = vm.mark()
         vm.cmd("show", wait="Desktop drawn", timeout=60)
-        vm.pump(8)  # window draws on a desktop timer tick after show
+        vm.pump(12)  # window draws on a desktop timer tick after show
         settings_ppm = os.path.join(WORK, "settings.ppm")
         vm.mon(f"screendump {settings_ppm}")
         time.sleep(1)
@@ -176,22 +243,16 @@ def main():
 
         # Native Paint: blank canvas first, then rect + fill, so
         # paint.png and paint-filled.png are not duplicates.
-        m = vm.mark()
-        for _ in range(6):
-            vm.sendkey("esc")
-            if vm.wait_for("Exited desktop mode", 15, since=m):
-                break
-        vm.pump(3)  # serial typed while desktop is up is discarded
-        ok, _ = vm.cmd("launch paint", wait="Opened Paint", timeout=60)
+        exit_desktop()
+        ok, _ = vm.cmd("launch paint", wait="Opened Paint", timeout=120)
         vm.cmd("show", wait="Desktop drawn", timeout=60)
-        vm.pump(8)
+        vm.pump(12)
         paint_ppm = os.path.join(WORK, "paint.ppm")
         vm.mon(f"screendump {paint_ppm}")
         time.sleep(1)
         print("paint launch:", ok, flush=True)
         if not ok:
             failures.append("paint")
-        mouse = Mouse(vm)
         mouse.click(492, 140)    # Rect tool
         mouse.click(300, 250)    # shape start
         mouse.click(600, 450)    # shape commit
@@ -219,6 +280,14 @@ def main():
             save_png(open(ppm_path, "rb").read(), gallery)
         else:
             failures.append(gallery + " missing")
+    for name, ppm_path in desktop_ppms.items():
+        if os.path.exists(ppm_path) and os.path.getsize(ppm_path) > 10000:
+            stem = "desktop-dock" if name == "desktop" else name
+            save_png(open(ppm_path, "rb").read(), name,
+                     filename=f"linkedin-2026-12-10-{stem}"
+                              "-rounded-corners.png")
+        else:
+            failures.append(name + " missing")
     import hashlib
     digests = {}
     for gallery in list(GALLERY.values()) + ["settings", "paint",

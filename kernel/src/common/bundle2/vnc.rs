@@ -7,8 +7,10 @@
 //! security types (None, VNC Authentication in clear) are never
 //! offered: the only way in is through TLS, with a self-signed
 //! ECDSA P-256 certificate generated in-tree (tls::server). The
-//! user verifies the certificate fingerprint printed here
-//! against the one the viewer shows, like an SSH host key.
+//! user verifies the pin-sha256 printed here against the one
+//! the viewer shows, like an SSH host key (TigerVNC's prompt
+//! shows the SPKI pin, not the certificate fingerprint —
+//! verified against Viewer 1.13.1 in tests/drive_vnc_client.py).
 //! See docs/VNC.md for client instructions.
 //!
 //! Implemented:
@@ -743,6 +745,19 @@ fn fingerprint_line(st: &State) -> Option<String> {
         .map(|id| tls_server::fingerprint(&id.cert_der))
 }
 
+/// TigerVNC's certificate prompt shows pin-sha256 (base64 SPKI
+/// hash), not the certificate fingerprint — print both so the
+/// user can compare whichever their viewer displays.
+fn print_identity(st: &State) {
+    if let Some(id) = &st.identity {
+        println!(
+            "[vnc] certificate fingerprint (SHA-256): {}",
+            tls_server::fingerprint(&id.cert_der)
+        );
+        println!("[vnc] pin-sha256=\"{}\"", id.spki_pin);
+    }
+}
+
 fn persist() {
     let st = STATE.lock();
     let mut kv = alloc::vec![
@@ -784,8 +799,8 @@ fn ensure_identity() -> Option<String> {
     let fp = tls_server::fingerprint(&identity.cert_der);
     STATE.lock().identity = Some(identity);
     persist();
-    println!("[vnc] certificate fingerprint (SHA-256): {}", fp);
-    println!("[vnc] verify this matches what the viewer shows on first connect");
+    print_identity(&STATE.lock());
+    println!("[vnc] verify the pin-sha256 matches what the viewer shows on first connect");
     Some(fp)
 }
 
@@ -1703,11 +1718,7 @@ pub fn handle_command(rest: &str) {
     match verb {
         "" | "status" => {
             println!("[vnc] {}", status_line());
-            let st = STATE.lock();
-            if let Some(fp) = fingerprint_line(&st) {
-                println!("[vnc] certificate fingerprint (SHA-256): {}", fp);
-            }
-            drop(st);
+            print_identity(&STATE.lock());
             if enabled() {
                 let ip = crate::net::get_config().ip;
                 println!(
@@ -1769,16 +1780,16 @@ pub fn handle_command(rest: &str) {
         "gencert" => {
             println!("[vnc] generating a new TLS certificate; viewers will prompt to accept the new fingerprint");
             let identity = tls_server::generate_identity();
-            let fp = tls_server::fingerprint(&identity.cert_der);
             STATE.lock().identity = Some(identity);
             persist();
-            println!("[vnc] certificate fingerprint (SHA-256): {}", fp);
+            print_identity(&STATE.lock());
         }
         "fingerprint" => {
             let st = STATE.lock();
-            match fingerprint_line(&st) {
-                Some(fp) => println!("[vnc] certificate fingerprint (SHA-256): {}", fp),
-                None => println!("[vnc] no certificate yet (generated on vnc enable / vnc gencert)"),
+            if st.identity.is_some() {
+                print_identity(&st);
+            } else {
+                println!("[vnc] no certificate yet (generated on vnc enable / vnc gencert)");
             }
         }
         "enable" | "on" => {

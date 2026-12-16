@@ -2,10 +2,13 @@
 
 ## Features, Standards and Test Evidence
 
-*15 December 2026 — final stage, master 3770f67, documentation
-refresh 11dfaab. Written in Jeff's own wordprocessor format
-(.jdoc) from this markdown source, which is kept alongside the
-.jdoc and PDF so the book can be rebuilt after any crash.*
+*Updated 16 December 2026. This markdown is the source of
+truth for LenaOS features, standards and test evidence; other
+documents link here rather than restating numbers. Written in
+Jeff's own wordprocessor format (.jdoc) from this markdown
+source, which is kept alongside the .jdoc and PDF so the book
+can be rebuilt after any crash — note the .jdoc/PDF lag this
+markdown until regenerated.*
 
 Complete operating system (x86_64 and ARM64) with its own
 browser, desktop and local inference engine to facilitate
@@ -69,7 +72,8 @@ Appendix C. Screenshot gallery — office apps and games
 │  Services (all off until explicitly enabled)                 │
 │  TLS 1.3 · HTTP/HTTPS · DHCP/DNS · SMB2/3 · WireGuard in     │
 │  CalDAV/IMAP sync · notifications · Drive mirror (encrypted, │
-│  off by default) · signed OTA + store catalog · podcasts     │
+│  off by default) · VNC (VeNCrypt/TLS only) · signed OTA +    │
+│  store catalog · podcasts                                    │
 ├──────────────────────────────────────────────────────────────┤
 │  Drivers                                                     │
 │  x86: UEFI, VESA fb, PS/2, xHCI HID/MSC/UAC/BT, virtio-net,  │
@@ -80,7 +84,8 @@ Appendix C. Screenshot gallery — office apps and games
 ├──────────────────────────────────────────────────────────────┤
 │  Kernel — single address space appliance                     │
 │  No preemption, no user mode, no syscalls, no third-party    │
-│  apps. FAT32 + exFAT. Heap half of RAM, 8 MiB–1280 MiB.      │
+│  apps. FAT32 + exFAT + ext4 (/linux). Heap half of RAM,      │
+│  8 MiB–1280 MiB.                                             │
 │  x86_64 UEFI boot · ARM64 Pi 3/4/5 (emulation-proven)        │
 └──────────────────────────────────────────────────────────────┘
 ```
@@ -111,11 +116,19 @@ allowlisted todo tools only — the model can suggest, a
 deterministic controller owns anything physical), general
 preferences, wallpaper, and a Bluetooth tab. On top of the
 native windows, Jeff's single-file HTML office suite, daily
-apps and games — 28 in all — run in LenaOS's own browser and
+apps and games — 29 in all — run in LenaOS's own browser and
 ship on the disk image. The curated App Store installs
 hash-verified single-file PWAs into a separate folder, with
 an audit registry; catalog signing (ECDSA P-256) landed in
 Bundle 1 and refuses fail-closed when a key is provisioned.
+Estimated office coverage against LibreOffice (16 Dec 2026,
+everyday functions, system/apps/OFFICE-CLOSE.md): Writer
+~92%, Calc ~90%, Impress ~85%, Draw ~85%, Math ~75%, Base
+~75%, verified by round-tripping ODF through real
+LibreOffice where the component exists (Math ODF still
+awaits a LibreOffice Math check). Microsoft formats
+(docx/xlsx/pptx) are explicitly not wanted; ODF, CSV, HTML
+and Markdown are the interchange doors.
 
 **Browser.** Its own HTML/CSS/JavaScript engine with a broad
 V8-compatible surface, CSS variables, calc(), media queries,
@@ -125,10 +138,12 @@ TLS 1.3 with the full Mozilla root store (113 roots) and no
 silent HTTP fallback. Images: PNG (including progressive),
 JPEG, GIF and WebP (lossless and lossy, animated). Content
 encodings: gzip, deflate, Brotli. Video: WebM/VP8 with
-native controls and a JS media API — key frames decoded,
-inter frames held over, which is a slideshow at GOP rate,
-not smooth motion (Chapter 10). WebAssembly execution is
-deferred; a parser exists.
+native controls and a JS media API — key and inter frames
+decoded (30/30 frames of the test sample checked against
+ffmpeg, docs/VIDEO-BT.md); playback is decode-bound in
+software and WebM audio is still silent (Chapter 10). No
+H.264 anywhere. WebAssembly execution is deferred; a parser
+exists.
 
 **Local AI.** Qwen2.5 0.5B and 1.5B (Q4_K_M GGUF) run on the
 bare metal, verified answering in QEMU on x86; the 1.5B is
@@ -155,16 +170,22 @@ it-IT, nl-NL, pl-PL, ru-RU, zh-CN, ja-JP, ar-EG, he-IL, with
 a flag language picker, locale formats, plurals and
 accent-folded collation. Right-to-left text uses a bounded
 UAX #9 bidi implementation and Arabic presentation-forms
-shaping with lam-alef ligatures. Welsh and Indic shaping
-are later work, noted not faked.
+shaping with lam-alef ligatures. Welsh is excluded by
+decision; Indic shaping is later work, noted not faked.
 
 **Files, install, updates.** FAT32 and exFAT read/write
-with LBA48 addressing to 2 TiB. The installer partitions
-(GPT ESP) and formats a target disk; first boot runs a
-setup wizard and removes the default accounts. Signed OTA
-packages (ECDSA P-256, in-tree verify) apply with a backup
-slot and bootloader rollback. An egui SD/USB installer
-(Windows/macOS/Linux) backs up the existing card first.
+with LBA48 addressing to 2 TiB. A second drive's ext4
+filesystem mounts at `/linux`: read/write when clean,
+read-only with a stated reason when the journal needs
+Linux-side recovery — ordered writes with flush barriers
+and full metadata checksums, no journal replay
+(docs/EXT4.md). The installer partitions (GPT ESP) and
+formats a target disk; first boot runs a setup wizard and
+removes the default accounts. Signed OTA packages (ECDSA
+P-256, in-tree verify) apply with a backup slot and
+bootloader rollback. The egui SD/USB installer in
+`tools/lenaos-installer/` (Windows/macOS/Linux) backs up
+the existing card first.
 
 **Bundle 1 (15 Dec 2026).** A WiFi proving assessment that
 claims no driver — the orphaned Broadcom code in the tree
@@ -178,12 +199,24 @@ power/thermal policy with Pi mailbox readout.
 
 **Bundle 2 (15 Dec 2026).** Phone-companion notifications
 (HMAC-authenticated, LAN only, plain HTTP — readable on the
-LAN and the document says so), wallpaper, face+PIN unlock,
-voice music by artist/album/song/playlist, an SMB2/3 share,
-an encrypted Google Drive mirror that is off by default and
-sends ciphertext only, WireGuard inbound VPN, a podcast
-player, touchscreen with on-screen keyboard, Lean proofs of
-small critical bits, and the installer above.
+LAN and the document says so), wallpaper, face+PIN unlock
+(face, PIN and liveness all required; the PIN is the real
+secret), voice music by artist/album/song/playlist, an
+SMB2/3 share, an encrypted Google Drive mirror that is off
+by default and sends ciphertext only (live OAuth client
+created 16 Dec 2026, secret vaulted outside the repo;
+device-code approval still needs Jeff, so the live leg is
+not yet proven), WireGuard inbound VPN, a podcast player,
+touchscreen with on-screen keyboard, Lean proofs of small
+critical bits, and the installer above. **VNC remote
+desktop** followed: VeNCrypt/TLS 1.3 only, plain RFB
+refused, off by default, TigerVNC client (RealVNC/TightVNC
+do not speak VeNCrypt), with SPKI pin printing
+(`vnc fingerprint`) — docs/VNC.md. Drive/VNC autonomous
+tests (`tests/drive_vnc_client.py`, real TigerVNC Viewer
+under Xvfb plus Drive fault injection) pass 58/58
+(16 Dec 2026); the Windows viewer and the live Google leg
+remain unproven.
 
 **Bluetooth.** HCI inquiry/pairing (SSP Just Works and
 numeric comparison), L2CAP/SDP, AVDTP/A2DP with an in-tree
@@ -276,14 +309,15 @@ protocols someone had to write and bound:
 - **Boot and platform:** UEFI (x86_64), GPT, ACPI (including
   S3 suspend/resume with a real-mode wake trampoline), PCI,
   xHCI, DWC2, SDHCI, NVMe, AHCI, ATA LBA48.
-- **Filesystems and formats:** FAT32, exFAT, ZIP (store
+- **Filesystems and formats:** FAT32, exFAT, ext4 (second
+  drive, `/linux`), ZIP (store
   bundles, ODT), PNG, JPEG (including progressive), GIF,
   WebP (lossless and VP8 lossy, animated), WebM/EBML, VP8,
   MP3, WAV, GGUF (models), PDF text extraction and vector
   rendering, ODF import/export in the office apps.
 - **Network:** IPv4, DHCP, DNS, TCP, UDP, HTTP/1.1,
   HTTPS with TLS 1.3, SMB2/3, WireGuard, CalDAV, IMAP,
-  IPP printing, NTP.
+  IPP printing, NTP, RFB/VNC over VeNCrypt (TLS 1.3).
 - **Web:** HTML, CSS (cascade, flexbox, grid, generated
   content, media queries, variables, calc()), DOM, a
   V8-compatible JavaScript surface, localStorage, cookies
@@ -328,6 +362,10 @@ OpenSSL underneath. What is used, and where:
   rate is limited. The channel itself is plain HTTP on the
   LAN — HMAC stops forgery, not eavesdropping, and the
   documentation says so.
+- **TLS 1.3 via VeNCrypt** for the VNC remote desktop:
+  plain RFB security types are never offered and a viewer
+  asking for one is disconnected; off by default, password
+  required unless explicitly waived (docs/VNC.md).
 - **SHA-256** for user password hashing with sessions,
   catalog file hashes (pinned per app, mismatch refuses
   install), and firmware plausibility checks.
@@ -364,18 +402,21 @@ going at the ranked clusters, and the deferred "don't-care"
 surface — custom elements, shadow DOM, Temporal, Intl,
 IndexedDB, Workers, WebAssembly and friends — was then
 implemented feasibly in-tree with its remainders stated
-(17/17 on the dedicated probe). Ten parallel CSS sprints
+(17/17 on the dedicated probe). Fifteen parallel CSS sprints
 (floats/BFC, flex wrap/baseline, positioning/overflow,
 inline fragmentation, multicol/vertical/backgrounds, then
 floats/normal-flow, tables/visudet, abspos/stacking, flex
-intrinsic/aspect/percentage, flex baseline/writing-mode)
+intrinsic/aspect/percentage, flex baseline/writing-mode,
+then inline/linebox/abspos-static, floats/multicol/tables/
+errata, flex baseline/writing-mode vertical, flex intrinsic/
+Ahem metrics/table-as-item, scrollable overflow/paint/gaps)
 were merged on 16 December; collections/lists below are
 from 15 December, the rest re-measured after the merge:
 
 | Subset | Round 2 | Last measured (16 Dec 2026) |
 |---|---:|---:|
-| css/CSS2 reftests | 223/416 (53.6%) | 375/416 (90.1%) |
-| css/css-flexbox reftests | 572/1013 (56.5%) | 899/1013 (88.7%) |
+| css/CSS2 reftests | 223/416 (53.6%) | 394/416 (94.7%) |
+| css/css-flexbox reftests | 572/1013 (56.5%) | 972/1013 (96.0%) |
 | dom/nodes subtests | 4809/5622 (85.5%) | 5163/5638 (91.6%) |
 | dom/collections | 54/60 (90.0%) | 58/60 (96.7%) |
 | dom/lists | 145/187 (77.5%) | 187/187 (100%) |
@@ -395,10 +436,13 @@ moveBefore, form/select APIs, definite-height clamping,
 flex intrinsic sizing, MutationObserver option semantics
 and selector escapes. Cluster detail lives in
 `tests/browser-compliance/CLUSTERS-R1.md` through
-`CLUSTERS-R9-13.md`. The honest reading: DOM behaviour is
-approaching completeness on the measured subsets; CSS
-layout is a little over half, with floats, multicol,
-writing modes and baseline alignment the known gaps.
+`CLUSTERS-R9-13.md` and `CLUSTERS-CSS-S1.md` through
+`CLUSTERS-CSS-S15.md`. The honest reading: DOM behaviour is
+approaching completeness on the measured subsets, and CSS
+layout is now above 94% on both measured reftest subsets;
+what remains is long-tail intrinsic sizing, scrollbar-gutter
+interactions, multicol fragmentation and font-stub metric
+limits.
 
 ## 8. QEMU and Raspberry Pi test evidence
 
@@ -419,8 +463,9 @@ home-LAN or Pi test — stated, not smoothed over.
 
 **Raspberry Pi in emulation.** Pi 3, 4 and 5 boot to the
 desktop at 1920x1080 in two independent emulators: a lean
-own-written Unicorn-based emulator (about 250 lines of
-Python) with scripted serial keyboard, and the Ebiroll
+own-written Unicorn-based emulator (`tools/pi-emu/`, about
+250 lines of Python) with scripted serial keyboard, and the
+Ebiroll
 QEMU fork after a mailbox alias patch. Serial keyboard and
 mouse, FAT mount, RP1 USB keyboard enumerated, and the
 NVMe driver verified on x86 QEMU. Appendix B shows the
@@ -480,12 +525,13 @@ and the book does not pretend otherwise.
 
 ## 10. Honest limits
 
-- **Video is a slideshow.** VP8 key frames decode; inter
-  frames are counted and skipped, the last key frame held.
-  At a typical 0.5–2 s GOP that is motion at GOP rate.
-  WebM audio is silent — Opus/Vorbis tracks are inventoried
-  and named, not decoded. VP9, AV1 and H.264 are rejected
-  by name; royalty-free first, no H.264 anywhere.
+- **Video is decode-bound, and silent.** VP8 key and inter
+  frames decode (30/30 test frames vs ffmpeg), but in
+  software on the browser tick, so large frames and long
+  seeks can drop display frames. WebM audio is silent —
+  Opus/Vorbis tracks are inventoried and named, not decoded.
+  VP9, AV1 and H.264 are rejected by name; royalty-free
+  first, no H.264 anywhere.
 - **Bluetooth is unproven over the air.** The full sequence
   is verified against a scripted fake controller and SBC
   frames decode in ffmpeg. Pairing quirks will shake out
@@ -495,8 +541,9 @@ and the book does not pretend otherwise.
 - **Pi results are emulation.** Real hardware untested;
   brcmstb RC reset, Cadence GEM Ethernet, large SD cards,
   mic fidelity and LAN services outstanding.
-- **Browser CSS is a little over half** on measured WPT
-  subsets; full-suite numbers are a 14 December baseline.
+- **Browser CSS is at ~78%** on the measured CSS2/flexbox
+  WPT subsets (16 Dec 2026, sprints still running);
+  full-suite numbers are a 14 December baseline.
   `CSS.supports` always says yes. WebAssembly execution is
   deferred.
 - **The model is small.** 0.5B/1.5B local models with
@@ -506,7 +553,8 @@ and the book does not pretend otherwise.
 - **No whole-disk encryption,** no third-party apps, no
   kernel preemption or user mode — decisions, recorded.
 - **Translations are machine-drafted;** native review
-  welcome. Welsh and Indic shaping are later work. TTC
+  welcome. Welsh is excluded; Indic shaping is later work.
+  TTC
   font packs use the first face only; CFF2, variable and
   colour fonts are not parsed; no font hinting.
 - **Notifications are LAN-only plain HTTP** with HMAC
@@ -525,25 +573,25 @@ the same tools, which is exactly as it should be.
 
 ## Appendix A. Screenshots — x86_64 in QEMU
 
-![Settings in LenaOS (x86_64 QEMU)](screenshots/lenaos-2026-12-14-settings.png)
+![Settings in LenaOS (x86_64 QEMU)](../../screenshots/lenaos-2026-12-14-settings.png)
 
 Settings, x86_64 in QEMU, 14 Dec 2026.
 
 ## Appendix B. Screenshots — Raspberry Pi in emulation
 
-![Pi 3 desktop in emulation](screenshots/pi3-03-desktop.png)
+![Pi 3 desktop in emulation](../../tools/pi-emu/shots/gallery-pi3-02-desktop.png)
 
 Raspberry Pi 3 desktop, own Unicorn-based emulator.
 
-![Pi 4 desktop in emulation](screenshots/pi4-03-desktop.png)
+![Pi 4 desktop in emulation](../../tools/pi-emu/shots/gallery-pi4-02-desktop.png)
 
 Raspberry Pi 4 desktop, own Unicorn-based emulator.
 
-![Pi 5 desktop at 1080p in emulation](screenshots/pi5-hd-desktop.png)
+![Pi 5 desktop at 1080p in emulation](../../tools/pi-emu/shots/gallery-pi5-02-desktop.png)
 
 Raspberry Pi 5 desktop at 1920x1080, own emulator.
 
-![Pi desktop in the Ebiroll QEMU fork](screenshots/ebiroll-02-desktop.png)
+![Pi desktop in the Ebiroll QEMU fork](../../tools/pi-emu/shots/ebiroll-02-desktop.png)
 
 Pi desktop in the Ebiroll QEMU fork, after the mailbox
 alias patch — a second, independent emulator reaching the
@@ -554,32 +602,32 @@ same desktop.
 Jeff's single-file HTML apps running in LenaOS's own
 browser on x86_64 QEMU, 14 Dec 2026.
 
-![Writer](screenshots/lenaos-2026-12-14-writer.png)
+![Writer](../../screenshots/lenaos-2026-12-14-writer.png)
 
 Writer — the wordprocessor family this book was produced
 with (.jdoc native format).
 
-![Spreadsheet](screenshots/lenaos-2026-12-14-spreadsheet.png)
+![Spreadsheet](../../screenshots/lenaos-2026-12-14-spreadsheet.png)
 
 Spreadsheet.
 
-![Slides](screenshots/lenaos-2026-12-14-slides.png)
+![Slides](../../screenshots/lenaos-2026-12-14-slides.png)
 
 Slides.
 
-![Draw](screenshots/lenaos-2026-12-14-draw.png)
+![Draw](../../screenshots/lenaos-2026-12-14-draw.png)
 
 Draw.
 
-![Chess](screenshots/lenaos-2026-12-14-chess.png)
+![Chess](../../screenshots/lenaos-2026-12-14-chess.png)
 
 Chess.
 
-![Mahjongg](screenshots/lenaos-2026-12-14-mahjongg.png)
+![Mahjongg](../../screenshots/lenaos-2026-12-14-mahjongg.png)
 
 Mahjongg.
 
-![2048](screenshots/lenaos-2026-12-14-2048.png)
+![2048](../../screenshots/lenaos-2026-12-14-2048.png)
 
 2048.
 

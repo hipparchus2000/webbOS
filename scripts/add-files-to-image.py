@@ -372,8 +372,10 @@ def add_file_to_image(image_path, dest_path, source_file):
             chunk = file_data[start:end]
             write_cluster(f, cluster, bpb, chunk)
 
-        # Add directory entry
-        add_directory_entry(f, bpb, current_cluster, name, ext, 0x20, clusters[0], file_size)
+        # Add directory entry (a zero-byte file has no clusters;
+        # FAT represents it with first cluster 0)
+        add_directory_entry(f, bpb, current_cluster, name, ext, 0x20,
+                            clusters[0] if clusters else 0, file_size)
 
         print(f"Added {dest_path} ({file_size} bytes)")
 

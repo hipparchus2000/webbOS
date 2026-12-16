@@ -11643,6 +11643,70 @@ impl JsContext {
     /// current DOM (no stale tree). Detached elements and
     /// layout failures fall back to attribute/CSS sizes or
     /// sane defaults.
+    /// Used value of an auto margin, from layout: distance
+    /// from the parent's content edge to the border box.
+    /// None when the auto margin does not absorb space
+    /// (vertical margins in block layout compute to 0, which
+    /// the caller reports via the fallback below).
+    fn element_used_margin(&self, path: &str, css: &str) -> Option<f64> {
+        if path.starts_with('d') {
+            return None;
+        }
+        let dom = self.dom.as_ref()?;
+        let doc = dom.lock();
+        let tree = crate::browser::layout::layout(
+            &doc,
+            self.viewport_width as u32,
+            self.viewport_height as u32,
+        )
+        .ok()?;
+        fn find(
+            b: &crate::browser::layout::LayoutBox,
+            path: &str,
+            ox: f32,
+            oy: f32,
+        ) -> Option<(f64, f64, f64, f64, bool)> {
+            let ax = ox + b.x + b.visual_dx;
+            let ay = oy + b.y + b.visual_dy;
+            for child in &b.children {
+                if child.dom_path.as_deref() == Some(path) {
+                    let cx = ax + child.x + child.visual_dx;
+                    let cy = ay + child.y + child.visual_dy;
+                    let content_x = ax + b.border.left + b.padding.left;
+                    let content_y = ay + b.border.top + b.padding.top;
+                    let parent_flex_grid = matches!(
+                        b.box_type,
+                        crate::browser::layout::BoxType::Flex
+                            | crate::browser::layout::BoxType::InlineFlex
+                            | crate::browser::layout::BoxType::Grid
+                            | crate::browser::layout::BoxType::InlineGrid
+                    );
+                    return Some((
+                        (cx - content_x) as f64,
+                        (content_x + b.content_width - (cx + child.width)) as f64,
+                        (cy - content_y) as f64,
+                        (content_y + b.content_height - (cy + child.height)) as f64,
+                        parent_flex_grid,
+                    ));
+                }
+                if let Some(r) = find(child, path, ax, ay) {
+                    return Some(r);
+                }
+            }
+            None
+        }
+        let (left, right, top, bottom, flex_grid) = find(&tree.root, path, 0.0, 0.0)?;
+        let used = match css {
+            "margin-left" => left,
+            "margin-right" => right,
+            "margin-top" if flex_grid => top,
+            "margin-bottom" if flex_grid => bottom,
+            "margin-top" | "margin-bottom" => 0.0,
+            _ => return None,
+        };
+        Some(used.max(0.0))
+    }
+
     fn element_rect(&self, path: &str) -> (f64, f64, f64, f64) {
         if !path.starts_with('d') {
             if let Some(dom) = &self.dom {
@@ -12844,6 +12908,17 @@ impl JsContext {
         for decls in levels {
             if let Some((_, v)) = decls.iter().rev().find(|(k, _)| k == &css) {
                 if !v.trim().is_empty() {
+                    // Computed margin resolves 'auto' to the
+                    // used value (flex/grid auto margins absorb
+                    // free space; block horizontal auto margins
+                    // centre). Vertical block auto margins are 0.
+                    if v.trim().eq_ignore_ascii_case("auto")
+                        && css.starts_with("margin-")
+                    {
+                        if let Some(used) = self.element_used_margin(path, &css) {
+                            return Value::String(alloc::format!("{}px", used));
+                        }
+                    }
                     return Value::String(serialize_computed(&css, v));
                 }
             }

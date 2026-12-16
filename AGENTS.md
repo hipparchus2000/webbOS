@@ -1,9 +1,12 @@
 # LenaOS — Agent Documentation
 
 **For:** Future AI agents working on this project
-**Date:** 10 Dec 2026
-**Status:** Booting, desktop and browser working in QEMU; tyre-kicking
-2 complete (48/48); LenaOS stage M1/M2 done, M3 in progress.
+**Date:** 16 Dec 2026
+**Status:** Booting, desktop, browser and local LLM working in QEMU
+(x86_64; Pi 3/4/5 in emulation, real hardware untested). Current
+status/numbers live in [The LenaOS Book](docs/book/THE-LENAOS-BOOK.md)
+— this file is agent operating notes, not a status snapshot, and
+must not grow one again.
 
 This replaces the Jan 2026 version, which was Windows/PowerShell-first
 and described a 512 MB bootloader mapping and an 8 MB heap — all now
@@ -88,16 +91,11 @@ webbOS/
 ├── kernel/              # Kernel
 │   └── src/
 │       ├── main.rs      # Kernel entry
-│       ├── ai/          # LenaOS stage: GGUF parser, streaming, transformer
-│       ├── arch/        # shim re-exporting arch/x86_64/ (Stage 51)
-│       ├── common/      # shared kernel subsystems (Stage 51)
-│       ├── mm/          # Memory management (heap: half of RAM, max 1280 MiB)
-│       ├── drivers/     # Device drivers
-│       ├── net/         # Network stack (HTTP + HTTPS via TLS 1.3, Stage 62)
-│       ├── browser/     # Browser engine (js.rs ~4,855 lines)
-│       ├── graphics/    # Graphics subsystem
-│       ├── desktop/     # Desktop environment (native Rust windows)
-│       └── ...
+│       ├── arch/        # per-arch shims (x86_64 / aarch64)
+│       └── common/      # shared subsystems: ai/ (GGUF, transformer,
+│                        #   Whisper, Piper), mm/ (heap: half of RAM,
+│                        #   max 1280 MiB x86), drivers/, net/ (TLS 1.3),
+│                        #   browser/, graphics/, desktop/, platform/
 ├── shared/              # Shared types
 │   └── src/
 │       ├── types.rs     # PhysAddr, VirtAddr
@@ -205,10 +203,12 @@ The browser and graphics subsystems use **deferred allocation**:
 - This avoids 3MB allocation failures during early boot
 
 ### Fonts
-- Desktop UI and browser text use a proportional (Arial-like) font,
-  derived from the same 8×8 bitmap glyphs: advance is ink width + 1 px.
-- Terminal and Task/User Manager aligned tables stay monospace,
-  where fixed-width is correct.
+- Font antialiasing everywhere: desktop/dock/menus/apps/login use
+  the proportional Noto Sans AA atlas; terminal and Task/User
+  Manager tables use a mono AA atlas at fixed 8 px advance, where
+  fixed-width is correct.
+- Dock icons are pictorial: gear for Settings (procedural,
+  supersampled — `draw_gear_icon`), bag for App Store.
 
 ---
 
@@ -294,13 +294,13 @@ unless the test's purpose is to update it.
 | Task | Files |
 |------|-------|
 | Kernel boot | `kernel/src/main.rs` |
-| Memory mgmt | `kernel/src/mm/mod.rs`, `kernel/src/mm/allocator.rs` |
+| Memory mgmt | `kernel/src/common/mm/mod.rs` |
 | Page tables | `bootloader/src/paging.rs`, `arch/x86_64/paging.rs` |
-| Drivers | `kernel/src/drivers/` |
-| Network | `kernel/src/net/` |
-| Browser | `kernel/src/browser/` |
-| Desktop | `kernel/src/desktop/` |
-| Local AI (LenaOS) | `kernel/src/ai/` (GGUF parser, streaming, transformer) |
+| Drivers | `kernel/src/common/drivers/` |
+| Network | `kernel/src/common/net/` |
+| Browser | `kernel/src/common/browser/` |
+| Desktop | `kernel/src/common/desktop/` |
+| Local AI (LenaOS) | `kernel/src/common/ai/` (GGUF parser, streaming, transformer) |
 | Build config | `.cargo/config.toml`, `rust-toolchain.toml` |
 | **Disk image** | `scripts/create-image.py`, `scripts/update-image.py`, `docs/DISK_IMAGE.md` |
 
@@ -310,30 +310,29 @@ unless the test's purpose is to update it.
 
 - [docs/BUILD.md](docs/BUILD.md) — Detailed build instructions
 - [docs/RUNNING.md](docs/RUNNING.md) — How to run WebbOS
-- [STATUS.md](STATUS.md) — Current implementation status (10 Dec 2026)
+- [STATUS.md](STATUS.md) — pointer to the book (single source of truth)
+- [The LenaOS Book](docs/book/THE-LENAOS-BOOK.md) — features, standards, test evidence
 - [TODO.md](TODO.md) — Programme of work, in order
 
 ---
 
 ## Status Summary
 
-**Current State:** Booting, desktop and browser working in QEMU
+Deliberately not duplicated here — snapshots in this file went
+stale within days (the 10 Dec one still claimed no Qwen text
+loop, a TEST-ONLY CA and no LBA48/exFAT long after all three
+landed). Current state, dated measurements and honest limits:
+[The LenaOS Book](docs/book/THE-LENAOS-BOOK.md), chapter 10 for
+limits. Open work only: [TODO.md](TODO.md).
 
-- ✅ UEFI Bootloader
-- ✅ Kernel Core (memory, processes, interrupts)
-- ✅ Network Stack (TCP/IP, DHCP, HTTP + HTTPS via TLS 1.3, Stage 62: ChaCha20-Poly1305/X25519, TEST-ONLY local CA — public hosts NOT trusted; rustls proved unbuildable on this target)
-- ✅ Browser Engine (HTML/CSS/JS; classes/async/regex/timers/fetch/modules not implemented)
-- ✅ Desktop Environment (7 native apps)
-- ✅ Graphics (VESA framebuffer, 1280x800)
-- ✅ Input (PS/2 keyboard, mouse)
-- ✅ LenaOS M1 GGUF parser, M2 RAM/disk/heap/streaming
-- 🔄 M3/M4 llama in progress (no Qwen text loop yet)
-
-**Not Implemented:**
-- ✅ App Store (requirement #4 — implemented 15 Dec 2026, docs/APPSTORE.md; this status summary is otherwise the 10 Dec snapshot)
-- ⚠️ WebAssembly runtime (parser complete, execution deferred)
-- ❌ LBA48, exFAT (future stages, in that order — after V8 gaps)
+Headline as of 16 Dec 2026 (book wins if this drifts): browser
+CSS2 394/416 (94.7%), flexbox 972/1013 (96.0%), dom/nodes
+5163/5638 (91.6%), CSS sprints 1–15 merged; office Writer ~92% / Calc ~90% / Impress ~85% /
+Draw ~85% / Math ~75% / Base ~75% vs LibreOffice; VP8 key +
+inter frames; VNC encrypted-only and off by default; Drive
+mirror off by default, device approval still Jeff's; ext4
+second drive. Real-hardware verification is the big open item.
 
 ---
 
-**Last Updated:** 10 Dec 2026
+**Last Updated:** 16 Dec 2026

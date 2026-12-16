@@ -23,19 +23,23 @@ At the serial/console prompt:
 ```
 vnc password <password>    # up to 8 characters are used
 vnc enable
-vnc status                 # shows the address and fingerprint
+vnc status                 # shows the address and pin-sha256
 ```
 
 `vnc enable` prints the address to connect to and, on first
 use, generates a self-signed TLS certificate and prints its
-SHA-256 fingerprint, for example:
+SHA-256 fingerprint and its `pin-sha256` value, for example:
 
 ```
 [vnc] certificate fingerprint (SHA-256): 3A:9F:…:C1
+[vnc] pin-sha256="UuyJZ9vVRnMxHKzfHYFeZvKHBM9684cJvnmOG6g08A4="
 [vnc] remote desktop on: connect TigerVNC Viewer to 192.168.1.50:5900
 ```
 
-Note the fingerprint down. The server is off by default and
+Note the `pin-sha256` value down: that is what TigerVNC's
+certificate prompt actually shows (verified against Viewer
+1.13.1 — it does not show the certificate fingerprint).
+The server is off by default and
 refuses to enable until a password is set (or you explicitly
 run `vnc none on` for encrypted-but-unauthenticated access,
 which anyone on the LAN can then use — the password is the
@@ -43,7 +47,7 @@ recommended setup). The setting persists across reboots in
 `/VNC.TXT` on the boot disk; `vnc disable` turns it off,
 `vnc kick` disconnects the current viewer, `vnc gencert`
 generates a fresh certificate (viewers will prompt again),
-and `vnc fingerprint` re-prints the fingerprint.
+and `vnc fingerprint` re-prints the fingerprint and pin.
 
 Make sure the desktop is actually up (logged in) — the viewer
 shows whatever is on the LenaOS screen, including the login
@@ -51,24 +55,33 @@ screen.
 
 ## Connect (Windows, TigerVNC Viewer)
 
-1. Start **TigerVNC Viewer**.
-2. In the **VNC server** box enter the LenaOS address with the
-   port, using a double colon for an explicit port:
-   `192.168.1.50::5900` (or `192.168.1.50:0`, display 0 =
-   port 5900). Use the address `vnc status` printed.
+1. Recommended first: add a hosts entry mapping the name
+   `lenaos` to the LenaOS address (the certificate is issued
+   for that name). On Windows, edit
+   `C:\Windows\System32\drivers\etc\hosts` as Administrator
+   and add a line like `192.168.1.50 lenaos`, using the
+   address `vnc status` printed. Connecting by raw IP address
+   works too, but then TigerVNC's prompt only says the
+   hostname does not match the certificate and shows no
+   `pin-sha256` to compare — you would be accepting blind.
+2. Start **TigerVNC Viewer**. In the **VNC server** box enter
+   `lenaos::5900` (double colon for an explicit port; or
+   `lenaos:0`, display 0 = port 5900).
 3. Click **Options… → Security** and make sure encryption is
    enabled (the X509/VeNCrypt options). Leave any "None" /
    unencrypted options off — LenaOS refuses them anyway.
 4. Click **Connect**. Windows Defender Firewall may ask
    whether to allow TigerVNC on your network; allow it on
    **Private** networks.
-5. **Certificate prompt:** TigerVNC shows the server
-   certificate and its fingerprint the first time. Compare it
-   with the fingerprint from `vnc fingerprint` on LenaOS —
-   they must match exactly. Only then accept and let TigerVNC
-   remember it. If the fingerprint ever changes unexpectedly
-   (you did not run `vnc gencert`), do not connect: something
-   else is answering on that address.
+5. **Certificate prompt:** the first time, TigerVNC says the
+   certificate has been signed by an unknown authority and
+   shows its details, including a `pin-sha256="…"` value.
+   Compare that with the `pin-sha256` from `vnc fingerprint`
+   on LenaOS — they must match exactly. Only then accept
+   ("make an exception") and let TigerVNC remember it. If
+   the pin ever changes unexpectedly (you did not run
+   `vnc gencert`), do not connect: something else is
+   answering on that address.
 6. Enter the VNC password you set with `vnc password`
    (first 8 characters). Three wrong attempts lock new logins
    out for 30 seconds.
@@ -114,7 +127,7 @@ copy/paste of plain text (Latin-1 characters).
   in its options. Use TigerVNC with encryption on; LenaOS
   will not fall back to plaintext.
 - **Certificate changed warning:** expected after
-  `vnc gencert`; verify the new fingerprint with
+  `vnc gencert`; verify the new `pin-sha256` with
   `vnc fingerprint` before accepting. Not expected otherwise.
 - **Slow screen updates:** only Raw encoding is implemented
   (with changed-tile detection), so a full-screen change is a
@@ -127,5 +140,10 @@ copy/paste of plain text (Latin-1 characters).
 Implementation: `kernel/src/common/bundle2/vnc.rs` (RFB +
 VeNCrypt), `kernel/src/common/tls/server.rs` (TLS 1.3 server
 and certificate generation). Tested by `tests/vnc_qemu.py`
-(Python VeNCrypt/TLS client against QEMU) and the `vnc` legs
-of the in-guest `bundle2test`.
+(Python VeNCrypt/TLS client against QEMU),
+`tests/drive_vnc_client.py` (real TigerVNC Viewer 1.13.1
+under Xvfb against QEMU: plain types refused, wrong password
++ lockout, unknown-certificate prompt, X509Vnc/X509None
+connect, mouse/keyboard/clipboard, reboot persistence) and
+the `vnc` legs of the in-guest `bundle2test`. The Windows
+viewer itself has not been run against LenaOS yet.

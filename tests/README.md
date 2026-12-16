@@ -58,3 +58,14 @@ involved: notifications companion, SMB2 raw client, independent
 WireGuard initiator, mock podcast/Drive servers, face+PIN,
 wallpaper/OSK, voice music, setup welcome, and `bundle2test`.
 See `docs/BUNDLE2.md`.
+
+`python3 tests/drive_vnc_client.py` (58 legs) covers the legs
+`bundle2.py`/`vnc_qemu.py` do not: Drive fault injection against
+the mock (device-code scope/pending, expired upload session,
+503 restore, tampered blob/manifest, refresh 401, reboot
+persistence) and the real TigerVNC Viewer 1.13.1 under Xvfb
+(plain types refused, wrong password + lockout, unknown-cert
+prompt, X509Vnc/X509None, mouse/keyboard/clipboard). Needs
+tigervnc-viewer, xvfb, xdotool, xclip, imagemagick,
+tesseract-ocr and gcc. The live Google leg and the Windows
+viewer still need Jeff. See `docs/VNC.md`.

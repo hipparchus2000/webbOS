@@ -262,11 +262,19 @@ struct Clips {
     fixed: Clip,
     viewport: Clip,
     in_transformed: bool,
+    /// A positioned (containing-block) ancestor has been seen:
+    /// only overflow clips at/below it clip abspos descendants.
+    /// With no such ancestor the containing block is the
+    /// initial containing block and abspos boxes escape every
+    /// ancestor overflow clip (static-inside-inline-002: the
+    /// green abspos sits below the overflow:hidden wrapper
+    /// and must not be clipped by it).
+    abs_cb: bool,
 }
 
 impl Clips {
     fn root(viewport: Clip) -> Self {
-        Self { flow: viewport, abs: viewport, fixed: viewport, viewport, in_transformed: false }
+        Self { flow: viewport, abs: viewport, fixed: viewport, viewport, in_transformed: false, abs_cb: false }
     }
     /// The clip this box itself paints under.
     fn effective(&self, b: &LayoutBox) -> Clip {
@@ -964,7 +972,7 @@ fn render_box_inner<'a>(
     // clipped, captions (outside the table box) are not. On a
     // table box only hidden/clip apply; scroll/auto compute
     // to visible.
-    let is_table = b.box_type == BoxType::Table;
+    let is_table = matches!(b.box_type, BoxType::Table | BoxType::InlineTable);
     let table_clips = |o: Overflow| {
         !is_table || matches!(o, Overflow::Hidden | Overflow::Clip)
     };
@@ -1026,8 +1034,10 @@ fn render_box_inner<'a>(
         flow: own_clip(clip),
         abs: if positioned {
             reset_base
-        } else {
+        } else if clips.abs_cb {
             own_clip(clips.abs).intersect(rect_clip)
+        } else {
+            clips.abs.intersect(rect_clip)
         },
         fixed: if transformed {
             reset_base
@@ -1038,6 +1048,7 @@ fn render_box_inner<'a>(
         },
         viewport: clips.viewport,
         in_transformed: clips.in_transformed || transformed,
+        abs_cb: clips.abs_cb || positioned,
     };
     // Stacking context: positioned with z-index, opacity < 1,
     // transform, or forced by the parent (root, flex/grid item
@@ -1054,15 +1065,26 @@ fn render_box_inner<'a>(
         b.box_type,
         BoxType::Flex | BoxType::InlineFlex | BoxType::Grid | BoxType::InlineGrid
     );
-    let scroll_dx = if scroll_container(b.styles.overflow_x) {
-        b.scroll_left
-            .clamp(0.0, (b.scroll_width - b.content_width).max(0.0))
+    // Scroll offset range: from the scrollable overflow
+    // minimum (negative when overflow toward the physical
+    // start is scrollable) to the end excess. The initial
+    // offset is 0 (padding box aligned at the scroll origin).
+    let (computed_x, computed_y) = crate::browser::layout::computed_overflow(b);
+    let visible_w = (b.width - b.border.horizontal() - b.gutter[1] - b.gutter[3]).max(0.0);
+    let visible_h = (b.height - b.border.vertical() - b.gutter[0] - b.gutter[2]).max(0.0);
+    let scroll_dx = if scroll_container(computed_x) {
+        b.scroll_left.clamp(
+            b.scroll_min_x,
+            b.scroll_min_x + (b.scroll_width - visible_w).max(0.0),
+        )
     } else {
         0.0
     };
-    let scroll_dy = if scroll_container(b.styles.overflow_y) {
-        b.scroll_top
-            .clamp(0.0, (b.scroll_height - b.content_height).max(0.0))
+    let scroll_dy = if scroll_container(computed_y) {
+        b.scroll_top.clamp(
+            b.scroll_min_y,
+            b.scroll_min_y + (b.scroll_height - visible_h).max(0.0),
+        )
     } else {
         0.0
     };
@@ -1105,10 +1127,16 @@ fn render_box_inner<'a>(
         // per line fragment (box-decoration-break: slice).
         if !b.inline_fragments.is_empty() {
             for frag in &b.inline_fragments {
-                let fx = x + (frag.x * sx) as i32;
-                let fy = y + (frag.y * sy) as i32;
-                let fw = (frag.w * sx) as i32;
-                let fh = (frag.h * sy) as i32;
+                // Snap fragment edges like border-box edges:
+                // truncating x and w separately loses a pixel
+                // when justification makes the fragment end
+                // exactly on a device pixel but float
+                // accumulation leaves w a hair under an integer
+                // (text-indent-wrap-002 first line).
+                let fx = snap_px(x_f + frag.x * sx);
+                let fy = snap_px(y_f + frag.y * sy);
+                let fw = snap_px(x_f + (frag.x + frag.w) * sx) - fx;
+                let fh = snap_px(y_f + (frag.y + frag.h) * sy) - fy;
                 if fw <= 0 || fh <= 0 {
                     continue;
                 }
@@ -1254,6 +1282,7 @@ fn render_box_inner<'a>(
         fixed: child_clips.fixed,
         viewport: clips.viewport,
         in_transformed: child_clips.in_transformed,
+        abs_cb: child_clips.abs_cb,
     };
     let mut order: Vec<usize> = (0..b.children.len()).collect();
     // Flex/grid items paint in order-modified document order
@@ -1474,13 +1503,45 @@ fn paint_negative_descendants<'a>(
     path: &[usize],
     parent_is_flex_grid: bool,
 ) {
-    for (i, child) in b.children.iter().enumerate() {
+    // Negative children paint in (z-index, order-modified
+    // document order) — the same rank the main child loop
+    // uses for its tree paths, so painted paths match the
+    // skip check there even when 'order' reorders items.
+    let paint_order = |i: usize| {
+        if parent_is_flex_grid
+            && !matches!(
+                b.children[i].styles.position,
+                crate::browser::layout::Position::Absolute
+                    | crate::browser::layout::Position::Fixed
+            )
+        {
+            b.children[i].styles.order
+        } else {
+            0
+        }
+    };
+    let mut rank: Vec<usize> = vec![0; b.children.len()];
+    if parent_is_flex_grid {
+        let mut by_order: Vec<usize> = (0..b.children.len()).collect();
+        by_order.sort_by_key(|&i| paint_order(i));
+        for (r, &i) in by_order.iter().enumerate() {
+            rank[i] = r;
+        }
+    } else {
+        for i in 0..b.children.len() {
+            rank[i] = i;
+        }
+    }
+    let mut order: Vec<usize> = (0..b.children.len()).collect();
+    order.sort_by_key(|&i| (paint_layer(&b.children[i], parent_is_flex_grid), paint_order(i)));
+    for i in order {
+        let child = &b.children[i];
         if child.box_type == BoxType::None {
             continue;
         }
         let mut child_path: Vec<usize> = Vec::with_capacity(path.len() + 1);
         child_path.extend_from_slice(path);
-        child_path.push(i);
+        child_path.push(rank[i]);
         if paint_layer(child, parent_is_flex_grid).0 == 0 {
             {
                 let mut painted = PAINTED_NEGATIVE.lock();
@@ -1500,7 +1561,7 @@ fn paint_negative_descendants<'a>(
                 canvas,
                 queue,
                 &child_path,
-                false,
+                parent_is_flex_grid && !child.styles.z_auto,
                 true,
             );
         } else if transparent_wrapper(child) {
@@ -2264,41 +2325,73 @@ fn paint_scrollbars(
 ) {
     let track = rgb_to_u32(240, 240, 240);
     let thumb = rgb_to_u32(180, 180, 180);
-    // Computed overflow: a visible/clip axis computes to
-    // auto/hidden when the other axis is a scroll-container
-    // value, so it can gain a scrollbar too. overflow:scroll
-    // always shows its scrollbar; auto only on overflow.
-    let scroll_container = |o: Overflow| {
-        matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
-    };
-    let computed = |axis: Overflow, other: Overflow| {
-        if matches!(axis, Overflow::Visible | Overflow::Clip) && scroll_container(other) {
-            Overflow::Auto
-        } else {
-            axis
-        }
-    };
-    let overflow_x = computed(b.styles.overflow_x, b.styles.overflow_y);
-    let overflow_y = computed(b.styles.overflow_y, b.styles.overflow_x);
-    if (overflow_y == Overflow::Scroll
-        || (overflow_y == Overflow::Auto && b.scroll_height > b.content_height + 1.0))
-        && h > 16
-    {
-        let bar_w = 10;
-        fill_rect_clip(fb, clip, x + w - bar_w, y, bar_w, h, track, alpha);
-        let ratio = (b.content_height / b.scroll_height).clamp(0.05, 1.0);
-        let thumb_h = ((h as f32 * ratio) as i32).max(16).min(h - 2);
-        fill_rect_clip(fb, clip, x + w - bar_w + 1, y + 1, bar_w - 2, thumb_h, thumb, alpha);
+    // overflow:scroll always shows its scrollbar; auto only
+    // when the scrollable overflow extent exceeds the
+    // padding box (either direction).
+    let (overflow_x, overflow_y) = crate::browser::layout::computed_overflow(b);
+    // Padding box: the scrollport area the bars sit in.
+    let px = x + b.border.left as i32;
+    let py = y + b.border.top as i32;
+    let pw = (w - (b.border.left + b.border.right) as i32).max(0);
+    let ph = (h - (b.border.top + b.border.bottom) as i32).max(0);
+    if pw <= 0 || ph <= 0 {
+        return;
     }
-    if (overflow_x == Overflow::Scroll
-        || (overflow_x == Overflow::Auto && b.scroll_width > b.content_width + 1.0))
-        && w > 16
-    {
-        let bar_h = 10;
-        fill_rect_clip(fb, clip, x, y + h - bar_h, w, bar_h, track, alpha);
-        let ratio = (b.content_width / b.scroll_width).clamp(0.05, 1.0);
-        let thumb_w = ((w as f32 * ratio) as i32).max(16).min(w - 2);
-        fill_rect_clip(fb, clip, x + 1, y + h - bar_h + 1, thumb_w, bar_h - 2, thumb, alpha);
+    let bar = 10i32;
+    let scrollport_w = (pw as f32 - b.gutter[1] - b.gutter[3]).max(0.0);
+    let scrollport_h = (ph as f32 - b.gutter[0] - b.gutter[2]).max(0.0);
+    let show_y = overflow_y == Overflow::Scroll
+        || (overflow_y == Overflow::Auto && b.scroll_height > scrollport_h + 1.0);
+    let show_x = overflow_x == Overflow::Scroll
+        || (overflow_x == Overflow::Auto && b.scroll_width > scrollport_w + 1.0);
+    // Bar sides: vertical bar at the block-end side in
+    // vertical writing modes, else the inline-end side;
+    // horizontal bar at the inline-end side in vertical
+    // writing modes, else the block-end (bottom).
+    let vertical = b.styles.is_vertical();
+    let vbar_left = if vertical {
+        b.styles.block_rtl()
+    } else {
+        b.styles.direction_rtl
+    };
+    let hbar_top = vertical && b.styles.inline_bottom_to_top();
+    if show_y && ph > bar {
+        let bx = if vbar_left { px } else { px + pw - bar };
+        let track_y = if show_x && hbar_top { py + bar } else { py };
+        let track_h = ph - if show_x { bar } else { 0 };
+        if track_h > 0 {
+            fill_rect_clip(fb, clip, bx, track_y, bar, track_h, track, alpha);
+            let ratio = (scrollport_h / b.scroll_height.max(1.0)).clamp(0.05, 1.0);
+            let thumb_h = ((track_h as f32 * ratio) as i32).max(16).min(track_h);
+            let range = (b.scroll_height - scrollport_h).max(0.0);
+            let offset = b.scroll_top.clamp(b.scroll_min_y, b.scroll_min_y + range);
+            let frac = if range > 0.0 {
+                (offset - b.scroll_min_y) / range
+            } else {
+                0.0
+            };
+            let thumb_y = track_y + (frac * (track_h - thumb_h) as f32) as i32;
+            fill_rect_clip(fb, clip, bx + 1, thumb_y, bar - 2, thumb_h, thumb, alpha);
+        }
+    }
+    if show_x && pw > bar {
+        let by = if hbar_top { py } else { py + ph - bar };
+        let track_x = if show_y && vbar_left { px + bar } else { px };
+        let track_w = pw - if show_y { bar } else { 0 };
+        if track_w > 0 {
+            fill_rect_clip(fb, clip, track_x, by, track_w, bar, track, alpha);
+            let ratio = (scrollport_w / b.scroll_width.max(1.0)).clamp(0.05, 1.0);
+            let thumb_w = ((track_w as f32 * ratio) as i32).max(16).min(track_w);
+            let range = (b.scroll_width - scrollport_w).max(0.0);
+            let offset = b.scroll_left.clamp(b.scroll_min_x, b.scroll_min_x + range);
+            let frac = if range > 0.0 {
+                (offset - b.scroll_min_x) / range
+            } else {
+                0.0
+            };
+            let thumb_x = track_x + (frac * (track_w - thumb_w) as f32) as i32;
+            fill_rect_clip(fb, clip, thumb_x, by + 1, thumb_w, bar - 2, thumb, alpha);
+        }
     }
 }
 
@@ -2331,6 +2424,26 @@ fn paint_vertical_text(
         || matches!(b.styles.writing_mode, WritingMode::SidewaysRl | WritingMode::SidewaysLr)
             && b.styles.text_orientation_upright;
     let box_h = (b.height * scale.1) as i32;
+    if crate::browser::layout::is_ahem_family(&b.styles.font_family) {
+        let box_w = (b.width * scale.0) as i32;
+        let gx = x + ((box_w - font_size as i32) / 2).max(0);
+        let mut offset = 0.0f32;
+        for ch in text.chars() {
+            let gy = if bottom_to_top {
+                y + box_h - (offset + font_size) as i32
+            } else {
+                y + offset as i32
+            };
+            if ch != ' ' {
+                fill_rect_clip(
+                    fb, clip, gx, gy,
+                    font_size as i32, font_size as i32, color, alpha,
+                );
+            }
+            offset += font_size + b.styles.letter_spacing * scale.1;
+        }
+        return;
+    }
     let mut offset = 0.0f32;
     for ch in text.chars() {
         let adv = crate::browser::layout::measure_text_width(
@@ -2472,6 +2585,26 @@ fn paint_text_box(
             }
             display = format!("{}…", truncated);
         }
+    }
+    if crate::browser::layout::is_ahem_family(&b.styles.font_family) {
+        // Solid em squares on the baseline (ascent 0.8em):
+        // glyph top is half-leading into the line box.
+        // Only the regular space is blank in Ahem.
+        let lh = b.styles.line_height_factor
+            .map(|f| font_size * f)
+            .unwrap_or(font_size);
+        let gy = text_y + ((lh - font_size) / 2.0) as i32;
+        let mut gx = text_x as f32 + frac_x;
+        for ch in display.chars() {
+            if ch != ' ' {
+                fill_rect_clip(
+                    fb, clip, gx as i32, gy,
+                    font_size as i32, font_size as i32, color, alpha,
+                );
+            }
+            gx += font_size + b.styles.letter_spacing * scale.0;
+        }
+        return;
     }
     let monospace = crate::browser::layout::is_monospace_family(&b.styles.font_family);
     // Glyph positions keep the fractional part of the atom's

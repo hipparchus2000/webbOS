@@ -1,5 +1,11 @@
 # Stage 75 slice A — USB host, Pi networking, Pi audio
 
+> **Dated stage record.** This describes the work as landed; it is
+> not the current feature/status summary. Current truth:
+> [the book](book/THE-LENAOS-BOOK.md) and the [docs index](README.md).
+> Numbers and limits below are as measured at the time unless a
+> later section says otherwise.
+
 Scope from Jeff: "complete all the code you can complete" in
 emulation; real Pi hardware testing last. This slice does x86
 xHCI + HID, Pi 3 networking and Pi audio as far as QEMU

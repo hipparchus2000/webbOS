@@ -34,6 +34,39 @@ use crate::println;
 pub struct ServerIdentity {
     pub cert_der: Vec<u8>,
     pub private_key: [u8; 32],
+    /// Base64 SHA-256 of the SubjectPublicKeyInfo — the
+    /// `pin-sha256="..."` value TigerVNC's certificate prompt
+    /// actually shows (verified against Viewer 1.13.1; it does
+    /// not show the certificate fingerprint). The OS prints
+    /// this so the user can compare like with like.
+    pub spki_pin: String,
+}
+
+fn base64(data: &[u8]) -> String {
+    const ALPHABET: &[u8] =
+        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0] as u32,
+            *chunk.get(1).unwrap_or(&0) as u32,
+            *chunk.get(2).unwrap_or(&0) as u32,
+        ];
+        let n = (b[0] << 16) | (b[1] << 8) | b[2];
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 fn der_len(out: &mut Vec<u8>, len: usize) {
@@ -156,6 +189,8 @@ pub fn identity_from_private_key(private_key: &[u8; 32]) -> Option<ServerIdentit
         ),
     ]);
 
+    let spki_pin = base64(&sha256::hash(&spki));
+
     let tbs = der_seq(&[
         der_tlv(0xA0, &der_int(&[2])), // [0] version v3
         der_int(&serial),
@@ -179,6 +214,7 @@ pub fn identity_from_private_key(private_key: &[u8; 32]) -> Option<ServerIdentit
     Some(ServerIdentity {
         cert_der,
         private_key: *private_key,
+        spki_pin,
     })
 }
 

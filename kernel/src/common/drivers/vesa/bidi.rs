@@ -491,7 +491,15 @@ fn mirror(ch: char) -> char {
 /// strong character decides (dir=auto).
 pub fn visual_order_line(text: &str, base_rtl: Option<bool>) -> String {
     let shaped = shape_arabic(text);
-    if !has_rtl(&shaped) && !shaped.chars().any(|c| is_control(c as u32)) {
+    // Neutral-only text in an RTL paragraph still resolves to
+    // the paragraph direction: brackets mirror and the run
+    // reorders (bidi-span-002: '(' and ')' in separate inline
+    // boxes must come out as "()", not ")("). Only an LTR (or
+    // first-strong) base with no RTL content is a no-op.
+    if base_rtl != Some(true)
+        && !has_rtl(&shaped)
+        && !shaped.chars().any(|c| is_control(c as u32))
+    {
         return shaped;
     }
     let base = base_rtl.or_else(|| first_strong_rtl(&shaped)).unwrap_or(false);

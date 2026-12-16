@@ -2,7 +2,7 @@
 
 *15 Dec 2026. Jeff: scalable fonts + a selection of languages,
 major languages first (Spanish, German, French, Chinese,
-Japanese…), Welsh later; flag visualisation for the language
+Japanese…), Welsh excluded; flag visualisation for the language
 picker; all OS strings in one place; games carry language
 support in their HTML file.*
 
@@ -53,7 +53,8 @@ support in their HTML file.*
 
 Locales: **en-GB, en-US, es-ES, de-DE, fr-FR, pt-PT, it-IT,
 nl-NL, pl-PL, ru-RU, zh-CN, ja-JP, ar-EG, he-IL**. Welsh (cy)
-later per Jeff. Indic shaping is later work, noted not faked.
+is excluded (Jeff's decision, not a later-work item). Indic
+shaping is later work, noted not faked.
 
 ## RTL (Arabic / Hebrew)
 
@@ -108,14 +109,3 @@ later per Jeff. Indic shaping is later work, noted not faked.
   inject on next sync.
 - Translations are **machine-drafted**; native review welcome.
   Never ship silent MT as if native.
-
-## Final-stage update (15 Dec 2026, master 3770f67)
-
-Merged since the sections above were written: browser compliance
-rounds 3-5, CFF/RTL fonts, WebM/VP8 video + Bluetooth A2DP,
-Bundle 1 and Bundle 2, and the Pi HD/NVMe fixes. Current measured
-browser numbers are the round-5 figures in
-`docs/BROWSER-COMPLIANCE.md` (CSS2 54.6%, flexbox 57.9%,
-dom/nodes 88.3%, dom/collections 96.7%, dom/lists 100%).
-Real-hardware testing remains the next phase; emulation results
-are labelled as such and are not hardware claims.

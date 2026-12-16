@@ -1,5 +1,11 @@
 # Workspace audit — what moved into the repo (15 Dec 2026)
 
+> **Dated stage record.** This describes the work as landed; it is
+> not the current feature/status summary. Current truth:
+> [the book](book/THE-LENAOS-BOOK.md) and the [docs index](README.md).
+> Numbers and limits below are as measured at the time unless a
+> later section says otherwise.
+
 Jeff's word, 15 Dec 2026 evening: move the Pi emulator (and audit
 other workspace bits that belong here) into the LenaOS repo, and
 remember where things moved to. This file is that record. The

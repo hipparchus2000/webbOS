@@ -1,5 +1,11 @@
 # Bundle 2 (15 Dec 2026)
 
+> **Dated stage record.** This describes the work as landed; it is
+> not the current feature/status summary. Current truth:
+> [the book](book/THE-LENAOS-BOOK.md) and the [docs index](README.md).
+> Numbers and limits below are as measured at the time unless a
+> later section says otherwise.
+
 Phone-companion notifications, setup-wizard welcome phase,
 wallpaper, face+PIN unlock, voice music, SMB2/3 share, Google
 Drive encrypted mirror (off by default), WireGuard inbound VPN,
@@ -70,8 +76,10 @@ face leg. The PIN is the real secret and is always also
 required; there is no face-only or PIN-only path when face+PIN
 is enrolled.
 
-**Remainder:** no UVC/CSI camera driver exists yet, so enrol/
-verify take image files (`facepin enrol <user> <pin> <frames…>`,
+**Remainder:** a UVC webcam capture path exists
+(docs/BUNDLE1.md §7) but is hardware-gated — no QEMU UVC model —
+and is not yet wired into face+PIN, so enrol/verify take image
+files (`facepin enrol <user> <pin> <frames…>`,
 `facepin verify <pin> <left|right|centre> <frames…>`). The
 decision core is driver-independent; the password login is
 deliberately not gated on it until a camera path exists, so
@@ -150,9 +158,17 @@ manifest SHA-256 and only then writes it back.
 **Remainder:** verified against a local mock Drive/OAuth server
 (`tests/bundle2.py`: partial-chunk resume, 503 + status query,
 capped ranged downloads, restore, lock/unlock refresh with the
-vaulted secret); no real Google account was available in the
-build environment, so the live Google leg — real OAuth consent
-with Jeff's own client ID — is still untested.
+vaulted secret; `tests/drive_vnc_client.py`: device-code scope,
+authorization_pending poll, wrong-passphrase refusals,
+verify-local round-trip including an empty file, upload-session
+404 restart, 503 mid-download restore, tampered blob/manifest
+restore refused without writing, token-refresh 401, and
+on+configured-but-locked persistence across reboot). A live
+OAuth client has since been created (16 Dec 2026) and its
+secret is held in the secure vault — never in this repo — but
+the device-code approval still needs Jeff, so the live Google
+leg is not yet proven end to end. The mirror stays off by
+default and encrypted-only either way.
 
 ## Writer native PDF export
 
@@ -246,14 +262,3 @@ by SHA-256 re-read **before** writing; system/boot disks and
 oversize images are refused; typed confirmation repeats the
 target path; written bytes are verified by re-read. See
 `tools/lenaos-installer/README.md`.
-
-## Final-stage update (15 Dec 2026, master 3770f67)
-
-Merged since the sections above were written: browser compliance
-rounds 3-5, CFF/RTL fonts, WebM/VP8 video + Bluetooth A2DP,
-Bundle 1 and Bundle 2, and the Pi HD/NVMe fixes. Current measured
-browser numbers are the round-5 figures in
-`docs/BROWSER-COMPLIANCE.md` (CSS2 54.6%, flexbox 57.9%,
-dom/nodes 88.3%, dom/collections 96.7%, dom/lists 100%).
-Real-hardware testing remains the next phase; emulation results
-are labelled as such and are not hardware claims.

@@ -1,11 +1,12 @@
-<!-- Final-stage note (15 Dec 2026, master 3770f67): this spec is
+<!-- Historical note (updated 16 Dec 2026): this spec is
 the v0.1.0 historical document; design has diverged in places
 (native Rust desktop, single-address-space appliance, local
-inference/RAG, CFF/RTL fonts, VP8 video, Bluetooth A2DP, bundles
-1-2, Pi 3/4/5 emulation at 1080p). Current measured browser
-numbers: CSS2 54.6%, flexbox 57.9%, dom/nodes 88.3% (round 5).
-Authoritative current docs: README.md, docs/FEATURES.md,
-docs/BROWSER-COMPLIANCE.md, docs/DOCUMENTATION-UPDATE-2026-12-15.md. -->
+inference/RAG, CFF/RTL fonts, VP8 key+inter video, Bluetooth
+A2DP, VNC VeNCrypt-only, ext4 /linux, Pi 3/4/5 emulation at
+1080p). Browser numbers last measured 16 Dec 2026: CSS2
+394/416 (94.7%), flexbox 972/1013 (96.0%), dom/nodes
+5163/5638 (91.6%), after CSS sprints 1–15 merged. Authoritative current docs:
+docs/book/THE-LENAOS-BOOK.md, docs/README.md. -->
 
 # LenaOS Specification Document (formerly WebbOS)
 

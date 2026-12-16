@@ -47,6 +47,8 @@ macro_rules! println {
 pub(crate) use println;
 
 pub mod fs {
+    #[derive(Debug)]
+    pub enum FsError { NotFound, AlreadyExists, Io }
     pub mod boot_disk {
         use std::collections::HashMap;
         use std::sync::Mutex;
@@ -54,16 +56,87 @@ pub mod fs {
         pub fn read_file(path: &str) -> Option<Vec<u8>> {
             FILES.lock().unwrap().as_ref()?.get(path).cloned()
         }
-        pub fn write_file(path: &str, data: &[u8]) {
+        pub fn write_file(path: &str, data: &[u8]) -> bool {
             FILES.lock().unwrap()
                 .get_or_insert_with(HashMap::new)
                 .insert(path.to_string(), data.to_vec());
+            true
+        }
+        pub fn is_dir(path: &str) -> bool {
+            let prefix = format!("{}/", path.trim_end_matches('/'));
+            FILES.lock().unwrap().as_ref()
+                .map(|m| m.keys().any(|k| k.starts_with(&prefix)))
+                .unwrap_or(false)
+        }
+        pub fn is_file(path: &str) -> bool {
+            FILES.lock().unwrap().as_ref()
+                .map(|m| m.contains_key(path)).unwrap_or(false)
+        }
+        pub fn delete_file(path: &str) -> bool {
+            FILES.lock().unwrap().as_mut()
+                .map(|m| m.remove(path).is_some()).unwrap_or(false)
+        }
+        pub fn create_dir(_path: &str) -> Result<(), crate::fs::FsError> {
+            Ok(())
+        }
+        pub fn list_dir(path: &str) -> Option<Vec<String>> {
+            let prefix = format!("{}/", path.trim_end_matches('/'));
+            let files = FILES.lock().unwrap();
+            let mut names: Vec<String> = Vec::new();
+            if let Some(m) = files.as_ref() {
+                for k in m.keys() {
+                    if let Some(rest) = k.strip_prefix(&prefix) {
+                        let name = rest.split('/').next().unwrap_or(rest);
+                        if !name.is_empty()
+                            && !names.iter().any(|n| n == name) {
+                            names.push(name.to_string());
+                        }
+                    }
+                }
+            }
+            Some(names)
+        }
+    }
+}
+
+pub mod users {
+    pub struct User { pub username: String, pub is_admin: bool }
+    pub fn current_user() -> Option<User> { None }
+}
+
+pub mod crypto {
+    // Real SHA-256 (pure); RNG stubbed deterministic — the
+    // harness has no entropy source and tests must be stable.
+    #[path = "../../../../../kernel/src/common/crypto/sha256/mod.rs"]
+    pub mod sha256;
+    pub mod rng {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static STATE: AtomicU64 = AtomicU64::new(0x9E3779B97F4A7C15);
+        pub fn fill_bytes(buf: &mut [u8]) {
+            for b in buf.iter_mut() {
+                let mut x = STATE.load(Ordering::Relaxed);
+                x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+                STATE.store(x, Ordering::Relaxed);
+                *b = (x >> 32) as u8;
+            }
         }
     }
 }
 
 pub mod platform {
     pub fn text_scale() -> f64 { 1.0 }
+    // In-memory clipboard slot, as in the kernel.
+    static CLIPBOARD: std::sync::Mutex<String> =
+        std::sync::Mutex::new(String::new());
+    pub fn clipboard_set(text: &str) -> usize {
+        *CLIPBOARD.lock().unwrap() = text.to_string();
+        text.len()
+    }
+    pub fn clipboard_get() -> String { CLIPBOARD.lock().unwrap().clone() }
+    // Real permissions broker (app-permissions merge): pure
+    // policy over the stubbed fs/users/crypto edges above.
+    #[path = "../../../../../kernel/src/common/platform/permissions.rs"]
+    pub mod permissions;
 }
 
 pub mod drivers {
@@ -151,27 +224,36 @@ pub mod net {
     pub mod http {
         #[derive(Clone, Copy, PartialEq)]
         pub enum Method { Get, Post, Put, Delete, Head, Options, Patch }
+        #[derive(Clone, Copy, PartialEq)]
+        pub enum Version { Http10, Http11, Http2 }
         pub struct Request {
             pub method: Method,
             pub body: Vec<u8>,
             pub initiator: Option<String>,
             pub top_level: bool,
+            pub principal:
+                Option<crate::platform::permissions::Principal>,
+            pub user_navigation: bool,
         }
         impl Request {
             pub fn get(_url: &str) -> Result<Request, ()> {
                 Ok(Request { method: Method::Get, body: Vec::new(),
-                             initiator: None, top_level: false })
+                             initiator: None, top_level: false,
+                             principal: None, user_navigation: false })
             }
             pub fn post(_url: &str, body: Vec<u8>) -> Result<Request, ()> {
                 Ok(Request { method: Method::Post, body,
-                             initiator: None, top_level: false })
+                             initiator: None, top_level: false,
+                             principal: None, user_navigation: false })
             }
             pub fn header(&mut self, _k: &str, _v: &str) {}
         }
         pub struct Response {
+            pub version: Version,
             pub status: u16,
             pub status_text: String,
             pub headers: std::collections::BTreeMap<String, String>,
+            pub set_cookies: Vec<String>,
             pub body: Vec<u8>,
         }
         pub fn request(_req: &Request) -> Result<Response, ()> { Err(()) }
@@ -190,6 +272,8 @@ pub mod net {
                     _url: &str,
                     _protocols: &[String],
                     _origin: Option<&str>,
+                    _principal: Option<
+                        &crate::platform::permissions::Principal>,
                 ) -> Result<WsStream, ()> { Err(()) }
                 pub fn send_text(&mut self, _text: &str) -> Result<(), ()> { Err(()) }
                 pub fn send_binary(&mut self, _data: &[u8]) -> Result<(), ()> { Err(()) }
@@ -198,8 +282,10 @@ pub mod net {
             }
         }
         pub mod cookies {
-            pub fn document_cookie(_url: &str) -> String { String::new() }
-            pub fn set_document_cookie(_url: &str, _v: &str) {}
+            pub fn document_cookie(_url: &str, _partition: &str)
+                -> String { String::new() }
+            pub fn set_document_cookie(
+                _url: &str, _v: &str, _partition: &str) {}
         }
     }
 }

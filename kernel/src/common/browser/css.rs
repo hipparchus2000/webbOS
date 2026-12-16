@@ -1626,9 +1626,50 @@ impl Cascade {
             }
         }
         // Inline style attribute (element only, not pseudo).
+        // A JS override with an empty value (el.style.x = "")
+        // removes that inline declaration entirely, reverting
+        // to the stylesheet value — it does not merely leave
+        // the inline declaration in place.
+        let removed: Vec<String> = if pseudo.is_none() {
+            ctx.element
+                .computed_styles
+                .iter()
+                .filter(|(_, v)| v.trim().is_empty())
+                .map(|(k, _)| k.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
         if pseudo.is_none() {
         if let Some(style) = ctx.element.get_attr("style") {
             for decl in parse_declarations(style) {
+                if !removed.is_empty() {
+                    // Skip if this declaration (or a shorthand
+                    // expanding to it) was removed from JS.
+                    let mut expanded: Vec<(String, String)> = Vec::new();
+                    expand_declaration(
+                        &decl.property,
+                        &value_to_string(&decl.value),
+                        &mut expanded,
+                    );
+                    if removed.contains(&decl.property) {
+                        order += 1;
+                        continue;
+                    }
+                    if expanded.iter().any(|(prop, _)| removed.contains(prop)) {
+                        // Partial shorthand removal: keep the
+                        // surviving longhands.
+                        for (prop, value) in expanded {
+                            if !removed.contains(&prop) {
+                                entries.push((
+                                    decl.important, 1, (0, 0, 0), order, prop, value,
+                                ));
+                                order += 1;
+                            }
+                        }
+                        continue;
+                    }
+                }
                 entries.push((
                     decl.important,
                     1,
@@ -2278,6 +2319,19 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
         }
         "font" => {
             // [style] [weight] size[/line-height] family…
+            // The shorthand resets omitted subproperties to
+            // their initial values (style/weight/line-height
+            // normal), it does not leave inherited values.
+            let kw = value.trim().to_ascii_lowercase();
+            if matches!(kw.as_str(), "inherit" | "initial" | "unset" | "revert") {
+                for p in ["font-style", "font-weight", "font-size", "line-height", "font-family"] {
+                    push(out, p, &kw);
+                }
+                return;
+            }
+            push(out, "font-style", "normal");
+            push(out, "font-weight", "normal");
+            push(out, "line-height", "normal");
             let toks = split_value_tokens(value);
             let mut idx = 0;
             while idx < toks.len() {

@@ -156,6 +156,13 @@ class Mock:
         self.status_queries = 0
         self.download_ranges = []  # Range of every alt=media GET
         self.token_forms = []    # parsed /token form bodies
+        # Fault injection for tests/drive_vnc_client.py; all off
+        # by default so this file's own legs are unchanged.
+        self.device_forms = []       # parsed /device/code bodies
+        self.pending_polls = 0       # authpolls answered pending
+        self.refresh_fail = False    # refresh grant -> 401
+        self.expire_next_session = False  # next chunk PUT -> 404
+        self.download_fail_once = False   # next media GET -> 503
 
     def handler(self):
         mock = self
@@ -202,6 +209,9 @@ class Mock:
                     return self._send(200, json.dumps({"files": found}))
                 m = re.match(r"^/drive/v3/files/([^/]+)$", u.path)
                 if m and q.get("alt") == ["media"]:
+                    if mock.download_fail_once:
+                        mock.download_fail_once = False
+                        return self._send(503, "{}")
                     f = mock.files.get(m.group(1))
                     if not f:
                         return self._send(404, "{}")
@@ -235,6 +245,8 @@ class Mock:
                 length = int(self.headers.get("Content-Length", 0))
                 body = self.rfile.read(length)
                 if u.path == "/device/code":
+                    mock.device_forms.append(
+                        urllib.parse.parse_qs(body.decode()))
                     return self._send(200, json.dumps({
                         "device_code": "mock-device-code",
                         "user_code": "ABCD-EFGH",
@@ -244,10 +256,17 @@ class Mock:
                     form = urllib.parse.parse_qs(body.decode())
                     mock.token_forms.append(form)
                     if form.get("grant_type") == ["urn:ietf:params:oauth:grant-type:device_code"]:
+                        if mock.pending_polls > 0:
+                            mock.pending_polls -= 1
+                            return self._send(400, json.dumps(
+                                {"error": "authorization_pending"}))
                         return self._send(200, json.dumps({
                             "access_token": "mock-access", "expires_in": 3600,
                             "refresh_token": "mock-refresh", "token_type": "Bearer"}))
                     if form.get("grant_type") == ["refresh_token"]:
+                        if mock.refresh_fail:
+                            return self._send(401, json.dumps(
+                                {"error": "invalid_grant"}))
                         return self._send(200, json.dumps({
                             "access_token": "mock-access-2", "expires_in": 3600,
                             "token_type": "Bearer"}))
@@ -283,6 +302,12 @@ class Mock:
                     return self._send(404, "{}")
                 sess = mock.sessions[m.group(1)]
                 crange = self.headers.get("Content-Range", "")
+                if mock.expire_next_session and not crange.startswith("bytes */"):
+                    # Session expired mid-transfer: client must
+                    # restart with a fresh session, once.
+                    mock.expire_next_session = False
+                    del mock.sessions[m.group(1)]
+                    return self._send(404, "{}")
                 if crange.startswith("bytes */"):
                     mock.status_queries += 1
                     return self._session_reply(sess)

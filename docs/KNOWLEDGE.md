@@ -537,14 +537,3 @@ profiles will differ, and quantisation shifts them again.
   low-entropy direct, high-entropy local lookup, high-entropy
   online lookup, high-entropy don't-know, entropy maths, tool
   loop regression, indexed-store `ai know`, platformtest.
-
-## Final-stage update (15 Dec 2026, master 3770f67)
-
-Merged since the sections above were written: browser compliance
-rounds 3-5, CFF/RTL fonts, WebM/VP8 video + Bluetooth A2DP,
-Bundle 1 and Bundle 2, and the Pi HD/NVMe fixes. Current measured
-browser numbers are the round-5 figures in
-`docs/BROWSER-COMPLIANCE.md` (CSS2 54.6%, flexbox 57.9%,
-dom/nodes 88.3%, dom/collections 96.7%, dom/lists 100%).
-Real-hardware testing remains the next phase; emulation results
-are labelled as such and are not hardware claims.

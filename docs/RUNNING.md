@@ -1,8 +1,18 @@
 # Running LenaOS
 
-This guide explains how to build and run WebbOS on your system.
+> **Current (16 Dec 2026):** development is on Linux;
+> `bash build.sh --target x86_64|pi3|pi4|pi5` from the repo
+> root is the canonical build, and the README
+> [quick start](../README.md#quick-start) is the short path.
+> Windows/macOS notes below are kept for those platforms —
+> Windows 11 was the original development platform, not the
+> current one. See also [BUILD.md](BUILD.md),
+> [RUNNING.md](RUNNING.md), [DISK_IMAGE.md](DISK_IMAGE.md),
+> [TESTING.md](TESTING.md).
 
-> **Platform Note:** WebbOS was developed and tested on **Windows 11**. While it should work on Linux and macOS, the primary development toolchain is Windows-native (PowerShell + Python).
+This guide explains how to build and run LenaOS on your system.
+
+> **Platform Note:** originally developed on Windows 11; current development is on Linux. Build commands are the same on both.
 
 ## Prerequisites
 
@@ -13,7 +23,7 @@ This guide explains how to build and run WebbOS on your system.
 
 ### Installation
 
-#### Windows 11 (PowerShell) - Primary Platform
+#### Windows 11 (PowerShell)
 ```powershell
 # Install Rust
 irm https://win.rustup.rs | iex

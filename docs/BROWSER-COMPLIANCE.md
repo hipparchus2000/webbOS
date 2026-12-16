@@ -1,23 +1,26 @@
-# Browser compliance — current numbers (15 Dec 2026)
+# Browser compliance — current numbers (16 Dec 2026)
 
-Last measured: **round 5** (same WPT clone/subsets as round 4).
-These supersede the round-2 figures quoted in older summaries
-(CSS2 53.6%, flexbox 56.5%, dom/nodes 85.5%).
+Last measured **16 Dec 2026**, after CSS sprints 1–15 merged
+(treat these as a dated measurement, not a final figure; the
+sprint-by-sprint record is at the end of this file):
 
-| Subset | Round 2 | Round 5 (last measured) |
-|---|---:|---:|
-| css/CSS2 reftests | 223/416 (53.6%) | **227/416 (54.6%)** |
-| css/css-flexbox reftests | 572/1013 (56.5%) | **587/1013 (57.9%)** |
-| dom/nodes subtests | 4809/5622 (85.5%) | **4966/5624 (88.3%)** |
-| dom/collections | 54/60 (90.0%) | **58/60 (96.7%)** |
-| dom/lists | 145/187 (77.5%) | **187/187 (100%)** |
+| Subset | Last measured (16 Dec 2026) |
+|---|---:|
+| css/CSS2 reftests | **394/416 (94.7%)** |
+| css/css-flexbox reftests | **972/1013 (96.0%)** |
+| dom/nodes subtests | **5163/5638 (91.6%)** |
+| dom/collections | **58/60 (96.7%)** |
+| dom/lists | **187/187 (100%)** |
 
-Round 3 fixes were verified synthetically at the time and
-re-measured in round 4 (CSS2 225, flexbox 576, dom/nodes 4826).
-Cluster detail: `tests/browser-compliance/CLUSTERS-R1.md` ..
-`CLUSTERS-R5.md`. Full-suite first-run numbers (Test262 24.8%,
-WPT 15.0%) are the 14 Dec baseline below and have not been
-re-run in full since.
+collections/lists were last measured 15 Dec 2026 and unchanged
+by the CSS merge. Full-suite numbers (Test262 24.8%, WPT 15.0%)
+are the 14 Dec 2026 baseline below and have not been re-run in
+full since. Everything after this section is the dated run
+history in order — earlier tables are superseded by the ones
+above and at the end of the file. Cluster detail:
+`tests/browser-compliance/CLUSTERS-R1.md` …
+`CLUSTERS-R9-13.md`. Summary for readers:
+[the book, chapter 7](book/THE-LENAOS-BOOK.md).
 
 ---
 # Browser compliance — full suites, first run (14 Dec 2026)
@@ -1018,3 +1021,64 @@ and 114 flexbox failures, detailed per sprint in
 fragmentation, vertical writing modes, table-as-flex-item
 caption/row distribution and long-tail intrinsic sizing
 dominate what is left.
+
+## CSS sprints 11–15 merged (16 Dec 2026)
+
+Five more parallel sprints from master `8e7f16f` (CSS2
+375/416, flexbox 899/1013, dom/nodes 5163/5638), merged
+sequentially onto the app-permissions master with conflicts
+resolved to keep both sides' semantics (float anchoring:
+wrapped-out-of-flow plus full-width-float line-bottom;
+Ahem font metrics — ascent 0.8em, normal line-height 1.0em —
+grafted onto vertical-align placement and first/last
+baseline, keeping the sub/super shift and decorated-text
+half-leading; hyphen and break-word break opportunities
+both kept; natural-height inline runs flush on wrap with
+the container strut as a floor; table column shrink uses
+the proportional-with-min-content-floors algorithm;
+column-flex wrap keeps min-height non-wrapping while
+percentage column-gap can force wrapping; automatic
+minimum size keeps the specified-size suggestion whatever
+the flex-basis, with percentage padding resolved against
+the inline size; vertical grid gap axes kept; scroll-extent
+reset plus scrollbar-gutter reset; Ahem paint keeps the
+half-leading glyph top with fractional x origin and only
+the regular space blank).
+
+Merge-interaction losses found by per-test comparison and
+fixed after the merge: vertical-align top/bottom text
+placement still used the 1.2em normal line-height instead
+of the Ahem 1.0em factor (flexbox-baseline-multi-item-vert
+-001a/b, flexbox-baseline-align-self-baseline-vert-001),
+and pure-whitespace anonymous flex item removal used
+Unicode trim, deleting non-breaking-space items
+(css-box-justify-content). The harness also gained stubs
+for the app-permissions browser code (the real permissions
+broker and SHA-256 compiled in, clipboard/users/http
+fields stubbed), which the app-permissions merge had left
+unbuildable.
+
+| Sprint | Area | CSS2 | Flexbox |
+|---|---|---:|---:|
+| s11 `d53cc81` | inline/linebox/abspos-static/negative margins | 384/416 | 901/1013 |
+| s12 `09d13da` | floats/multicol/pagination/tables/overflow-errata/iframe/svg | 384/416 | 900/1013 |
+| s13 `59c0066` | flex baseline/align-self vertical/writing-mode/justify vertical+rtl | 375/416 | 925/1013 |
+| s14 `b364d7b` | flex intrinsic/aspect/table-as-item/select/min-content, Ahem | 378/416 | 937/1013 |
+| s15 `855d7aa` | scrollable overflow/scrollbars, paint order, gaps, auto margins | 377/416 | 916/1013 |
+| **merged** | all of the above + merge fixes | **394/416 (94.7%)** | **972/1013 (96.0%)** |
+
+dom/nodes **5163/5638 (91.6%)** unchanged. Against the
+`8e7f16f` baseline the merge gains 21 CSS2 and 79 flexbox
+reftests, losing 2 and 6 respectively — all of them
+documented sprint trade-offs, not merge losses:
+`s-11-1-1b-003/004` (table-cell BFC: negative margins no
+longer collapse through a cell, s15), `baseline-synthesis
+-003` (s13), and s15's scrollbar-gutter losses
+`flexbox-definite-sizes-005`, `flexbox-overflow-padding
+-001/002`, `item-with-max-height-and-scrollbar` and
+`multi-line-wrap-reverse-column-reverse`. Remaining: 22
+CSS2 and 41 flexbox failures, detailed per sprint in
+`tests/browser-compliance/CLUSTERS-CSS-S11.md` ..
+`CLUSTERS-CSS-S15.md` — scrollbar-gutter interactions,
+long-tail intrinsic sizing, multicol fragmentation and
+font-stub metric limits dominate what is left.

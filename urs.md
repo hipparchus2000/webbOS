@@ -1,11 +1,12 @@
-<!-- Final-stage compliance note (15 Dec 2026, master 3770f67):
-original requirements below are Jeff's brief, unchanged. Current
-state against them: UEFI bootloader, minimal x64 OS, browser
-(round-5 WPT subsets: CSS2 54.6%, flexbox 57.9%, dom/nodes 88.3%),
-login/desktop and curated signed app store all complete in
-emulation (x86_64 + Pi 3/4/5); real-hardware testing is next.
-See README "Requirements compliance" and
-docs/DOCUMENTATION-UPDATE-2026-12-15.md. -->
+<!-- Compliance note (updated 16 Dec 2026): original
+requirements below are Jeff's brief, unchanged. Current state
+against them: UEFI bootloader, minimal x64 OS, browser (WPT
+subsets last measured 16 Dec 2026, CSS sprints 1–15 merged:
+CSS2 394/416 (94.7%), flexbox 972/1013 (96.0%), dom/nodes
+5163/5638 (91.6%)), login/desktop and curated signed
+app store all complete in emulation (x86_64 + Pi 3/4/5);
+real-hardware testing is next. See
+docs/book/THE-LENAOS-BOOK.md. -->
 
 WebbOS  (use the symbol of a horizontal rugby ball as an icon).
 
