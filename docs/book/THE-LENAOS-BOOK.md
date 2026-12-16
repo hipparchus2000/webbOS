@@ -364,17 +364,19 @@ going at the ranked clusters, and the deferred "don't-care"
 surface — custom elements, shadow DOM, Temporal, Intl,
 IndexedDB, Workers, WebAssembly and friends — was then
 implemented feasibly in-tree with its remainders stated
-(17/17 on the dedicated probe). Five parallel CSS sprints
+(17/17 on the dedicated probe). Ten parallel CSS sprints
 (floats/BFC, flex wrap/baseline, positioning/overflow,
-inline fragmentation, multicol/vertical/backgrounds) were
-then merged on 16 December; collections/lists below are
+inline fragmentation, multicol/vertical/backgrounds, then
+floats/normal-flow, tables/visudet, abspos/stacking, flex
+intrinsic/aspect/percentage, flex baseline/writing-mode)
+were merged on 16 December; collections/lists below are
 from 15 December, the rest re-measured after the merge:
 
 | Subset | Round 2 | Last measured (16 Dec 2026) |
 |---|---:|---:|
-| css/CSS2 reftests | 223/416 (53.6%) | 324/416 (77.9%) |
-| css/css-flexbox reftests | 572/1013 (56.5%) | 794/1013 (78.3%) |
-| dom/nodes subtests | 4809/5622 (85.5%) | 5160/5638 (91.5%) |
+| css/CSS2 reftests | 223/416 (53.6%) | 375/416 (90.1%) |
+| css/css-flexbox reftests | 572/1013 (56.5%) | 899/1013 (88.7%) |
+| dom/nodes subtests | 4809/5622 (85.5%) | 5163/5638 (91.6%) |
 | dom/collections | 54/60 (90.0%) | 58/60 (96.7%) |
 | dom/lists | 145/187 (77.5%) | 187/187 (100%) |
 

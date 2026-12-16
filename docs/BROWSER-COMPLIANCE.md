@@ -979,3 +979,42 @@ box), `leading_clear` crossing borders and internal
 same-side floats (top-margin collapse through body),
 auto margins on self-collapsing float-only blocks, and
 vertical-align shifting flex-item content.
+
+## CSS sprints 6–10 merged (16 Dec 2026)
+
+Five more parallel sprints from master `78f9687` (CSS2
+324/416, flexbox 794/1013, dom/nodes 5160/5638), merged
+sequentially with conflicts resolved to keep both sides'
+semantics (height-basis-aware effective margins plus
+zero-height collapse-through; segment-based line breaking
+plus nowrap soft-break suppression; fractional glyph origin
+without double-counting; table overflow clipping excluding
+captions integrated into the paint-phase clip block;
+physical flex axes grafted onto the rewritten intrinsic
+contribution functions; edge-snapped paint boxes with
+fractional text origin). The harness also gained module
+script dispatch (`run_as_module`, as the shipped shell
+does), flagged by sprint 7.
+
+| Sprint | Area | CSS2 | Flexbox |
+|---|---|---:|---:|
+| s6 `81268b1` | floats/clear/normal-flow/linebox | 350/416 | 798/1013 |
+| s7 `2174ca4` | tables/visudet/box/margins | 338/416 | 804/1013 |
+| s8 `cfd6af2` | abspos/positioning/stacking/text/errata | 338/416 | 796/1013 |
+| s9 `80f7591` | flex intrinsic/aspect/percentage/min-max | 329/416 | 855/1013 |
+| s10 `c61a6aa` | flex baseline/writing-mode/gap/order | 326/416 | 842/1013 |
+| **merged** | all of the above | **375/416 (90.1%)** | **899/1013 (88.7%)** |
+
+dom/nodes **5163/5638 (91.6%)**. Against the `78f9687`
+baseline the merge gains 52 CSS2 and 108 flexbox reftests,
+losing 1 and 3 respectively: `float-nowrap-1` (a mismatch
+test previously satisfied only by depth-first painting;
+its five match counterparts pass), `flexbox-writing-mode-014/015`
+(1px column, vertical writing mode) and
+`flex-minimum-height-flex-items-030`. Remaining: 41 CSS2
+and 114 flexbox failures, detailed per sprint in
+`tests/browser-compliance/CLUSTERS-CSS-S6.md` ..
+`CLUSTERS-CSS-S10.md` — font-stub metric limits, multicol
+fragmentation, vertical writing modes, table-as-flex-item
+caption/row distribution and long-tail intrinsic sizing
+dominate what is left.

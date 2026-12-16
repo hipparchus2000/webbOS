@@ -20,7 +20,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::browser::layout::{
-    BgBox, BgImage, BgLayer, BgPos, BgRepeat, BgSize, BoxType, Color, FontWeight, GradPos,
+    BgBox, BgImage, BgLayer, BgPos, BgRepeat, BgSize, BoxType, Color, Float, FontWeight, GradPos,
     GradStop, LayoutBox, LayoutTree, ListMarker, Overflow, Position, RadialSize, SvgNode,
     ceil_f32, floor_f32, rem_euclid_f32, round_f32, TextAlign, WritingMode,
 };
@@ -295,7 +295,18 @@ struct Deferred<'a> {
     layer: (i32, i32),
     path: Vec<usize>,
     force_sc: bool,
+    /// Paint the subtree as a unit (float / inline-level /
+    /// positioned box): its inline and float descendants do
+    /// not defer to the stacking context's paint phases.
+    unit: bool,
 }
+
+/// Tree paths of negative z-index boxes already painted
+/// before an ancestor's background (see
+/// paint_negative_descendants); the normal child loop skips
+/// them. Cleared at the start of each render.
+static PAINTED_NEGATIVE: spin::Mutex<Vec<Vec<usize>>> =
+    spin::Mutex::new(Vec::new());
 
 /// Paint deferred entries in (layer, tree-order); painting one
 /// may defer its own positioned descendants into the same
@@ -321,6 +332,7 @@ fn flush_deferred(
             queue,
             &entry.path,
             entry.force_sc,
+            entry.unit,
         );
     }
 }
@@ -368,6 +380,7 @@ pub fn render_focus(
         _ => framebuffer.clear(0xFFFFFFFF),
     }
     let clip = Clip { x0: 0, y0: 0, x1: framebuffer.width as i32, y1: framebuffer.height as i32 };
+    PAINTED_NEGATIVE.lock().clear();
     let mut deferred: Vec<Deferred> = Vec::new();
     render_box(
         &layout_tree.root,
@@ -381,6 +394,7 @@ pub fn render_focus(
         &mut deferred,
         &[],
         true,
+        false,
     );
     flush_deferred(&mut deferred, framebuffer, canvas);
     if let Some(path) = focus_path {
@@ -717,7 +731,7 @@ fn render_rotated_box(
     if data.try_reserve_exact(pixels).is_err() {
         // Allocation failure: paint unrotated rather than nothing.
         let mut queue: Vec<Deferred> = Vec::new();
-        render_box_inner(b, fb, offset_x, offset_y, clips, alpha, scale, canvas, &mut queue, path, true);
+        render_box_inner(b, fb, offset_x, offset_y, clips, alpha, scale, canvas, &mut queue, path, true, true);
         flush_deferred(&mut queue, fb, canvas);
         return;
     }
@@ -739,6 +753,7 @@ fn render_rotated_box(
         canvas,
         &mut Vec::new(),
         path,
+        true,
         true,
     );
     let angle = b.styles.transform.rotate * core::f32::consts::PI / 180.0;
@@ -800,6 +815,7 @@ fn render_box<'a>(
     deferred: &mut Vec<Deferred<'a>>,
     path: &[usize],
     force_sc: bool,
+    unit: bool,
 ) {
     let angle = b.styles.transform.rotate % 360.0;
     if b.box_type != BoxType::None
@@ -810,7 +826,17 @@ fn render_box<'a>(
         render_rotated_box(b, fb, offset_x, offset_y, clip, alpha, scale, canvas, path);
         return;
     }
-    render_box_inner(b, fb, offset_x, offset_y, clip, alpha, scale, canvas, deferred, path, force_sc);
+    render_box_inner(b, fb, offset_x, offset_y, clip, alpha, scale, canvas, deferred, path, force_sc, unit);
+}
+
+/// Round to nearest device pixel, half away from zero
+/// (f32::round is not available in no_std core).
+fn snap_px(v: f32) -> i32 {
+    if v >= 0.0 {
+        (v + 0.5) as i32
+    } else {
+        (v - 0.5) as i32
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -826,6 +852,7 @@ fn render_box_inner<'a>(
     deferred: &mut Vec<Deferred<'a>>,
     path: &[usize],
     force_sc: bool,
+    unit: bool,
 ) {
     if b.box_type == BoxType::None {
         return;
@@ -840,10 +867,19 @@ fn render_box_inner<'a>(
     // (default centre; mahjong's board-container sets top left).
     let origin_dx = b.styles.transform.origin_x * b.width * (1.0 - b.styles.transform.sx);
     let origin_dy = b.styles.transform.origin_y * b.height * (1.0 - b.styles.transform.sy);
-    let x = (((b.x + b.visual_dx + origin_dx) * scale.0) + offset_x) as i32;
-    let y = (((b.y + b.visual_dy + origin_dy) * scale.1) + offset_y) as i32;
-    let w = (b.width * sx) as i32;
-    let h = (b.height * sy) as i32;
+    // Snap border-box edges to device pixels (round each edge
+    // independently) so fractional flex sizes that exactly
+    // fill their container don't leave a 1px paint gap, and
+    // nested fractional offsets don't lose a pixel to
+    // truncation. Glyph advances still accumulate from the
+    // exact position via frac_x.
+    let x_f = ((b.x + b.visual_dx + origin_dx) * scale.0) + offset_x;
+    let y_f = ((b.y + b.visual_dy + origin_dy) * scale.1) + offset_y;
+    let x = snap_px(x_f);
+    let frac_x = x_f - x as f32;
+    let y = snap_px(y_f);
+    let w = (snap_px(x_f + b.width * sx) - x).max(0);
+    let h = (snap_px(y_f + b.height * sy) - y).max(0);
     let clip = clips.effective(b);
     // clip: rect() on an absolutely positioned box clips the
     // box and its descendants; offsets are from the border
@@ -909,6 +945,142 @@ fn render_box_inner<'a>(
         .unwrap_or(0.0)
         .max(0.0) as i32;
 
+    // Paint phases within a stacking context (CSS2 9.9):
+    // root background, negative z-index, block backgrounds,
+    // floats, inline content, positioned z-auto/0, positive
+    // z-index. Block backgrounds paint in this traversal;
+    // float and inline-level children defer to the stacking
+    // context queue (layers 1 and 2), positioned children to
+    // layers 3/4, unless this subtree paints as a unit
+    // (float/inline/atomic/flex/grid/table/positioned).
+    // Overflow clipping per axis. A visible axis computes to
+    // auto (so it clips too) when the other axis is hidden/
+    // scroll/auto, but stays visible beside overflow:clip.
+    let scroll_container = |o: Overflow| {
+        matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
+    };
+    // Overflow on a table applies to the table box, not the
+    // table wrapper box (CSS2 errata s.11.1.1b): the grid is
+    // clipped, captions (outside the table box) are not. On a
+    // table box only hidden/clip apply; scroll/auto compute
+    // to visible.
+    let is_table = b.box_type == BoxType::Table;
+    let table_clips = |o: Overflow| {
+        !is_table || matches!(o, Overflow::Hidden | Overflow::Clip)
+    };
+    let clip_x = table_clips(b.styles.overflow_x)
+        && (b.styles.overflow_x != Overflow::Visible
+            || scroll_container(b.styles.overflow_y));
+    let clip_y = table_clips(b.styles.overflow_y)
+        && (b.styles.overflow_y != Overflow::Visible
+            || scroll_container(b.styles.overflow_x));
+    // Caption extents inside the padding box (relative to the
+    // border-box origin), for the table-box clip rect.
+    let (mut cap_top, mut cap_bottom) = (0.0f32, f32::INFINITY);
+    if is_table {
+        for c in &b.children {
+            if c.styles.table_caption && c.box_type != BoxType::None {
+                if c.styles.caption_bottom {
+                    cap_bottom = cap_bottom.min(c.y);
+                } else {
+                    cap_top = cap_top.max(c.y + c.height);
+                }
+            }
+        }
+    }
+    // This box's own overflow clip rect (padding box), per axis;
+    // an unclipped axis leaves the inherited bound in place, so
+    // the rect is applied against each inherited clip.
+    let own_clip = |base: Clip| -> Clip {
+        if !(clip_x || clip_y) {
+            return base;
+        }
+        let px = x + (b.border.left * sx) as i32;
+        let py = y + (b.border.top * sy) as i32;
+        let pw = w - ((b.border.left + b.border.right) * sx) as i32;
+        let ph = h - ((b.border.top + b.border.bottom) * sy) as i32;
+        let ty0 = if is_table { y + (cap_top * sy) as i32 } else { py };
+        let ty1 = if is_table && cap_bottom.is_finite() {
+            y + (cap_bottom * sy) as i32
+        } else {
+            py + ph.max(0)
+        };
+        base.intersect(Clip {
+            x0: if clip_x { px } else { base.x0 },
+            y0: if clip_y { ty0.max(py) } else { base.y0 },
+            x1: if clip_x { px + pw.max(0) } else { base.x1 },
+            y1: if clip_y { ty1.min(py + ph.max(0)) } else { base.y1 },
+        })
+    };
+    let transformed = !b.styles.transform.is_identity();
+    let positioned = b.styles.position != Position::Static || transformed;
+    // `clip` here already includes any clip:rect() on this box,
+    // which clips all descendants. A positioned box is the
+    // containing block for abspos descendants, so their clip
+    // resets to this box's own clip (its overflow + clip rect),
+    // dropping overflow clips from above it; likewise a
+    // transformed box resets the fixed clip.
+    let rect_clip = clip_rect_clip.unwrap_or(clips.viewport);
+    let reset_base = own_clip(clips.viewport).intersect(rect_clip);
+    let child_clips = Clips {
+        flow: own_clip(clip),
+        abs: if positioned {
+            reset_base
+        } else {
+            own_clip(clips.abs).intersect(rect_clip)
+        },
+        fixed: if transformed {
+            reset_base
+        } else if clips.in_transformed {
+            own_clip(clips.fixed).intersect(rect_clip)
+        } else {
+            clips.fixed.intersect(rect_clip)
+        },
+        viewport: clips.viewport,
+        in_transformed: clips.in_transformed || transformed,
+    };
+    // Stacking context: positioned with z-index, opacity < 1,
+    // transform, or forced by the parent (root, flex/grid item
+    // with z-index). Inside one, positioned descendants paint
+    // in its layers; outside one they defer to the nearest
+    // stacking-context ancestor's queue.
+    let creates_sc = force_sc
+        || transformed
+        || b.styles.opacity < 1.0
+        || (positioned && !b.styles.z_auto);
+    let mut local_queue: Vec<Deferred> = Vec::new();
+    let queue: &mut Vec<Deferred> = if creates_sc { &mut local_queue } else { deferred };
+    let parent_is_flex_grid = matches!(
+        b.box_type,
+        BoxType::Flex | BoxType::InlineFlex | BoxType::Grid | BoxType::InlineGrid
+    );
+    let scroll_dx = if scroll_container(b.styles.overflow_x) {
+        b.scroll_left
+            .clamp(0.0, (b.scroll_width - b.content_width).max(0.0))
+    } else {
+        0.0
+    };
+    let scroll_dy = if scroll_container(b.styles.overflow_y) {
+        b.scroll_top
+            .clamp(0.0, (b.scroll_height - b.content_height).max(0.0))
+    } else {
+        0.0
+    };
+    let child_offset_x =
+        offset_x + (b.x + b.visual_dx + origin_dx - scroll_dx) * scale.0;
+    let child_offset_y =
+        offset_y + (b.y + b.visual_dy + origin_dy - scroll_dy) * scale.1;
+    // Negative z-index descendants paint below this box's
+    // background when it does not create a stacking context
+    // (they belong to the ancestor stacking context's
+    // negative layer, below block backgrounds).
+    if !creates_sc {
+        paint_negative_descendants(
+            b, fb, child_offset_x, child_offset_y, child_clips, alpha,
+            (sx, sy), canvas, queue, path, parent_is_flex_grid,
+        );
+    }
+
     // A list marker paints even when the item box is empty
     // (height 0): the marker is overflow, not clipped by it.
     if !hidden && w > 0 && (h > 0 || b.list_marker.is_some()) {
@@ -952,7 +1124,9 @@ fn render_box_inner<'a>(
             paint_background(b, fb, clip, x, y, w, h, radius, alpha, scale);
         }
         // Borders (fragmented boxes painted theirs above).
-        if b.inline_fragments.is_empty() {
+        // Table-internal boxes under border-collapse paint via
+        // the table's resolved segments instead.
+        if b.inline_fragments.is_empty() && !b.suppress_border_paint {
             paint_borders(b, fb, clip, x, y, w, h, radius, alpha, scale);
         }
         // List marker.
@@ -985,10 +1159,13 @@ fn render_box_inner<'a>(
         // Image.
         if let Some(img) = &b.image {
             // Replaced content paints in the content box.
-            let cx = x + ((b.border.left + b.padding.left) * sx) as i32;
-            let cy = y + ((b.border.top + b.padding.top) * sy) as i32;
-            let cw = (b.content_width * sx) as i32;
-            let ch = (b.content_height * sy) as i32;
+            // Content-box edges snap like border-box edges.
+            let cx_f = x_f + (b.border.left + b.padding.left) * sx;
+            let cy_f = y_f + (b.border.top + b.padding.top) * sy;
+            let cx = snap_px(cx_f);
+            let cy = snap_px(cy_f);
+            let cw = snap_px(cx_f + b.content_width * sx) - cx;
+            let ch = snap_px(cy_f + b.content_height * sy) - cy;
             blit_image(fb, clip, img, cx, cy, cw.max(0), ch.max(0), alpha, b.styles.object_fit_cover);
         }
         // <video> native controls overlay (play/pause + seek
@@ -1061,105 +1238,98 @@ fn render_box_inner<'a>(
         }
         // Text.
         if let Some(text) = &b.text {
-            paint_text_box(b, text, fb, clip, x, y, w, alpha, scale);
+            paint_text_box(b, text, fb, clip, x, y, w, alpha, scale, frac_x);
         }
     }
 
-    // Children, in paint order: negative z-index positioned, then
-    // normal flow, then positioned (z auto/0), then positive z.
-    // Overflow clipping per axis. A visible axis computes to
-    // auto (so it clips too) when the other axis is hidden/
-    // scroll/auto, but stays visible beside overflow:clip.
-    let scroll_container = |o: Overflow| {
-        matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
-    };
-    // overflow on a table box computes to visible (CSS2
-    // errata s.11.1.1b): no clipping, no scrollbar.
-    let is_table = b.tag == "table";
-    let clip_x = !is_table
-        && (b.styles.overflow_x != Overflow::Visible
-            || scroll_container(b.styles.overflow_y));
-    let clip_y = !is_table
-        && (b.styles.overflow_y != Overflow::Visible
-            || scroll_container(b.styles.overflow_x));
-    // This box's own overflow clip rect (padding box), per axis;
-    // an unclipped axis leaves the inherited bound in place, so
-    // the rect is applied against each inherited clip.
-    let own_clip = |base: Clip| -> Clip {
-        if !(clip_x || clip_y) {
-            return base;
-        }
-        let px = x + (b.border.left * sx) as i32;
-        let py = y + (b.border.top * sy) as i32;
-        let pw = w - ((b.border.left + b.border.right) * sx) as i32;
-        let ph = h - ((b.border.top + b.border.bottom) * sy) as i32;
-        base.intersect(Clip {
-            x0: if clip_x { px } else { base.x0 },
-            y0: if clip_y { py } else { base.y0 },
-            x1: if clip_x { px + pw.max(0) } else { base.x1 },
-            y1: if clip_y { py + ph.max(0) } else { base.y1 },
-        })
-    };
-    let transformed = !b.styles.transform.is_identity();
-    let positioned = b.styles.position != Position::Static || transformed;
-    // `clip` here already includes any clip:rect() on this box,
-    // which clips all descendants. A positioned box is the
-    // containing block for abspos descendants, so their clip
-    // resets to this box's own clip (its overflow + clip rect),
-    // dropping overflow clips from above it; likewise a
-    // transformed box resets the fixed clip.
-    let rect_clip = clip_rect_clip.unwrap_or(clips.viewport);
-    let reset_base = own_clip(clips.viewport).intersect(rect_clip);
-    let child_clips = Clips {
-        flow: own_clip(clip),
+    // Caption children of a table sit outside the table box:
+    // the table's overflow does not clip them.
+    let caption_clips = Clips {
+        flow: clip,
         abs: if positioned {
-            reset_base
+            clips.viewport.intersect(rect_clip)
         } else {
-            own_clip(clips.abs).intersect(rect_clip)
+            clips.abs.intersect(rect_clip)
         },
-        fixed: if transformed {
-            reset_base
-        } else if clips.in_transformed {
-            own_clip(clips.fixed).intersect(rect_clip)
-        } else {
-            clips.fixed.intersect(rect_clip)
-        },
+        fixed: child_clips.fixed,
         viewport: clips.viewport,
-        in_transformed: clips.in_transformed || transformed,
+        in_transformed: child_clips.in_transformed,
     };
-    // Stacking context: positioned with z-index, opacity < 1,
-    // transform, or forced by the parent (root, flex/grid item
-    // with z-index). Inside one, positioned descendants paint
-    // in its layers; outside one they defer to the nearest
-    // stacking-context ancestor's queue.
-    let creates_sc = force_sc
-        || transformed
-        || b.styles.opacity < 1.0
-        || (positioned && !b.styles.z_auto);
-    let mut local_queue: Vec<Deferred> = Vec::new();
-    let queue: &mut Vec<Deferred> = if creates_sc { &mut local_queue } else { deferred };
-    let parent_is_flex_grid = matches!(
-        b.box_type,
-        BoxType::Flex | BoxType::InlineFlex | BoxType::Grid | BoxType::InlineGrid
-    );
     let mut order: Vec<usize> = (0..b.children.len()).collect();
-    order.sort_by_key(|&i| paint_layer(&b.children[i], parent_is_flex_grid));
+    // Flex/grid items paint in order-modified document order
+    // (the 'order' property reorders painting as well as
+    // layout), within their paint layer.
+    // 'order' reorders flex/grid items only; absolutely
+    // positioned children are not items and keep document
+    // order (their descendants still inherit the item rank).
+    let paint_order = |i: usize| {
+        if parent_is_flex_grid
+            && !matches!(
+                b.children[i].styles.position,
+                crate::browser::layout::Position::Absolute
+                    | crate::browser::layout::Position::Fixed
+            )
+        {
+            b.children[i].styles.order
+        } else {
+            0
+        }
+    };
+    order.sort_by_key(|&i| (paint_layer(&b.children[i], parent_is_flex_grid), paint_order(i)));
+    // Rank of each child in order-modified order, used as the
+    // tree-path component so deferred (z-index/positioned)
+    // flex/grid items also interleave by 'order'.
+    let mut rank: Vec<usize> = vec![0; b.children.len()];
+    if parent_is_flex_grid {
+        let mut by_order: Vec<usize> = (0..b.children.len()).collect();
+        by_order.sort_by_key(|&i| paint_order(i));
+        for (r, &i) in by_order.iter().enumerate() {
+            rank[i] = r;
+        }
+    } else {
+        for i in 0..b.children.len() {
+            rank[i] = i;
+        }
+    }
     for &i in &order {
         let child = &b.children[i];
         let mut child_path: Vec<usize> = Vec::with_capacity(path.len() + 1);
         child_path.extend_from_slice(path);
-        child_path.push(i);
-        // Child coordinates are relative to this box's border-box
-        // origin, scaled by this box's transform scale.
-        let child_offset_x = offset_x + (b.x + b.visual_dx + origin_dx) * scale.0;
-        let child_offset_y = offset_y + (b.y + b.visual_dy + origin_dy) * scale.1;
+        child_path.push(rank[i]);
         let layer = paint_layer(child, parent_is_flex_grid);
+        if layer.0 == 0
+            && PAINTED_NEGATIVE.lock().iter().any(|p| p == &child_path)
+        {
+            continue;
+        }
+        let child_clips = if is_table && child.styles.table_caption {
+            caption_clips
+        } else {
+            child_clips
+        };
         let child_force_sc = parent_is_flex_grid && !child.styles.z_auto;
-        if layer.0 >= 2 {
-            // Positioned / stacking-context child: defer to the
-            // stacking-context queue (negative z-index children
-            // paint immediately, first among siblings — an
-            // approximation of painting below in-flow content).
+        let inline_level = child.text.is_some()
+            || matches!(
+                child.box_type,
+                BoxType::Inline
+                    | BoxType::InlineBlock
+                    | BoxType::InlineFlex
+                    | BoxType::InlineGrid
+            );
+        let defer_layer = if layer.0 >= 3 {
+            Some(layer)
+        } else if !unit
+            && !parent_is_flex_grid
+            && child.styles.float != Float::None
+            && child.styles.position == Position::Static
+        {
+            Some((1, 0))
+        } else if !unit && !parent_is_flex_grid && inline_level {
+            Some((2, 0))
+        } else {
+            None
+        };
+        if let Some(layer) = defer_layer {
             queue.push(Deferred {
                 b: child,
                 offset_x: child_offset_x,
@@ -1170,8 +1340,21 @@ fn render_box_inner<'a>(
                 layer,
                 path: child_path,
                 force_sc: child_force_sc,
+                unit: true,
             });
         } else {
+            let child_unit = unit
+                || parent_is_flex_grid
+                || inline_level
+                || child.styles.float != Float::None
+                || matches!(
+                    child.box_type,
+                    BoxType::Flex
+                        | BoxType::Grid
+                        | BoxType::Table
+                        | BoxType::InlineFlex
+                        | BoxType::InlineGrid
+                );
             render_box(
                 child,
                 fb,
@@ -1184,16 +1367,157 @@ fn render_box_inner<'a>(
                 queue,
                 &child_path,
                 child_force_sc,
+                child_unit,
             );
         }
     }
-    // Scrollbars paint above in-flow content, below deferred
-    // positioned descendants of this stacking context.
+    // Collapsed table borders paint above the cells.
+    if !hidden && !b.collapsed_borders.is_empty() {
+        for seg in &b.collapsed_borders {
+            let color = seg
+                .color
+                .map(rgba_to_u32)
+                .unwrap_or_else(|| b.styles.color.map(rgba_to_u32).unwrap_or(0xFF000000));
+            let sx0 = x + (seg.x * sx) as i32;
+            let sy0 = y + (seg.y * sy) as i32;
+            let sw = ((seg.x + seg.w) * sx) as i32 - (seg.x * sx) as i32;
+            let sh = ((seg.y + seg.h) * sy) as i32 - (seg.y * sy) as i32;
+            if sw <= 0 || sh <= 0 {
+                continue;
+            }
+            match seg.style.as_str() {
+                "dashed" | "dotted" => {
+                    let dash = if seg.style == "dashed" { 6 } else { 2 };
+                    let gap = if seg.style == "dashed" { 4 } else { 2 };
+                    if sw >= sh {
+                        let mut cx = sx0;
+                        while cx < sx0 + sw {
+                            fill_rect_clip(fb, clip, cx, sy0, dash.min(sx0 + sw - cx), sh, color, alpha);
+                            cx += dash + gap;
+                        }
+                    } else {
+                        let mut cy = sy0;
+                        while cy < sy0 + sh {
+                            fill_rect_clip(fb, clip, sx0, cy, sw, dash.min(sy0 + sh - cy), color, alpha);
+                            cy += dash + gap;
+                        }
+                    }
+                }
+                "double" if sw.min(sh) >= 3 => {
+                    if sw >= sh {
+                        let third = (sh / 3).max(1);
+                        fill_rect_clip(fb, clip, sx0, sy0, sw, third, color, alpha);
+                        fill_rect_clip(fb, clip, sx0, sy0 + sh - third, sw, third, color, alpha);
+                    } else {
+                        let third = (sw / 3).max(1);
+                        fill_rect_clip(fb, clip, sx0, sy0, third, sh, color, alpha);
+                        fill_rect_clip(fb, clip, sx0 + sw - third, sy0, third, sh, color, alpha);
+                    }
+                }
+                _ => fill_rect_clip(fb, clip, sx0, sy0, sw, sh, color, alpha),
+            }
+        }
+    }
+    // Scrollbars paint with the scroller's own box (below
+    // later sibling block backgrounds and deferred inline
+    // content, above its in-flow block backgrounds).
     if !hidden && b.tag != "table" {
         paint_scrollbars(b, fb, clip, x, y, w, h, alpha);
     }
     if creates_sc {
         flush_deferred(&mut local_queue, fb, canvas);
+    }
+}
+
+
+/// A plain wrapper with nothing of its own to paint: negative
+/// z-index descendants can be reached through it without
+/// changing clips, alpha or scale.
+fn transparent_wrapper(b: &LayoutBox) -> bool {
+    matches!(b.box_type, BoxType::Block | BoxType::Inline)
+        && b.styles.position == Position::Static
+        && b.styles.float == Float::None
+        && b.styles.transform.is_identity()
+        && b.styles.opacity >= 1.0
+        && !b.styles.visibility_hidden
+        && b.styles.overflow_x == Overflow::Visible
+        && b.styles.overflow_y == Overflow::Visible
+        && b.styles.background_color.map(|c| c.a == 0).unwrap_or(true)
+        && b.styles.background_layers.is_empty()
+        && b.styles.box_shadow.is_none()
+        && b.border.left == 0.0
+        && b.border.right == 0.0
+        && b.border.top == 0.0
+        && b.border.bottom == 0.0
+        && b.text.is_none()
+        && b.image.is_none()
+        && b.control.is_none()
+        && b.svg.is_none()
+        && b.list_marker.is_none()
+}
+
+/// Paint negative z-index children (and those reachable
+/// through transparent wrappers, e.g. an anonymous block)
+/// before the current box's background. Painted paths are
+/// recorded so the normal child loop skips them.
+#[allow(clippy::too_many_arguments)]
+fn paint_negative_descendants<'a>(
+    b: &'a LayoutBox,
+    fb: &mut Framebuffer,
+    child_offset_x: f32,
+    child_offset_y: f32,
+    child_clips: Clips,
+    alpha: u32,
+    scale: (f32, f32),
+    canvas: &BTreeMap<String, Vec<crate::browser::js::CanvasOp>>,
+    queue: &mut Vec<Deferred<'a>>,
+    path: &[usize],
+    parent_is_flex_grid: bool,
+) {
+    for (i, child) in b.children.iter().enumerate() {
+        if child.box_type == BoxType::None {
+            continue;
+        }
+        let mut child_path: Vec<usize> = Vec::with_capacity(path.len() + 1);
+        child_path.extend_from_slice(path);
+        child_path.push(i);
+        if paint_layer(child, parent_is_flex_grid).0 == 0 {
+            {
+                let mut painted = PAINTED_NEGATIVE.lock();
+                if painted.iter().any(|p| p == &child_path) {
+                    continue;
+                }
+                painted.push(child_path.clone());
+            }
+            render_box(
+                child,
+                fb,
+                child_offset_x,
+                child_offset_y,
+                child_clips,
+                alpha,
+                scale,
+                canvas,
+                queue,
+                &child_path,
+                false,
+                true,
+            );
+        } else if transparent_wrapper(child) {
+            paint_negative_descendants(
+                child,
+                fb,
+                child_offset_x + (child.x + child.visual_dx) * scale.0,
+                child_offset_y + (child.y + child.visual_dy) * scale.1,
+                child_clips,
+                alpha,
+                scale,
+                canvas,
+                queue,
+                &child_path,
+                false,
+            );
+        }
     }
 }
 
@@ -1209,9 +1533,9 @@ fn paint_layer(b: &LayoutBox, parent_is_flex_grid: bool) -> (i32, i32) {
     } else if !layered {
         (1, 0)
     } else if b.styles.z_auto || b.styles.z_index == 0 {
-        (2, 0)
+        (3, 0)
     } else {
-        (3, b.styles.z_index)
+        (4, b.styles.z_index)
     }
 }
 
@@ -1963,7 +2287,7 @@ fn paint_scrollbars(
         let bar_w = 10;
         fill_rect_clip(fb, clip, x + w - bar_w, y, bar_w, h, track, alpha);
         let ratio = (b.content_height / b.scroll_height).clamp(0.05, 1.0);
-        let thumb_h = ((h as f32 * ratio) as i32).max(16);
+        let thumb_h = ((h as f32 * ratio) as i32).max(16).min(h - 2);
         fill_rect_clip(fb, clip, x + w - bar_w + 1, y + 1, bar_w - 2, thumb_h, thumb, alpha);
     }
     if (overflow_x == Overflow::Scroll
@@ -1973,7 +2297,7 @@ fn paint_scrollbars(
         let bar_h = 10;
         fill_rect_clip(fb, clip, x, y + h - bar_h, w, bar_h, track, alpha);
         let ratio = (b.content_width / b.scroll_width).clamp(0.05, 1.0);
-        let thumb_w = ((w as f32 * ratio) as i32).max(16);
+        let thumb_w = ((w as f32 * ratio) as i32).max(16).min(w - 2);
         fill_rect_clip(fb, clip, x + 1, y + h - bar_h + 1, thumb_w, bar_h - 2, thumb, alpha);
     }
 }
@@ -2118,6 +2442,7 @@ fn paint_text_box(
     w: i32,
     alpha: u32,
     scale: (f32, f32),
+    frac_x: f32,
 ) {
     let text_x = x + (b.padding.left * scale.0) as i32;
     let text_y = y + (b.padding.top * scale.1) as i32;
@@ -2148,13 +2473,20 @@ fn paint_text_box(
             display = format!("{}…", truncated);
         }
     }
+    let monospace = crate::browser::layout::is_monospace_family(&b.styles.font_family);
+    // Glyph positions keep the fractional part of the atom's
+    // x: truncating the atom to an integer first shifts later
+    // glyphs by a pixel depending on how text was split into
+    // atoms (the same word must paint identically either way).
+    let pad_x = b.padding.left * scale.0;
+    let x_frac = frac_x + (pad_x - (pad_x as i32 as f32));
     render_text_dir(
         fb,
         clip,
         &display,
         Some(b.styles.direction_rtl),
         b.styles.bidi_override,
-        text_x,
+        text_x as f32,
         text_y,
         font_size,
         color,
@@ -2162,9 +2494,15 @@ fn paint_text_box(
         b.styles.font_weight == FontWeight::Bold,
         b.styles.font_style_italic,
         b.styles.letter_spacing * scale.0,
+        monospace,
+        x_frac,
     );
-    let text_w = crate::browser::layout::measure_text_width(&display, font_size) as i32
-        + (b.styles.letter_spacing * display.chars().count() as f32) as i32;
+    let text_w = if monospace {
+        (display.chars().count() as f32
+            * crate::browser::layout::measure_text_width("0", font_size)) as i32
+    } else {
+        crate::browser::layout::measure_text_width(&display, font_size) as i32
+    } + (b.styles.letter_spacing * display.chars().count() as f32) as i32;
     let line_h = (font_size * 1.2) as i32;
     if b.styles.text_underline || b.is_link {
         fill_rect_clip(fb, clip, text_x, text_y + line_h - 2, text_w.max(0), 1, color, alpha);
@@ -2190,7 +2528,7 @@ fn render_text(
     italic: bool,
     letter_spacing: f32,
 ) {
-    render_text_dir(fb, clip, text, None, false, x, y, font_size, color, alpha, bold, italic, letter_spacing);
+    render_text_dir(fb, clip, text, None, false, x as f32, y, font_size, color, alpha, bold, italic, letter_spacing, false, 0.0);
 }
 
 /// Render text in visual order: Arabic shaped to presentation
@@ -2203,7 +2541,7 @@ fn render_text_dir(
     text: &str,
     base_rtl: Option<bool>,
     bidi_override: bool,
-    x: i32,
+    x: f32,
     y: i32,
     font_size: f32,
     color: u32,
@@ -2211,6 +2549,8 @@ fn render_text_dir(
     bold: bool,
     italic: bool,
     letter_spacing: f32,
+    monospace: bool,
+    x_frac: f32,
 ) {
     // Expanded mahjong labels (below) are wider than the single
     // glyph layout measured; shrink to fit the tile.
@@ -2222,7 +2562,7 @@ fn render_text_dir(
     let char_width = (font_size * 0.6) as i32;
     let char_height = (font_size * 1.2) as i32;
     let unit = font_size * 0.6 / 8.0;
-    let mut char_x = x as f32;
+    let mut char_x = x + x_frac;
     // Mahjong tile codepoints (U+1F000..) have no glyph in the
     // 8x8 font and rendered as blank tiles; substitute short
     // labels (E/S/W/N winds, RD/GD/WD dragons, 1C..9C chars,
@@ -2259,7 +2599,11 @@ fn render_text_dir(
             render_char(fb, clip, ch, char_x as i32 + 1, y, char_width, char_height, color, alpha, italic);
         }
         let atlas = crate::drivers::vesa::font_aa::aa_glyph(ch);
-        char_x += if crate::drivers::vesa::ttf::use_vector(ch as u32, font_size, atlas.is_some()) {
+        char_x += if monospace {
+            // Monospace: every glyph advances by the '0' advance,
+            // matching layout's text_width.
+            crate::browser::layout::measure_text_width("0", font_size)
+        } else if crate::drivers::vesa::ttf::use_vector(ch as u32, font_size, atlas.is_some()) {
             crate::drivers::vesa::ttf::embedded_advance(ch as u32, font_size)
                 .unwrap_or(font_size * 0.6)
         } else {
@@ -3697,6 +4041,19 @@ fn paint_svg_root(
                 .mul(Mat { e: -nums[0], f: -nums[1], ..Mat::identity() });
         }
     }
+    // Percentage geometry resolves against the viewport in
+    // user units: the viewBox size when present.
+    let viewport = svg.attr("viewBox").or_else(|| svg.attr("viewbox"))
+        .and_then(|vb| {
+            let nums: Vec<f32> = vb.split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|p| !p.is_empty()).filter_map(|p| p.parse().ok()).collect();
+            if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+                Some((nums[2], nums[3]))
+            } else {
+                None
+            }
+        })
+        .unwrap_or((w as f32, h as f32));
     let mut style = SvgStyle::root();
     style.font_size = b.styles.font_size;
     if let Some(c) = b.styles.color {
@@ -3704,7 +4061,7 @@ fn paint_svg_root(
     }
     let style = style.inherit(svg, svg);
     for child in &svg.children {
-        paint_svg_node(child, svg, fb, svg_clip, mat, &style, alpha, 0, (w as f32, h as f32));
+        paint_svg_node(child, svg, fb, svg_clip, mat, &style, alpha, 0, viewport);
     }
 }
 

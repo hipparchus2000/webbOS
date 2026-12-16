@@ -1004,6 +1004,14 @@ fn normalize_head_body(root: &mut Element, orphans: &mut Vec<Node>) {
                     Node::Element(e) if HEAD_CONTENT.contains(&e.tag.as_str()));
                 let is_blank_text = matches!(&node,
                     Node::Text(t) if t.trim().is_empty());
+                // Comments do not start the body: head content
+                // after a comment still belongs in the head.
+                if matches!(node, Node::Comment(_)) && !body_started {
+                    head.get_or_insert_with(|| Element::new("head"))
+                        .children
+                        .push(node);
+                    continue;
+                }
                 if !body_started && is_head_content {
                     head.get_or_insert_with(|| Element::new("head"))
                         .children

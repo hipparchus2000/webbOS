@@ -614,7 +614,16 @@ fn run_wpt_one(root: &str, rel: &str) -> Vec<String> {
                 if let Some(code) = code {
                     let is_th = script.src.as_deref()
                         .map(|s| s.contains("testharness.js")).unwrap_or(false);
-                    if let Err(e) = ctx.run(code.as_bytes()) {
+                    // Module scripts dispatch as modules, as the
+                    // shipped shell does (export / top-level await).
+                    let run_result = if script.is_module {
+                        let url = format!("http://web-platform.test/{}",
+                            script.src.as_deref().unwrap_or(rel));
+                        ctx.run_as_module(code.as_bytes(), &url)
+                    } else {
+                        ctx.run(code.as_bytes())
+                    };
+                    if let Err(e) = run_result {
                         errors.push(format!("script error {:?}: {}", e,
                             first_error_line(ctx.get_output())));
                     }
@@ -991,7 +1000,14 @@ fn render_page(root: &str, rel: &str)
             Some(String::from_utf8_lossy(&script.content).to_string())
         } else { None };
         if let Some(code) = code {
-            if let Err(e) = ctx.run(code.as_bytes()) {
+            let run_result = if script.is_module {
+                let url = format!("http://web-platform.test/{}",
+                    script.src.as_deref().unwrap_or(rel));
+                ctx.run_as_module(code.as_bytes(), &url)
+            } else {
+                ctx.run(code.as_bytes())
+            };
+            if let Err(e) = run_result {
                 notes.push(format!("script error {:?}", e));
             }
         }

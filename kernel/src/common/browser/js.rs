@@ -709,6 +709,10 @@ pub struct AsyncResume {
     /// (recorded in the slots when the promise settles).
     pub slots: BTreeMap<u32, AwaitSlot>,
     pub await_id: u32,
+    /// Module context to restore on resume (top-level await in
+    /// a module, or an async function called from one): dynamic
+    /// import and export recording resolve against it.
+    pub module: Option<Arc<Mutex<ModuleRecord>>>,
 }
 
 #[derive(Debug)]
@@ -3431,9 +3435,15 @@ impl JsContext {
         body: &[Statement],
         async_promise: &Arc<Mutex<PromiseInner>>,
         slots: BTreeMap<u32, AwaitSlot>,
+        module: Option<Arc<Mutex<ModuleRecord>>>,
     ) {
         let prev_async = self.in_async_fn;
         self.in_async_fn = true;
+        let prev_module = core::mem::replace(&mut self.current_module, module.clone());
+        let prev_strict = self.strict;
+        if module.is_some() {
+            self.strict = true;
+        }
         // A nested async call has its own await ids — save the
         // outer run's slots and install ours; restored below.
         let saved_slots = core::mem::replace(&mut self.await_slots, slots);
@@ -3503,6 +3513,8 @@ impl JsContext {
             self.await_slots_stack.pop().unwrap_or_default(),
         );
         self.in_async_fn = prev_async;
+        self.current_module = prev_module;
+        self.strict = prev_strict;
         self.scopes.pop();
         if let Outcome::Suspended { id, promise } = outcome {
             if let Some(inner) = self.promise_of(&promise) {
@@ -3513,6 +3525,7 @@ impl JsContext {
                     async_promise: async_promise.clone(),
                     slots: ours,
                     await_id: id,
+                    module: module.clone(),
                 };
                 inner.lock().resumes.push(resume);
             } else {
@@ -3530,7 +3543,7 @@ impl JsContext {
     /// a fulfilled slot resolves inline, a rejected slot throws
     /// at the await point (so a try/catch around it runs).
     fn resume_async(&mut self, resume: AsyncResume, value: Value, is_reject: bool) {
-        let AsyncResume { func, scope, remaining, async_promise, mut slots, await_id } = resume;
+        let AsyncResume { func, scope, remaining, async_promise, mut slots, await_id, module } = resume;
         slots.insert(
             await_id,
             if is_reject { AwaitSlot::Rejected(value) } else { AwaitSlot::Fulfilled(value) },
@@ -3538,7 +3551,7 @@ impl JsContext {
         self.scopes.push(scope.clone());
         self.depth += 1;
         let body: Vec<Statement> = remaining;
-        self.run_async_body(&func, scope, &body, &async_promise, slots);
+        self.run_async_body(&func, scope, &body, &async_promise, slots, module);
         self.depth -= 1;
     }
 
@@ -6895,9 +6908,23 @@ impl JsContext {
                             alloc::format!("{} is not defined", name)));
                     }
                     self.global.vars.lock().insert(name.clone(), value.clone());
+                    // The global object is window: `onload = fn`
+                    // (and other on* handler assignments) must
+                    // land on the window object, where event
+                    // dispatch looks for the handler.
+                    if name.starts_with("on") && name.len() > 2 {
+                        if let Some(w) = &self.window_obj {
+                            w.lock().set(name, value.clone());
+                        }
+                    }
                     return Ok(value);
                 }
                 self.set(name, value.clone());
+                if self.scopes.len() == 1 && name.starts_with("on") && name.len() > 2 {
+                    if let Some(w) = &self.window_obj {
+                        w.lock().set(name, value.clone());
+                    }
+                }
                 Ok(value)
             }
             Expr::Member(obj_expr, prop) => {
@@ -7978,7 +8005,8 @@ impl JsContext {
         if func.is_async {
             let (promise_val, async_promise) = self.new_promise();
             let body = func.body.clone();
-            self.run_async_body(func, call_scope, &body, &async_promise, BTreeMap::new());
+            let module = self.current_module.clone();
+            self.run_async_body(func, call_scope, &body, &async_promise, BTreeMap::new(), module);
             self.scopes.truncate(saved_scope_depth);
             if func.parent_ctor.is_some() {
                 self.super_stack.pop();
@@ -8653,25 +8681,55 @@ impl JsContext {
             state: ModuleState::Evaluating,
         }));
         self.modules.insert(String::from(url), rec.clone());
-        let prev_module = self.current_module.replace(rec.clone());
         let scope = Scope::var_scope(Some(self.global.clone()));
-        self.scopes.push(scope);
-        let prev_strict = self.strict;
-        self.strict = true; // modules are strict
+        self.scopes.push(scope.clone());
         let mut tokenizer = Tokenizer::new(code);
         let tokens = tokenizer.tokenize();
         let mut parser = Parser::new_module(tokens);
         let parsed = parser.parse();
+        // Top-level await: the module body runs through the
+        // async-body machinery, so an `await` on a pending
+        // promise suspends evaluation and resumes from a
+        // microtask with the module scope/context restored.
+        // A synchronous throw still propagates to the caller
+        // (via the rejected body promise); a suspended module
+        // returns its record half-evaluated, like a circular
+        // import — importers do not wait for it (approximation).
         let outcome = match parsed {
-            Ok(stmts) => { self.hoist_vars(&stmts); self.eval_statements(&stmts) }
-            Err(e) => Err(JsErr::Browser(e)),
+            Ok(stmts) => {
+                self.hoist_vars(&stmts);
+                let (_val, body_promise) = self.new_promise();
+                let dummy = Arc::new(Function::user_async(
+                    String::from("<module>"),
+                    Arc::new(Vec::new()),
+                    Arc::new(stmts.clone()),
+                    scope.clone(),
+                ));
+                self.run_async_body(
+                    &dummy,
+                    scope,
+                    &stmts,
+                    &body_promise,
+                    BTreeMap::new(),
+                    Some(rec.clone()),
+                );
+                let (state, value) = {
+                    let p = body_promise.lock();
+                    (p.state, p.value.clone())
+                };
+                match state {
+                    PromiseState::Rejected => Err(JsErr::Throw(value)),
+                    _ => Ok(()),
+                }
+            }
+            Err(e) => {
+                self.scopes.pop();
+                Err(JsErr::Browser(e))
+            }
         };
-        self.scopes.pop();
-        self.strict = prev_strict;
-        self.current_module = prev_module;
         rec.lock().state = ModuleState::Evaluated;
         match outcome {
-            Ok(_) => Ok(rec),
+            Ok(()) => Ok(rec),
             Err(e) => Err(e),
         }
     }
@@ -11090,7 +11148,14 @@ impl JsContext {
                 Some(p) => self.element_wrapper(&p),
                 None => Value::Null,
             },
-            "scrollLeft" | "scrollTop" => Value::Number(0.0),
+            "scrollLeft" | "scrollTop" => {
+                let key = if prop == "scrollTop" { "__scroll_top" } else { "__scroll_left" };
+                let v = self.with_element(path, |e| {
+                    e.computed_styles.iter().find(|(k, _)| k == key)
+                        .and_then(|(_, v)| v.parse::<f64>().ok())
+                }).flatten().unwrap_or(0.0);
+                Value::Number(v)
+            }
             "getBoundingClientRect" => native_fn("getBoundingClientRect", 40, native_dom_method),
             "getClientRects" => native_fn("getClientRects", 41, native_dom_method),
             "scrollIntoView" => native_fn("scrollIntoView", 42, native_dom_method),
@@ -11824,7 +11889,29 @@ impl JsContext {
                     return Ok(true);
                 }
                 let removed = self.detach_all_children(path);
-                self.with_element_mut(path, |e| html::set_text_content(e, &v));
+                if prop == "innerText" {
+                    // innerText setter: newlines become <br>
+                    // elements between text nodes (unlike
+                    // textContent, which keeps them as text).
+                    let norm = v.replace("\r\n", "\n").replace('\r', "\n");
+                    self.with_element_mut(path, |e| {
+                        e.children = Vec::new();
+                        for (i, part) in norm.split('\n').enumerate() {
+                            if i > 0 {
+                                e.children.push(html::Node::Element(
+                                    html::Element::new("br"),
+                                ));
+                            }
+                            if !part.is_empty() {
+                                e.children.push(html::Node::Text(
+                                    String::from(part),
+                                ));
+                            }
+                        }
+                    });
+                } else {
+                    self.with_element_mut(path, |e| html::set_text_content(e, &v));
+                }
                 self.needs_rerender = true;
                 let added = self.all_child_wrappers(path);
                 let path = String::from(path);
@@ -11870,7 +11957,22 @@ impl JsContext {
                 self.needs_rerender = true;
                 Ok(true)
             }
-            "scrollTop" | "scrollLeft" => Ok(true),
+            "scrollTop" | "scrollLeft" => {
+                // Stored under a private computed_styles key;
+                // layout picks it up and render shifts the
+                // scroll container's descendants.
+                let key = if prop == "scrollTop" { "__scroll_top" } else { "__scroll_left" };
+                let v = value.to_number().max(0.0);
+                self.with_element_mut(path, |e| {
+                    if let Some(slot) = e.computed_styles.iter_mut().find(|(k, _)| k == key) {
+                        slot.1 = alloc::format!("{}", v);
+                    } else {
+                        e.computed_styles.push((String::from(key), alloc::format!("{}", v)));
+                    }
+                });
+                self.needs_rerender = true;
+                Ok(true)
+            }
             // [PutForwards=cssText] readonly attribute style.
             "style" => {
                 self.style_set_css_text(path, &value.to_string());

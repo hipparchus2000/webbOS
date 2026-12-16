@@ -96,6 +96,10 @@ pub enum Pseudo {
     /// :has(relative selector list): (leading combinator, selector).
     Has(Vec<(Combinator, Selector)>),
     FocusWithin,
+    /// :lang(range, ...) — language ranges (lowercase).
+    Lang(Vec<String>),
+    /// :dir(ltr|rtl).
+    Dir(String),
     /// ::before/::after/::placeholder etc — parsed, never matches
     /// (generated content is not implemented).
     PseudoElement(String),
@@ -571,11 +575,36 @@ pub fn parse(input: &str) -> Result<Stylesheet, BrowserError> {
 pub fn parse_viewport(input: &str, vw: f32, vh: f32) -> Result<Stylesheet, BrowserError> {
     // XHTML style blocks wrap CSS in CDATA; legacy HTML uses
     // <!-- --> (CDO/CDC tokens, ignored at the top level).
-    let cleaned = input
+    // An HTML comment inside a style block (XHTML refs use
+    // them between rules) is not CSS: drop it whole, unless
+    // it wraps the whole sheet (legacy <!-- ... -->), in
+    // which case only the markers go.
+    let mut no_comments = String::with_capacity(input.len());
+    {
+        let mut rest = input;
+        while let Some(start) = rest.find("<!--") {
+            no_comments.push_str(&rest[..start]);
+            let after = &rest[start + 4..];
+            match after.find("-->") {
+                Some(end) => {
+                    let inner = &after[..end];
+                    if inner.contains('{') {
+                        no_comments.push_str(inner);
+                    }
+                    no_comments.push(' ');
+                    rest = &after[end + 3..];
+                }
+                None => {
+                    rest = after;
+                    break;
+                }
+            }
+        }
+        no_comments.push_str(rest);
+    }
+    let cleaned = no_comments
         .replace("<![CDATA[", " ")
-        .replace("]]>", " ")
-        .replace("<!--", " ")
-        .replace("-->", " ");
+        .replace("]]>", " ");
     let text = strip_comments(&cleaned);
     let mut sheet = Stylesheet { rules: Vec::new(), vars: Vec::new() };
     parse_rule_list(&text, vw, vh, &mut sheet);
@@ -1194,6 +1223,14 @@ fn make_pseudo(name: &str, arg: Option<&str>, pseudo_element: bool) -> Pseudo {
         "is" | "matches" => Pseudo::Is(parse_selector_list(arg.unwrap_or(""))),
         "where" => Pseudo::Where(parse_selector_list(arg.unwrap_or(""))),
         "has" => Pseudo::Has(parse_relative_selector_list(arg.unwrap_or(""))),
+        "lang" => Pseudo::Lang(
+            arg.unwrap_or("")
+                .split(',')
+                .map(|r| unescape_css(r.trim().trim_matches(|c| c == '"' || c == '\'')).to_ascii_lowercase())
+                .filter(|r| !r.is_empty())
+                .collect(),
+        ),
+        "dir" => Pseudo::Dir(arg.unwrap_or("").trim().to_ascii_lowercase()),
         _ => Pseudo::Unknown(String::from(name)),
     }
 }
@@ -1846,6 +1883,52 @@ impl Cascade {
             Pseudo::Is(sels) | Pseudo::Where(sels) => {
                 sels.iter().any(|s| self.matches(s, ancestors, ctx))
             }
+            Pseudo::Lang(ranges) => {
+                // Element language: nearest lang/xml:lang on self
+                // or an ancestor; empty value means unknown.
+                let mut lang: Option<&str> = None;
+                for e in core::iter::once(elem).chain(ancestors.iter().rev().map(|a| a.element)) {
+                    if let Some(v) = e.get_attr("lang").or_else(|| e.get_attr("xml:lang")) {
+                        if !v.trim().is_empty() {
+                            lang = Some(v.trim());
+                        }
+                        break;
+                    }
+                }
+                match lang {
+                    None => false,
+                    Some(l) => {
+                        let l = l.to_ascii_lowercase();
+                        ranges.iter().any(|r| {
+                            r == "*"
+                                || l == *r
+                                || (l.len() > r.len()
+                                    && l.starts_with(r.as_str())
+                                    && l.as_bytes()[r.len()] == b'-')
+                                // Selectors 4 extended filtering: a
+                                // "*" subtag matches any one subtag.
+                                || (r.contains('*') && {
+                                    let ls: Vec<&str> = l.split('-').collect();
+                                    let rs: Vec<&str> = r.split('-').collect();
+                                    rs.len() <= ls.len()
+                                        && rs.iter().zip(ls.iter()).all(|(a, b)| *a == "*" || a == b)
+                                })
+                        })
+                    }
+                }
+            }
+            Pseudo::Dir(want) => {
+                let mut dir = "ltr";
+                for e in core::iter::once(elem).chain(ancestors.iter().rev().map(|a| a.element)) {
+                    match e.get_attr("dir").map(|v| v.trim().to_ascii_lowercase()).as_deref() {
+                        Some("ltr") => { dir = "ltr"; break; }
+                        Some("rtl") => { dir = "rtl"; break; }
+                        Some("auto") => break,
+                        _ => {}
+                    }
+                }
+                dir == want.as_str()
+            }
             Pseudo::PseudoElement(_) | Pseudo::Unknown(_) => false,
         }
     }
@@ -2101,6 +2184,9 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
             push(out, names[3], l);
         }
         "border" | "border-top" | "border-right" | "border-bottom" | "border-left"
+        | "border-inline-start" | "border-inline-end"
+        | "border-block-start" | "border-block-end"
+        | "border-inline" | "border-block"
         | "outline" => {
             // Tokens: width, style, colour in any order.
             let mut width: Option<String> = None;
@@ -2137,6 +2223,14 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
                 "border-right" => &["right"],
                 "border-bottom" => &["bottom"],
                 "border-left" => &["left"],
+                // Logical sides expand to logical longhands;
+                // layout maps them through writing-mode/direction.
+                "border-inline-start" => &["inline-start"],
+                "border-inline-end" => &["inline-end"],
+                "border-block-start" => &["block-start"],
+                "border-block-end" => &["block-end"],
+                "border-inline" => &["inline-start", "inline-end"],
+                "border-block" => &["block-start", "block-end"],
                 _ => &[],
             };
             if prop == "outline" {
@@ -2236,14 +2330,30 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
                     // omitted shrink is 1, omitted basis is 0%,
                     // a lone basis means grow 1.
                     let toks = split_value_tokens(value);
-                    let mut nums: Vec<&String> = Vec::new();
+                    let mut nums: Vec<String> = Vec::new();
                     let mut basis: Option<&String> = None;
                     for tok in &toks {
+                        let low = tok.to_ascii_lowercase();
                         if tok.parse::<f32>().is_ok() {
-                            nums.push(tok);
+                            nums.push(tok.clone());
+                        } else if low == "calc(infinity)" {
+                            nums.push(String::from("inf"));
+                        } else if low == "calc(-infinity)" {
+                            nums.push(String::from("-inf"));
                         } else {
                             basis = Some(tok);
                         }
+                    }
+                    // Negative flex factors / basis invalidate
+                    // the whole shorthand.
+                    if nums.iter().any(|n| n.parse::<f32>().map(|v| v < 0.0).unwrap_or(false))
+                        || basis.map(|b| {
+                            let b = b.trim();
+                            b.starts_with('-')
+                                && b[1..].chars().next().map(|c| c.is_ascii_digit() || c == '.').unwrap_or(false)
+                        }).unwrap_or(false)
+                    {
+                        return;
                     }
                     push(out, "flex-grow", nums.first().map(|n| n.as_str()).unwrap_or("1"));
                     push(out, "flex-shrink", nums.get(1).map(|n| n.as_str()).unwrap_or("1"));
@@ -2628,7 +2738,34 @@ fn parse_factor(b: &[u8], i: &mut usize, ctx: &LengthCtx) -> Option<f32> {
                 "mm" => num * 96.0 / 25.4,
                 "in" => num * 96.0,
                 "q" => num * 96.0 / 101.6,
-                "ch" => num * ctx.font_size * 0.5,
+                // ch is the advance of the '0' glyph in the
+                // first available font — mirror measure_text_width
+                // so ch-sized boxes line up with the text in them
+                // (a flat 0.5em made monospace/ch layouts wrap
+                // differently from their references).
+                "ch" => {
+                    let atlas = crate::drivers::vesa::font_aa::aa_glyph('0');
+                    let adv = if crate::drivers::vesa::ttf::use_vector(
+                        '0' as u32,
+                        ctx.font_size,
+                        atlas.is_some(),
+                    ) {
+                        crate::drivers::vesa::ttf::embedded_advance(
+                            '0' as u32,
+                            ctx.font_size,
+                        )
+                    } else {
+                        None
+                    };
+                    let adv = adv.unwrap_or_else(|| match atlas {
+                        Some(g) => g.adv4 as f32 / 4.0 * ctx.font_size / 32.0,
+                        None => {
+                            crate::drivers::vesa::prop_advance('0') as f32
+                                * ctx.font_size * 0.6 / 8.0
+                        }
+                    });
+                    num * adv
+                }
                 "ex" => num * ctx.font_size * 0.5,
                 _ => return None,
             })
