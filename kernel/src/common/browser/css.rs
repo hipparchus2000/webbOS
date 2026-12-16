@@ -31,6 +31,7 @@
 //! overrode the fresh cascade.
 
 use alloc::boxed::Box;
+use alloc::format;
 use alloc::string::String;
 use alloc::string::ToString;
 use alloc::vec::Vec;
@@ -1365,6 +1366,8 @@ pub struct Cascade {
     /// element; most sheets have none).
     has_before: bool,
     has_after: bool,
+    has_marker: bool,
+    has_first_letter: bool,
 }
 
 impl Cascade {
@@ -1430,6 +1433,8 @@ impl Cascade {
             universal: Vec::new(),
             has_before: false,
             has_after: false,
+            has_marker: false,
+            has_first_letter: false,
         };
         cascade.build_index();
         cascade
@@ -1439,6 +1444,8 @@ impl Cascade {
         match name {
             "before" => self.has_before,
             "after" => self.has_after,
+            "marker" => self.has_marker,
+            "first-letter" => self.has_first_letter,
             _ => false,
         }
     }
@@ -1452,6 +1459,8 @@ impl Cascade {
                             match n.as_str() {
                                 "before" => self.has_before = true,
                                 "after" => self.has_after = true,
+                                "marker" => self.has_marker = true,
+                                "first-letter" => self.has_first_letter = true,
                                 _ => {}
                             }
                         }
@@ -2204,7 +2213,7 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
                 push(out, "font-family", &toks[idx..].join(" "));
             }
         }
-        "flex" => {
+        "flex" | "-webkit-flex" => {
             let v = value.trim().to_ascii_lowercase();
             match v.as_str() {
                 "none" => {
@@ -2223,34 +2232,66 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
                     push(out, "flex-basis", "auto");
                 }
                 _ => {
+                    // <flex-grow> [<flex-shrink>] || <flex-basis>;
+                    // omitted shrink is 1, omitted basis is 0%,
+                    // a lone basis means grow 1.
                     let toks = split_value_tokens(value);
                     let mut nums: Vec<&String> = Vec::new();
+                    let mut basis: Option<&String> = None;
                     for tok in &toks {
                         if tok.parse::<f32>().is_ok() {
                             nums.push(tok);
                         } else {
-                            push(out, "flex-basis", tok);
+                            basis = Some(tok);
                         }
                     }
-                    if !nums.is_empty() {
-                        push(out, "flex-grow", nums[0]);
+                    push(out, "flex-grow", nums.first().map(|n| n.as_str()).unwrap_or("1"));
+                    push(out, "flex-shrink", nums.get(1).map(|n| n.as_str()).unwrap_or("1"));
+                    // A third unitless number is a flex-basis
+                    // only when zero; a non-zero unitless basis
+                    // (flex: 0 0 4) invalidates the shorthand.
+                    if let (None, Some(n)) = (&basis, nums.get(2)) {
+                        if n.parse::<f32>().map(|v| v != 0.0).unwrap_or(false) {
+                            return;
+                        }
                     }
-                    if nums.len() > 1 {
-                        push(out, "flex-shrink", nums[1]);
-                    } else if nums.len() == 1 && toks.len() == 1 {
-                        push(out, "flex-shrink", "1");
-                        push(out, "flex-basis", "0%");
-                    }
+                    let basis = match (basis, nums.get(2)) {
+                        (Some(b), _) => b.clone(),
+                        (None, Some(_)) => String::from("0px"),
+                        (None, None) => String::from("0%"),
+                    };
+                    push(out, "flex-basis", &basis);
                 }
             }
         }
-        "flex-flow" => {
-            for tok in split_value_tokens(value) {
-                let low = tok.to_ascii_lowercase();
-                if low.contains("row") || low.contains("column") {
-                    push(out, "flex-direction", &tok);
-                } else if low.contains("wrap") || low == "balance" {
-                    push(out, "flex-wrap", &tok);
+        "flex-flow" | "-webkit-flex-flow" => {
+            // A shorthand resets both longhands: an omitted
+            // direction is row, an omitted wrap is nowrap.
+            let v = value.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "inherit" | "initial" | "unset" | "revert") {
+                push(out, "flex-direction", &v);
+                push(out, "flex-wrap", &v);
+            } else {
+                let mut direction = "row";
+                let mut wrap: Vec<String> = Vec::new();
+                for tok in split_value_tokens(value) {
+                    let low = tok.to_ascii_lowercase();
+                    if matches!(low.as_str(), "row" | "row-reverse" | "column" | "column-reverse") {
+                        direction = match low.as_str() {
+                            "row-reverse" => "row-reverse",
+                            "column" => "column",
+                            "column-reverse" => "column-reverse",
+                            _ => "row",
+                        };
+                    } else if matches!(low.as_str(), "nowrap" | "wrap" | "wrap-reverse" | "balance") {
+                        wrap.push(low);
+                    }
+                }
+                push(out, "flex-direction", direction);
+                if wrap.is_empty() {
+                    push(out, "flex-wrap", "nowrap");
+                } else {
+                    push(out, "flex-wrap", &wrap.join(" "));
                 }
             }
         }
@@ -2269,16 +2310,52 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
             }
         }
         "list-style" => {
+            // Reset all three longhands, then apply tokens:
+            // type keyword or string, position, image.
+            push(out, "list-style-type", "disc");
+            push(out, "list-style-position", "outside");
+            for tok in split_value_tokens(value) {
+                let low = tok.to_ascii_lowercase();
+                if low == "inside" || low == "outside" {
+                    push(out, "list-style-position", &tok);
+                } else if low.starts_with("url(") {
+                    push(out, "list-style-image", &tok);
+                } else {
+                    // Type keyword, counter style name, or a
+                    // string marker ("\u{2605}").
+                    push(out, "list-style-type", &tok);
+                }
+            }
+        }
+        "columns" => {
+            // <column-width> || <column-count>; both reset.
+            push(out, "column-width", "auto");
+            push(out, "column-count", "auto");
+            for tok in split_value_tokens(value) {
+                if tok.parse::<u32>().is_ok() {
+                    push(out, "column-count", &tok);
+                } else if !tok.eq_ignore_ascii_case("auto") {
+                    push(out, "column-width", &tok);
+                }
+            }
+        }
+        "column-rule" => {
+            push(out, "column-rule-width", "medium");
+            push(out, "column-rule-style", "none");
             for tok in split_value_tokens(value) {
                 let low = tok.to_ascii_lowercase();
                 if matches!(
                     low.as_str(),
-                    "none" | "disc" | "circle" | "square" | "decimal"
-                        | "lower-alpha" | "upper-alpha" | "lower-roman" | "upper-roman"
+                    "none" | "hidden" | "solid" | "dashed" | "dotted"
+                        | "double" | "groove" | "ridge" | "inset" | "outset"
                 ) {
-                    push(out, "list-style-type", &tok);
-                } else if low == "inside" || low == "outside" {
-                    push(out, "list-style-position", &tok);
+                    push(out, "column-rule-style", &tok);
+                } else if matches!(low.as_str(), "thin" | "medium" | "thick")
+                    || parse_length_token(&tok).is_some()
+                {
+                    push(out, "column-rule-width", &tok);
+                } else {
+                    push(out, "column-rule-color", &tok);
                 }
             }
         }
@@ -2291,15 +2368,37 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
             }
         }
         "place-items" | "place-content" | "place-self" => {
-            let toks = split_value_tokens(value);
-            if !toks.is_empty() {
-                let (a, b) = match prop {
-                    "place-items" => ("align-items", "justify-items"),
-                    "place-content" => ("align-content", "justify-content"),
-                    _ => ("align-self", "justify-self"),
-                };
-                push(out, a, &toks[0]);
-                push(out, b, if toks.len() > 1 { &toks[1] } else { &toks[0] });
+            let (a, b) = match prop {
+                "place-items" => ("align-items", "justify-items"),
+                "place-content" => ("align-content", "justify-content"),
+                _ => ("align-self", "justify-self"),
+            };
+            let v = value.trim().to_ascii_lowercase();
+            if matches!(v.as_str(), "inherit" | "initial" | "unset" | "revert") {
+                push(out, a, &v);
+                push(out, b, &v);
+            } else {
+                // Each component may itself be two tokens
+                // ("safe center", "first baseline").
+                let toks = split_value_tokens(value);
+                let mut parts: Vec<String> = Vec::new();
+                let mut i = 0;
+                while i < toks.len() {
+                    let low = toks[i].to_ascii_lowercase();
+                    if matches!(low.as_str(), "safe" | "unsafe" | "first" | "last")
+                        && i + 1 < toks.len()
+                    {
+                        parts.push(format!("{} {}", toks[i], toks[i + 1]));
+                        i += 2;
+                    } else {
+                        parts.push(toks[i].clone());
+                        i += 1;
+                    }
+                }
+                if !parts.is_empty() {
+                    push(out, a, &parts[0]);
+                    push(out, b, if parts.len() > 1 { &parts[1] } else { &parts[0] });
+                }
             }
         }
         _ => push(out, prop, value),

@@ -12704,7 +12704,10 @@ impl JsContext {
                     | "font-style" | "line-height" | "text-align"
                     | "visibility" | "letter-spacing" | "white-space"
                     | "cursor" | "list-style-type" | "border-collapse"
-                    | "border-spacing"
+                    | "border-spacing" | "writing-mode" | "direction"
+                    | "quotes" | "text-orientation" | "list-style-position"
+                    | "list-style-image" | "text-indent" | "word-spacing"
+                    | "text-transform" | "orphans" | "widows"
             );
         let levels: Vec<&Vec<(String, String)>> = if inherited {
             chain.iter().rev().collect()
@@ -12727,6 +12730,67 @@ impl JsContext {
             "opacity" => return Value::String(String::from("1")),
             "visibility" => return Value::String(String::from("visible")),
             "position" => return Value::String(String::from("static")),
+            "writing-mode" => {
+                return Value::String(String::from("horizontal-tb"))
+            }
+            "direction" => return Value::String(String::from("ltr")),
+            "text-orientation" => {
+                return Value::String(String::from("mixed"))
+            }
+            "quotes" => return Value::String(String::from("auto")),
+            "column-count" | "column-width" => {
+                return Value::String(String::from("auto"))
+            }
+            "column-gap" | "row-gap" => {
+                return Value::String(String::from("normal"))
+            }
+            "column-span" => return Value::String(String::from("none")),
+            "column-fill" => {
+                return Value::String(String::from("balance"))
+            }
+            "column-rule-width" => {
+                return Value::String(String::from("3px"))
+            }
+            "column-rule-style" => {
+                return Value::String(String::from("none"))
+            }
+            "background-image" => {
+                return Value::String(String::from("none"))
+            }
+            "background-repeat" => {
+                return Value::String(String::from("repeat"))
+            }
+            "background-position" => {
+                return Value::String(String::from("0% 0%"))
+            }
+            "background-size" => {
+                return Value::String(String::from("auto"))
+            }
+            "background-clip" => {
+                return Value::String(String::from("border-box"))
+            }
+            "background-origin" => {
+                return Value::String(String::from("padding-box"))
+            }
+            "background-attachment" => {
+                return Value::String(String::from("scroll"))
+            }
+            "content" => return Value::String(String::from("normal")),
+            "counter-reset" | "counter-increment" | "counter-set" => {
+                return Value::String(String::from("none"))
+            }
+            "list-style-type" => {
+                return Value::String(String::from("disc"))
+            }
+            "list-style-position" => {
+                return Value::String(String::from("outside"))
+            }
+            "list-style-image" => {
+                return Value::String(String::from("none"))
+            }
+            "break-inside" | "break-before" | "break-after" => {
+                return Value::String(String::from("auto"))
+            }
             _ => {}
         }
         // Used size for width/height when unspecified/auto.
@@ -13410,6 +13474,9 @@ fn serialize_computed(css: &str, v: &str) -> String {
 }
 
 fn css_prop_name(prop: &str) -> String {
+    if prop == "cssFloat" || prop == "styleFloat" {
+        return String::from("float");
+    }
     let mut out = String::new();
     for c in prop.chars() {
         if c.is_ascii_uppercase() {

@@ -862,3 +862,120 @@ overflow, logical gaps, sideways inline direction): flexbox
 **651/1013 (64.3%)**, up from 613/1013 (60.5%); CSS2
 **243/416 (58.4%)** and dom/nodes **5160/5638 (91.5%)**
 unchanged.
+
+## CSS sprint 3 (16 Dec 2026, positioning/overflow/clip/abspos)
+
+Branch `css-s3` from master `d0abc5a`. Abspos children of a
+flex container now get their static position aligned in the
+container's content box (justify-content main axis with CSS
+Align space-distribution fallback, align-self/align-items
+cross axis including left/right/last-baseline, margins in the
+aligned margin box, safe alignment judged against an outer
+containing block after layout); inline-level and RTL
+block-level static positions in block containers; abspos
+shrink-to-fit capped by the space offsets leave and
+over-constrained offsets ignored per containing-block
+direction; relative offsets likewise (RTL right wins,
+percentage top/bottom against indefinite height compute to
+auto); min-size wins over max-size; overflow:clip counts as
+visible for automatic minimum sizing, overflow propagates
+from body to viewport, overflow on a table computes to
+visible, overflow:scroll always paints its scrollbar and a
+computed-auto axis can gain one; single-line flex line cross
+size is the definite container cross size; stretched flex
+items give percentage-height descendants a definite basis
+when the line cross size is definite. Painting: overflow
+clipping follows the containing-block chain (abspos escapes
+clips above its containing block, fixed escapes all but
+transformed ancestors; clip:rect still clips descendants),
+and positioned/stacking-context descendants defer to the
+nearest stacking-context ancestor's paint layers instead of
+painting tree-recursively. Abspos descendants placed against
+provisional ancestor positions are shifted when the ancestor
+reaches its final position.
+
+Re-measured same WPT clone/subsets: CSS2 **244/416 (58.7%)**
+(up 1; gained min/max precedence and static-inside-inline,
+lost overflow-scroll-float-paint-order by 8px), flexbox
+**669/1013 (66.0%)** (up 18, no losses), dom/nodes
+**5160/5638 (91.5%)** unchanged.
+
+## CSS sprint 5 (16 Dec 2026): multicol / writing-mode / backgrounds / generated content
+
+Same subsets/clone as the flex-axes measurement above.
+
+| Subset | Before | After |
+|---|---:|---:|
+| css/CSS2 reftests | 243/416 (58.4%) | **256/416 (61.5%)** |
+| css/css-flexbox reftests | 651/1013 (64.3%) | **682/1013 (67.3%)** |
+| dom/nodes subtests | 5160/5638 (91.5%) | 5160/5638 (91.5%) |
+
+CSS2: 17 gained, 4 lost. Flexbox: 31 gained, 0 lost.
+
+Implemented: multi-column layout (column-count/width/gap,
+balancing by trial fragmentation, column-fill:auto,
+column-span:all, column rules, break-inside/before/after;
+block containers only — column properties on flex containers
+remain ignored); vertical writing modes (block children stack
+along the block axis, inline runs form vertical lines,
+fit-content block size, rotated/upright vertical text
+painting, empty contenteditable line reservation);
+background layers (multiple layers, size/position/repeat/
+clip/origin, linear/radial/conic gradients with colour
+stops, hard stops, repeating gradients, data-URL images);
+generated content (quotes nesting and the `quotes` property,
+more counter styles including Greek/CJK/kana/symbols(),
+::marker content/colour, list-style-type/position with
+ol start/reversed/li value and display:list-item,
+::first-letter, content:url(data:...)); float clearance
+propagation through non-BFC descendants and into children,
+`<br clear>`, flex/grid items as independent formatting
+contexts; getComputedStyle inheritance/initials for
+writing-mode, direction, quotes, multicol, background and
+counter properties.
+
+Honest remainders: external `url()` backgrounds are not
+painted (layout has no fetch; data URLs are); multicol in
+vertical writing modes is not fragmented; orphans/widows
+and `background-clip: text` are approximated; vertical
+text-orientation is approximate for mixed scripts; the
+sparse WPT clone has no css-multicol/css-writing-modes/
+css-backgrounds/css-content directories, so those areas are
+verified by probe page rather than measured reftests.
+
+## CSS sprints 1–5 merged (16 Dec 2026)
+
+Five parallel sprints from master `d0abc5a` (CSS2 243/416,
+flexbox 651/1013, dom/nodes 5160/5638), merged sequentially
+with conflicts resolved to keep both sides' semantics
+(union inline-run signature: continuation offset/height plus
+text-indent; background layers supersede the single-gradient
+field, with s2's stop parsing carried into the layer system;
+float context propagation and s5's clearance bottoms both
+kept; no_std float helpers for s5's floor/ceil/round/
+rem_euclid, which the host harness could not catch):
+
+| Sprint | Area | CSS2 | Flexbox |
+|---|---|---:|---:|
+| s1 `1ce3c02` | floats/BFC/clearance/anonymous tables | 292/416 | 668/1013 |
+| s2 `87b5a51` | flex wrap/balance/baseline/align | 243/416 | 722/1013 |
+| s3 `d809e68` | positioning/overflow/clip/abspos | 244/416 | 669/1013 |
+| s4 `3681897` | inline fragmentation/text/vertical-align | 266/416 | 655/1013 |
+| s5 `2407ef6` | multicol/vertical/backgrounds/generated | 256/416 | 682/1013 |
+| **merged** | all of the above + merge fixes | **324/416 (77.9%)** | **794/1013 (78.3%)** |
+
+dom/nodes **5160/5638 (91.5%)** unchanged. Against the
+`d0abc5a` baseline the merge gains 85 CSS2 and 146 flexbox
+reftests, losing 4 and 2 respectively:
+floats-clear-multicol-balancing-001,
+floats-in-table-caption-001, overflow-scroll-float-paint-order,
+vertical-align-nested-top-001, align-items-baseline-overflow-non-visible,
+flex-item-max-width-min-content-002.
+
+Merge-interaction losses found by per-test comparison and
+fixed after the merge: list markers of empty items beside
+floats (paint gate plus marker offset to the shortened line
+box), `leading_clear` crossing borders and internal
+same-side floats (top-margin collapse through body),
+auto margins on self-collapsing float-only blocks, and
+vertical-align shifting flex-item content.

@@ -20,8 +20,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::browser::layout::{
-    BoxType, Color, FontWeight, LayoutBox, LayoutTree, ListMarker, Overflow, Position, SvgNode,
-    TextAlign,
+    BgBox, BgImage, BgLayer, BgPos, BgRepeat, BgSize, BoxType, Color, FontWeight, GradPos,
+    GradStop, LayoutBox, LayoutTree, ListMarker, Overflow, Position, RadialSize, SvgNode,
+    ceil_f32, floor_f32, rem_euclid_f32, round_f32, TextAlign, WritingMode,
 };
 use crate::browser::BrowserError;
 use crate::println;
@@ -244,6 +245,86 @@ impl Clip {
     }
 }
 
+/// Clipping context inherited down the paint tree. Overflow
+/// clipping only applies to a box through its containing-block
+/// chain: an abspos box escapes the overflow clips of ancestors
+/// above its containing block, and a fixed box escapes all of
+/// them except those at/below a transformed ancestor (its
+/// containing block). So three clips travel together: `flow`
+/// for in-flow/relative boxes, `abs` reset at each positioned
+/// (or transformed) ancestor, `fixed` reset at each transformed
+/// ancestor. `viewport` is the unclipped framebuffer rect, the
+/// base a reset starts from.
+#[derive(Clone, Copy)]
+struct Clips {
+    flow: Clip,
+    abs: Clip,
+    fixed: Clip,
+    viewport: Clip,
+    in_transformed: bool,
+}
+
+impl Clips {
+    fn root(viewport: Clip) -> Self {
+        Self { flow: viewport, abs: viewport, fixed: viewport, viewport, in_transformed: false }
+    }
+    /// The clip this box itself paints under.
+    fn effective(&self, b: &LayoutBox) -> Clip {
+        match b.styles.position {
+            Position::Absolute => self.abs,
+            Position::Fixed => self.fixed,
+            _ => self.flow,
+        }
+    }
+}
+
+/// A positioned (or stacking-context) descendant deferred to
+/// the nearest stacking-context ancestor: CSS paint order is
+/// not tree-recursive — a relatively positioned flex item
+/// paints in the positioned layer of the root stacking
+/// context, above earlier abspos siblings of its container.
+/// Entries carry their accumulated offset/clips/alpha/scale
+/// and tree path (lexicographic path order is tree order).
+struct Deferred<'a> {
+    b: &'a LayoutBox,
+    offset_x: f32,
+    offset_y: f32,
+    clips: Clips,
+    alpha: u32,
+    scale: (f32, f32),
+    layer: (i32, i32),
+    path: Vec<usize>,
+    force_sc: bool,
+}
+
+/// Paint deferred entries in (layer, tree-order); painting one
+/// may defer its own positioned descendants into the same
+/// queue (z-index:auto pseudo stacking contexts), which then
+/// interleave by tree path.
+fn flush_deferred(
+    queue: &mut Vec<Deferred>,
+    fb: &mut Framebuffer,
+    canvas: &BTreeMap<String, Vec<crate::browser::js::CanvasOp>>,
+) {
+    while !queue.is_empty() {
+        queue.sort_by(|a, b| a.layer.cmp(&b.layer).then_with(|| a.path.cmp(&b.path)));
+        let entry = queue.remove(0);
+        render_box(
+            entry.b,
+            fb,
+            entry.offset_x,
+            entry.offset_y,
+            entry.clips,
+            entry.alpha,
+            entry.scale,
+            canvas,
+            queue,
+            &entry.path,
+            entry.force_sc,
+        );
+    }
+}
+
 pub fn render(
     layout_tree: &LayoutTree,
     framebuffer: &mut Framebuffer,
@@ -268,21 +349,40 @@ pub fn render_focus(
         .children
         .iter()
         .find(|b| b.tag == "body")
-        .and_then(|b| b.styles.background_gradient.map(|g| g.from).or(b.styles.background_color))
+        .and_then(|b| {
+            b.styles
+                .background_color
+                .filter(|c| c.a > 0)
+                .or_else(|| b.styles.background_first_color())
+        })
         .or_else(|| {
             layout_tree
                 .root
                 .styles
-                .background_gradient
-                .map(|g| g.from)
-                .or(layout_tree.root.styles.background_color)
+                .background_color
+                .filter(|c| c.a > 0)
+                .or_else(|| layout_tree.root.styles.background_first_color())
         });
     match canvas_bg {
         Some(c) if c.a > 0 => framebuffer.clear(rgba_to_u32(c)),
         _ => framebuffer.clear(0xFFFFFFFF),
     }
     let clip = Clip { x0: 0, y0: 0, x1: framebuffer.width as i32, y1: framebuffer.height as i32 };
-    render_box(&layout_tree.root, framebuffer, 0.0, -scroll_y, clip, 255, (1.0, 1.0), canvas);
+    let mut deferred: Vec<Deferred> = Vec::new();
+    render_box(
+        &layout_tree.root,
+        framebuffer,
+        0.0,
+        -scroll_y,
+        Clips::root(clip),
+        255,
+        (1.0, 1.0),
+        canvas,
+        &mut deferred,
+        &[],
+        true,
+    );
+    flush_deferred(&mut deferred, framebuffer, canvas);
     if let Some(path) = focus_path {
         if let Some((x, y, w, h)) = find_box(&layout_tree.root, path, 0.0, -scroll_y) {
             let color = 0xFFFF00FF;
@@ -573,11 +673,13 @@ fn render_rotated_box(
     fb: &mut Framebuffer,
     offset_x: f32,
     offset_y: f32,
-    clip: Clip,
+    clips: Clips,
     alpha: u32,
     scale: (f32, f32),
     canvas: &BTreeMap<String, Vec<crate::browser::js::CanvasOp>>,
+    path: &[usize],
 ) {
+    let clip = clips.effective(b);
     let Some(mut bounds) =
         subtree_bounds(b, offset_x, offset_y, scale, false)
     else {
@@ -614,7 +716,9 @@ fn render_rotated_box(
     let mut data: Vec<u32> = Vec::new();
     if data.try_reserve_exact(pixels).is_err() {
         // Allocation failure: paint unrotated rather than nothing.
-        render_box_inner(b, fb, offset_x, offset_y, clip, alpha, scale, canvas);
+        let mut queue: Vec<Deferred> = Vec::new();
+        render_box_inner(b, fb, offset_x, offset_y, clips, alpha, scale, canvas, &mut queue, path, true);
+        flush_deferred(&mut queue, fb, canvas);
         return;
     }
     data.resize(pixels, 0);
@@ -629,10 +733,13 @@ fn render_rotated_box(
         &mut offscreen,
         offset_x - src_x0 as f32,
         offset_y - src_y0 as f32,
-        off_clip,
+        Clips::root(off_clip),
         alpha,
         scale,
         canvas,
+        &mut Vec::new(),
+        path,
+        true,
     );
     let angle = b.styles.transform.rotate * core::f32::consts::PI / 180.0;
     let (sin, cos) = (sin_f32(angle), cos_f32(angle));
@@ -681,15 +788,18 @@ fn render_rotated_box(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_box(
-    b: &LayoutBox,
+fn render_box<'a>(
+    b: &'a LayoutBox,
     fb: &mut Framebuffer,
     offset_x: f32,
     offset_y: f32,
-    clip: Clip,
+    clip: Clips,
     alpha: u32,
     scale: (f32, f32),
     canvas: &BTreeMap<String, Vec<crate::browser::js::CanvasOp>>,
+    deferred: &mut Vec<Deferred<'a>>,
+    path: &[usize],
+    force_sc: bool,
 ) {
     let angle = b.styles.transform.rotate % 360.0;
     if b.box_type != BoxType::None
@@ -697,22 +807,25 @@ fn render_box(
         && angle.abs() > 0.01
         && angle.abs() < 359.99
     {
-        render_rotated_box(b, fb, offset_x, offset_y, clip, alpha, scale, canvas);
+        render_rotated_box(b, fb, offset_x, offset_y, clip, alpha, scale, canvas, path);
         return;
     }
-    render_box_inner(b, fb, offset_x, offset_y, clip, alpha, scale, canvas);
+    render_box_inner(b, fb, offset_x, offset_y, clip, alpha, scale, canvas, deferred, path, force_sc);
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_box_inner(
-    b: &LayoutBox,
+fn render_box_inner<'a>(
+    b: &'a LayoutBox,
     fb: &mut Framebuffer,
     offset_x: f32,
     offset_y: f32,
-    clip: Clip,
+    clips: Clips,
     alpha: u32,
     scale: (f32, f32),
     canvas: &BTreeMap<String, Vec<crate::browser::js::CanvasOp>>,
+    deferred: &mut Vec<Deferred<'a>>,
+    path: &[usize],
+    force_sc: bool,
 ) {
     if b.box_type == BoxType::None {
         return;
@@ -731,10 +844,14 @@ fn render_box_inner(
     let y = (((b.y + b.visual_dy + origin_dy) * scale.1) + offset_y) as i32;
     let w = (b.width * sx) as i32;
     let h = (b.height * sy) as i32;
+    let clip = clips.effective(b);
     // clip: rect() on an absolutely positioned box clips the
     // box and its descendants; offsets are from the border
     // box's top-left (right/bottom measured from left/top).
-    let clip = if matches!(b.styles.position, Position::Absolute | Position::Fixed) {
+    // Kept separate from the inherited clip: descendants that
+    // escape ancestor overflow clips are still clipped by it.
+    let clip_rect_clip: Option<Clip> =
+        if matches!(b.styles.position, Position::Absolute | Position::Fixed) {
         if let Some(rect) = &b.styles.clip_rect {
             let eval_side = |side: &Option<String>, basis: f32| -> Option<i32> {
                 side.as_ref().and_then(|raw| {
@@ -754,17 +871,21 @@ fn render_box_inner(
             let right = eval_side(&rect[1], b.width).unwrap_or(w);
             let bottom = eval_side(&rect[2], b.height).unwrap_or(h);
             let left = eval_side(&rect[3], b.width).unwrap_or(0);
-            clip.intersect(Clip {
+            Some(Clip {
                 x0: x + left,
                 y0: y + top,
                 x1: x + right.max(left),
                 y1: y + bottom.max(top),
             })
         } else {
-            clip
+            None
         }
     } else {
-        clip
+        None
+    };
+    let clip = match clip_rect_clip {
+        Some(rect) => clip.intersect(rect),
+        None => clip,
     };
     // Cull fully off-clip boxes (but positioned children could
     // escape; only cull when overflow clips or no children).
@@ -788,9 +909,11 @@ fn render_box_inner(
         .unwrap_or(0.0)
         .max(0.0) as i32;
 
-    if !hidden && w > 0 && h > 0 {
+    // A list marker paints even when the item box is empty
+    // (height 0): the marker is overflow, not clipped by it.
+    if !hidden && w > 0 && (h > 0 || b.list_marker.is_some()) {
         // Box shadow (outer only; inset approximated as inner edge).
-        if let Some(shadow) = &b.styles.box_shadow {
+        if let Some(shadow) = &b.styles.box_shadow.filter(|_| b.inline_fragments.is_empty()) {
             if !shadow.inset {
                 let spread = (shadow.blur / 2.0) as i32;
                 fill_rounded(
@@ -806,57 +929,67 @@ fn render_box_inner(
                 );
             }
         }
-        // Background.
-        if let Some(grad) = &b.styles.background_gradient {
-            let angle_rad = grad.angle * core::f32::consts::PI / 180.0;
-            // Direction vector of increasing t.
-            let dx = sin_f32(angle_rad);
-            let dy = -cos_f32(angle_rad);
-            let denom = (w as f32 * dx.abs() + h as f32 * dy.abs()).max(1.0);
-            let (from, to) = (grad.from, grad.to);
-            fill_rounded(fb, clip, x, y, w, h, radius, alpha, |px, py| {
-                let t = (((px - x) as f32 - w as f32 / 2.0) * dx
-                    + ((py - y) as f32 - h as f32 / 2.0) * dy)
-                    / denom
-                    + 0.5;
-                let t = t.clamp(0.0, 1.0);
-                let mix = |a: u8, bch: u8| (a as f32 + (bch as f32 - a as f32) * t) as u8;
-                rgba_to_u32(Color {
-                    r: mix(from.r, to.r),
-                    g: mix(from.g, to.g),
-                    b: mix(from.b, to.b),
-                    a: mix(from.a, to.a),
-                })
-            });
-        } else if let Some(bg) = &b.styles.background_color {
-            if bg.a > 0 {
-                if radius > 0 {
-                    let color = rgba_to_u32(*bg);
-                    fill_rounded(fb, clip, x, y, w, h, radius, alpha, |_, _| color);
-                } else {
-                    fill_rect_clip(fb, clip, x, y, w, h, rgba_to_u32(*bg), alpha);
+        // Fragmented inline box: background and borders paint
+        // per line fragment (box-decoration-break: slice).
+        if !b.inline_fragments.is_empty() {
+            for frag in &b.inline_fragments {
+                let fx = x + (frag.x * sx) as i32;
+                let fy = y + (frag.y * sy) as i32;
+                let fw = (frag.w * sx) as i32;
+                let fh = (frag.h * sy) as i32;
+                if fw <= 0 || fh <= 0 {
+                    continue;
                 }
+                if let Some(bg) = &b.styles.background_color {
+                    if bg.a > 0 {
+                        fill_rect_clip(fb, clip, fx, fy, fw, fh, rgba_to_u32(*bg), alpha);
+                    }
+                }
+                paint_borders_masked(b, fb, clip, fx, fy, fw, fh, 0, alpha, scale, frag.sides);
             }
+        } else {
+            // Background: colour below image layers (first on top).
+            paint_background(b, fb, clip, x, y, w, h, radius, alpha, scale);
         }
-        // Borders.
-        paint_borders(b, fb, clip, x, y, w, h, radius, alpha, scale);
+        // Borders (fragmented boxes painted theirs above).
+        if b.inline_fragments.is_empty() {
+            paint_borders(b, fb, clip, x, y, w, h, radius, alpha, scale);
+        }
         // List marker.
-        if let Some(marker) = b.list_marker {
+        if let Some(marker) = &b.list_marker {
             let color = b.styles.color.map(rgba_to_u32).unwrap_or(0xFF000000);
             let marker_y = y + (b.padding.top * sy) as i32;
+            let marker_x = if b.styles.list_style_inside {
+                x + ((b.border.left + b.padding.left + b.marker_dx) * sx) as i32
+            } else {
+                x + (b.marker_dx * sx) as i32
+            };
             match marker {
                 ListMarker::Bullet => {
-                    fill_rect_clip(fb, clip, x + 4, marker_y + 6, 5, 5, color, alpha);
+                    // Disc/circle/square all paint as a small
+                    // square in the stub font world.
+                    fill_rect_clip(fb, clip, marker_x + 4, marker_y + 6, 5, 5, color, alpha);
                 }
                 ListMarker::Number(n) => {
                     let label = format!("{}.", n);
-                    render_text(fb, clip, &label, x, marker_y, b.styles.font_size * sy, color, alpha, false, false, 0.0);
+                    render_text(fb, clip, &label, marker_x, marker_y, b.styles.font_size * sy, color, alpha, false, false, 0.0);
+                }
+                ListMarker::Text(label, marker_color) => {
+                    let color = marker_color
+                        .map(rgba_to_u32)
+                        .unwrap_or(color);
+                    render_text(fb, clip, label, marker_x, marker_y, b.styles.font_size * sy, color, alpha, false, false, 0.0);
                 }
             }
         }
         // Image.
         if let Some(img) = &b.image {
-            blit_image(fb, clip, img, x, y, w, h, alpha, b.styles.object_fit_cover);
+            // Replaced content paints in the content box.
+            let cx = x + ((b.border.left + b.padding.left) * sx) as i32;
+            let cy = y + ((b.border.top + b.padding.top) * sy) as i32;
+            let cw = (b.content_width * sx) as i32;
+            let ch = (b.content_height * sy) as i32;
+            blit_image(fb, clip, img, cx, cy, cw.max(0), ch.max(0), alpha, b.styles.object_fit_cover);
         }
         // <video> native controls overlay (play/pause + seek
         // bar + time), geometry shared with the click
@@ -874,7 +1007,11 @@ fn render_box_inner(
         }
         // SVG.
         if let Some(svg) = &b.svg {
-            paint_svg_root(svg, b, fb, clip, x, y, w, h, alpha);
+            let cx = x + ((b.border.left + b.padding.left) * sx) as i32;
+            let cy = y + ((b.border.top + b.padding.top) * sy) as i32;
+            let cw = (b.content_width * sx) as i32;
+            let ch = (b.content_height * sy) as i32;
+            paint_svg_root(svg, b, fb, clip, cx, cy, cw.max(0), ch.max(0), alpha);
         }
         // Canvas 2D: replay recorded ops into the content box.
         if b.tag == "canvas" {
@@ -936,52 +1073,140 @@ fn render_box_inner(
     let scroll_container = |o: Overflow| {
         matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
     };
-    let clip_x = b.styles.overflow_x != Overflow::Visible
-        || scroll_container(b.styles.overflow_y);
-    let clip_y = b.styles.overflow_y != Overflow::Visible
-        || scroll_container(b.styles.overflow_x);
-    let child_clip = if clip_x || clip_y {
+    // overflow on a table box computes to visible (CSS2
+    // errata s.11.1.1b): no clipping, no scrollbar.
+    let is_table = b.tag == "table";
+    let clip_x = !is_table
+        && (b.styles.overflow_x != Overflow::Visible
+            || scroll_container(b.styles.overflow_y));
+    let clip_y = !is_table
+        && (b.styles.overflow_y != Overflow::Visible
+            || scroll_container(b.styles.overflow_x));
+    // This box's own overflow clip rect (padding box), per axis;
+    // an unclipped axis leaves the inherited bound in place, so
+    // the rect is applied against each inherited clip.
+    let own_clip = |base: Clip| -> Clip {
+        if !(clip_x || clip_y) {
+            return base;
+        }
         let px = x + (b.border.left * sx) as i32;
         let py = y + (b.border.top * sy) as i32;
         let pw = w - ((b.border.left + b.border.right) * sx) as i32;
         let ph = h - ((b.border.top + b.border.bottom) * sy) as i32;
-        clip.intersect(Clip {
-            x0: if clip_x { px } else { clip.x0 },
-            y0: if clip_y { py } else { clip.y0 },
-            x1: if clip_x { px + pw.max(0) } else { clip.x1 },
-            y1: if clip_y { py + ph.max(0) } else { clip.y1 },
+        base.intersect(Clip {
+            x0: if clip_x { px } else { base.x0 },
+            y0: if clip_y { py } else { base.y0 },
+            x1: if clip_x { px + pw.max(0) } else { base.x1 },
+            y1: if clip_y { py + ph.max(0) } else { base.y1 },
         })
-    } else {
-        clip
     };
+    let transformed = !b.styles.transform.is_identity();
+    let positioned = b.styles.position != Position::Static || transformed;
+    // `clip` here already includes any clip:rect() on this box,
+    // which clips all descendants. A positioned box is the
+    // containing block for abspos descendants, so their clip
+    // resets to this box's own clip (its overflow + clip rect),
+    // dropping overflow clips from above it; likewise a
+    // transformed box resets the fixed clip.
+    let rect_clip = clip_rect_clip.unwrap_or(clips.viewport);
+    let reset_base = own_clip(clips.viewport).intersect(rect_clip);
+    let child_clips = Clips {
+        flow: own_clip(clip),
+        abs: if positioned {
+            reset_base
+        } else {
+            own_clip(clips.abs).intersect(rect_clip)
+        },
+        fixed: if transformed {
+            reset_base
+        } else if clips.in_transformed {
+            own_clip(clips.fixed).intersect(rect_clip)
+        } else {
+            clips.fixed.intersect(rect_clip)
+        },
+        viewport: clips.viewport,
+        in_transformed: clips.in_transformed || transformed,
+    };
+    // Stacking context: positioned with z-index, opacity < 1,
+    // transform, or forced by the parent (root, flex/grid item
+    // with z-index). Inside one, positioned descendants paint
+    // in its layers; outside one they defer to the nearest
+    // stacking-context ancestor's queue.
+    let creates_sc = force_sc
+        || transformed
+        || b.styles.opacity < 1.0
+        || (positioned && !b.styles.z_auto);
+    let mut local_queue: Vec<Deferred> = Vec::new();
+    let queue: &mut Vec<Deferred> = if creates_sc { &mut local_queue } else { deferred };
+    let parent_is_flex_grid = matches!(
+        b.box_type,
+        BoxType::Flex | BoxType::InlineFlex | BoxType::Grid | BoxType::InlineGrid
+    );
     let mut order: Vec<usize> = (0..b.children.len()).collect();
-    order.sort_by_key(|&i| paint_layer(&b.children[i]));
+    order.sort_by_key(|&i| paint_layer(&b.children[i], parent_is_flex_grid));
     for &i in &order {
         let child = &b.children[i];
+        let mut child_path: Vec<usize> = Vec::with_capacity(path.len() + 1);
+        child_path.extend_from_slice(path);
+        child_path.push(i);
         // Child coordinates are relative to this box's border-box
         // origin, scaled by this box's transform scale.
-        render_box(
-            child,
-            fb,
-            offset_x + (b.x + b.visual_dx + origin_dx) * scale.0,
-            offset_y + (b.y + b.visual_dy + origin_dy) * scale.1,
-            child_clip,
-            alpha,
-            (sx, sy),
-            canvas,
-        );
+        let child_offset_x = offset_x + (b.x + b.visual_dx + origin_dx) * scale.0;
+        let child_offset_y = offset_y + (b.y + b.visual_dy + origin_dy) * scale.1;
+        let layer = paint_layer(child, parent_is_flex_grid);
+        let child_force_sc = parent_is_flex_grid && !child.styles.z_auto;
+        if layer.0 >= 2 {
+            // Positioned / stacking-context child: defer to the
+            // stacking-context queue (negative z-index children
+            // paint immediately, first among siblings — an
+            // approximation of painting below in-flow content).
+            queue.push(Deferred {
+                b: child,
+                offset_x: child_offset_x,
+                offset_y: child_offset_y,
+                clips: child_clips,
+                alpha,
+                scale: (sx, sy),
+                layer,
+                path: child_path,
+                force_sc: child_force_sc,
+            });
+        } else {
+            render_box(
+                child,
+                fb,
+                child_offset_x,
+                child_offset_y,
+                child_clips,
+                alpha,
+                (sx, sy),
+                canvas,
+                queue,
+                &child_path,
+                child_force_sc,
+            );
+        }
     }
-    // Scrollbars.
-    if !hidden {
+    // Scrollbars paint above in-flow content, below deferred
+    // positioned descendants of this stacking context.
+    if !hidden && b.tag != "table" {
         paint_scrollbars(b, fb, clip, x, y, w, h, alpha);
+    }
+    if creates_sc {
+        flush_deferred(&mut local_queue, fb, canvas);
     }
 }
 
-fn paint_layer(b: &LayoutBox) -> (i32, i32) {
+fn paint_layer(b: &LayoutBox, parent_is_flex_grid: bool) -> (i32, i32) {
     let positioned = b.styles.position != Position::Static || !b.styles.transform.is_identity();
-    if positioned && !b.styles.z_auto && b.styles.z_index < 0 {
+    // Flex/grid items with z-index and opacity < 1 boxes paint
+    // in the positioned layer even when static.
+    let layered = positioned
+        || b.styles.opacity < 1.0
+        || (parent_is_flex_grid && !b.styles.z_auto);
+    if layered && !b.styles.z_auto && b.styles.z_index < 0 {
         (0, b.styles.z_index)
-    } else if !positioned {
+    } else if !layered {
         (1, 0)
     } else if b.styles.z_auto || b.styles.z_index == 0 {
         (2, 0)
@@ -991,6 +1216,521 @@ fn paint_layer(b: &LayoutBox) -> (i32, i32) {
 }
 
 #[allow(clippy::too_many_arguments)]
+
+/// Resolve gradient stop positions to fractions: defaults
+/// (first 0, last 1, unpositioned runs spaced evenly) and
+/// monotonic clamping, per CSS Images. `line_len` converts
+/// length positions. Returns (fraction, colour) pairs.
+fn resolve_stops(stops: &[GradStop], line_len: f32, font_size: f32, fb: &Framebuffer) -> Vec<(f32, Color)> {
+    let mut pos: Vec<Option<f32>> = stops
+        .iter()
+        .map(|s| match &s.pos {
+            Some(GradPos::Fraction(f)) => Some(*f),
+            Some(GradPos::Length(raw)) => crate::browser::css::eval_length(
+                raw,
+                &crate::browser::css::LengthCtx {
+                    percent_basis: line_len,
+                    font_size,
+                    root_font_size: 16.0,
+                    viewport_width: fb.width as f32,
+                    viewport_height: fb.height as f32,
+                },
+            )
+            .map(|v| if line_len > 0.0 { v / line_len } else { 0.0 }),
+            None => None,
+        })
+        .collect();
+    if pos.is_empty() {
+        return Vec::new();
+    }
+    if pos[0].is_none() {
+        pos[0] = Some(0.0);
+    }
+    let last = pos.len() - 1;
+    if pos[last].is_none() {
+        pos[last] = Some(1.0);
+    }
+    // Space unpositioned runs evenly between positioned stops.
+    let mut i = 0usize;
+    while i < pos.len() {
+        if pos[i].is_some() {
+            i += 1;
+            continue;
+        }
+        let start = i - 1;
+        let mut end = i;
+        while end < pos.len() && pos[end].is_none() {
+            end += 1;
+        }
+        let (a, b) = (pos[start].unwrap(), pos[end].unwrap());
+        for (k, slot) in pos.iter_mut().enumerate().take(end).skip(i) {
+            *slot = Some(a + (b - a) * (k - start) as f32 / (end - start) as f32);
+        }
+        i = end;
+    }
+    let mut out: Vec<(f32, Color)> = Vec::new();
+    let mut prev = f32::NEG_INFINITY;
+    for (stop, p) in stops.iter().zip(pos.iter()) {
+        let p = p.unwrap_or(0.0).max(prev);
+        prev = p;
+        out.push((p, stop.color));
+    }
+    out
+}
+
+/// Sample resolved stops at t (premultiplied-alpha mixing).
+fn sample_stops(stops: &[(f32, Color)], mut t: f32, repeating: bool) -> u32 {
+    if stops.is_empty() {
+        return 0;
+    }
+    if stops.len() == 1 {
+        return rgba_to_u32(stops[0].1);
+    }
+    if repeating {
+        let first = stops.first().unwrap().0;
+        let last = stops.last().unwrap().0;
+        let period = last - first;
+        if period > 0.0001 {
+            t = first + rem_euclid_f32(t - first, period);
+        }
+    }
+    if t <= stops.first().unwrap().0 {
+        return rgba_to_u32(stops.first().unwrap().1);
+    }
+    if t >= stops.last().unwrap().0 {
+        return rgba_to_u32(stops.last().unwrap().1);
+    }
+    for pair in stops.windows(2) {
+        let (p0, c0) = pair[0];
+        let (p1, c1) = pair[1];
+        if t >= p0 && t <= p1 {
+            if p1 - p0 < 0.0001 {
+                return rgba_to_u32(c1);
+            }
+            let f = (t - p0) / (p1 - p0);
+            let mix = |a: u8, b: u8| -> f32 {
+                a as f32 + (b as f32 - a as f32) * f
+            };
+            let a = mix(c0.a, c1.a);
+            // Premultiply, mix, unpremultiply.
+            let chan = |x: u8, y: u8, ax: u8, ay: u8| -> u8 {
+                if a < 0.5 {
+                    return 0;
+                }
+                let v = (x as f32 * ax as f32
+                    + (y as f32 * ay as f32 - x as f32 * ax as f32) * f)
+                    / a;
+                v.clamp(0.0, 255.0) as u8
+            };
+            return rgba_to_u32(Color {
+                r: chan(c0.r, c1.r, c0.a, c1.a),
+                g: chan(c0.g, c1.g, c0.a, c1.a),
+                b: chan(c0.b, c1.b, c0.a, c1.a),
+                a: a.clamp(0.0, 255.0) as u8,
+            });
+        }
+    }
+    rgba_to_u32(stops.last().unwrap().1)
+}
+
+fn bg_eval(raw: &str, basis: f32, font_size: f32, fb: &Framebuffer) -> f32 {
+    crate::browser::css::eval_length(
+        raw,
+        &crate::browser::css::LengthCtx {
+            percent_basis: basis,
+            font_size,
+            root_font_size: 16.0,
+            viewport_width: fb.width as f32,
+            viewport_height: fb.height as f32,
+        },
+    )
+    .unwrap_or(0.0)
+}
+
+/// background-position offset within the origin area.
+fn bg_pos_offset(pos: &BgPos, area: f32, img: f32, font_size: f32, fb: &Framebuffer) -> f32 {
+    match pos {
+        BgPos::Fraction(f) => (area - img) * f,
+        BgPos::Length(raw) => bg_eval(raw, area, font_size, fb),
+        BgPos::FromEnd(raw) => area - img - bg_eval(raw, area, font_size, fb),
+    }
+}
+
+/// Gradient-centre coordinate within the image area.
+fn bg_centre(pos: &BgPos, area: f32, font_size: f32, fb: &Framebuffer) -> f32 {
+    match pos {
+        BgPos::Fraction(f) => area * f,
+        BgPos::Length(raw) => bg_eval(raw, area, font_size, fb),
+        BgPos::FromEnd(raw) => area - bg_eval(raw, area, font_size, fb),
+    }
+}
+
+/// Map a coordinate (relative to the first tile's origin) into
+/// a tile, honouring repeat mode. `clip_len`/`clip_start`
+/// describe the clip rect along this axis relative to the same
+/// origin, for space distribution. None = gap / outside.
+fn bg_tile_coord(
+    v: f32,
+    img: f32,
+    mode: BgRepeat,
+    clip_start: f32,
+    clip_len: f32,
+) -> Option<f32> {
+    if img <= 0.0 {
+        return None;
+    }
+    match mode {
+        BgRepeat::NoRepeat => {
+            if (0.0..img).contains(&v) {
+                Some(v)
+            } else {
+                None
+            }
+        }
+        BgRepeat::Repeat | BgRepeat::Round => Some(rem_euclid_f32(v, img)),
+        BgRepeat::Space => {
+            if clip_len <= img {
+                return if (0.0..img).contains(&v) { Some(v) } else { None };
+            }
+            let n = floor_f32(clip_len / img).max(1.0);
+            if n < 2.0 {
+                // One tile, centred by position (already in v).
+                return if (0.0..img).contains(&v) { Some(v) } else { None };
+            }
+            let gap = (clip_len - n * img) / (n - 1.0);
+            let rel = v - clip_start;
+            if rel < 0.0 || rel >= clip_len {
+                return None;
+            }
+            let period = img + gap;
+            let local = rem_euclid_f32(rel, period);
+            if local < img {
+                Some(local)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_background(
+    b: &LayoutBox,
+    fb: &mut Framebuffer,
+    clip: Clip,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    alpha: u32,
+    scale: (f32, f32),
+) {
+    let (sx, sy) = scale;
+    let border = (
+        (b.border.left * sx) as i32,
+        (b.border.top * sy) as i32,
+        (b.border.right * sx) as i32,
+        (b.border.bottom * sy) as i32,
+    );
+    let padding = (
+        (b.padding.left * sx) as i32,
+        (b.padding.top * sy) as i32,
+        (b.padding.right * sx) as i32,
+        (b.padding.bottom * sy) as i32,
+    );
+    // (x, y, w, h, radius) for each background box.
+    let box_rect = |which: BgBox| -> (i32, i32, i32, i32, i32) {
+        match which {
+            BgBox::Border | BgBox::Text => (x, y, w, h, radius),
+            BgBox::Padding => (
+                x + border.0,
+                y + border.1,
+                (w - border.0 - border.2).max(0),
+                (h - border.1 - border.3).max(0),
+                (radius - border.0.max(border.1)).max(0),
+            ),
+            BgBox::Content => (
+                x + border.0 + padding.0,
+                y + border.1 + padding.1,
+                (w - border.0 - border.2 - padding.0 - padding.2).max(0),
+                (h - border.1 - border.3 - padding.1 - padding.3).max(0),
+                (radius - border.0.max(border.1) - padding.0.max(padding.1)).max(0),
+            ),
+        }
+    };
+    // Colour first, clipped by the final layer's clip box.
+    if let Some(bg) = &b.styles.background_color {
+        if bg.a > 0 {
+            let clip_box = b
+                .styles
+                .background_layers
+                .last()
+                .map(|l| l.clip)
+                .unwrap_or(BgBox::Border);
+            let (cx, cy, cw, ch, cr) = box_rect(clip_box);
+            let color = rgba_to_u32(*bg);
+            if cr > 0 {
+                fill_rounded(fb, clip, cx, cy, cw, ch, cr, alpha, |_, _| color);
+            } else {
+                fill_rect_clip(fb, clip, cx, cy, cw, ch, color, alpha);
+            }
+        }
+    }
+    let font_size = b.styles.font_size * sy;
+    // Layers paint bottom-first: last layer first.
+    for layer in b.styles.background_layers.iter().rev() {
+        if !layer.has_image() {
+            continue;
+        }
+        paint_bg_layer(b, layer, fb, clip, &box_rect, font_size, alpha);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_bg_layer(
+    b: &LayoutBox,
+    layer: &BgLayer,
+    fb: &mut Framebuffer,
+    clip: Clip,
+    box_rect: &dyn Fn(BgBox) -> (i32, i32, i32, i32, i32),
+    font_size: f32,
+    alpha: u32,
+) {
+    let (ox, oy, ow, oh, _) = box_rect(layer.origin);
+    let (cx, cy, cw, ch, cr) = box_rect(layer.clip);
+    if ow <= 0 || oh <= 0 || cw <= 0 || ch <= 0 {
+        return;
+    }
+    // Intrinsic size (url images only; gradients have none).
+    let intrinsic: Option<(f32, f32)> = match &layer.image {
+        BgImage::Url(Some(img)) => Some((
+            img.intrinsic_width.unwrap_or(img.width as f32),
+            img.intrinsic_height.unwrap_or(img.height as f32),
+        )),
+        _ => None,
+    };
+    let (mut img_w, mut img_h) = match &layer.size {
+        BgSize::Auto => intrinsic.unwrap_or((ow as f32, oh as f32)),
+        BgSize::Cover | BgSize::Contain => {
+            let (iw, ih) = intrinsic.unwrap_or((ow as f32, oh as f32));
+            if iw <= 0.0 || ih <= 0.0 {
+                (ow as f32, oh as f32)
+            } else {
+                let scale = if matches!(layer.size, BgSize::Cover) {
+                    (ow as f32 / iw).max(oh as f32 / ih)
+                } else {
+                    (ow as f32 / iw).min(oh as f32 / ih)
+                };
+                (iw * scale, ih * scale)
+            }
+        }
+        BgSize::Explicit(w_raw, h_raw) => {
+            let ew = w_raw
+                .as_ref()
+                .map(|r| bg_eval(r, ow as f32, font_size, fb));
+            let eh = h_raw
+                .as_ref()
+                .map(|r| bg_eval(r, oh as f32, font_size, fb));
+            match (ew, eh, intrinsic) {
+                (Some(w), Some(h), _) => (w, h),
+                (Some(w), None, Some((iw, ih))) if iw > 0.0 => (w, w * ih / iw),
+                (None, Some(h), Some((iw, ih))) if ih > 0.0 => (h * iw / ih, h),
+                (Some(w), None, None) => (w, oh as f32),
+                (None, Some(h), None) => (ow as f32, h),
+                _ => intrinsic.unwrap_or((ow as f32, oh as f32)),
+            }
+        }
+    };
+    if img_w <= 0.0 || img_h <= 0.0 {
+        return;
+    }
+    // background-repeat: round rescales tiles to whole counts.
+    if layer.repeat.0 == BgRepeat::Round {
+        let n = round_f32(cw as f32 / img_w).max(1.0);
+        img_w = cw as f32 / n;
+    }
+    if layer.repeat.1 == BgRepeat::Round {
+        let n = round_f32(ch as f32 / img_h).max(1.0);
+        img_h = ch as f32 / n;
+    }
+    let pos_x = ox as f32
+        + bg_pos_offset(&layer.position.0, ow as f32, img_w, font_size, fb);
+    let pos_y = oy as f32
+        + bg_pos_offset(&layer.position.1, oh as f32, img_h, font_size, fb);
+    let repeat = layer.repeat;
+    let clip_start_x = cx as f32 - pos_x;
+    let clip_start_y = cy as f32 - pos_y;
+
+    // Pre-resolve gradient stops / geometry outside the
+    // per-pixel closure.
+    enum Paint {
+        Linear { stops: Vec<(f32, Color)>, repeating: bool, dx: f32, dy: f32, len: f32 },
+        Radial { stops: Vec<(f32, Color)>, repeating: bool, cx: f32, cy: f32, rx: f32, ry: f32 },
+        Conic { stops: Vec<(f32, Color)>, repeating: bool, cx: f32, cy: f32, from: f32 },
+        Image(alloc::sync::Arc<crate::browser::image::Image>),
+        Nothing,
+    }
+    let paint = match &layer.image {
+        BgImage::Linear(g) => {
+            let angle = match g.corner {
+                Some((dx, dy)) => {
+                    // Magic corners: gradient line perpendicular
+                    // to the line joining the adjacent corners.
+                    let a = atan2_f32(dy.abs() * img_w, dx.abs() * img_h);
+                    let base = a * 180.0 / core::f32::consts::PI;
+                    match (dx > 0.0, dy > 0.0) {
+                        (true, false) => base,
+                        (true, true) => 180.0 - base,
+                        (false, true) => 180.0 + base,
+                        (false, false) => 360.0 - base,
+                    }
+                }
+                None => g.angle,
+            };
+            let rad = angle * core::f32::consts::PI / 180.0;
+            let dx = sin_f32(rad);
+            let dy = -cos_f32(rad);
+            let len = (img_w * dx.abs() + img_h * dy.abs()).max(1.0);
+            Paint::Linear {
+                stops: resolve_stops(&g.stops, len, font_size, fb),
+                repeating: g.repeating,
+                dx,
+                dy,
+                len,
+            }
+        }
+        BgImage::Radial(g) => {
+            let ccx = bg_centre(&g.pos.0, img_w, font_size, fb);
+            let ccy = bg_centre(&g.pos.1, img_h, font_size, fb);
+            let (rx, ry) = if let Some((rw, rh)) = &g.radii {
+                let rx = bg_eval(rw, img_w, font_size, fb);
+                let ry = rh
+                    .as_ref()
+                    .map(|r| bg_eval(r, img_h, font_size, fb))
+                    .unwrap_or(rx);
+                (rx, ry)
+            } else {
+                let left = ccx.abs();
+                let right = (img_w - ccx).abs();
+                let top = ccy.abs();
+                let bottom = (img_h - ccy).abs();
+                match (g.circle, g.size) {
+                    (true, RadialSize::ClosestSide) => {
+                        let r = left.min(right).min(top).min(bottom);
+                        (r, r)
+                    }
+                    (true, RadialSize::FarthestSide) => {
+                        let r = left.max(right).max(top).max(bottom);
+                        (r, r)
+                    }
+                    (true, RadialSize::ClosestCorner) => {
+                        let r = sqrt_f32(
+                            left.min(right) * left.min(right)
+                                + top.min(bottom) * top.min(bottom),
+                        );
+                        (r, r)
+                    }
+                    (true, RadialSize::FarthestCorner) => {
+                        let r = sqrt_f32(
+                            left.max(right) * left.max(right)
+                                + top.max(bottom) * top.max(bottom),
+                        );
+                        (r, r)
+                    }
+                    (false, RadialSize::ClosestSide) => {
+                        (left.min(right), top.min(bottom))
+                    }
+                    (false, RadialSize::FarthestSide) => {
+                        (left.max(right), top.max(bottom))
+                    }
+                    (false, RadialSize::ClosestCorner) => {
+                        let (sx, sy) = (left.min(right), top.min(bottom));
+                        (sx * 1.41421, sy * 1.41421)
+                    }
+                    (false, RadialSize::FarthestCorner) => {
+                        let (sx, sy) = (left.max(right), top.max(bottom));
+                        (sx * 1.41421, sy * 1.41421)
+                    }
+                }
+            };
+            Paint::Radial {
+                stops: resolve_stops(&g.stops, rx.max(1.0), font_size, fb),
+                repeating: g.repeating,
+                cx: ccx,
+                cy: ccy,
+                rx: rx.max(0.01),
+                ry: ry.max(0.01),
+            }
+        }
+        BgImage::Conic(g) => Paint::Conic {
+            stops: resolve_stops(&g.stops, 1.0, font_size, fb),
+            repeating: g.repeating,
+            cx: bg_centre(&g.pos.0, img_w, font_size, fb),
+            cy: bg_centre(&g.pos.1, img_h, font_size, fb),
+            from: g.from_angle,
+        },
+        BgImage::Url(Some(img)) => Paint::Image(img.clone()),
+        _ => Paint::Nothing,
+    };
+    if matches!(paint, Paint::Nothing) {
+        return;
+    }
+    let _ = b;
+    fill_rounded(fb, clip, cx, cy, cw, ch, cr, alpha, |px, py| {
+        let lx = match bg_tile_coord(
+            px as f32 + 0.5 - pos_x,
+            img_w,
+            repeat.0,
+            clip_start_x,
+            cw as f32,
+        ) {
+            Some(v) => v,
+            None => return 0,
+        };
+        let ly = match bg_tile_coord(
+            py as f32 + 0.5 - pos_y,
+            img_h,
+            repeat.1,
+            clip_start_y,
+            ch as f32,
+        ) {
+            Some(v) => v,
+            None => return 0,
+        };
+        match &paint {
+            Paint::Linear { stops, repeating, dx, dy, len } => {
+                let t = ((lx - img_w / 2.0) * dx + (ly - img_h / 2.0) * dy)
+                    / len
+                    + 0.5;
+                sample_stops(stops, t, *repeating)
+            }
+            Paint::Radial { stops, repeating, cx, cy, rx, ry } => {
+                let nx = (lx - cx) / rx;
+                let ny = (ly - cy) / ry;
+                sample_stops(stops, sqrt_f32(nx * nx + ny * ny), *repeating)
+            }
+            Paint::Conic { stops, repeating, cx, cy, from } => {
+                let ang = atan2_f32(lx - cx, -(ly - cy)) * 180.0
+                    / core::f32::consts::PI;
+                let t = rem_euclid_f32(ang - from, 360.0) / 360.0;
+                sample_stops(stops, t, *repeating)
+            }
+            Paint::Image(img) => {
+                if img.width == 0 || img.height == 0 {
+                    return 0;
+                }
+                let sx = ((lx / img_w * img.width as f32) as u32)
+                    .min(img.width - 1) as usize;
+                let sy = ((ly / img_h * img.height as f32) as u32)
+                    .min(img.height - 1) as usize;
+                img.pixels[sy * img.width as usize + sx]
+            }
+            Paint::Nothing => 0,
+        }
+    });
+}
+
 fn paint_borders(
     b: &LayoutBox,
     fb: &mut Framebuffer,
@@ -1002,6 +1742,23 @@ fn paint_borders(
     radius: i32,
     alpha: u32,
     scale: (f32, f32),
+) {
+    paint_borders_masked(b, fb, clip, x, y, w, h, radius, alpha, scale, [true; 4])
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_borders_masked(
+    b: &LayoutBox,
+    fb: &mut Framebuffer,
+    clip: Clip,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    radius: i32,
+    alpha: u32,
+    scale: (f32, f32),
+    sides: [bool; 4],
 ) {
     let widths = [
         (b.border.top * scale.1) as i32,
@@ -1041,6 +1798,9 @@ fn paint_borders(
         return;
     }
     for side in 0..4 {
+        if !sides[side] {
+            continue;
+        }
         let bw = widths[side];
         if bw <= 0 {
             continue;
@@ -1180,8 +1940,24 @@ fn paint_scrollbars(
 ) {
     let track = rgb_to_u32(240, 240, 240);
     let thumb = rgb_to_u32(180, 180, 180);
-    if matches!(b.styles.overflow_y, Overflow::Scroll | Overflow::Auto)
-        && b.scroll_height > b.content_height + 1.0
+    // Computed overflow: a visible/clip axis computes to
+    // auto/hidden when the other axis is a scroll-container
+    // value, so it can gain a scrollbar too. overflow:scroll
+    // always shows its scrollbar; auto only on overflow.
+    let scroll_container = |o: Overflow| {
+        matches!(o, Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
+    };
+    let computed = |axis: Overflow, other: Overflow| {
+        if matches!(axis, Overflow::Visible | Overflow::Clip) && scroll_container(other) {
+            Overflow::Auto
+        } else {
+            axis
+        }
+    };
+    let overflow_x = computed(b.styles.overflow_x, b.styles.overflow_y);
+    let overflow_y = computed(b.styles.overflow_y, b.styles.overflow_x);
+    if (overflow_y == Overflow::Scroll
+        || (overflow_y == Overflow::Auto && b.scroll_height > b.content_height + 1.0))
         && h > 16
     {
         let bar_w = 10;
@@ -1190,8 +1966,8 @@ fn paint_scrollbars(
         let thumb_h = ((h as f32 * ratio) as i32).max(16);
         fill_rect_clip(fb, clip, x + w - bar_w + 1, y + 1, bar_w - 2, thumb_h, thumb, alpha);
     }
-    if matches!(b.styles.overflow_x, Overflow::Scroll | Overflow::Auto)
-        && b.scroll_width > b.content_width + 1.0
+    if (overflow_x == Overflow::Scroll
+        || (overflow_x == Overflow::Auto && b.scroll_width > b.content_width + 1.0))
         && w > 16
     {
         let bar_h = 10;
@@ -1205,6 +1981,131 @@ fn paint_scrollbars(
 // ---------------------------------------------------------------------
 // Text + controls + images
 // ---------------------------------------------------------------------
+
+/// Vertical text: glyphs advance along the inline axis
+/// (top-to-bottom, or bottom-to-top for rtl / sideways-lr).
+/// Upright orientation stacks glyphs unrotated; otherwise
+/// Latin glyphs are rotated 90 degrees (clockwise for
+/// top-to-bottom, counter-clockwise for bottom-to-top) by
+/// sampling the horizontal glyph rendering into a scratch
+/// strip and blitting it rotated. CJK glyphs stay upright.
+#[allow(clippy::too_many_arguments)]
+fn paint_vertical_text(
+    b: &LayoutBox,
+    text: &str,
+    fb: &mut Framebuffer,
+    clip: Clip,
+    x: i32,
+    y: i32,
+    alpha: u32,
+    scale: (f32, f32),
+    color: u32,
+) {
+    let font_size = b.styles.font_size * scale.1;
+    let bottom_to_top = b.styles.inline_bottom_to_top();
+    let upright_all = b.styles.text_orientation_upright
+        || matches!(b.styles.writing_mode, WritingMode::SidewaysRl | WritingMode::SidewaysLr)
+            && b.styles.text_orientation_upright;
+    let box_h = (b.height * scale.1) as i32;
+    let mut offset = 0.0f32;
+    for ch in text.chars() {
+        let adv = crate::browser::layout::measure_text_width(
+            &alloc::string::String::from(ch), font_size)
+            + b.styles.letter_spacing * scale.0;
+        let cjk = matches!(ch as u32,
+            0x1100..=0x11FF | 0x2E80..=0x9FFF | 0xA000..=0xA4FF
+            | 0xAC00..=0xD7AF | 0xF900..=0xFAFF | 0xFE30..=0xFE6F
+            | 0xFF00..=0xFF60 | 0x20000..=0x2FA1F);
+        let gy = if bottom_to_top {
+            y + box_h - (offset + adv) as i32
+        } else {
+            y + offset as i32
+        };
+        if ch != ' ' {
+            if upright_all || cjk {
+                // Upright glyph centred in the line thickness;
+                // advance is the em box for CJK/upright.
+                let em = font_size as i32;
+                let gx = x + ((b.width * scale.0) as i32 - em).max(0) / 2;
+                let gy2 = if bottom_to_top {
+                    y + box_h - offset as i32 - em
+                } else {
+                    y + offset as i32
+                };
+                render_char(
+                    fb, clip, ch, gx, gy2,
+                    (font_size * 0.6) as i32, (font_size * 1.2) as i32,
+                    color, alpha, b.styles.font_style_italic);
+                if b.styles.font_weight == FontWeight::Bold {
+                    render_char(
+                        fb, clip, ch, gx + 1, gy2,
+                        (font_size * 0.6) as i32,
+                        (font_size * 1.2) as i32,
+                        color, alpha, b.styles.font_style_italic);
+                }
+            } else {
+                // Rotated glyph: render horizontally into a
+                // scratch buffer, then blit rotated 90deg.
+                let gw = (ceil_f32(adv) as i32).max(1);
+                let gh = ceil_f32(font_size * 1.2) as i32;
+                let mut scratch = Framebuffer::new(
+                    gw.max(1) as u32, gh.max(1) as u32);
+                for px in scratch.data.iter_mut() {
+                    *px = 0;
+                }
+                let sclip = Clip { x0: 0, y0: 0, x1: gw, y1: gh };
+                render_char(
+                    &mut scratch, sclip, ch, 0, 0,
+                    (font_size * 0.6) as i32, gh,
+                    color, 255, b.styles.font_style_italic);
+                if b.styles.font_weight == FontWeight::Bold {
+                    render_char(
+                        &mut scratch, sclip, ch, 1, 0,
+                        (font_size * 0.6) as i32, gh,
+                        color, 255, b.styles.font_style_italic);
+                }
+                // Rotated strip is gh wide, gw tall, centred
+                // across the line thickness.
+                let strip_x = x
+                    + ((b.width * scale.0) as i32 - gh).max(0) / 2;
+                for row in 0..gh {
+                    for col in 0..gw {
+                        let px = scratch.data
+                            [(row * gw + col) as usize];
+                        if px >> 24 == 0 {
+                            continue;
+                        }
+                        let (dx, dy) = if bottom_to_top {
+                            // Counter-clockwise.
+                            (strip_x + row, gy + gw - 1 - col)
+                        } else {
+                            // Clockwise.
+                            (strip_x + gh - 1 - row, gy + col)
+                        };
+                        if clip.contains(dx, dy) {
+                            fb.blend_pixel(dx, dy, px, alpha);
+                        }
+                    }
+                }
+            }
+        }
+        offset += if upright_all || cjk {
+            font_size + b.styles.letter_spacing * scale.0
+        } else {
+            adv
+        };
+    }
+    // Underline runs along the inline axis at the line edge.
+    if b.styles.text_underline || b.is_link {
+        let ux = if b.styles.block_rtl() {
+            x + 1
+        } else {
+            x + (b.width * scale.0) as i32 - 2
+        };
+        fill_rect_clip(
+            fb, clip, ux, y, 1, box_h.max(0), color, alpha);
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn paint_text_box(
@@ -1226,6 +2127,10 @@ fn paint_text_box(
     } else {
         b.styles.color.map(rgba_to_u32).unwrap_or(0xFF000000)
     };
+    if b.styles.writing_mode != WritingMode::HorizontalTb {
+        paint_vertical_text(b, text, fb, clip, x, y, alpha, scale, color);
+        return;
+    }
     // text-overflow: ellipsis when the run overflows its box and
     // the box clips.
     let mut display: String = String::from(text);
