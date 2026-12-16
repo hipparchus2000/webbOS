@@ -399,7 +399,9 @@ fn save(jobs: &[Job]) -> bool {
             esc(&j.last_result),
         ));
     }
-    crate::fs::boot_disk::write_file(JOBS_PATH, out.as_bytes())
+    crate::platform::permissions::with_system_broker(|| {
+        crate::fs::boot_disk::write_file(JOBS_PATH, out.as_bytes())
+    })
 }
 
 fn ensure_loaded(guard: &mut Option<Vec<Job>>) -> &mut Vec<Job> {
@@ -409,6 +411,29 @@ fn ensure_loaded(guard: &mut Option<Vec<Job>>) -> &mut Vec<Job> {
         *guard = Some(jobs);
     }
     guard.as_mut().unwrap()
+}
+
+/// After a backup restore: drop the cached jobs, reload from
+/// disk, re-anchor next_run so overdue jobs do not fire
+/// immediately, and disable past one-offs.
+pub fn reload_after_restore() {
+    let mut guard = JOBS.lock();
+    *guard = None;
+    let jobs = ensure_loaded(&mut guard);
+    let now = crate::drivers::timer::wall_clock_unix().unwrap_or(0);
+    if now > 0 {
+        for job in jobs.iter_mut() {
+            match job.schedule.next_after(now) {
+                Some(next) => job.next_run = next,
+                None => {
+                    job.enabled = false;
+                    job.next_run = 0;
+                }
+            }
+        }
+        save(jobs);
+    }
+    println!("[jobs] reloaded after restore ({} job(s), re-anchored)", jobs.len());
 }
 
 pub fn list_jobs() -> Vec<Job> {

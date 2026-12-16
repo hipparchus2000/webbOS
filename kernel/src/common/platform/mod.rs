@@ -9,6 +9,7 @@
 //! bounded (clipboard cap, spool cap, parse caps) and fails closed.
 
 pub mod appstore;
+pub mod backup;
 pub mod bluetooth;
 pub mod bundle1;
 pub mod sbc;
@@ -17,6 +18,7 @@ pub mod i18n_table;
 pub mod fixtures;
 pub mod fixtures76;
 pub mod pdf;
+pub mod permissions;
 pub mod revocation;
 pub mod vault;
 
@@ -1369,6 +1371,9 @@ pub fn selftest() {
     pass += p;
     fail += f;
     let (p, f) = bundle1::selftest();
+    pass += p;
+    fail += f;
+    let (p, f) = permissions::selftest();
     pass += p;
     fail += f;
 

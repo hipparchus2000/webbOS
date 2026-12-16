@@ -98,6 +98,12 @@ pub struct Request {
     /// nor store cookies — they are not browsing, and a responder
     /// has no business tracking the client.
     pub no_cookies: bool,
+    /// App principal for the network broker (permissions).
+    /// None = native system service (sync, revocation, OTA),
+    /// which is not an HTML app and keeps its own policy.
+    pub principal: Option<crate::platform::permissions::Principal>,
+    /// True only for a user-initiated top-level navigation.
+    pub user_navigation: bool,
 }
 
 impl Request {
@@ -112,6 +118,8 @@ impl Request {
             initiator: None,
             top_level: true,
             no_cookies: false,
+            principal: None,
+            user_navigation: false,
         })
     }
 
@@ -126,6 +134,8 @@ impl Request {
             initiator: None,
             top_level: true,
             no_cookies: false,
+            principal: None,
+            user_navigation: false,
         };
         req.header("Content-Type", "application/x-www-form-urlencoded");
         Ok(req)
@@ -587,14 +597,37 @@ impl Client {
         // forbidden header) and recompute it for this hop's URL,
         // so cookies set on a 302 are sent on the follow-up and
         // never leak to a different host/path/scheme.
+        // Network broker: every hop, including redirects, is
+        // re-checked against the app principal.
+        if let Some(principal) = &req.principal {
+            let url = alloc::format!("{}", req.url);
+            if let Err(e) = crate::platform::permissions::check_network(
+                principal,
+                &url,
+                req.user_navigation,
+            ) {
+                println!("[http] blocked by app permissions: {}", e);
+                return Err(HttpError::ConnectionFailed);
+            }
+            if crate::platform::permissions::record_network(principal, &req.url.host, 0).is_err() {
+                println!("[http] network rate/quota exceeded for {}", principal.app_id);
+                return Err(HttpError::ConnectionFailed);
+            }
+        }
         let mut effective = req.clone();
         effective
             .headers
             .retain(|k, _| !k.eq_ignore_ascii_case("cookie"));
+        let partition = effective
+            .principal
+            .as_ref()
+            .map(|p| p.storage_partition())
+            .unwrap_or_else(|| String::from("browser"));
         let ctx = cookies::RequestContext {
             initiator: effective.initiator.as_deref(),
             top_level: effective.top_level,
             method_safe: matches!(effective.method, Method::Get | Method::Head),
+            partition: &partition,
         };
         if !effective.no_cookies {
             if let Some(cookie) = cookies::header_for(&effective.url, &ctx) {
@@ -612,6 +645,19 @@ impl Client {
     fn request_http(&self, req: &Request, depth: u32) -> Result<Response, HttpError> {
         // Resolve host
         let ip = resolve_host(&req.url.host)?;
+        if let Some(principal) = &req.principal {
+            if crate::platform::permissions::check_resolved_ip(
+                principal,
+                &req.url.host,
+                *ip.as_bytes(),
+                req.user_navigation,
+            )
+            .is_err()
+            {
+                println!("[http] {} resolved to a private address — blocked", req.url.host);
+                return Err(HttpError::ConnectionFailed);
+            }
+        }
         
         // Create socket
         let fd = socket::socket(SocketDomain::Inet, SocketType::Stream, SocketProtocol::Tcp)
@@ -645,7 +691,17 @@ impl Client {
         let (response, _) = Response::parse(&response_data)?;
         // Stage 72: store cookies even on redirect responses,
         // before following the redirect.
-        if !req.no_cookies { cookies::store_from_response(&req.url, &response.set_cookies); }
+        if let Some(principal) = &req.principal {
+            crate::platform::permissions::record_network_bytes(principal, response.body.len() as u64);
+        }
+        if !req.no_cookies {
+            let partition = req
+                .principal
+                .as_ref()
+                .map(|p| p.storage_partition())
+                .unwrap_or_else(|| String::from("browser"));
+            cookies::store_from_response(&req.url, &response.set_cookies, &partition);
+        }
 
         // Handle redirects: resolve the Location against the
         // request URL (TK-08) — a relative Location is not a URL.
@@ -668,6 +724,8 @@ impl Client {
                     initiator: redirect_initiator(req, &url),
                     top_level: req.top_level,
                     no_cookies: req.no_cookies,
+                    principal: req.principal.clone(),
+                    user_navigation: req.user_navigation,
                     url,
                     headers,
                     body,
@@ -723,7 +781,17 @@ impl Client {
         // request_depth — a redirect to an https: URL re-enters here,
         // a redirect to http: is server-directed, not a fallback).
         let (response, _) = Response::parse(&response_data)?;
-        if !req.no_cookies { cookies::store_from_response(&req.url, &response.set_cookies); }
+        if let Some(principal) = &req.principal {
+            crate::platform::permissions::record_network_bytes(principal, response.body.len() as u64);
+        }
+        if !req.no_cookies {
+            let partition = req
+                .principal
+                .as_ref()
+                .map(|p| p.storage_partition())
+                .unwrap_or_else(|| String::from("browser"));
+            cookies::store_from_response(&req.url, &response.set_cookies, &partition);
+        }
 
         if self.follow_redirects && is_redirect(response.status) {
             if let Some(location) = response.headers.get("location") {
@@ -742,6 +810,8 @@ impl Client {
                     initiator: redirect_initiator(req, &url),
                     top_level: req.top_level,
                     no_cookies: req.no_cookies,
+                    principal: req.principal.clone(),
+                    user_navigation: req.user_navigation,
                     url,
                     headers,
                     body,

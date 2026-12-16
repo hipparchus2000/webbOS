@@ -38,6 +38,15 @@ Launch apps: Unit Converter, Tip Splitter, Password
 Generator, Pomodoro Timer, Habit Tracker, Shopping List,
 Dice Roller, Metronome, Colour Picker, Morse Code.
 
+Declared permissions are enforceable capability names
+(`storage.private`, `notifications`, `audio.playback`,
+`network.none`, …) enforced by the app-permissions sandbox —
+see [docs/PERMISSIONS.md](PERMISSIONS.md). Dangerous
+permissions prompt just in time (Settings → Apps); updates
+that add dangerous permissions refuse until
+`store install <id> approve`; remove revokes grants and
+clears private data/cache/storage.
+
 Catalog signing (Bundle 1, docs/BUNDLE1.md §2): provision
 `/STOREKEY.TXT` (ECDSA P-256 public key, separate from the
 OTA key) and `/STORE/CATALOG.TXT` must carry a valid

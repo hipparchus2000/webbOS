@@ -1258,6 +1258,8 @@ impl DesktopUI {
                 self.app_toolbar_button(driver, x, y, 0, "Jobs");
                 self.app_toolbar_button(driver, x, y, 1, "General");
                 self.app_toolbar_button(driver, x, y, 2, "Bluetooth");
+                self.app_toolbar_button(driver, x, y, 3, "Apps");
+                self.app_toolbar_button(driver, x, y, 4, "Backup");
                 driver.draw_text_prop(&crate::scheduler::clock_status(), x + 290, y + 44, 0xFF666666, 1);
                 let btn = |driver: &mut VesaDriver, bx: i32, by: i32, bw: i32, label: &str, active: bool| {
                     let bg = if active { 0xFFCCE5FF } else { 0xFFE0E0E0 };
@@ -1390,7 +1392,7 @@ impl DesktopUI {
                         driver.draw_text_prop(&line, x + 12, iy, 0xFF666666, 1);
                         iy += 18;
                     }
-                } else {
+                } else if app.set_tab == 2 {
                     // Bluetooth tab: A2DP speakers/headphones.
                     // Real controller/device state; in QEMU (no
                     // dongle model) this honestly shows absent.
@@ -1424,6 +1426,61 @@ impl DesktopUI {
                         "Pairing: Just Works / PIN 0000. Link keys are RAM-only (re-pair after reboot).",
                         "Pi onboard Bluetooth (UART) is not wired yet - use a USB dongle.",
                         "Serial: bluetooth scan | connect [AA:BB:CC:DD:EE:FF] | tone | test",
+                    ] {
+                        driver.draw_text_prop(line, x + 12, iy, 0xFF666666, 1);
+                        iy += 20;
+                    }
+                } else if app.set_tab == 3 {
+                    // Apps tab: permissions, prompts, storage, network.
+                    driver.draw_text_prop(
+                        "App permissions - first-party apps are pre-granted; other apps ask just in time",
+                        x + 12, y + 76, palette::text_black(), 1);
+                    let lines = crate::platform::permissions::settings_lines_cached();
+                    let mut ly = y + 98;
+                    for line in lines.iter().take(8) {
+                        let shown: String = line.chars().take(94).collect();
+                        driver.draw_text_prop(&shown, x + 12, ly, palette::text_black(), 1);
+                        ly += 20;
+                    }
+                    let prompts = crate::platform::permissions::pending_prompts();
+                    if prompts.is_empty() {
+                        driver.draw_text_prop("No pending permission requests.",
+                            x + 12, y + 240, 0xFF666666, 1);
+                    } else {
+                        let q = &prompts[0];
+                        driver.draw_text_prop(
+                            &format!("{} wants to {}", q.principal.name,
+                                crate::platform::permissions::describe_capability(&q.capability)),
+                            x + 12, y + 240, palette::text_black(), 1);
+                        for (i, label) in ["Allow once", "While using", "Always", "Deny"].iter().enumerate() {
+                            btn(driver, x + 12 + i as i32 * 120, y + 268, 110, label, false);
+                        }
+                    }
+                    let mut iy = y + 312;
+                    for line in [
+                        "Revoke / clear data / uninstall: serial 'permissions' and 'store remove <id>'.",
+                        "Apps cannot write system files, read other apps' data, use raw sockets,",
+                        "contact your local network, or silently send email.",
+                    ] {
+                        driver.draw_text_prop(line, x + 12, iy, 0xFF666666, 1);
+                        iy += 20;
+                    }
+                } else {
+                    // Backup tab: status + schedule (create/restore
+                    // need a passphrase, so they live on serial).
+                    driver.draw_text_prop("Encrypted backup / restore",
+                        x + 12, y + 76, palette::text_black(), 1);
+                    let mut ly = y + 104;
+                    for line in crate::platform::backup::status_summary() {
+                        let shown: String = line.chars().take(94).collect();
+                        driver.draw_text_prop(&shown, x + 12, ly, palette::text_black(), 1);
+                        ly += 22;
+                    }
+                    let mut iy = y + 268;
+                    for line in [
+                        "Serial: backup create <passphrase> --to /data/BACKUP.BIN",
+                        "        backup restore <passphrase> [--category appdata] [--dry-run]",
+                        "        backup schedule daily 02:00 <passphrase> --keep 3",
                     ] {
                         driver.draw_text_prop(line, x + 12, iy, 0xFF666666, 1);
                         iy += 20;
@@ -1986,6 +2043,12 @@ impl DesktopUI {
                     app.set_tab = 2;
                     let (_, bt_status, _) = crate::platform::bluetooth::snapshot();
                     app.set_status = bt_status;
+                } else if Self::app_button_hit(x, y, 3, ox, oy) {
+                    app.set_tab = 3;
+                    app.set_status = String::from("App permissions (prompts appear here)");
+                } else if Self::app_button_hit(x, y, 4, ox, oy) {
+                    app.set_tab = 4;
+                    app.set_status = String::from("Backup status (create/restore on serial)");
                 } else if app.set_tab == 0 {
                     // Job rows: y+98, 20px each, up to 8.
                     let row = (y - (oy + 98)) / 20;
@@ -2053,7 +2116,7 @@ impl DesktopUI {
                             println!("[desktop] Settings general row {} changed", row);
                         }
                     }
-                } else {
+                } else if app.set_tab == 2 {
                     // Bluetooth buttons: y+268, x+12+i*120, 110x24.
                     if y >= oy + 268 && y < oy + 292 {
                         let addr = crate::platform::bluetooth::parse_addr(&app.set_bt_addr);
@@ -2075,6 +2138,26 @@ impl DesktopUI {
                             if let Some(a) = d.split_whitespace().next() {
                                 app.set_bt_addr = String::from(a);
                                 app.set_status = format!("Selected {}", d);
+                            }
+                        }
+                    }
+                } else if app.set_tab == 3 {
+                    // Apps prompt buttons: y+268, x+12+i*120, 110x24.
+                    if y >= oy + 268 && y < oy + 292 {
+                        let modes = [
+                            crate::platform::permissions::GrantMode::Once,
+                            crate::platform::permissions::GrantMode::WhileUsing,
+                            crate::platform::permissions::GrantMode::Always,
+                            crate::platform::permissions::GrantMode::Deny,
+                        ];
+                        for i in 0..4 {
+                            let bx = ox + 12 + i * 120;
+                            if x >= bx && x < bx + 110 {
+                                if let Some(q) = crate::platform::permissions::pending_prompts().first() {
+                                    if let Some(msg) = crate::platform::permissions::resolve_prompt(q.id, modes[i as usize]) {
+                                        app.set_status = msg;
+                                    }
+                                }
                             }
                         }
                     }

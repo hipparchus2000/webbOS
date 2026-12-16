@@ -23,7 +23,9 @@
   14 locales, UAX #9 bidi + Arabic shaping (docs/I18N-FONTS.md).
 - **Bundle 1:** WiFi proving assessment (no driver claimed),
   signed store catalog, CalDAV/IMAP sync, offline OSM maps,
-  wake-word privacy switch, encrypted backup/restore, UVC webcam,
+  wake-word privacy switch, encrypted category backup/restore
+  with scheduling (docs/BACKUP.md), app-permissions sandbox
+  (docs/PERMISSIONS.md), UVC webcam,
   power/thermal policy (docs/BUNDLE1.md).
 - **Bundle 2:** phone-companion notifications, wallpaper,
   face+PIN unlock, voice music, SMB2/3 share, encrypted Google

@@ -1013,7 +1013,7 @@ pub fn png_dimensions(data: &[u8]) -> Option<(u32, u32)> {
 ///   fail authentication; restore verifies every file hash
 ///   before writing anything.
 pub const BACKUP_MAX_TOTAL: u64 = 64 * 1024 * 1024;
-pub const BACKUP_MAX_FILES: usize = 256;
+pub const BACKUP_MAX_FILES: usize = 1024;
 const BACKUP_CHUNK: usize = 64 * 1024;
 const BACKUP_MAGIC: &[u8; 8] = b"LENABAK1";
 const BACKUP_VERIFIER: &[u8] = b"lenaos-backup-verifier-v1";
@@ -1024,14 +1024,16 @@ const BACKUP_VERIFIER: &[u8] = b"lenaos-backup-verifier-v1";
 /// archive would be a privilege-escalation path, and the
 /// vault is already encrypted at rest.
 pub fn backup_path_allowed(path: &str) -> bool {
-    if !path.starts_with('/') || path.len() > 64 || path.contains("..") || path.contains('\\') {
+    // Category allowlist (platform::backup): settings, schedules,
+    // sync, installed apps, app data, user files, synthetic
+    // manifest/grants, and secret files (gated by --secrets at
+    // create/restore time). Everything else — kernel, boot/EFI,
+    // trust roots, users/setup, device key, vault, store catalog,
+    // anti-rollback state — is refused.
+    if !path.starts_with('/') || path.len() > 96 || path.contains("..") || path.contains('\\') {
         return false;
     }
-    const DENY: &[&str] = &[
-        "/OTAKEY.TXT", "/STOREKEY.TXT", "/OTASTATE.TXT", "/USERS.TXT",
-        "/SETUP.TXT", "/KERNEL.ELF", "/VAULT.IMG", "/vault.img",
-    ];
-    if DENY.iter().any(|d| path.eq_ignore_ascii_case(d)) {
+    if super::backup::category_of(path).is_none() {
         return false;
     }
     // 8.3 components, same rule as OTA paths.
@@ -1072,6 +1074,16 @@ pub fn backup_create(passphrase: &str, files: &[(String, Vec<u8>)]) -> Result<Ve
     for (path, _) in files {
         if !backup_path_allowed(path) {
             return Err(format!("path not allowed in backup: {}", path));
+        }
+    }
+    {
+        let mut seen: Vec<String> = Vec::new();
+        for (path, _) in files {
+            let key = path.to_ascii_uppercase();
+            if seen.contains(&key) {
+                return Err(format!("duplicate path in backup: {}", path));
+            }
+            seen.push(key);
         }
     }
     // Plaintext archive.
@@ -1207,6 +1219,16 @@ pub fn backup_open(passphrase: &str, data: &[u8]) -> Result<Vec<(String, Vec<u8>
     }
     if p != plain.len() {
         return Err("backup archive has trailing bytes".to_string());
+    }
+    {
+        let mut seen: Vec<String> = Vec::new();
+        for (path, _) in &files {
+            let key = path.to_ascii_uppercase();
+            if seen.contains(&key) {
+                return Err(format!("backup contains duplicate path {}", path));
+            }
+            seen.push(key);
+        }
     }
     Ok(files)
 }

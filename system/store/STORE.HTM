@@ -27,7 +27,7 @@ var FALLBACK={
       "manifest": "unit-converter.manifest.json",
       "service_worker": "unit-converter-sw.js",
       "permissions": [
-        "none"
+        "storage.private", "network.none"
       ],
       "offline": true,
       "size_bytes": 1291,
@@ -44,7 +44,7 @@ var FALLBACK={
       "manifest": "tip-splitter.manifest.json",
       "service_worker": "tip-splitter-sw.js",
       "permissions": [
-        "none"
+        "storage.private", "network.none"
       ],
       "offline": true,
       "size_bytes": 1266,
@@ -61,7 +61,7 @@ var FALLBACK={
       "manifest": "password-generator.manifest.json",
       "service_worker": "password-generator-sw.js",
       "permissions": [
-        "none"
+        "storage.private", "network.none"
       ],
       "offline": true,
       "size_bytes": 1333,
@@ -78,7 +78,7 @@ var FALLBACK={
       "manifest": "pomodoro.manifest.json",
       "service_worker": "pomodoro-sw.js",
       "permissions": [
-        "notifications (optional)"
+        "storage.private", "notifications"
       ],
       "offline": true,
       "size_bytes": 1467,
@@ -95,7 +95,7 @@ var FALLBACK={
       "manifest": "habit-tracker.manifest.json",
       "service_worker": "habit-tracker-sw.js",
       "permissions": [
-        "local storage"
+        "storage.private"
       ],
       "offline": true,
       "size_bytes": 1642,
@@ -112,7 +112,7 @@ var FALLBACK={
       "manifest": "shopping-list.manifest.json",
       "service_worker": "shopping-list-sw.js",
       "permissions": [
-        "local storage"
+        "storage.private"
       ],
       "offline": true,
       "size_bytes": 1656,
@@ -129,7 +129,7 @@ var FALLBACK={
       "manifest": "dice-roller.manifest.json",
       "service_worker": "dice-roller-sw.js",
       "permissions": [
-        "none"
+        "storage.private", "network.none"
       ],
       "offline": true,
       "size_bytes": 1126,
@@ -146,7 +146,7 @@ var FALLBACK={
       "manifest": "metronome.manifest.json",
       "service_worker": "metronome-sw.js",
       "permissions": [
-        "audio"
+        "storage.private", "audio.playback"
       ],
       "offline": true,
       "size_bytes": 1657,
@@ -163,7 +163,7 @@ var FALLBACK={
       "manifest": "colour-picker.manifest.json",
       "service_worker": "colour-picker-sw.js",
       "permissions": [
-        "local storage"
+        "storage.private"
       ],
       "offline": true,
       "size_bytes": 1586,
@@ -180,7 +180,7 @@ var FALLBACK={
       "manifest": "morse-code.manifest.json",
       "service_worker": "morse-code-sw.js",
       "permissions": [
-        "none"
+        "storage.private", "network.none"
       ],
       "offline": true,
       "size_bytes": 1443,
@@ -189,6 +189,7 @@ var FALLBACK={
   ]
 };
 var catalog=FALLBACK.apps;
+function file83(a){var stem=a.file.replace(/\.html?$/i,'').replace(/-/g,'').toUpperCase().slice(0,8);return stem+'.HTM';}
 function installed(){try{return JSON.parse(localStorage.getItem('lenaos-installed')||'[]');}catch(e){return[];}}
 function saveInstalled(x){localStorage.setItem('lenaos-installed',JSON.stringify(x));}
 function draw(){
@@ -200,7 +201,7 @@ function draw(){
   d.innerHTML='<div class="icon">'+a.icon+'</div><h3>'+a.name+'</h3><p>'+a.description+'</p><p class="perms">'+a.category+' - v'+a.version+' - '+a.size_bytes+' bytes<br>Permissions: '+a.permissions.join(', ')+'<br>Offline: yes</p>';
   var b=document.createElement('button');b.textContent=isIn?'Installed':'Install';b.disabled=isIn;
   b.onclick=function(){install(a);};d.appendChild(b);
-  var o=document.createElement('button');o.textContent='Open';o.onclick=function(){location.href=a.file;};d.appendChild(o);
+  var o=document.createElement('button');o.textContent='Open';o.onclick=function(){location.href='/APPS/ADDED/'+file83(a);};d.appendChild(o);
   g.appendChild(d);});
  var ul=document.getElementById('installed');ul.innerHTML=inst.length?'':'<li>None yet</li>';
  inst.forEach(function(i){var li=document.createElement('li');li.textContent=i.name+' v'+i.version+' - '+i.file+' - sha256 '+i.sha256.slice(0,12)+'... ';
@@ -212,7 +213,7 @@ function install(a){
  // available, then record it in the installed registry. On LenaOS
  // the same install is done by the kernel: store install <id>
  // copies STORE/<file> to APPS/INSTALLED/ after hash verification.
- fetch(a.file).then(function(r){return r.text();}).then(function(text){
+ fetch(file83(a)).then(function(r){return r.text();}).then(function(text){
   function done(){var inst=installed();inst.push({id:a.id,name:a.name,version:a.version,file:a.file,sha256:a.sha256});saveInstalled(inst);draw();}
   if(window.crypto&&crypto.subtle){crypto.subtle.digest('SHA-256',new TextEncoder().encode(text)).then(function(h){
    var hex=Array.from(new Uint8Array(h)).map(function(x){return ('0'+x.toString(16)).slice(-2);}).join('');

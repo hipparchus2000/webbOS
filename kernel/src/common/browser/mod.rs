@@ -281,7 +281,17 @@ impl Browser {
                 // Stage 61 (fetch/XHR): the page URL is the base
                 // for relative fetch() / XHR URLs.
                 if let Some(js) = self.js.as_mut() {
-                    js.base_url = String::from(url);
+                    js.set_base_url(url);
+                    // Store identity is verified against the
+                    // installed code hash, not the page's say-so.
+                    let hash = crate::crypto::sha256::hash(&content);
+                    let mut hex = String::new();
+                    for b in hash {
+                        hex.push_str(&alloc::format!("{:02x}", b));
+                    }
+                    js.set_principal(
+                        crate::platform::permissions::principal_for_url_with_hash(url, &hex),
+                    );
                     js.viewport_width = self.config.viewport_width as f64;
                     js.viewport_height = self.config.viewport_height as f64;
                 }
@@ -380,9 +390,16 @@ impl Browser {
         match url.scheme.as_str() {
             "http" => self.fetch_http(url, false, initiator, top_level),
             "https" => self.fetch_http(url, true, initiator, top_level),
-            "file" => self.fetch_file(url),
+            "file" => self.fetch_file(url, top_level),
             _ => Err(BrowserError::UnsupportedProtocol),
         }
+    }
+
+    fn page_principal(&self) -> crate::platform::permissions::Principal {
+        if let Some(js) = &self.js {
+            return js.principal.clone();
+        }
+        crate::platform::permissions::principal_for_url(&self.current_url)
     }
 
     /// Fetch via HTTP/HTTPS using the kernel's HTTP client.
@@ -421,9 +438,16 @@ impl Browser {
         // SameSite context (initiator / top-level) travels
         // with it; http::get would default to a typed
         // navigation.
+        let principal = if top_level {
+            crate::platform::permissions::principal_for_url(&full)
+        } else {
+            self.page_principal()
+        };
         let request = crate::net::http::Request::get(&full).map(|mut r| {
             r.initiator = initiator.map(String::from);
             r.top_level = top_level;
+            r.principal = Some(principal);
+            r.user_navigation = top_level;
             r
         });
         match request.and_then(|r| crate::net::http::request(&r)) {
@@ -452,7 +476,7 @@ impl Browser {
     /// Fetch local file from the boot disk (FAT32).
     /// `file:///hello.html` reads /hello.html; `file://hello.html`
     /// (host used as the name) is also accepted.
-    fn fetch_file(&self, url: &Url) -> Result<Vec<u8>, BrowserError> {
+    fn fetch_file(&self, url: &Url, top_level: bool) -> Result<Vec<u8>, BrowserError> {
         let path = if url.path.is_empty() || url.path == "/" {
             // e.g. file://hello.html -> host is the file name
             if url.host.is_empty() {
@@ -462,6 +486,15 @@ impl Browser {
         } else {
             url.path.clone()
         };
+        if !top_level {
+            let principal = self.page_principal();
+            if let Err(e) =
+                crate::platform::permissions::check_file_read(&principal, &path)
+            {
+                println!("[browser] fetch_file blocked: {}", e);
+                return Err(BrowserError::NotFound);
+            }
+        }
         println!("[browser] fetch_file: {}", path);
         match crate::fs::boot_disk::read_file(&path) {
             Some(data) => {

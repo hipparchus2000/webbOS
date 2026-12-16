@@ -125,6 +125,9 @@ pub struct RequestContext<'a> {
     pub top_level: bool,
     /// GET/HEAD (RFC 9110 safe methods, as far as Lax cares).
     pub method_safe: bool,
+    /// App/user cookie partition (permissions): cookies never
+    /// cross between apps, users or web origins.
+    pub partition: &'a str,
 }
 
 #[derive(Clone)]
@@ -138,6 +141,7 @@ struct Cookie {
     secure: bool,
     http_only: bool,
     same_site: SameSite,
+    partition: String,
     seq: u64, // creation order, for send ordering / eviction
 }
 
@@ -203,7 +207,7 @@ fn load() {
                 let f: Vec<&str> = line.split('\t').collect();
                 // 8 fields: pre-Stage-74 file (SameSite defaults
                 // to Lax). 9 fields: + SameSite mode.
-                if f.len() != 8 && f.len() != 9 {
+                if f.len() != 8 && f.len() != 9 && f.len() != 10 {
                     continue;
                 }
                 let expires: u64 = match f[5].parse() {
@@ -224,10 +228,15 @@ fn load() {
                     expires: Some(expires),
                     secure: f[6] == "1",
                     http_only: f[7] == "1",
-                    same_site: if f.len() == 9 {
+                    same_site: if f.len() >= 9 {
                         SameSite::parse(f[8]).unwrap_or(SameSite::Lax)
                     } else {
                         SameSite::Lax
+                    },
+                    partition: if f.len() == 10 {
+                        unesc(f[9])
+                    } else {
+                        String::from("browser")
                     },
                     seq: 0, // renumbered below, file order = age order
                 });
@@ -250,7 +259,7 @@ fn persist() {
     for c in jar.iter() {
         if let Some(exp) = c.expires {
             text.push_str(&alloc::format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 esc(&c.name),
                 esc(&c.value),
                 esc(&c.domain),
@@ -260,11 +269,14 @@ fn persist() {
                 if c.secure { 1 } else { 0 },
                 if c.http_only { 1 } else { 0 },
                 c.same_site.as_str(),
+                esc(&c.partition),
             ));
         }
     }
     drop(jar);
-    crate::fs::boot_disk::write_file("/COOKIES.TXT", text.as_bytes());
+    crate::platform::permissions::with_system_broker(|| {
+        crate::fs::boot_disk::write_file("/COOKIES.TXT", text.as_bytes())
+    });
 }
 
 // ---- matching ----
@@ -511,7 +523,7 @@ fn parse_expires(s: &str) -> Option<u64> {
 
 enum Parsed {
     Store(Cookie),
-    Delete { name: String, domain: String, path: String },
+    Delete { name: String, domain: String, path: String, partition: String },
 }
 
 /// Parse one Set-Cookie header value (or a document.cookie
@@ -523,6 +535,7 @@ fn parse_set_cookie(
     host: &str,
     req_path: &str,
     from_js: bool,
+    partition: &str,
 ) -> Option<Parsed> {
     let host_l = host.to_ascii_lowercase();
     let mut parts = header.split(';');
@@ -647,6 +660,7 @@ fn parse_set_cookie(
                 name: name.to_string(),
                 domain,
                 path,
+                partition: partition.to_string(),
             })
         }
         _ => Some(Parsed::Store(Cookie {
@@ -659,6 +673,7 @@ fn parse_set_cookie(
             secure,
             http_only,
             same_site,
+            partition: partition.to_string(),
             seq: 0, // assigned on store
         })),
     }
@@ -670,12 +685,13 @@ fn apply(parsed: Parsed, from_js: bool) {
     {
         let mut jar = JAR.lock();
         match parsed {
-            Parsed::Delete { name, domain, path } => {
+            Parsed::Delete { name, domain, path, partition } => {
                 let before = jar.len();
                 jar.retain(|c| {
                     !(c.name == name
                         && c.domain == domain
                         && c.path == path
+                        && c.partition == partition
                         && !(from_js && c.http_only))
                 });
                 if jar.len() != before {
@@ -689,6 +705,7 @@ fn apply(parsed: Parsed, from_js: bool) {
                         c.name == cookie.name
                             && c.domain == cookie.domain
                             && c.path == cookie.path
+                            && c.partition == cookie.partition
                             && c.http_only
                     })
                 {
@@ -697,7 +714,10 @@ fn apply(parsed: Parsed, from_js: bool) {
                 // Replace same name/domain/path, keeping the
                 // original creation order (RFC 6265 §5.3).
                 if let Some(old) = jar.iter_mut().find(|c| {
-                    c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path
+                    c.name == cookie.name
+                        && c.domain == cookie.domain
+                        && c.path == cookie.path
+                        && c.partition == cookie.partition
                 }) {
                     cookie.seq = old.seq;
                     if old.expires.is_some() || cookie.expires.is_some() {
@@ -732,9 +752,9 @@ fn apply(parsed: Parsed, from_js: bool) {
 // ---- public API ----
 
 /// Store every Set-Cookie from a response to `url`.
-pub fn store_from_response(url: &Url, set_cookies: &[String]) {
+pub fn store_from_response(url: &Url, set_cookies: &[String], partition: &str) {
     for h in set_cookies {
-        if let Some(p) = parse_set_cookie(h, &url.scheme, &url.host, &url.path, false) {
+        if let Some(p) = parse_set_cookie(h, &url.scheme, &url.host, &url.path, false, partition) {
             println!("[cookies] Set-Cookie stored for {} (path {})", url.host, url.path);
             apply(p, false);
         } else {
@@ -762,7 +782,8 @@ pub fn header_for(url: &Url, ctx: &RequestContext) -> Option<String> {
     let mut hits: Vec<&Cookie> = jar
         .iter()
         .filter(|c| {
-            matches(c, &url.scheme, &url.host, &url.path, now)
+            c.partition == ctx.partition
+                && matches(c, &url.scheme, &url.host, &url.path, now)
                 && same_site_allows(c, &url.scheme, &url.host, ctx)
         })
         .collect();
@@ -795,7 +816,7 @@ fn split_page_url(url: &str) -> Option<(String, String, String)> {
 
 /// `document.cookie` getter: matching non-HttpOnly cookies for
 /// the page URL as "name=value; name2=value2".
-pub fn document_cookie(page_url: &str) -> String {
+pub fn document_cookie(page_url: &str, partition: &str) -> String {
     let (scheme, host, path) = match split_page_url(page_url) {
         Some(t) => t,
         None => return String::new(),
@@ -805,7 +826,7 @@ pub fn document_cookie(page_url: &str) -> String {
     let jar = JAR.lock();
     let mut hits: Vec<&Cookie> = jar
         .iter()
-        .filter(|c| !c.http_only && matches(c, &scheme, &host, &path, now))
+        .filter(|c| c.partition == partition && !c.http_only && matches(c, &scheme, &host, &path, now))
         .collect();
     hits.sort_by(|a, b| b.path.len().cmp(&a.path.len()).then(a.seq.cmp(&b.seq)));
     hits.iter()
@@ -815,12 +836,12 @@ pub fn document_cookie(page_url: &str) -> String {
 }
 
 /// `document.cookie` setter: parse one cookie assignment.
-pub fn set_document_cookie(page_url: &str, assignment: &str) {
+pub fn set_document_cookie(page_url: &str, assignment: &str, partition: &str) {
     let (scheme, host, path) = match split_page_url(page_url) {
         Some(t) => t,
         None => return,
     };
-    if let Some(p) = parse_set_cookie(assignment, &scheme, &host, &path, true) {
+    if let Some(p) = parse_set_cookie(assignment, &scheme, &host, &path, true, partition) {
         apply(p, true);
     }
 }

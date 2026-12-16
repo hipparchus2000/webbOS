@@ -15,7 +15,7 @@
       "manifest": "unit-converter.manifest.json",
       "service_worker": "unit-converter-sw.js",
       "permissions": [
-        "none"
+        "storage.private", "network.none"
       ],
       "offline": true,
       "size_bytes": 1291,
@@ -32,7 +32,7 @@
       "manifest": "tip-splitter.manifest.json",
       "service_worker": "tip-splitter-sw.js",
       "permissions": [
-        "none"
+        "storage.private", "network.none"
       ],
       "offline": true,
       "size_bytes": 1266,
@@ -49,7 +49,7 @@
       "manifest": "password-generator.manifest.json",
       "service_worker": "password-generator-sw.js",
       "permissions": [
-        "none"
+        "storage.private", "network.none"
       ],
       "offline": true,
       "size_bytes": 1333,
@@ -66,7 +66,7 @@
       "manifest": "pomodoro.manifest.json",
       "service_worker": "pomodoro-sw.js",
       "permissions": [
-        "notifications (optional)"
+        "storage.private", "notifications"
       ],
       "offline": true,
       "size_bytes": 1467,
@@ -83,7 +83,7 @@
       "manifest": "habit-tracker.manifest.json",
       "service_worker": "habit-tracker-sw.js",
       "permissions": [
-        "local storage"
+        "storage.private"
       ],
       "offline": true,
       "size_bytes": 1642,
@@ -100,7 +100,7 @@
       "manifest": "shopping-list.manifest.json",
       "service_worker": "shopping-list-sw.js",
       "permissions": [
-        "local storage"
+        "storage.private"
       ],
       "offline": true,
       "size_bytes": 1656,
@@ -117,7 +117,7 @@
       "manifest": "dice-roller.manifest.json",
       "service_worker": "dice-roller-sw.js",
       "permissions": [
-        "none"
+        "storage.private", "network.none"
       ],
       "offline": true,
       "size_bytes": 1126,
@@ -134,7 +134,7 @@
       "manifest": "metronome.manifest.json",
       "service_worker": "metronome-sw.js",
       "permissions": [
-        "audio"
+        "storage.private", "audio.playback"
       ],
       "offline": true,
       "size_bytes": 1657,
@@ -151,7 +151,7 @@
       "manifest": "colour-picker.manifest.json",
       "service_worker": "colour-picker-sw.js",
       "permissions": [
-        "local storage"
+        "storage.private"
       ],
       "offline": true,
       "size_bytes": 1586,
@@ -168,7 +168,7 @@
       "manifest": "morse-code.manifest.json",
       "service_worker": "morse-code-sw.js",
       "permissions": [
-        "none"
+        "storage.private", "network.none"
       ],
       "offline": true,
       "size_bytes": 1443,

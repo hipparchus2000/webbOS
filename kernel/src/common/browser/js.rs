@@ -1784,6 +1784,9 @@ pub struct JsContext {
     /// (serial `navigate` to a .js file), where only absolute
     /// URLs work.
     pub base_url: String,
+    /// Immutable app principal (permissions/sandbox). Set from
+    /// the page URL by the browser; JS cannot alter it.
+    pub principal: crate::platform::permissions::Principal,
     /// Viewport size for window.innerWidth/innerHeight, matchMedia
     /// and geometry fallbacks. The mod slice may set these from
     /// the real browser window size (`set_viewport`).
@@ -1909,6 +1912,7 @@ impl JsContext {
             symbol_registry: BTreeMap::new(),
             super_stack: Vec::new(),
             base_url: String::new(),
+            principal: crate::platform::permissions::principal_for_url(""),
             gen_run: None,
             modules: BTreeMap::new(),
             current_module: None,
@@ -2014,8 +2018,13 @@ impl JsContext {
     /// assigning `base_url` directly so `location` stays fresh.
     pub fn set_base_url(&mut self, url: &str) {
         self.base_url = String::from(url);
+        self.principal = crate::platform::permissions::principal_for_url(url);
         let loc = url_object(url);
         self.define_global("location", loc);
+    }
+
+    pub fn set_principal(&mut self, principal: crate::platform::permissions::Principal) {
+        self.principal = principal;
     }
 
     /// Set the viewport size reported as window.innerWidth /
@@ -2323,6 +2332,7 @@ impl JsContext {
         self.define_global("Boolean", native_fn("Boolean", 6, native_global_fn));
         // Stage 70 web platform quick wins.
         self.define_global("localStorage", storage_object(false));
+        self.define_global("LenaOS", lenaos_broker_object());
         self.define_global("sessionStorage", storage_object(true));
         self.define_global("history", history_object());
         self.define_global("atob", native_fn("atob", 0, native_webapi));
@@ -3023,6 +3033,13 @@ impl JsContext {
     /// and reported as `JsError` (the Browser logs it per script
     /// and carries on with the next block, like a real browser).
     pub fn run(&mut self, code: &[u8]) -> Result<(), BrowserError> {
+        crate::platform::permissions::enter_actor(&self.principal.clone());
+        let result = self.run_inner(code);
+        crate::platform::permissions::exit_actor();
+        result
+    }
+
+    fn run_inner(&mut self, code: &[u8]) -> Result<(), BrowserError> {
         self.steps = 0;
         let mut tokenizer = Tokenizer::new(code);
         let tokens = tokenizer.tokenize();
@@ -3677,6 +3694,13 @@ impl JsContext {
     }
 
     pub fn pump_timers(&mut self) -> bool {
+        crate::platform::permissions::enter_actor(&self.principal.clone());
+        let result = self.pump_timers_inner();
+        crate::platform::permissions::exit_actor();
+        result
+    }
+
+    fn pump_timers_inner(&mut self) -> bool {
         let ws_active = self.poll_websockets();
         let now = crate::drivers::timer::ticks();
         let mut due: Vec<JsTimer> = Vec::new();
@@ -10291,6 +10315,7 @@ impl JsContext {
                         crate::net::http::cookies::set_document_cookie(
                             &self.base_url.clone(),
                             &value.to_string(),
+                            &self.principal.storage_partition(),
                         );
                         return Ok(());
                     }
@@ -12034,7 +12059,7 @@ impl JsContext {
                 Value::String(title)
             }
             "cookie" => Value::String(
-                crate::net::http::cookies::document_cookie(&self.base_url)),
+                crate::net::http::cookies::document_cookie(&self.base_url, &self.principal.storage_partition())),
             "activeElement" => match &self.active_path {
                 Some(p) => self.element_wrapper(&p.clone()),
                 None => {
@@ -13380,6 +13405,13 @@ impl JsContext {
     /// Dispatch an event to the element at `path` — the input
     /// slices' entry point. Returns (handled, default_prevented).
     pub fn dispatch_event_at(&mut self, path: &str, init: &EventInit) -> (bool, bool) {
+        crate::platform::permissions::enter_actor(&self.principal.clone());
+        let result = self.dispatch_event_at_inner(path, init);
+        crate::platform::permissions::exit_actor();
+        result
+    }
+
+    fn dispatch_event_at_inner(&mut self, path: &str, init: &EventInit) -> (bool, bool) {
         self.steps = 0;
         let target = self.element_wrapper(path);
         match self.dispatch_event_init(&target, init) {
@@ -15419,7 +15451,41 @@ impl JsContext {
         body: Option<Vec<u8>>,
     ) -> Result<crate::net::http::Response, ()> {
         let full = crate::browser::resolve_url(&self.base_url, url);
+        if full.starts_with("file:") {
+            // Local files only through the filesystem broker:
+            // own code/assets, private data, granted collections.
+            let path = full
+                .strip_prefix("file://")
+                .map(|rest| {
+                    if rest.starts_with('/') {
+                        String::from(rest)
+                    } else {
+                        alloc::format!("/{}", rest)
+                    }
+                })
+                .unwrap_or_default();
+            let path = path.split(['?', '#']).next().unwrap_or("").to_string();
+            crate::platform::permissions::check_file_read(&self.principal, &path)
+                .map_err(|e| println!("[js] fetch blocked: {}", e))?;
+            let body = crate::fs::boot_disk::read_file(&path).ok_or(())?;
+            return Ok(crate::net::http::Response {
+                version: crate::net::http::Version::Http11,
+                status: 200,
+                status_text: String::from("OK"),
+                headers: BTreeMap::new(),
+                body,
+                set_cookies: Vec::new(),
+            });
+        }
         if !full.starts_with("http:") && !full.starts_with("https:") {
+            return Err(());
+        }
+        if let Err(e) = crate::platform::permissions::check_network(&self.principal, &full, false) {
+            println!("[js] fetch blocked: {}", e);
+            // Queue a just-in-time prompt for grantable network use.
+            if self.principal.tier == crate::platform::permissions::Tier::Store {
+                let _ = self.principal.request("network.web");
+            }
             return Err(());
         }
         if !crate::net::get_config().is_configured() {
@@ -15459,6 +15525,8 @@ impl JsContext {
             Some(self.base_url.clone())
         };
         req.top_level = false;
+        req.principal = Some(self.principal.clone());
+        req.user_navigation = false;
         crate::net::http::request(&req).map_err(|_| ())
     }
 
@@ -21933,8 +22001,12 @@ fn native_window_method(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<
         // prompt: return the default value (or "").
         2 => Ok(Value::String(args.get(1).map(|v| v.to_string()).unwrap_or_default())),
         3 => {
-            ctx.print_requested = true;
-            ctx.needs_rerender = true;
+            if ctx.principal.authorize("print") {
+                ctx.print_requested = true;
+                ctx.needs_rerender = true;
+            } else {
+                let _ = ctx.principal.request("print");
+            }
             Ok(Value::Undefined)
         }
         _ => Ok(Value::Undefined),
@@ -21994,7 +22066,9 @@ fn storage_persist() {
         }
     }
     drop(store);
-    crate::fs::boot_disk::write_file("/WEBSTOR.TXT", text.as_bytes());
+    crate::platform::permissions::with_system_broker(|| {
+        crate::fs::boot_disk::write_file("/WEBSTOR.TXT", text.as_bytes())
+    });
 }
 
 fn values_same_object(a: &Value, b: &Value) -> bool {
@@ -22278,8 +22352,12 @@ fn native_storage(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
     storage_load();
     let session = kind >= 10;
     let op = kind % 10;
-    let origin = origin_of(&ctx.base_url);
-    let key_name = if session { alloc::format!("session:{}", origin) } else { origin };
+    let partition = ctx.principal.storage_partition();
+    let key_name = if session {
+        alloc::format!("session:{}", partition)
+    } else {
+        partition
+    };
     let result = {
         let mut store = WEB_STORAGE.lock();
         let map = store.entry(key_name).or_default();
@@ -22287,7 +22365,16 @@ fn native_storage(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
             0 => map.get(&arg_str(&args, 0)).cloned()
                 .map(Value::String).unwrap_or(Value::Null),
             1 => {
-                map.insert(arg_str(&args, 0), arg_str(&args, 1));
+                let (k, v) = (arg_str(&args, 0), arg_str(&args, 1));
+                let used: usize = map.iter().map(|(a, b)| a.len() + b.len()).sum();
+                let old = map.get(&k).map(|v| k.len() + v.len()).unwrap_or(0);
+                if used - old.min(used) + k.len() + v.len()
+                    > crate::platform::permissions::STORAGE_QUOTA
+                {
+                    println!("[js] storage quota exceeded for {}", ctx.principal.app_id);
+                } else {
+                    map.insert(k, v);
+                }
                 Value::Undefined
             }
             2 => { map.remove(&arg_str(&args, 0)); Value::Undefined }
@@ -22303,6 +22390,16 @@ fn native_storage(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
         storage_persist();
     }
     Ok(result)
+}
+
+pub fn clear_storage_partition(partition: &str) {
+    storage_load();
+    {
+        let mut store = WEB_STORAGE.lock();
+        store.remove(partition);
+        store.remove(&alloc::format!("session:{}", partition));
+    }
+    storage_persist();
 }
 
 fn storage_object(session: bool) -> Value {
@@ -22877,19 +22974,220 @@ fn native_object_url(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Val
     }
 }
 
+
+/// LenaOS broker API: the only door from HTML apps to files,
+/// collections, notifications, share/print and email drafts.
+/// No raw paths, sockets or credentials are exposed.
+fn lenaos_broker_object() -> Value {
+    let methods: [(&str, u32); 18] = [
+        ("identity", 0),
+        ("permissions", 1),
+        ("hasPermission", 2),
+        ("requestPermission", 3),
+        ("privateRead", 4),
+        ("privateWrite", 5),
+        ("privateDelete", 6),
+        ("privateList", 7),
+        ("collectionList", 8),
+        ("collectionRead", 9),
+        ("collectionWrite", 10),
+        ("collectionAdd", 11),
+        ("collectionDelete", 12),
+        ("composeEmail", 13),
+        ("share", 14),
+        ("notify", 15),
+        ("print", 16),
+        ("mailDrafts", 17),
+    ];
+    make_object(
+        methods
+            .iter()
+            .map(|(name, kind)| {
+                (String::from(*name), native_fn(name, *kind, native_lenaos_broker))
+            })
+            .collect(),
+    )
+}
+
+fn native_lenaos_broker(
+    ctx: &mut JsContext,
+    kind: u32,
+    _this: Value,
+    args: Vec<Value>,
+) -> Result<Value, JsErr> {
+    use crate::platform::permissions as perm;
+    let p = ctx.principal.clone();
+    let text = |r: Result<Vec<u8>, String>| match r {
+        Ok(data) => Value::String(String::from_utf8_lossy(&data).into_owned()),
+        Err(e) => {
+            println!("[broker] {}: {}", p.app_id, e);
+            Value::Null
+        }
+    };
+    let ok = |r: Result<(), String>| match r {
+        Ok(()) => Value::Boolean(true),
+        Err(e) => {
+            println!("[broker] {}: {}", p.app_id, e);
+            Value::Boolean(false)
+        }
+    };
+    Ok(match kind {
+        0 => make_object(vec![
+            (String::from("appId"), Value::String(p.app_id.clone())),
+            (String::from("name"), Value::String(p.name.clone())),
+            (String::from("tier"), Value::String(String::from(p.tier.name()))),
+            (String::from("signer"), Value::String(p.signer.clone())),
+            (String::from("user"), Value::String(p.user.clone())),
+        ]),
+        1 => make_array(
+            p.effective_capabilities()
+                .into_iter()
+                .map(Value::String)
+                .collect(),
+        ),
+        2 => Value::Boolean(p.can(&arg_str(&args, 0))),
+        3 => Value::Boolean(p.request(&arg_str(&args, 0))),
+        4 => text(perm::private_read(&p, &arg_str(&args, 0))),
+        5 => ok(perm::private_write(
+            &p,
+            &arg_str(&args, 0),
+            arg_str(&args, 1).as_bytes(),
+        )),
+        6 => ok(perm::private_delete(&p, &arg_str(&args, 0))),
+        7 => make_array(
+            perm::private_list(&p).into_iter().map(Value::String).collect(),
+        ),
+        8 => match perm::collection_list(&p, &arg_str(&args, 0)) {
+            Ok(names) => make_array(names.into_iter().map(Value::String).collect()),
+            Err(e) => {
+                println!("[broker] {}: {}", p.app_id, e);
+                let _ = p.request(&alloc::format!("{}.read_library", arg_str(&args, 0)));
+                Value::Null
+            }
+        },
+        9 => {
+            let r = perm::collection_read(&p, &arg_str(&args, 0), &arg_str(&args, 1));
+            if r.is_err() {
+                let _ = p.request(&alloc::format!("{}.read_library", arg_str(&args, 0)));
+            }
+            text(r)
+        }
+        10 => ok(perm::collection_write(
+            &p,
+            &arg_str(&args, 0),
+            &arg_str(&args, 1),
+            arg_str(&args, 2).as_bytes(),
+            false,
+        )),
+        11 => ok(perm::collection_write(
+            &p,
+            &arg_str(&args, 0),
+            &arg_str(&args, 1),
+            arg_str(&args, 2).as_bytes(),
+            true,
+        )),
+        12 => ok(perm::collection_delete(
+            &p,
+            &arg_str(&args, 0),
+            &arg_str(&args, 1),
+        )),
+        13 => {
+            // Draft only: an ordinary app can never silently send.
+            if p.authorize("mail.compose") || p.can("mail.send") {
+                perm::compose_draft(
+                    &p,
+                    &arg_str(&args, 0),
+                    &arg_str(&args, 1),
+                    &arg_str(&args, 2),
+                );
+                Value::Boolean(true)
+            } else {
+                let _ = p.request("mail.compose");
+                Value::Boolean(false)
+            }
+        }
+        14 => {
+            if p.authorize("share") {
+                println!("[broker] share from {}: {}", p.app_id, arg_str(&args, 0));
+                Value::Boolean(true)
+            } else {
+                let _ = p.request("share");
+                Value::Boolean(false)
+            }
+        }
+        15 => {
+            if perm::record_notification(&p) {
+                println!(
+                    "[notify] {}: {} — {}",
+                    p.name,
+                    arg_str(&args, 0),
+                    arg_str(&args, 1)
+                );
+                Value::Boolean(true)
+            } else {
+                let _ = p.request("notifications");
+                Value::Boolean(false)
+            }
+        }
+        16 => {
+            if p.authorize("print") {
+                ctx.print_requested = true;
+                ctx.needs_rerender = true;
+                Value::Boolean(true)
+            } else {
+                let _ = p.request("print");
+                Value::Boolean(false)
+            }
+        }
+        17 => {
+            if p.app_id == "org.lenaos.email" {
+                make_array(
+                    perm::mail_drafts()
+                        .into_iter()
+                        .map(|d| {
+                            make_object(vec![
+                                (String::from("from"), Value::String(d.0)),
+                                (String::from("to"), Value::String(d.1)),
+                                (String::from("subject"), Value::String(d.2)),
+                                (String::from("body"), Value::String(d.3)),
+                            ])
+                        })
+                        .collect(),
+                )
+            } else {
+                Value::Null
+            }
+        }
+        _ => Value::Undefined,
+    })
+}
+
 fn native_clipboard(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     let (p, inner) = ctx.new_promise();
     match kind {
         0 => {
-            ctx.clipboard = arg_str(&args, 0);
+            if ctx.principal.can("clipboard.write") {
+                ctx.clipboard = arg_str(&args, 0);
+                crate::platform::clipboard_set(&ctx.clipboard.clone());
+            }
             ctx.settle_promise(&inner, PromiseState::Fulfilled, Value::Undefined);
         }
         1 => {
-            let text = ctx.clipboard.clone();
+            let text = if ctx.principal.authorize("clipboard.read") {
+                crate::platform::clipboard_get()
+            } else {
+                let _ = ctx.principal.request("clipboard.read");
+                String::new()
+            };
             ctx.settle_promise(&inner, PromiseState::Fulfilled, Value::String(text));
         }
         2 => {
-            let text = ctx.clipboard.clone();
+            let text = if ctx.principal.authorize("clipboard.read") {
+                crate::platform::clipboard_get()
+            } else {
+                let _ = ctx.principal.request("clipboard.read");
+                String::new()
+            };
             let blob = make_blob(ctx, text.into_bytes(), "text/plain");
             let item = make_object(vec![
                 (String::from("types"), make_array(vec![Value::String(String::from("text/plain"))])),
@@ -22915,8 +23213,11 @@ fn native_clipboard_item(ctx: &mut JsContext, _kind: u32, this: Value, _args: Ve
     Ok(p)
 }
 
-fn native_beacon(_ctx: &mut JsContext, _kind: u32, _this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
-    Ok(Value::Boolean(false))
+fn native_beacon(ctx: &mut JsContext, _kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
+    let url = crate::browser::resolve_url(&ctx.base_url, &arg_str(&args, 0));
+    let allowed =
+        crate::platform::permissions::check_network(&ctx.principal, &url, false).is_ok();
+    Ok(Value::Boolean(allowed && ctx.http_request(&url, "POST", &[], None).is_ok()))
 }
 
 fn native_noop_bool(_ctx: &mut JsContext, _kind: u32, _this: Value, _args: Vec<Value>) -> Result<Value, JsErr> {
@@ -23867,8 +24168,14 @@ fn native_ctor(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Value>) ->
             if !crate::net::get_config().is_configured() {
                 let _ = crate::net::dhcp::start_dhcp();
             }
+            if ctx.websockets.len() >= crate::platform::permissions::MAX_WEBSOCKETS {
+                ctx.microtasks.push_back(Microtask::XhrEvent {
+                    obj: obj.clone(), event: String::from("__ws_fail"),
+                });
+                return Ok(obj);
+            }
             match crate::net::http::websocket::WsStream::connect(
-                &url, &protocols, origin.as_deref()) {
+                &url, &protocols, origin.as_deref(), Some(&ctx.principal.clone())) {
                 Ok(stream) => {
                     if let Value::Object(o) = &obj {
                         o.lock().set("protocol",

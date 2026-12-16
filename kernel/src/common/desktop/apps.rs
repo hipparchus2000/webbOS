@@ -463,15 +463,19 @@ impl AppWindow {
             }
             "mkdir" => match rest.first() {
                 Some(d) => { let path = self.term_resolve(d);
-                    match crate::fs::boot_disk::create_dir(&path) {
+                    if !crate::platform::permissions::guard_user_write(&path) {
+                        self.term_lines.push(format!("mkdir: {}: protected system file (admin only)", path));
+                    } else { match crate::fs::boot_disk::create_dir(&path) {
                         Ok(()) => self.term_lines.push(format!("created {}", path)),
                         Err(e) => self.term_lines.push(format!("mkdir: {:?}", e)),
-                    } }
+                    } } }
                 None => self.term_lines.push(String::from("Usage: mkdir <dir>")),
             },
             "rm" => match rest.first() {
                 Some(f) => { let path = self.term_resolve(f);
-                    if crate::fs::boot_disk::delete_file(&path) {
+                    if !crate::platform::permissions::guard_user_write(&path) {
+                        self.term_lines.push(format!("rm: {}: protected system file (admin only)", path));
+                    } else if crate::fs::boot_disk::delete_file(&path) {
                         self.term_lines.push(format!("removed {}", path));
                     } else { self.term_lines.push(format!("rm: cannot remove {}", path)); } }
                 None => self.term_lines.push(String::from("Usage: rm <file>")),
@@ -479,19 +483,25 @@ impl AppWindow {
             "cp" => {
                 if rest.len() >= 2 {
                     let (a,b) = (self.term_resolve(rest[0]), self.term_resolve(rest[1]));
-                    match crate::fs::boot_disk::copy_file(&a,&b) {
+                    if !crate::platform::permissions::guard_user_write(&b) {
+                        self.term_lines.push(format!("cp: {}: protected system file (admin only)", b));
+                    } else { match crate::fs::boot_disk::copy_file(&a,&b) {
                         Ok(()) => self.term_lines.push(format!("copied {} -> {}",a,b)),
                         Err(e) => self.term_lines.push(format!("cp: {:?}",e)),
-                    }
+                    } }
                 } else { self.term_lines.push(String::from("Usage: cp <src> <dst>")); }
             }
             "mv" => {
                 if rest.len() >= 2 {
                     let (a,b) = (self.term_resolve(rest[0]), self.term_resolve(rest[1]));
-                    match crate::fs::boot_disk::rename_file(&a,&b) {
+                    if !crate::platform::permissions::guard_user_write(&a)
+                        || !crate::platform::permissions::guard_user_write(&b)
+                    {
+                        self.term_lines.push(String::from("mv: protected system file (admin only)"));
+                    } else { match crate::fs::boot_disk::rename_file(&a,&b) {
                         Ok(()) => self.term_lines.push(format!("moved {} -> {}",a,b)),
                         Err(e) => self.term_lines.push(format!("mv: {:?}",e)),
-                    }
+                    } }
                 } else { self.term_lines.push(String::from("Usage: mv <src> <dst>")); }
             }
             _ => {

@@ -969,6 +969,7 @@ fn desktop_event_loop() {
             // Scheduled inference jobs (Settings): throttled
             // internally to one due-check per second.
             scheduler::tick();
+            platform::backup::tick();
             bundle2::poll();
             for (wx, wy, dy) in bundle2::touch::take_wheel() {
                 desktop::ui::handle_wheel(wx, wy, dy);
@@ -1273,6 +1274,7 @@ fn kernel_main() -> ! {
                 // Scheduled inference jobs fire at the prompt /
                 // login screen too, not only on the desktop.
                 scheduler::tick();
+            platform::backup::tick();
                 bundle2::poll();
             }
 
@@ -2356,6 +2358,10 @@ fn process_command(cmd: &[u8]) {
         scheduler::handle_command(cmd_str.strip_prefix("jobs").unwrap_or("").trim());
         return;
     }
+    if cmd_str == "permissions" || cmd_str.starts_with("permissions ") {
+        platform::permissions::handle_command(cmd_str.strip_prefix("permissions").unwrap_or("").trim());
+        return;
+    }
     if cmd_str == "store" || cmd_str.starts_with("store ") {
         platform::appstore::handle_command(cmd_str.strip_prefix("store").unwrap_or("").trim());
         return;
@@ -2379,7 +2385,7 @@ fn process_command(cmd: &[u8]) {
         return;
     }
     if cmd_str == "backup" || cmd_str.starts_with("backup ") {
-        platform::bundle1::handle_backup_command(cmd_str.strip_prefix("backup").unwrap_or("").trim());
+        platform::backup::handle_command(cmd_str.strip_prefix("backup").unwrap_or("").trim());
         return;
     }
     if cmd_str == "bundle1test" {
@@ -2635,14 +2641,18 @@ fn process_command(cmd: &[u8]) {
                 // filesystem already supports 0-byte files
                 // (Notepad saves them), the shell just refused to
                 // ask for one.
-                if crate::fs::boot_disk::write_file(&tokens[0], &[]) {
+                if !platform::permissions::guard_user_write(&tokens[0]) {
+                    println!("write: {}: protected system file (admin only)", tokens[0]);
+                } else if crate::fs::boot_disk::write_file(&tokens[0], &[]) {
                     println!("Wrote 0 bytes to {}", tokens[0]);
                 }
             }
             _ => {
                 let path = &tokens[0];
                 let text = tokens[1..].join(" ");
-                if crate::fs::boot_disk::write_file(path, text.as_bytes()) {
+                if !platform::permissions::guard_user_write(path) {
+                    println!("write: {}: protected system file (admin only)", path);
+                } else if crate::fs::boot_disk::write_file(path, text.as_bytes()) {
                     println!("Wrote {} bytes to {}", text.len(), path);
                 }
             }
@@ -2662,7 +2672,9 @@ fn process_command(cmd: &[u8]) {
                         for i in 0..size {
                             data.push(b'A' + ((i % 26) as u8));
                         }
-                        if crate::fs::boot_disk::write_file(path.trim(), &data) {
+                        if !platform::permissions::guard_user_write(path.trim()) {
+                            println!("writetest: {}: protected system file (admin only)", path.trim());
+                        } else if crate::fs::boot_disk::write_file(path.trim(), &data) {
                             println!("Wrote {} pattern bytes to {}", size, path.trim());
                         }
                     }
@@ -2721,6 +2733,8 @@ fn process_command(cmd: &[u8]) {
         let path = path.trim();
         if path.is_empty() {
             println!("Usage: rm <path>");
+        } else if !platform::permissions::guard_user_write(path) {
+            println!("rm: {}: protected system file (admin only)", path);
         } else if crate::fs::boot_disk::delete_file(path) {
             println!("Removed {}", path);
         } else if crate::fs::boot_disk::is_dir(path) {
@@ -2746,6 +2760,12 @@ fn process_command(cmd: &[u8]) {
                     if dst.is_empty() {
                         println!("Usage: {} <source> <destination>", verb.trim());
                     } else {
+                        if !platform::permissions::guard_user_write(src)
+                            || !platform::permissions::guard_user_write(dst)
+                        {
+                            println!("rename: protected system file (admin only)");
+                            return;
+                        }
                         match crate::fs::boot_disk::rename_file(src, dst) {
                             Ok(()) => println!("Renamed {} -> {}", src, dst),
                             Err(e) => println!("rename failed: {:?} (destination must not exist; names are 8.3)", e),
@@ -2762,6 +2782,10 @@ fn process_command(cmd: &[u8]) {
         if path.is_empty() {
             println!("Usage: mkdir <path>");
         } else {
+            if !platform::permissions::guard_user_write(path) {
+                println!("mkdir: {}: protected system file (admin only)", path);
+                return;
+            }
             match crate::fs::boot_disk::create_dir(path) {
                 Ok(()) => println!("Created directory {}", path),
                 // TK2-43: the old message blamed the 8.3 rule for
@@ -2800,6 +2824,10 @@ fn process_command(cmd: &[u8]) {
                     if dst.is_empty() {
                         println!("Usage: {} <source> <destination>", verb.trim());
                     } else {
+                        if !platform::permissions::guard_user_write(dst) {
+                            println!("copy: {}: protected system file (admin only)", dst);
+                            return;
+                        }
                         match crate::fs::boot_disk::copy_file(src, dst) {
                             Ok(()) => println!("Copied {} -> {}", src, dst),
                             Err(e) => println!("copy failed: {:?}", e),
@@ -2970,7 +2998,8 @@ fn process_command(cmd: &[u8]) {
             println!("  privacy    - Mic mute / wake-word switch: privacy [mic on|off|wake on|off]");
             println!("  sync       - CalDAV/IMAP local sync: sync caldav|imap|status");
             println!("  maps       - Offline OSM tiles: maps [info|tile <lat> <lon> <zoom>]");
-            println!("  backup     - Encrypted backup: backup create|list|restore <passphrase>");
+            println!("  backup     - Encrypted backup: backup create|list|verify|restore|status|schedule (see docs/BACKUP.md)");
+            println!("  permissions - App permissions: permissions [list|prompts|approve <id> once|while|always|deny|grant|revoke|clear-data|check]");
             println!("  bundle1test - Bundle 1 fixture self-test");
             bundle2::help_lines();
         }

@@ -134,9 +134,25 @@ impl WsStream {
         url: &str,
         protocols: &[String],
         origin: Option<&str>,
+        principal: Option<&crate::platform::permissions::Principal>,
     ) -> Result<WsStream, HttpError> {
+        if let Some(principal) = principal {
+            crate::platform::permissions::check_network(principal, url, false)
+                .map_err(|_| HttpError::ConnectionFailed)?;
+        }
         let u = parse_ws_url(url)?;
         let ip = resolve_host(&u.host)?;
+        if let Some(principal) = principal {
+            crate::platform::permissions::check_resolved_ip(
+                principal,
+                &u.host,
+                *ip.as_bytes(),
+                false,
+            )
+            .map_err(|_| HttpError::ConnectionFailed)?;
+            crate::platform::permissions::record_network(principal, &u.host, 0)
+                .map_err(|_| HttpError::ConnectionFailed)?;
+        }
         let mut nonce = [0u8; 16];
         crate::crypto::rng::fill_bytes(&mut nonce);
         let key = base64_encode(&nonce);

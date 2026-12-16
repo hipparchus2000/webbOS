@@ -82,7 +82,12 @@ browser engine, desktop and drivers are all written in Rust, from scratch.
   system apps), with an audit registry and remove. 10 launch apps,
   offline-first; catalog signing landed in Bundle 1 (ECDSA P-256, fail-closed
   when a key is provisioned) — see
-  [docs/APPSTORE.md](docs/APPSTORE.md). Beyond the native windows,
+  [docs/APPSTORE.md](docs/APPSTORE.md). HTML apps run under an
+  Android-like permission sandbox (capability broker, private
+  per-app storage, no raw sockets/LAN/silent email, first-party
+  apps pre-granted) — see [docs/PERMISSIONS.md](docs/PERMISSIONS.md);
+  encrypted category backup/restore with scheduling is in
+  [docs/BACKUP.md](docs/BACKUP.md). Beyond the native windows,
   the appliance ships Jeff's own single-file HTML office suite and games in
   `system/apps/` and `system/games/`, running in LenaOS's own browser
   (see [Office apps and games](#office-apps-and-games)).

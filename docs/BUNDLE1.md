@@ -171,31 +171,31 @@ keyword spotter (model + always-on low-power capture loop
 lands it must pass this same gate with `explicit=false`
 and honour mute above all.
 
-## 6. Encrypted backup/restore — implemented
+## 6. Encrypted backup/restore — implemented, extended 16 Dec 2026
 
-`backup create <passphrase> [paths…]` (default: settings,
-jobs, sync indexes, store registry) writes `/BACKUP.BIN`:
-`LENABAK1`, PBKDF2-HMAC-SHA256 (vault KDF/iterations,
-random salt), XChaCha20-Poly1305 in 64 KiB AEAD chunks
-(nonce = chunk index, AAD = header hash ‖ index ‖
-final-flag), verifier for wrong-passphrase detection,
-per-file SHA-256 inside the encrypted manifest.
-`backup list` verifies and lists; `backup restore`
-verifies **everything** (passphrase, every chunk tag,
-structure, every file hash, path policy) before writing
-anything. Path policy refuses trust roots, credentials,
-kernel, and the vault image itself. Caps: 256 files,
-64 MiB. This is an encrypted backup **file**, not
-whole-disk encryption.
+See [docs/BACKUP.md](BACKUP.md) for the full story. The
+LENABAK1 container (PBKDF2-HMAC-SHA256, 20,000 iterations —
+the vault default; XChaCha20-Poly1305 64 KiB AEAD chunks,
+verifier, per-file SHA-256) now carries a category/manifest
+layer: settings, schedules, sync indexes, installed store
+apps (code + registry), app private data, partitioned web
+storage, user collections and semantic permission grants by
+default; secrets opt-in (`--secrets`); device key, trust
+roots, kernel/boot, users/setup and the vault image never.
+Create verifies by read-back before replacing the destination
+(`--to /data/…` preferred; same-disk warns). Restore is
+selective by category with `--dry-run`, rollback on write
+failure, read-back verification and in-memory reload of
+settings/jobs/grants. Scheduled daily backup with rotation
+keeps the passphrase wrapped under the device key (threat
+model in docs/BACKUP.md). Caps: 1024 files, 64 MiB.
 
 **Remainder:** no incremental/deduplicated backups, no
-scheduled backup job (the scheduler can run the command
-once a passphrase story exists — deliberately not stored),
-no host-side decrypt tool yet (restore is in-OS; the
-format is documented in `bundle1.rs` for one to be
-written). Verified: round-trip incl. multi-chunk file,
-wrong passphrase, bit-flip tamper, path policy, QEMU
-create/list/restore.
+host-side decrypt tool yet (restore is in-OS; the format is
+documented in `bundle1.rs` for one to be written), no
+streaming create/restore. Verified: round-trip incl.
+multi-chunk file, wrong passphrase, bit-flip tamper, path
+policy, QEMU create/list/restore (`tests/backup_restore.py`).
 
 ## 7. USB webcam (UVC) — implemented to the hardware gate
 

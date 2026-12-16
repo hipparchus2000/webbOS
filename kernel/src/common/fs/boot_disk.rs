@@ -449,6 +449,10 @@ pub fn open_paged(path: &str) -> Option<PagedFile> {
 
 /// Create or overwrite a whole file on the boot disk.
 pub fn write_file(path: &str, data: &[u8]) -> bool {
+    if !crate::platform::permissions::guard_write(path) {
+        println!("[boot_disk] write_file {} denied by app permissions", path);
+        return false;
+    }
     let Some((fs, rel)) = fs_for(path) else {
         println!("[boot_disk] write_file {} failed: disk not mounted", path);
         return false;
@@ -482,6 +486,10 @@ pub fn write_file(path: &str, data: &[u8]) -> bool {
 
 /// Delete a file on the boot disk.
 pub fn delete_file(path: &str) -> bool {
+    if !crate::platform::permissions::guard_delete(path) {
+        println!("[boot_disk] delete_file {} denied by app permissions", path);
+        return false;
+    }
     let Some((fs, rel)) = fs_for(path) else {
         println!("[boot_disk] delete_file {} failed: disk not mounted", path);
         return false;
@@ -499,6 +507,12 @@ pub fn delete_file(path: &str) -> bool {
 /// (/ <-> /data) is copy-then-delete for files; directories
 /// refuse cross-mount (no recursive copy — honest limit).
 pub fn rename_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
+    if !crate::platform::permissions::guard_delete(src)
+        || !crate::platform::permissions::guard_write(dst)
+    {
+        println!("[boot_disk] rename {} -> {} denied by app permissions", src, dst);
+        return Err(crate::fs::FsError::InvalidArgument);
+    }
     if mount_id(src) != mount_id(dst) {
         if is_dir(src) {
             println!("[boot_disk] rename {} -> {} refused: cross-mount directory", src, dst);
@@ -526,6 +540,9 @@ pub fn rename_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
 
 /// Create a directory on the boot disk.
 pub fn create_dir(path: &str) -> Result<(), crate::fs::FsError> {
+    if !crate::platform::permissions::guard_write(path) {
+        return Err(crate::fs::FsError::InvalidArgument);
+    }
     let Some((fs, rel)) = fs_for(path) else {
         println!("[boot_disk] create_dir failed: disk not mounted");
         return Err(crate::fs::FsError::IoError);
@@ -543,6 +560,9 @@ pub fn create_dir(path: &str) -> Result<(), crate::fs::FsError> {
 /// reader/writer pair (Stage 77), so / <-> /data works for
 /// files of any size without holding them in heap.
 pub fn copy_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
+    if !crate::platform::permissions::guard_write(dst) {
+        return Err(crate::fs::FsError::InvalidArgument);
+    }
     if mount_id(src) != mount_id(dst) {
         return match copy_file_streaming(src, dst) {
             Some(_) => Ok(()),
@@ -714,6 +734,10 @@ pub fn open_reader_quiet(path: &str) -> Option<StreamReader> {
 
 /// Create a streaming writer for a known-size boot-disk file.
 pub fn create_writer(path: &str, size: u64) -> Option<StreamWriter> {
+    if !crate::platform::permissions::guard_write(path) {
+        println!("[boot_disk] create_writer {} denied by app permissions", path);
+        return None;
+    }
     let (fs, rel) = fs_for(path)?;
     let result = match fs {
         MountedFs::Fat32(fs) => fs.create_stream_writer(&rel, size).map(StreamWriter::Fat),

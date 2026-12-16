@@ -106,7 +106,7 @@ fn parse_catalog(data: &[u8]) -> (Vec<Entry>, Option<u64>) {
                 file: p[1].to_string(),
                 version: p[2].to_string(),
                 sha256: p[3].to_ascii_lowercase(),
-                permissions: p[4].to_string(),
+                permissions: super::permissions::normalize_capabilities(p[4]).join(","),
                 name: p[5].to_string(),
             });
         }
@@ -234,10 +234,16 @@ fn save_registry(lines: &[String]) {
     } else {
         format!("{}\n", lines.join("\n"))
     };
-    let _ = crate::fs::boot_disk::write_file("/APPS/ADDED/REG.TXT", text.as_bytes());
+    let _ = super::permissions::with_system_broker(|| {
+        crate::fs::boot_disk::write_file("/APPS/ADDED/REG.TXT", text.as_bytes())
+    });
 }
 
 pub fn install(id: &str) -> Result<String, String> {
+    install_approved(id, false)
+}
+
+pub fn install_approved(id: &str, approve_new_permissions: bool) -> Result<String, String> {
     let cat = load_catalog()?.entries;
     let e = cat
         .iter()
@@ -255,9 +261,41 @@ pub fn install(id: &str) -> Result<String, String> {
             &digest[..12]
         ));
     }
-    let _ = crate::fs::boot_disk::create_dir("/APPS/ADDED");
+    // Updates cannot silently add dangerous permissions.
+    let existing: Vec<String> = registry()
+        .into_iter()
+        .filter(|l| l.starts_with(&format!("{}|", id)))
+        .collect();
+    if let Some(old) = existing.first() {
+        let old_perms = old.split('|').nth(3).unwrap_or("");
+        let old_caps = super::permissions::normalize_capabilities(old_perms);
+        let new_caps = super::permissions::normalize_capabilities(&e.permissions);
+        let added: Vec<&String> = new_caps
+            .iter()
+            .filter(|c| {
+                super::permissions::is_dangerous(c)
+                    && !old_caps.iter().any(|o| o == *c)
+            })
+            .collect();
+        if !added.is_empty() && !approve_new_permissions {
+            return Err(format!(
+                "update adds permission(s) {} — review, then: store install {} approve",
+                added
+                    .iter()
+                    .map(|c| super::permissions::describe_capability(c))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                id
+            ));
+        }
+    }
+    let _ = super::permissions::with_system_broker(|| {
+        crate::fs::boot_disk::create_dir("/APPS/ADDED")
+    });
     let dst = format!("/APPS/ADDED/{}", e.file);
-    if !crate::fs::boot_disk::write_file(&dst, &data) {
+    if !super::permissions::with_system_broker(|| {
+        crate::fs::boot_disk::write_file(&dst, &data)
+    }) {
         return Err(format!("could not write {}", dst));
     }
     let mut reg: Vec<String> = registry()
@@ -284,7 +322,14 @@ pub fn remove(id: &str) -> Result<String, String> {
         .map(|e| e.file.clone())
         .ok_or_else(|| format!("no such app '{}'", id))?;
     let dst = format!("/APPS/ADDED/{}", file);
-    let existed = crate::fs::boot_disk::delete_file(&dst);
+    // Uninstall revokes grants and clears private data/cache/storage.
+    if let Some(app) = super::permissions::find_app(id) {
+        super::permissions::revoke_all(&app);
+        let _ = super::permissions::clear_app_data(&app);
+    }
+    let existed = super::permissions::with_system_broker(|| {
+        crate::fs::boot_disk::delete_file(&dst)
+    });
     let reg: Vec<String> = registry()
         .into_iter()
         .filter(|l| !l.starts_with(&format!("{}|", id)))
@@ -339,7 +384,12 @@ pub fn handle_command(rest: &str) {
                 println!("[store] installed {}", l);
             }
         }
-        "install" => match install(arg) {
+        "install" => match {
+            let mut it = arg.split_whitespace();
+            let id = it.next().unwrap_or("");
+            let approve = it.next() == Some("approve");
+            install_approved(id, approve)
+        } {
             Ok(m) => println!("[store] {}", m),
             Err(m) => println!("[store] {}", m),
         },
