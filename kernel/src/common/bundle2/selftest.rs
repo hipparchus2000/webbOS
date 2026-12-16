@@ -10,7 +10,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::{drive, facepin, hex_encode, music, notify, podcast, smb, touch, wallpaper, wireguard};
+use super::{drive, facepin, hex_encode, music, notify, podcast, smb, touch, vnc, wallpaper, wireguard};
 use crate::crypto::{blake2s, sha256, x25519};
 use crate::println;
 
@@ -540,6 +540,91 @@ pub fn run() {
                 && touch::osk_hit(1280, 800, ox + ow / 2, oy + oh - 5, false, false)
                     == Some(touch::OskKey::Space)
                 && touch::osk_hit(1280, 800, 1, 1, false, false).is_none(),
+        );
+    }
+
+    // VNC: DES against the FIPS 46-3 worked example, the RFB
+    // password->key bit-reversal, keysym translation, pixel
+    // conversion and tile change detection. The wire protocol
+    // itself is proven host-side in tests/vnc_qemu.py.
+    {
+        let cipher = vnc::des_encrypt_block(
+            &[0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF],
+            b"Now is t",
+        );
+        t.check(
+            "vnc DES FIPS vector",
+            hex_encode(&cipher) == "3fa40e8a984d4815",
+        );
+        // 'p' = 0x70, bit-reversed = 0x0E; padding bytes are 0.
+        let key = vnc::vnc_key(b"pw");
+        t.check(
+            "vnc password key derivation",
+            key[0] == 0x70u8.reverse_bits() && key[1] == 0x77u8.reverse_bits() && key[2] == 0,
+        );
+        let a = vnc::keysym_to_event(b'a' as u32, true, 0).unwrap();
+        let ctrl_c = vnc::keysym_to_event(b'c' as u32, true, crate::drivers::input::MOD_CTRL)
+            .unwrap();
+        let up = vnc::keysym_to_event(0xFF52, true, 0).unwrap();
+        let pound = vnc::keysym_to_event(0xA3, true, 0).unwrap();
+        t.check(
+            "vnc keysym mapping",
+            a.ascii == b'a'
+                && ctrl_c.ascii == 3
+                && up.ascii == crate::drivers::input::KEY_UP
+                && pound.unicode == 0xA3
+                && vnc::keysym_to_event(0xFE50, true, 0).is_none(), // dead grave dropped
+        );
+        // 0xAARRGGBB red -> server format bytes B,G,R,X and
+        // 16bpp RGB565 big-endian 0xF800.
+        let mut out = Vec::new();
+        vnc::convert_pixels(&[0xFFFF0000], &vnc::server_format(), &mut out);
+        let fmt565 = vnc::PixelFormat {
+            bpp: 16,
+            depth: 16,
+            big_endian: true,
+            true_colour: true,
+            red_max: 31,
+            green_max: 63,
+            blue_max: 31,
+            red_shift: 11,
+            green_shift: 5,
+            blue_shift: 0,
+        };
+        let mut out565 = Vec::new();
+        vnc::convert_pixels(&[0xFFFF0000], &fmt565, &mut out565);
+        t.check(
+            "vnc pixel conversion",
+            out == alloc::vec![0, 0, 255, 255] && out565 == alloc::vec![0xF8, 0x00],
+        );
+
+        // ECDSA P-256 sign -> verify roundtrip and deterministic
+        // self-signed certificate (VeNCrypt TLS identity).
+        {
+            let (priv_key, qx, qy) = crate::crypto::ecdsa::generate_keypair_p256();
+            let digest = crate::crypto::sha256::hash(b"lenaos vnc selftest");
+            let (r, s_) = crate::crypto::ecdsa::sign_p256(&priv_key, &digest).unwrap();
+            t.check(
+                "ecdsa p256 sign/verify",
+                crate::crypto::ecdsa::verify(
+                    crate::crypto::ecdsa::Curve::P256, &qx, &qy, &digest, &r, &s_,
+                ),
+            );
+            let id1 = crate::tls::server::identity_from_private_key(&priv_key).unwrap();
+            let id2 = crate::tls::server::identity_from_private_key(&priv_key).unwrap();
+            t.check(
+                "vnc tls cert deterministic",
+                id1.cert_der == id2.cert_der
+                    && crate::tls::server::fingerprint(&id1.cert_der).len() == 95,
+            );
+        }
+        let prev = alloc::vec![0u32; 128 * 64];
+        let mut cur = prev.clone();
+        cur[0] = 1; // change in first tile only
+        let tiles = vnc::changed_tiles(&prev, &cur, 128, 64, (0, 0, 128, 64));
+        t.check(
+            "vnc tile change detection",
+            tiles.len() == 1 && tiles[0] == (0, 0, 64, 64),
         );
     }
 

@@ -253,6 +253,10 @@ pub enum WritingMode {
 pub enum Justify {
     Start,
     End,
+    FlexStart,
+    FlexEnd,
+    Left,
+    Right,
     Center,
     SpaceBetween,
     SpaceAround,
@@ -265,42 +269,79 @@ pub enum Align {
     Stretch,
     Start,
     End,
+    FlexStart,
+    FlexEnd,
     Center,
     Baseline,
     SelfStart,
     SelfEnd,
 }
 
+/// Is the item's own start side, along the container's cross
+/// axis, the physical cross-end side (right when the cross
+/// axis is horizontal, bottom when vertical)?
+fn item_start_is_end(item: &LayoutBox, row: bool) -> bool {
+    use WritingMode::*;
+    let rtl = item.styles.direction_rtl;
+    if row {
+        // Cross axis vertical: horizontal items start at their
+        // block-start (top); vertical items at inline-start
+        // (bottom when rtl, or ltr in sideways-lr).
+        match item.styles.writing_mode {
+            HorizontalTb => false,
+            VerticalRl | VerticalLr | SidewaysRl => rtl,
+            SidewaysLr => !rtl,
+        }
+    } else {
+        // Cross axis horizontal: horizontal items start at
+        // inline-start (right when rtl); vertical items at
+        // block-start (right in *-rl modes).
+        match item.styles.writing_mode {
+            HorizontalTb => rtl,
+            VerticalRl | SidewaysRl => true,
+            VerticalLr | SidewaysLr => false,
+        }
+    }
+}
+
 /// Resolve self-start/self-end against the item's own writing
 /// mode and direction along the container's cross axis.
+/// (Start/End here are the physical cross start/end sides;
+/// intrinsic-sizing callers only test for Stretch/Baseline.)
 fn resolve_align(item: &LayoutBox, align: Align, row: bool) -> Align {
     if !matches!(align, Align::SelfStart | Align::SelfEnd) {
         return align;
     }
-    let vertical = item.styles.writing_mode != WritingMode::HorizontalTb;
-    // Is the item's start side the cross-end side?
-    let start_is_end = if row {
-        // Cross axis vertical.
-        if vertical {
-            item.styles.direction_rtl // inline-start at bottom
-        } else {
-            false // block-start at top
-        }
-    } else {
-        // Cross axis horizontal.
-        if vertical {
-            matches!(
-                item.styles.writing_mode,
-                WritingMode::VerticalRl | WritingMode::SidewaysRl
-            ) // block-start at right
-        } else {
-            item.styles.direction_rtl // inline-start at right
-        }
-    };
-    match (align, start_is_end) {
+    match (align, item_start_is_end(item, row)) {
         (Align::SelfStart, false) | (Align::SelfEnd, true) => Align::Start,
         _ => Align::End,
     }
+}
+
+/// Resolve a flex item's cross alignment to a physical side:
+/// Start = flush with the line's physical cross-start edge
+/// (left/top), End = flush with its physical cross-end edge.
+/// flex-start/end follow cross-start (writing-mode side,
+/// swapped by wrap-reverse); start/end follow the logical
+/// start side (writing-mode only); self-start/end follow the
+/// item's own start side.
+fn resolve_flex_align(
+    item: &LayoutBox,
+    align: Align,
+    row: bool,
+    cross_reverse: bool,
+    cross_start_is_end: bool,
+) -> Align {
+    let at_end = match align {
+        Align::FlexStart => cross_reverse,
+        Align::FlexEnd => !cross_reverse,
+        Align::Start => cross_start_is_end,
+        Align::End => !cross_start_is_end,
+        Align::SelfStart => item_start_is_end(item, row),
+        Align::SelfEnd => !item_start_is_end(item, row),
+        other => return other,
+    };
+    if at_end { Align::End } else { Align::Start }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -462,9 +503,13 @@ pub struct LayoutStyles {
     pub flex_wrap_reverse: bool,
     pub flex_wrap_balance: bool,
     pub justify_content: Justify,
+    pub justify_content_safe: bool,
     pub align_items: Align,
+    pub align_items_safe: bool,
     pub align_self: Option<Align>,
+    pub align_self_safe: bool,
     pub align_content: Justify,
+    pub align_content_safe: bool,
     pub row_gap: Option<String>,
     pub column_gap: Option<String>,
     pub flex_grow: f32,
@@ -550,10 +595,14 @@ impl LayoutStyles {
             flex_wrap: false,
             flex_wrap_reverse: false,
             flex_wrap_balance: false,
-            justify_content: Justify::Start,
+            justify_content: Justify::FlexStart,
+            justify_content_safe: false,
             align_items: Align::Stretch,
+            align_items_safe: false,
             align_self: None,
+            align_self_safe: false,
             align_content: Justify::Stretch,
+            align_content_safe: false,
             row_gap: None,
             column_gap: None,
             flex_grow: 0.0,
@@ -2348,11 +2397,16 @@ fn apply_declaration(
                     2
                 }
             } else {
-                // vertical: inline is top/bottom (direction flips
-                // in sideways modes; approximated), block is
-                // right/left for vertical-rl, left/right for lr.
+                // vertical: inline is top/bottom (inline-start
+                // at the bottom when rtl, or ltr in
+                // sideways-lr), block is right/left for
+                // vertical-rl/sideways-rl, left/right for lr.
                 if is_inline {
-                    if is_start { 0 } else { 2 }
+                    let inline_start_is_bottom = match styles.writing_mode {
+                        WritingMode::SidewaysLr => !rtl,
+                        _ => rtl,
+                    };
+                    if is_start == inline_start_is_bottom { 2 } else { 0 }
                 } else {
                     let block_start_is_right = matches!(
                         styles.writing_mode,
@@ -2540,12 +2594,22 @@ fn apply_declaration(
         "unicode-bidi" => {
             styles.bidi_override = low == "bidi-override";
         }
-        "justify-content" | "justify-items" => styles.justify_content = parse_justify(&low),
-        "align-items" => styles.align_items = parse_align(&low),
-        "align-self" => {
-            styles.align_self = if low == "auto" { None } else { Some(parse_align(&low)) }
+        "justify-content" | "justify-items" => {
+            styles.justify_content = parse_justify(&low);
+            styles.justify_content_safe = low.starts_with("safe ");
         }
-        "align-content" => styles.align_content = parse_justify(&low),
+        "align-items" => {
+            styles.align_items = parse_align(&low);
+            styles.align_items_safe = low.starts_with("safe ");
+        }
+        "align-self" => {
+            styles.align_self = if low == "auto" { None } else { Some(parse_align(&low)) };
+            styles.align_self_safe = low.starts_with("safe ");
+        }
+        "align-content" => {
+            styles.align_content = parse_justify(&low);
+            styles.align_content_safe = low.starts_with("safe ");
+        }
         "row-gap" => styles.row_gap = opt_len(v),
         "column-gap" => styles.column_gap = opt_len(v),
         // gap shorthand: <row-gap> [<column-gap>]; calc() may
@@ -2726,8 +2790,20 @@ fn parse_overflow(low: &str) -> Overflow {
 }
 
 fn parse_justify(low: &str) -> Justify {
+    // Overflow alignment keywords (safe/unsafe) do not change
+    // the alignment position itself here.
+    let low = low
+        .strip_prefix("safe ")
+        .or_else(|| low.strip_prefix("unsafe "))
+        .unwrap_or(low)
+        .trim();
     match low {
-        "flex-end" | "end" | "right" => Justify::End,
+        "flex-start" => Justify::FlexStart,
+        "flex-end" => Justify::FlexEnd,
+        "start" | "self-start" => Justify::Start,
+        "end" | "self-end" => Justify::End,
+        "left" => Justify::Left,
+        "right" => Justify::Right,
         "center" => Justify::Center,
         "space-between" => Justify::SpaceBetween,
         "space-around" => Justify::SpaceAround,
@@ -2738,13 +2814,20 @@ fn parse_justify(low: &str) -> Justify {
 }
 
 fn parse_align(low: &str) -> Align {
+    let low = low
+        .strip_prefix("safe ")
+        .or_else(|| low.strip_prefix("unsafe "))
+        .unwrap_or(low)
+        .trim();
     match low {
-        "flex-start" | "start" => Align::Start,
-        "flex-end" | "end" => Align::End,
+        "flex-start" => Align::FlexStart,
+        "flex-end" => Align::FlexEnd,
+        "start" => Align::Start,
+        "end" => Align::End,
         "self-start" => Align::SelfStart,
         "self-end" => Align::SelfEnd,
         "center" => Align::Center,
-        "baseline" => Align::Baseline,
+        "baseline" | "first baseline" | "last baseline" => Align::Baseline,
         _ => Align::Stretch,
     }
 }
@@ -5524,25 +5607,64 @@ fn layout_flex(
             (VerticalLr, RowReverse) => (false, !rtl),
             (VerticalLr, Column) => (true, false),
             (VerticalLr, ColumnReverse) => (true, true),
-            (SidewaysRl, Row) => (false, !rtl),
-            (SidewaysRl, RowReverse) => (false, rtl),
+            // sideways-rl: inline top-to-bottom, block
+            // right-to-left; sideways-lr: inline
+            // bottom-to-top, block left-to-right.
+            (SidewaysRl, Row) => (false, rtl),
+            (SidewaysRl, RowReverse) => (false, !rtl),
             (SidewaysRl, Column) => (true, true),
             (SidewaysRl, ColumnReverse) => (true, false),
-            (SidewaysLr, Row) => (false, rtl),
-            (SidewaysLr, RowReverse) => (false, !rtl),
+            (SidewaysLr, Row) => (false, !rtl),
+            (SidewaysLr, RowReverse) => (false, rtl),
             (SidewaysLr, Column) => (true, false),
             (SidewaysLr, ColumnReverse) => (true, true),
         }
     };
-    let main_gap = if row {
-        gap_value(&b.styles.column_gap, b, content_w, ctx)
-    } else {
-        gap_value(&b.styles.row_gap, b, content_h_def.unwrap_or(0.0), ctx)
+    // Cross-start side: for a row flex container it is the
+    // block-start side, for column the inline-start side.
+    // cross_start_is_end says that side is the physical
+    // cross-end (right when the cross axis is horizontal,
+    // bottom when vertical) — e.g. vertical-rl row containers
+    // stack lines right-to-left. wrap-reverse swaps it again
+    // (applied where lines/items are placed below).
+    let cross_start_is_end = {
+        use FlexDirection::*;
+        use WritingMode::*;
+        let rtl = b.styles.direction_rtl;
+        match (b.styles.writing_mode, b.styles.flex_direction) {
+            (HorizontalTb, Row | RowReverse) => false,
+            (HorizontalTb, Column | ColumnReverse) => rtl,
+            (VerticalRl | SidewaysRl, Row | RowReverse) => true,
+            (VerticalLr | SidewaysLr, Row | RowReverse) => false,
+            (VerticalRl | VerticalLr | SidewaysRl, Column | ColumnReverse) => rtl,
+            (SidewaysLr, Column | ColumnReverse) => !rtl,
+        }
     };
-    let cross_gap = if row {
-        gap_value(&b.styles.row_gap, b, content_h_def.unwrap_or(0.0), ctx)
+    // Gaps follow the logical axes, not the physical ones:
+    // column-gap separates items along the inline axis
+    // (between items in a row container, between lines in a
+    // column container), row-gap along the block axis.
+    // Percentage bases are the inline/block content sizes.
+    let (inline_size, block_size) =
+        if b.styles.writing_mode == WritingMode::HorizontalTb {
+            (content_w, content_h_def.unwrap_or(0.0))
+        } else {
+            (content_h_def.unwrap_or(0.0), content_w)
+        };
+    let logical_row = matches!(
+        b.styles.flex_direction,
+        FlexDirection::Row | FlexDirection::RowReverse
+    );
+    let (main_gap, cross_gap) = if logical_row {
+        (
+            gap_value(&b.styles.column_gap, b, inline_size, ctx),
+            gap_value(&b.styles.row_gap, b, block_size, ctx),
+        )
     } else {
-        gap_value(&b.styles.column_gap, b, content_w, ctx)
+        (
+            gap_value(&b.styles.row_gap, b, block_size, ctx),
+            gap_value(&b.styles.column_gap, b, inline_size, ctx),
+        )
     };
     // Item indices in order-modified document order.
     let mut items: Vec<usize> = (0..b.children.len())
@@ -5900,48 +6022,75 @@ fn layout_flex(
         line_cross.iter().sum::<f32>() + cross_gap * (lines.len().saturating_sub(1)) as f32;
     let mut cross_offset = 0.0f32;
     let mut cross_extra_gap = 0.0f32;
-    // wrap-reverse swaps cross-start/cross-end: lines stack from
-    // the physical cross-end, align-content start/end flip, and
-    // align-items/self start/end flip within each line.
+    // Lines stack from the cross-start side; that side is the
+    // physical cross-end when cross_start_is_end (writing-mode)
+    // XOR wrap-reverse (which swaps cross-start/cross-end).
+    // align-content flex-start/flex-end are relative to
+    // cross-start; start/end are relative to the logical
+    // start side, which wrap-reverse alone swaps away from
+    // cross-start; left/right are physical (cross axis
+    // horizontal only, else they behave as start).
     let wrap_reverse = b.styles.flex_wrap_reverse;
+    let cross_reverse = cross_start_is_end ^ wrap_reverse;
+    // Safe align-content: on overflow the lines align as if
+    // start (logical start side), overflowing only past the
+    // logical end. That also applies to a single line bigger
+    // than the container.
+    let align_content_safe_overflow = b.styles.align_content_safe
+        && container_cross.map(|cc| total_cross > cc).unwrap_or(false);
     if let Some(cc) = container_cross {
-        if lines.len() == 1 {
+        if lines.len() == 1 && total_cross <= cc {
             line_cross[0] = line_cross[0].max(cc);
-        } else if cc > total_cross {
-            let align_content = if wrap_reverse {
-                match b.styles.align_content {
-                    Justify::Start => Justify::End,
-                    Justify::End => Justify::Start,
-                    other => other,
+        } else if !align_content_safe_overflow {
+            let align_content = match b.styles.align_content {
+                Justify::FlexStart => Justify::Start,
+                Justify::FlexEnd => Justify::End,
+                Justify::Start if wrap_reverse => Justify::End,
+                Justify::End if wrap_reverse => Justify::Start,
+                Justify::Left if !row => {
+                    if cross_reverse { Justify::End } else { Justify::Start }
                 }
-            } else {
-                b.styles.align_content
+                Justify::Right if !row => {
+                    if cross_reverse { Justify::Start } else { Justify::End }
+                }
+                Justify::Left | Justify::Right => {
+                    if wrap_reverse { Justify::End } else { Justify::Start }
+                }
+                other => other,
             };
-            if align_content == Justify::Stretch {
+            if align_content == Justify::Stretch && cc > total_cross && lines.len() > 1 {
                 // align-content: normal/stretch (the default):
                 // free cross space grows every line equally.
                 let grow = (cc - total_cross) / lines.len() as f32;
                 for lc in line_cross.iter_mut() {
                     *lc += grow;
                 }
-            } else {
+            } else if align_content != Justify::Stretch {
                 let (off, extra) = distribute(align_content, cc - total_cross, lines.len());
                 cross_offset = off;
                 cross_extra_gap = extra;
             }
         }
     }
-    // Physical cross position of each line. Without wrap-reverse
-    // lines advance from cross_offset; with it, the first line
-    // sits at the cross-end side of the packed stack.
+    // Physical cross position of each line. Lines advance
+    // from cross-start; when that is the physical cross-end
+    // the stack is mirrored within the container cross size
+    // (overflowing toward the physical start if too big).
     let packed_cross = total_cross
         + cross_extra_gap * (lines.len().saturating_sub(1)) as f32;
-    let cross_extent = container_cross.unwrap_or(packed_cross).max(packed_cross);
+    let cross_extent = container_cross.unwrap_or(packed_cross);
+    // Safe-overflow fallback packs flush with the logical
+    // start side instead of cross-start.
+    let mirror_cross = if align_content_safe_overflow {
+        cross_start_is_end
+    } else {
+        cross_reverse
+    };
     let mut line_cross_pos: Vec<f32> = Vec::new();
     {
         let mut pos = cross_offset;
         for li in 0..lines.len() {
-            if wrap_reverse {
+            if mirror_cross {
                 line_cross_pos.push(
                     cross_extent - cross_offset - (pos - cross_offset)
                         - line_cross[li],
@@ -5953,25 +6102,61 @@ fn layout_flex(
         }
     }
 
+    // justify-content relative to main-start: flex-start/end
+    // are main-start/end; start/end are the logical start/end
+    // sides (swapped by row-reverse/column-reverse); left/
+    // right are physical (main axis horizontal only, else
+    // they behave as start).
+    let direction_reverse = matches!(
+        b.styles.flex_direction,
+        FlexDirection::RowReverse | FlexDirection::ColumnReverse
+    );
+    let justify = match b.styles.justify_content {
+        Justify::FlexStart => Justify::Start,
+        Justify::FlexEnd => Justify::End,
+        Justify::Start if direction_reverse => Justify::End,
+        Justify::End if direction_reverse => Justify::Start,
+        Justify::Left if row => {
+            if reverse { Justify::End } else { Justify::Start }
+        }
+        Justify::Right if row => {
+            if reverse { Justify::Start } else { Justify::End }
+        }
+        Justify::Left | Justify::Right => {
+            if direction_reverse { Justify::End } else { Justify::Start }
+        }
+        other => other,
+    };
     // Place items.
     for (li, line) in lines.iter().enumerate() {
         let used = line_main_used[li];
+        // Safe justify-content: on overflow align as logical
+        // start, overflowing only past the logical end.
+        let justify = if b.styles.justify_content_safe
+            && container_main.is_finite()
+            && used > container_main
+        {
+            if direction_reverse { Justify::End } else { Justify::Start }
+        } else {
+            justify
+        };
         let (mut main_pos, extra_gap) = if container_main.is_finite() {
-            distribute(b.styles.justify_content, (container_main - used).max(0.0), line.len())
+            distribute(justify, container_main - used, line.len())
         } else {
             (0.0, 0.0)
         };
-        // Auto margins absorb free space (row direction).
-        let auto_count = if row {
-            line.iter()
-                .map(|&p| {
-                    let c = &b.children[items[p]];
+        // Auto margins absorb free space on the main axis.
+        let auto_count = line
+            .iter()
+            .map(|&p| {
+                let c = &b.children[items[p]];
+                if row {
                     (c.margin_auto_left as usize) + (c.margin_auto_right as usize)
-                })
-                .sum::<usize>()
-        } else {
-            0
-        };
+                } else {
+                    (c.margin_auto_top as usize) + (c.margin_auto_bottom as usize)
+                }
+            })
+            .sum::<usize>();
         let auto_share = if auto_count > 0 && container_main.is_finite() {
             main_pos = 0.0;
             (container_main - used).max(0.0) / auto_count as f32
@@ -5981,10 +6166,26 @@ fn layout_flex(
         let extra_gap = if auto_count > 0 { 0.0 } else { extra_gap };
         for &p in line {
             let i = items[p];
-            let align = resolve_align(&b.children[i], b.children[i].styles.align_self.unwrap_or(b.styles.align_items), row);
+            let align = resolve_flex_align(
+                &b.children[i],
+                b.children[i].styles.align_self.unwrap_or(b.styles.align_items),
+                row,
+                cross_reverse,
+                cross_start_is_end,
+            );
+            let align_safe = if b.children[i].styles.align_self.is_some() {
+                b.children[i].styles.align_self_safe
+            } else {
+                b.styles.align_items_safe
+            };
             // Stretch on the cross axis (row flex): re-layout with
             // forced height when the item has no specified height.
-            if row && align == Align::Stretch && b.children[i].styles.height.is_none() {
+            if row
+                && align == Align::Stretch
+                && b.children[i].styles.height.is_none()
+                && !b.children[i].margin_auto_top
+                && !b.children[i].margin_auto_bottom
+            {
                 let target = (line_cross[li] - b.children[i].margin.vertical()).max(0.0);
                 if (target - b.children[i].height).abs() > 0.5 {
                     let dims = Dimensions {
@@ -5998,7 +6199,12 @@ fn layout_flex(
                     calculate_layout(child, &dims, ctx, abs_cb, (abs_pos.0 + content_x, abs_pos.1 + content_y));
                 }
             }
-            if !row && align == Align::Stretch && b.children[i].styles.width.is_none() {
+            if !row
+                && align == Align::Stretch
+                && b.children[i].styles.width.is_none()
+                && !b.children[i].margin_auto_left
+                && !b.children[i].margin_auto_right
+            {
                 let aspect_definite_h = intrinsic_ratio(&b.children[i], ctx).is_some()
                     && (b.children[i].styles.height.is_some()
                         || b.children[i].styles.flex_basis.is_some());
@@ -6048,24 +6254,54 @@ fn layout_flex(
                 }
                 child.x = x;
                 let child_cross = child.height + child.margin.vertical();
-                child.y = content_y
-                    + line_cross_pos[li]
-                    + match (align, wrap_reverse) {
-                        (Align::Center, _) => (line_cross[li] - child_cross) / 2.0,
-                        (Align::End, false) | (Align::Start, true) => {
-                            line_cross[li] - child_cross
-                        }
-                        (Align::Baseline, _) => line_baseline[li]
+                // Cross auto margins absorb the line's free
+                // cross space and override alignment.
+                let cross_off = if child.margin_auto_top || child.margin_auto_bottom {
+                    let free = (line_cross[li] - child_cross).max(0.0);
+                    match (child.margin_auto_top, child.margin_auto_bottom) {
+                        (true, true) => free / 2.0,
+                        (true, false) => free,
+                        _ => 0.0,
+                    }
+                } else if align_safe && child_cross > line_cross[li] {
+                    // Safe alignment: overflow past the logical
+                    // end only, flush with logical start.
+                    if cross_start_is_end {
+                        line_cross[li] - child_cross
+                    } else {
+                        0.0
+                    }
+                } else {
+                    match align {
+                        Align::Center => (line_cross[li] - child_cross) / 2.0,
+                        Align::End => line_cross[li] - child_cross,
+                        Align::Baseline => line_baseline[li]
                             .map(|max_base| max_base - flex_item_baseline(child, ctx))
                             .unwrap_or(0.0),
                         _ => 0.0,
                     }
-                    + child.margin.top;
+                };
+                child.y = content_y + line_cross_pos[li] + cross_off + child.margin.top;
                 main_pos += child.width + child.margin.horizontal() + main_gap + extra_gap;
                 if auto_end {
                     main_pos += auto_share;
                 }
             } else {
+                // Main auto margins, as in the row branch:
+                // in reverse, margin-bottom comes first.
+                let auto_start = if reverse {
+                    child.margin_auto_bottom
+                } else {
+                    child.margin_auto_top
+                };
+                let auto_end = if reverse {
+                    child.margin_auto_top
+                } else {
+                    child.margin_auto_bottom
+                };
+                if auto_start {
+                    main_pos += auto_share;
+                }
                 let mut y = content_y + main_pos + child.margin.top;
                 if reverse {
                     if let Some(ch) = content_h_def {
@@ -6075,17 +6311,31 @@ fn layout_flex(
                 }
                 child.y = y;
                 let child_cross = child.width + child.margin.horizontal();
-                child.x = content_x
-                    + line_cross_pos[li]
-                    + match (align, wrap_reverse) {
-                        (Align::Center, _) => (line_cross[li] - child_cross) / 2.0,
-                        (Align::End, false) | (Align::Start, true) => {
-                            line_cross[li] - child_cross
-                        }
+                let cross_off = if child.margin_auto_left || child.margin_auto_right {
+                    let free = (line_cross[li] - child_cross).max(0.0);
+                    match (child.margin_auto_left, child.margin_auto_right) {
+                        (true, true) => free / 2.0,
+                        (true, false) => free,
                         _ => 0.0,
                     }
-                    + child.margin.left;
+                } else if align_safe && child_cross > line_cross[li] {
+                    if cross_start_is_end {
+                        line_cross[li] - child_cross
+                    } else {
+                        0.0
+                    }
+                } else {
+                    match align {
+                        Align::Center => (line_cross[li] - child_cross) / 2.0,
+                        Align::End => line_cross[li] - child_cross,
+                        _ => 0.0,
+                    }
+                };
+                child.x = content_x + line_cross_pos[li] + cross_off + child.margin.left;
                 main_pos += child.height + child.margin.vertical() + main_gap + extra_gap;
+                if auto_end {
+                    main_pos += auto_share;
+                }
             }
         }
     }
@@ -6452,12 +6702,21 @@ fn clamp_main(
 
 /// (start offset, extra gap between items) for justify/align-content.
 fn distribute(kind: Justify, free: f32, count: usize) -> (f32, f32) {
-    if count == 0 || free <= 0.0 {
+    if count == 0 {
         return (0.0, 0.0);
     }
+    if free <= 0.0 {
+        // Overflow: end/center alignment overflows past the
+        // start side; space distribution falls back to start.
+        return match kind {
+            Justify::End | Justify::FlexEnd | Justify::Right => (free, 0.0),
+            Justify::Center => (free / 2.0, 0.0),
+            _ => (0.0, 0.0),
+        };
+    }
     match kind {
-        Justify::Start | Justify::Stretch => (0.0, 0.0),
-        Justify::End => (free, 0.0),
+        Justify::Start | Justify::FlexStart | Justify::Left | Justify::Stretch => (0.0, 0.0),
+        Justify::End | Justify::FlexEnd | Justify::Right => (free, 0.0),
         Justify::Center => (free / 2.0, 0.0),
         Justify::SpaceBetween => {
             if count > 1 {

@@ -611,6 +611,7 @@ From the original specification (`urs.md`):
 - [Fonts & i18n](docs/I18N-FONTS.md) — CFF/Type2, CJK pack, bidi/Arabic RTL, 14 locales
 - [Video & Bluetooth](docs/VIDEO-BT.md) — WebM/VP8 key-frame-only, A2DP/SBC fixture-verified
 - [Bundle 1](docs/BUNDLE1.md) / [Bundle 2](docs/BUNDLE2.md) — 15 Dec feature bundles
+- [VNC remote desktop](docs/VNC.md) — VeNCrypt/TLS-only RFB server, TigerVNC client instructions
 - [Knowledge](docs/KNOWLEDGE.md) — entropy-triggered RAG store
 - [Testing](docs/TESTING.md) / [Quality](docs/QUALITY.md) — gates and lint policy
 - [TODO](TODO.md) — programme of work, in order

@@ -3,13 +3,14 @@
 //! face+PIN unlock, voice music, SMB2/3 share, Google Drive
 //! encrypted mirror (off by default), WireGuard inbound VPN,
 //! podcast player, touchscreen + on-screen keyboard.
+//! VNC remote desktop (16 Dec 2026) lives here too, same rules.
 //! (Lean proofs and the egui SD/USB installer are host-side:
 //! `proofs/lean/`, `tools/lenaos-installer/`.)
 //!
 //! Design rules carried over: single address space, no third-party
 //! apps, tiny attack surface. Every network service here is OFF
-//! until explicitly enabled (notifications need pairing, SMB and
-//! WireGuard need an enable command, Drive mirror defaults off in
+//! until explicitly enabled (notifications need pairing, SMB,
+//! WireGuard and VNC need an enable command, Drive mirror defaults off in
 //! Settings), every parser is bounded, and everything fails closed
 //! with an honest log line instead of a fabricated success.
 //! No whole-disk encryption is added or implied anywhere here.
@@ -22,6 +23,7 @@ pub mod podcast;
 pub mod selftest;
 pub mod smb;
 pub mod touch;
+pub mod vnc;
 pub mod wallpaper;
 pub mod wireguard;
 
@@ -214,6 +216,7 @@ pub fn init() {
     touch::init();
     notify::init();
     smb::init();
+    vnc::init();
     wireguard::init();
     drive::init();
     println!("[bundle2] services loaded (all network services off unless previously enabled)");
@@ -236,7 +239,7 @@ pub fn ensure_network() -> bool {
 }
 
 pub fn poll() {
-    if (notify::paired() || smb::enabled() || wireguard::enabled())
+    if (notify::paired() || smb::enabled() || wireguard::enabled() || vnc::enabled())
         && !crate::net::get_config().is_configured()
         && !NETWORK_TRIED.swap(true, Ordering::Relaxed)
     {
@@ -244,6 +247,7 @@ pub fn poll() {
     }
     notify::poll();
     smb::poll();
+    vnc::poll();
     wireguard::poll();
     drive::poll();
 }
@@ -264,6 +268,7 @@ pub fn handle_command(cmd: &str) -> bool {
         "facepin" => facepin::handle_command(rest),
         "music" => music::handle_command(rest),
         "smb" => smb::handle_command(rest),
+        "vnc" => vnc::handle_command(rest),
         "drive" => drive::handle_command(rest),
         "wg" => wireguard::handle_command(rest),
         "podcast" => podcast::handle_command(rest),
@@ -281,6 +286,7 @@ pub fn help_lines() {
     println!("  music      - Voice music: music [scan|list|play <words...>|voice <whisper> <src>|next|stop|queue]");
     println!("  smb        - SMB2/3 share (off by default): smb [status|enable|disable|readonly on/off]");
     println!("  drive      - Google Drive encrypted mirror (OFF by default): drive [status|on|off|setup|unlock|sync]");
+    println!("  vnc        - VNC remote desktop, VeNCrypt/TLS only, port 5900 (off by default): vnc [status|enable|disable|password <pw>|none on|off|gencert|fingerprint|kick]");
     println!("  wg         - WireGuard inbound VPN (off by default): wg [status|genkey|setpeer|enable|disable]");
     println!("  podcast    - Podcasts: podcast [add <url>|list|refresh|episodes|download|play|opml]");
     println!("  touch/osk  - Touchscreen + on-screen keyboard: touch [status|calibrate], osk [on|off]");

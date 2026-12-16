@@ -1040,15 +1040,28 @@ pub enum Flow {
 
 /// Simple float truncation (since f64::trunc is not available in no_std)
 fn trunc_f64(n: f64) -> f64 {
-    if n.is_nan() || n.is_infinite() {
+    if !n.is_finite() || n == 0.0 {
         return n;
     }
-    // True truncation toward zero (the `as` cast saturates).
-    // Subtracting 1 for negatives here made this a floor, and
-    // floor_js then subtracted again: Math.floor(-123.4) gave
-    // -125, so hash-style rand() returned values above 1 and
-    // colour-table lookups in Capy Kart came back undefined.
-    (n as i64) as f64
+    // True truncation toward zero by clearing the fractional
+    // mantissa bits. An `as i64` cast would saturate above
+    // i64::MAX (misclassifying huge integral values as
+    // fractional) and drop the sign of zero: Math.trunc(-0.5)
+    // is -0. Subtracting 1 for negatives here would make this
+    // a floor, and floor_js would then subtract again:
+    // Math.floor(-123.4) gave -125 that way, so hash-style
+    // rand() returned values above 1 and colour-table lookups
+    // in Capy Kart came back undefined.
+    let bits = n.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    if exp < 0 {
+        // |n| < 1: truncates to signed zero.
+        f64::from_bits(bits & (1u64 << 63))
+    } else if exp >= 52 {
+        n // already integral
+    } else {
+        f64::from_bits(bits & (!0u64 << (52 - exp)))
+    }
 }
 
 /// `Math.floor` (core has no `floor` in this build-std config).
@@ -19433,7 +19446,7 @@ fn wasm_host_call(ctx: &mut JsContext, import_fns: &[Value],
             // defined functions; host results feed the stack
             // directly, so keep the widest faithful type).
             let n = v.to_number();
-            if n.fract() != 0.0 || !n.is_finite() {
+            if n - trunc_f64(n) != 0.0 || !n.is_finite() {
                 Ok(vec![W::F64(n)])
             } else {
                 Ok(vec![W::I64(n as i64)])

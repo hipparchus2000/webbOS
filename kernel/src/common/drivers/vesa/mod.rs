@@ -568,6 +568,74 @@ impl VesaDriver {
             }
         }
     }
+    /// Copy a rectangle of visible pixels into `dst` as
+    /// 0xAARRGGBB u32s (row-major, `w` per row; `dst` must hold
+    /// at least w*h entries). Used by the VNC server to snapshot
+    /// the screen; row copies instead of per-pixel get_pixel so a
+    /// full frame is a memcpy, not a million volatile reads.
+    /// While a frame is in progress this reads the backbuffer,
+    /// like get_pixel. Returns false if not initialised or the
+    /// rectangle is out of bounds.
+    pub fn copy_pixels(&self, x: u32, y: u32, w: u32, h: u32, dst: &mut [u32]) -> bool {
+        if !self.initialized
+            || x + w > self.info.width
+            || y + h > self.info.height
+            || dst.len() < (w as usize) * (h as usize)
+        {
+            return false;
+        }
+        if self.in_frame {
+            if let Some(buf) = self.backbuffer.as_ref() {
+                let stride = self.info.width as usize;
+                for row in 0..h as usize {
+                    let src = (y as usize + row) * stride + x as usize;
+                    let dst_start = row * w as usize;
+                    if src + w as usize > buf.len() {
+                        return false;
+                    }
+                    dst[dst_start..dst_start + w as usize]
+                        .copy_from_slice(&buf[src..src + w as usize]);
+                }
+                return true;
+            }
+        }
+        match self.info.bytes_per_pixel {
+            4 => {
+                let pitch_u32 = (self.info.pitch / 4) as usize;
+                unsafe {
+                    let fb = self.fb_virt_addr as *const u32;
+                    for row in 0..h as usize {
+                        let src = fb.add((y as usize + row) * pitch_u32 + x as usize);
+                        let dst_start = row * w as usize;
+                        core::ptr::copy_nonoverlapping(
+                            src,
+                            dst.as_mut_ptr().add(dst_start),
+                            w as usize,
+                        );
+                    }
+                }
+                true
+            }
+            _ => {
+                // 24bpp get_pixel already returns 0x00RRGGBB;
+                // 16bpp returns raw RGB565, expanded here.
+                for row in 0..h {
+                    for col in 0..w {
+                        let raw = self.get_pixel(x + col, y + row);
+                        dst[(row * w + col) as usize] = if self.info.bytes_per_pixel == 2 {
+                            let r = ((raw >> 11) & 0x1F) << 3;
+                            let g = ((raw >> 5) & 0x3F) << 2;
+                            let b = (raw & 0x1F) << 3;
+                            0xFF00_0000 | (r << 16) | (g << 8) | b
+                        } else {
+                            0xFF00_0000 | raw
+                        };
+                    }
+                }
+                true
+            }
+        }
+    }
     /// Draw filled rectangle. While a frame is in progress this fills
     /// whole rows of the backbuffer with slice fills (TK-02).
     pub fn fill_rect(&mut self, x: i32, y: i32, w: u32, h: u32, color: u32) {

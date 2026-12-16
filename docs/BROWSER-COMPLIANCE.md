@@ -853,3 +853,12 @@ Re-measured after: CSS2 **243/416 (58.4%)**, flexbox
 (91.5%)** — pass count up from 5150, denominator up because
 previously-erroring files now run more subtests;
 dom/collections 58/60, dom/lists 187/187.
+
+## Current numbers (16 Dec 2026, after flex axes)
+
+Re-measured after the flex-axes work (cross-start side from
+writing-mode/direction, alignment keyword resolution, safe
+overflow, logical gaps, sideways inline direction): flexbox
+**651/1013 (64.3%)**, up from 613/1013 (60.5%); CSS2
+**243/416 (58.4%)** and dom/nodes **5160/5638 (91.5%)**
+unchanged.

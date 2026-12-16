@@ -241,3 +241,123 @@ pub fn verify(
     let x_aff = fp.mul(&pt.x, &fp.mul(&zinv, &zinv));
     x_aff.rem(&n).cmp_abs(&r) == Ordering::Equal
 }
+
+// ============================ P-256 signing ============================
+//
+// Added for the VNC VeNCrypt TLS server, which needs a server
+// certificate and CertificateVerify signatures. Key generation is
+// a random scalar; signing uses RFC 6979 deterministic k (so a
+// certificate regenerated from a stored private key is byte-for-
+// byte identical, keeping its fingerprint stable). NOT constant
+// time: scalar_mul branches on secret bits, like the rest of this
+// module. That is a stated limitation for a LAN appliance, not a
+// claim of side-channel resistance.
+
+/// Affine public point for a P-256 private scalar, as big-endian
+/// (x, y). None if the scalar is 0 or >= the group order.
+pub fn public_from_private_p256(private_key: &[u8; 32]) -> Option<([u8; 32], [u8; 32])> {
+    let (p, a, _b, gx, gy) = Curve::P256.params();
+    let n = Curve::P256.order();
+    let d = BigUint::from_be_bytes(private_key);
+    if d.is_zero() || d.cmp_abs(&n) != Ordering::Less {
+        return None;
+    }
+    let fp = Fp { p };
+    let g = Pt { x: gx, y: gy, z: BigUint::one() };
+    let q = scalar_mul(&fp, &a, &d, &g);
+    if q.z.is_zero() {
+        return None;
+    }
+    let zinv = fp.inv(&q.z);
+    let zinv2 = fp.mul(&zinv, &zinv);
+    let zinv3 = fp.mul(&zinv2, &zinv);
+    let x = fp.mul(&q.x, &zinv2);
+    let y = fp.mul(&q.y, &zinv3);
+    let mut qx = [0u8; 32];
+    let mut qy = [0u8; 32];
+    qx.copy_from_slice(&x.to_be_bytes(32));
+    qy.copy_from_slice(&y.to_be_bytes(32));
+    Some((qx, qy))
+}
+
+/// Generate a fresh P-256 keypair: (private scalar, qx, qy).
+pub fn generate_keypair_p256() -> ([u8; 32], [u8; 32], [u8; 32]) {
+    loop {
+        let mut private_key = [0u8; 32];
+        super::rng::fill_bytes(&mut private_key);
+        if let Some((qx, qy)) = public_from_private_p256(&private_key) {
+            return (private_key, qx, qy);
+        }
+        // Scalar 0 or >= n: probability ~2^-32, just retry.
+    }
+}
+
+/// Sign a SHA-256 digest with a P-256 private scalar, RFC 6979
+/// deterministic k, low-s normalised. Returns (r, s) big-endian.
+pub fn sign_p256(private_key: &[u8; 32], digest: &[u8; 32]) -> Option<([u8; 32], [u8; 32])> {
+    let (p, a, _b, gx, gy) = Curve::P256.params();
+    let n = Curve::P256.order();
+    let d = BigUint::from_be_bytes(private_key);
+    if d.is_zero() || d.cmp_abs(&n) != Ordering::Less {
+        return None;
+    }
+    // bits2octets(digest): the digest as an integer mod n.
+    let mut z = BigUint::from_be_bytes(digest);
+    if z.cmp_abs(&n) != Ordering::Less {
+        z = z.sub(&n);
+    }
+
+    // RFC 6979 §3.2 HMAC_DRBG with H = SHA-256.
+    let mut bx = alloc::vec::Vec::with_capacity(64);
+    bx.extend_from_slice(private_key);
+    bx.extend_from_slice(&z.to_be_bytes(32));
+    let mut v = [0x01u8; 32];
+    let mut k = [0x00u8; 32];
+    let hmac = |key: &[u8], parts: &[&[u8]]| -> [u8; 32] {
+        let mut data = alloc::vec::Vec::new();
+        for part in parts {
+            data.extend_from_slice(part);
+        }
+        super::sha256::hmac(key, &data)
+    };
+    k = hmac(&k, &[&v, &[0x00], &bx]);
+    v = hmac(&k, &[&v]);
+    k = hmac(&k, &[&v, &[0x01], &bx]);
+    v = hmac(&k, &[&v]);
+
+    let fp = Fp { p };
+    let g = Pt { x: gx, y: gy, z: BigUint::one() };
+    loop {
+        v = hmac(&k, &[&v]);
+        let candidate = BigUint::from_be_bytes(&v);
+        if !candidate.is_zero() && candidate.cmp_abs(&n) == Ordering::Less {
+            let point = scalar_mul(&fp, &a, &candidate, &g);
+            if !point.z.is_zero() {
+                let zinv = fp.inv(&point.z);
+                let x_aff = fp.mul(&point.x, &fp.mul(&zinv, &zinv));
+                let r = x_aff.rem(&n);
+                if !r.is_zero() {
+                    // s = k^-1 (z + r*d) mod n
+                    let kinv = candidate.modpow(&n.sub(&BigUint::from_u32(2)), &n);
+                    let s = kinv.mul(&z.add(&r.mul(&d).rem(&n)).rem(&n)).rem(&n);
+                    if !s.is_zero() {
+                        // Low-s: s = min(s, n - s).
+                        let half_n = n.divmod(&BigUint::from_u32(2)).0;
+                        let s = if s.cmp_abs(&half_n) == Ordering::Greater {
+                            n.sub(&s)
+                        } else {
+                            s
+                        };
+                        let mut r_bytes = [0u8; 32];
+                        let mut s_bytes = [0u8; 32];
+                        r_bytes.copy_from_slice(&r.to_be_bytes(32));
+                        s_bytes.copy_from_slice(&s.to_be_bytes(32));
+                        return Some((r_bytes, s_bytes));
+                    }
+                }
+            }
+        }
+        k = hmac(&k, &[&v, &[0x00]]);
+        v = hmac(&k, &[&v]);
+    }
+}

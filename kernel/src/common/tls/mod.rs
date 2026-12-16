@@ -23,6 +23,7 @@
 //! fallback in `request_https` (removed in Stage 62).
 
 pub mod roots;
+pub mod server;
 pub mod test_ca;
 pub mod x509;
 

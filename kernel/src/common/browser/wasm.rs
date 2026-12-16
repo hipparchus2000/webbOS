@@ -1471,11 +1471,144 @@ fn sat_i64(v: f64, unsigned: bool) -> i64 {
     }
 }
 
+// core has no f32/f64 floor/ceil/trunc/sqrt in this build-std
+// config (std-only methods; same reason js.rs, image.rs and
+// ttf.rs carry their own helpers). Truncation clears the
+// fractional mantissa bits, so it is exact at every magnitude
+// (an `as i64` cast would saturate) and preserves signed zero,
+// NaN and infinities, as the Wasm numeric ops require.
+fn trunc_f32(x: f32) -> f32 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 23) & 0xff) as i32 - 127;
+    if exp < 0 {
+        f32::from_bits(bits & (1u32 << 31)) // |x| < 1: signed zero
+    } else if exp >= 23 {
+        x // already integral
+    } else {
+        f32::from_bits(bits & (!0u32 << (23 - exp)))
+    }
+}
+
+fn floor_f32(x: f32) -> f32 {
+    let t = trunc_f32(x);
+    if x < 0.0 && t != x { t - 1.0 } else { t }
+}
+
+fn ceil_f32(x: f32) -> f32 {
+    let t = trunc_f32(x);
+    if x > 0.0 && t != x { t + 1.0 } else { t }
+}
+
+fn trunc_f64(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32 - 1023;
+    if exp < 0 {
+        f64::from_bits(bits & (1u64 << 63)) // |x| < 1: signed zero
+    } else if exp >= 52 {
+        x // already integral
+    } else {
+        f64::from_bits(bits & (!0u64 << (52 - exp)))
+    }
+}
+
+fn floor_f64(x: f64) -> f64 {
+    let t = trunc_f64(x);
+    if x < 0.0 && t != x { t - 1.0 } else { t }
+}
+
+fn ceil_f64(x: f64) -> f64 {
+    let t = trunc_f64(x);
+    if x > 0.0 && t != x { t + 1.0 } else { t }
+}
+
+fn isqrt_u128(n: u128) -> u128 {
+    if n == 0 {
+        return 0;
+    }
+    // Newton iteration from above: the seed is >= sqrt(n) and
+    // the iterates decrease monotonically to floor(sqrt(n)).
+    let bitlen = 128 - n.leading_zeros();
+    let mut y = 1u128 << ((bitlen + 1) / 2);
+    loop {
+        let next = (y + n / y) / 2;
+        if next >= y {
+            return y;
+        }
+        y = next;
+    }
+}
+
+/// Correctly rounded sqrt (Wasm requires IEEE round-to-nearest),
+/// by exact integer arithmetic: with x = m * 2^k, m normalised
+/// to [2^52, 2^54) and k even, the result significand is
+/// round(sqrt(m * 2^52)). No tie is possible (that would need a
+/// fractional .25), so round up iff the remainder exceeds the
+/// integer root.
+fn sqrt_f64(x: f64) -> f64 {
+    if x.is_nan() {
+        return x;
+    }
+    if x < 0.0 {
+        return f64::NAN; // includes -inf; -0 falls through below
+    }
+    if x == 0.0 || x.is_infinite() {
+        return x;
+    }
+    let bits = x.to_bits();
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let mant = bits & ((1u64 << 52) - 1);
+    let (mut m, mut k): (u128, i32) = if exp == 0 {
+        (mant as u128, -1074) // subnormal
+    } else {
+        (((1u64 << 52) | mant) as u128, exp - 1023 - 52)
+    };
+    while m < (1u128 << 52) {
+        m <<= 2;
+        k -= 2;
+    }
+    if k & 1 != 0 {
+        m <<= 1;
+        k -= 1;
+    }
+    let a = m << 52;
+    let mut sig = isqrt_u128(a);
+    if a - sig * sig > sig {
+        sig += 1;
+    }
+    let mut biased = k / 2 + 26 + 1023;
+    if sig == (1u128 << 53) {
+        sig >>= 1;
+        biased += 1;
+    }
+    f64::from_bits(((biased as u64) << 52) | (sig as u64 - (1u64 << 52)))
+}
+
+fn sqrt_f32(x: f32) -> f32 {
+    if x.is_nan() {
+        x
+    } else if x < 0.0 {
+        f32::NAN
+    } else if x == 0.0 || x.is_infinite() {
+        x
+    } else {
+        // f64 has more than twice f32's significand bits, so
+        // rounding the exact f64 root to f32 cannot double-round
+        // to the wrong neighbour.
+        sqrt_f64(x as f64) as f32
+    }
+}
+
 fn trunc_i32(v: f64, unsigned: bool) -> Result<i32, BrowserError> {
     if v.is_nan() {
         return Err(BrowserError::WasmError);
     }
-    let t = v.trunc();
+    let t = trunc_f64(v);
     if unsigned {
         if t <= -1.0 || t >= 4294967296.0 {
             return Err(BrowserError::WasmError);
@@ -1493,7 +1626,7 @@ fn trunc_i64(v: f64, unsigned: bool) -> Result<i64, BrowserError> {
     if v.is_nan() {
         return Err(BrowserError::WasmError);
     }
-    let t = v.trunc();
+    let t = trunc_f64(v);
     if unsigned {
         if t <= -1.0 || t >= 18446744073709551616.0 {
             return Err(BrowserError::WasmError);
@@ -1695,19 +1828,19 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
             let r: f32 = match op {
                 0x8B => pop!().as_f32().abs(),
                 0x8C => -pop!().as_f32(),
-                0x8D => pop!().as_f32().ceil(),
-                0x8E => pop!().as_f32().floor(),
-                0x8F => pop!().as_f32().trunc(),
+                0x8D => ceil_f32(pop!().as_f32()),
+                0x8E => floor_f32(pop!().as_f32()),
+                0x8F => trunc_f32(pop!().as_f32()),
                 0x90 => {
                     let a = pop!().as_f32();
                     // round half to even
-                    let f = a.floor();
+                    let f = floor_f32(a);
                     let d = a - f;
                     if d < 0.5 { f }
                     else if d > 0.5 { f + 1.0 }
                     else if (f % 2.0) == 0.0 { f } else { f + 1.0 }
                 }
-                0x91 => pop!().as_f32().sqrt(),
+                0x91 => sqrt_f32(pop!().as_f32()),
                 _ => {
                     let b = pop!().as_f32();
                     let a = pop!().as_f32();
@@ -1729,18 +1862,18 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
             let r: f64 = match op {
                 0x99 => pop!().as_f64().abs(),
                 0x9A => -pop!().as_f64(),
-                0x9B => pop!().as_f64().ceil(),
-                0x9C => pop!().as_f64().floor(),
-                0x9D => pop!().as_f64().trunc(),
+                0x9B => ceil_f64(pop!().as_f64()),
+                0x9C => floor_f64(pop!().as_f64()),
+                0x9D => trunc_f64(pop!().as_f64()),
                 0x9E => {
                     let a = pop!().as_f64();
-                    let f = a.floor();
+                    let f = floor_f64(a);
                     let d = a - f;
                     if d < 0.5 { f }
                     else if d > 0.5 { f + 1.0 }
                     else if (f % 2.0) == 0.0 { f } else { f + 1.0 }
                 }
-                0x9F => pop!().as_f64().sqrt(),
+                0x9F => sqrt_f64(pop!().as_f64()),
                 _ => {
                     let b = pop!().as_f64();
                     let a = pop!().as_f64();

@@ -250,6 +250,13 @@ pub fn process_tcp_packet(src: Ipv4Address, dst: Ipv4Address, data: &[u8]) {
 
 /// Handle packet for established connection
 fn handle_packet(conn: &mut TcpConnection, header: &TcpHeader, payload: &[u8]) {
+    // RST: the peer is gone (viewer killed, host rebooted). Mark
+    // Closed so servers polling established_on() drop it instead
+    // of treating a dead peer as connected forever.
+    if header.has_flag(TCP_FLAG_RST) {
+        conn.state = TcpState::Closed;
+        return;
+    }
     // Update ACK number
     if header.seq == conn.ack_num {
         conn.ack_num = header.seq.wrapping_add(payload.len() as u32);
