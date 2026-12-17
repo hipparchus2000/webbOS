@@ -103,8 +103,25 @@ no whole-disk encryption work.
   (mean log2 amplitude 7.43 vs −3.35 at 5.6–6.8 kHz),
   pink noise broad and loud in high bands (8.15 there),
   silence 151/151 at the floor, mean |qi| 0.36–0.92.
-  Still no PCM: CELT allocation/fine energy/PVQ/IMDCT
-  and SILK are the next slices, playback stays silent.
+  Fourth slice (17 Dec 2026, branch `webm-audio4`):
+  TF resolution, spreading decision, dynamic
+  allocation boosts and allocation trim
+  (`opus_celt_alloc.rs` — §4.3.3, reference budget
+  gates, normative `cache_caps50` caps), stopping
+  exactly where the allocation computation starts.
+  `tests/opus_celt_alloc_host_test.rs`: 1,849
+  deterministic checks (crafted frames every LM /
+  mono/stereo / transient, tf_select both ways,
+  cap- and budget-limited boost loops, silence and
+  starved defaults), and on real ffmpeg/libopus
+  fixtures the values match the signal — 440 Hz
+  tone: spread normal 151/151, trim mean 1.97,
+  36.5% of bands boosted; pink noise: spread
+  aggressive 146/151, trim mean 0.00, 0.3% boosted;
+  mono 10 ms and stereo 5 ms noise likewise.
+  Still no PCM: CELT allocation computation/fine
+  energy/PVQ/IMDCT and SILK are the next slices,
+  playback stays silent.
 - **VP9, AV1 and H.264 are rejected by name** in the
   demuxer. No H.264 decoder was added (royalty-free first,
   per brief).
@@ -230,9 +247,10 @@ image range (`[kernel_addr, kernel_size)`, where
 
 ## Remaining work (in order)
 
-1. Opus SILK/CELT sample decoding (CELT allocation/
-   fine energy/PVQ/IMDCT, SILK LPC/LTP) on the landed
-   packet layer + range decoder + coarse energy, then
+1. Opus SILK/CELT sample decoding (CELT allocation
+   computation/fine energy/PVQ/IMDCT, SILK LPC/LTP)
+   on the landed packet layer + range decoder +
+   coarse energy + TF/spread/dynalloc/trim, then
    Vorbis, then A/V sync.
 2. Physical dongle + speaker test; fix pairing/negotiation
    quirks; persistent link-key store.

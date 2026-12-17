@@ -416,11 +416,11 @@ Ahem metrics/table-as-item, scrollable overflow/paint/gaps)
 were merged on 16 December; collections/lists below are
 from 15 December, the rest re-measured after the merge:
 
-| Subset | Round 2 | Last measured (16 Dec 2026) |
+| Subset | Round 2 | Last measured (17 Dec 2026) |
 |---|---:|---:|
-| css/CSS2 reftests | 223/416 (53.6%) | 394/416 (94.7%) |
-| css/css-flexbox reftests | 572/1013 (56.5%) | 972/1013 (96.0%) |
-| dom/nodes subtests | 4809/5622 (85.5%) | 5163/5638 (91.6%) |
+| css/CSS2 reftests | 223/416 (53.6%) | 396/416 (95.2%) |
+| css/css-flexbox reftests | 572/1013 (56.5%) | 987/1013 (97.4%) |
+| dom/nodes subtests | 4809/5622 (85.5%) | 5162/5638 (91.6%) |
 | dom/collections | 54/60 (90.0%) | 58/60 (96.7%) |
 | dom/lists | 145/187 (77.5%) | 187/187 (100%) |
 
@@ -543,8 +543,13 @@ and the book does not pretend otherwise.
   header + coarse-energy decoding is in (7,018 host
   checks; band energies on real libopus fixtures peak
   in the right band for a 440 Hz tone and stay broad
-  for pink noise), but the rest of SILK/CELT sample
-  decoding (allocation, fine energy, PVQ, IMDCT, SILK)
+  for pink noise), and TF resolution / spreading /
+  dynamic allocation boosts / allocation trim are in
+  (1,849 host checks; on real fixtures a tone spreads
+  normal with heavy tonal boosts while pink noise
+  spreads aggressive with almost none), but the rest
+  of SILK/CELT sample decoding (allocation
+  computation, fine energy, PVQ, IMDCT, SILK)
   is not done yet, so no PCM;
   Vorbis is inventoried only.
   VP9, AV1 and H.264 are rejected by name; royalty-free
@@ -559,8 +564,8 @@ and the book does not pretend otherwise.
   brcmstb RC reset, Cadence GEM Ethernet, large SD cards,
   mic fidelity and LAN services outstanding.
 - **Browser CSS** on the measured WPT subsets
-  (16 Dec 2026, sprints 1-15): CSS2 394/416 (94.7%),
-  flexbox 972/1013 (96.0%); full-suite numbers are a
+  (17 Dec 2026, sprints 1-19): CSS2 396/416 (95.2%),
+  flexbox 987/1013 (97.4%); full-suite numbers are a
   14 December baseline. WebAssembly execution is deferred.
 - **The model is small.** 0.5B/1.5B local models with
   entropy-triggered retrieval and an honest don't-know are

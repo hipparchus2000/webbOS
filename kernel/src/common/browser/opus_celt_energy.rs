@@ -37,9 +37,11 @@
 //!   in `CeltEnergyDecoder`, including the mono
 //!   max/copy rule for the second channel slot.
 //!
-//! Honest limits: this is coarse energy only. Fine
-//! energy (§4.3.2.2), finalisation, bit allocation,
-//! TF/spread, PVQ shape, anti-collapse, denormalisation
+//! Honest limits: this is coarse energy only (slice 4,
+//! `opus_celt_alloc.rs`, continues from here with TF /
+//! spread / dynalloc / trim via `decode_frame_with_alloc`).
+//! Fine energy (§4.3.2.2), finalisation, the allocation
+//! computation, PVQ shape, anti-collapse, denormalisation
 //! and IMDCT are not decoded, and neither is SILK, so
 //! still no PCM and WebM playback is still silent;
 //! `opus::decode_packet` still errors by name. Two
@@ -67,6 +69,7 @@
 //! signal.
 
 use super::opus::{Bandwidth, Mode, PacketInfo};
+use super::opus_celt_alloc::{decode_alloc_header, CeltAllocHeader};
 use super::opus_range::RangeDecoder;
 
 /// CELT bands in the normal (non-custom) mode.
@@ -245,6 +248,30 @@ impl CeltEnergyDecoder {
         info: &PacketInfo,
         frame: &[u8],
     ) -> Result<CeltCoarseFrame, &'static str> {
+        Ok(self.decode_frame_inner(info, frame, false)?.0)
+    }
+
+    /// Header + coarse energy + allocation header
+    /// (TF / spread / dynalloc / trim, slice 4) for
+    /// one CELT-only frame, sharing the one range
+    /// decoder the reference uses. The coarse
+    /// frame's `tell` is after the coarse energies;
+    /// the allocation header's is after the trim.
+    pub fn decode_frame_with_alloc(
+        &mut self,
+        info: &PacketInfo,
+        frame: &[u8],
+    ) -> Result<(CeltCoarseFrame, CeltAllocHeader), &'static str> {
+        let (coarse, alloc) = self.decode_frame_inner(info, frame, true)?;
+        Ok((coarse, alloc.expect("alloc header decoded")))
+    }
+
+    fn decode_frame_inner(
+        &mut self,
+        info: &PacketInfo,
+        frame: &[u8],
+        with_alloc: bool,
+    ) -> Result<(CeltCoarseFrame, Option<CeltAllocHeader>), &'static str> {
         match info.mode {
             Mode::CeltOnly => {}
             Mode::Hybrid => {
@@ -275,7 +302,7 @@ impl CeltEnergyDecoder {
                 return Err("opus celt energy: medium bandwidth is SILK-only")
             }
         };
-        self.decode_celt_frame(frame, 0, end, lm, if info.stereo { 2 } else { 1 })
+        self.decode_celt_frame(frame, 0, end, lm, if info.stereo { 2 } else { 1 }, with_alloc)
     }
 
     /// Header + coarse energy with explicit band range
@@ -290,7 +317,8 @@ impl CeltEnergyDecoder {
         end: usize,
         lm: usize,
         channels: usize,
-    ) -> Result<CeltCoarseFrame, &'static str> {
+        with_alloc: bool,
+    ) -> Result<(CeltCoarseFrame, Option<CeltAllocHeader>), &'static str> {
         if frame.len() <= 1 {
             // The reference treats this as packet loss
             // (PLC); DTX/PLC concealment is not built.
@@ -401,7 +429,20 @@ impl CeltEnergyDecoder {
         out.tell = dec.tell();
         out.tell_frac = dec.tell_frac();
         out.error = dec.error();
-        Ok(out)
+        let alloc = if with_alloc {
+            Some(decode_alloc_header(
+                &mut dec,
+                total_bits,
+                start,
+                end,
+                lm,
+                channels,
+                transient,
+            ))
+        } else {
+            None
+        };
+        Ok((out, alloc))
     }
 }
 

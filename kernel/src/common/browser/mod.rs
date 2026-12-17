@@ -23,6 +23,7 @@ pub mod webm;
 pub mod opus;
 pub mod opus_range;
 pub mod opus_celt_energy;
+pub mod opus_celt_alloc;
 pub mod video;
 
 use crate::println;

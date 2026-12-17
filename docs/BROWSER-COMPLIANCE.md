@@ -1,14 +1,15 @@
-# Browser compliance — current numbers (16 Dec 2026)
+# Browser compliance — current numbers (17 Dec 2026)
 
-Last measured **16 Dec 2026**, after CSS sprints 1–15 merged
+Last measured **17 Dec 2026**, after CSS sprints 1–19 merged
 (treat these as a dated measurement, not a final figure; the
-sprint-by-sprint record is at the end of this file):
+sprint-by-sprint record is at the end of this file and in
+`tests/browser-compliance/CLUSTERS-CSS-S*.md`):
 
-| Subset | Last measured (16 Dec 2026) |
+| Subset | Last measured (17 Dec 2026) |
 |---|---:|
-| css/CSS2 reftests | **394/416 (94.7%)** |
-| css/css-flexbox reftests | **972/1013 (96.0%)** |
-| dom/nodes subtests | **5163/5638 (91.6%)** |
+| css/CSS2 reftests | **396/416 (95.2%)** |
+| css/css-flexbox reftests | **987/1013 (97.4%)** |
+| dom/nodes subtests | **5162/5638 (91.6%)** |
 | dom/collections | **58/60 (96.7%)** |
 | dom/lists | **187/187 (100%)** |
 

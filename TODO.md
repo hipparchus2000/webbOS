@@ -22,9 +22,9 @@ time.
 - In-tree TLS 1.3 with the Mozilla root store, wired into
   the browser; no silent HTTP fallback.
 - LBA48 + exFAT (to 2 TiB) and ext4 second drive at `/linux`.
-- Browser CSS sprints 1–15 merged: CSS2 394/416 (94.7%),
-  flexbox 972/1013 (96.0%), dom/nodes 5163/5638 (91.6%) —
-  16 Dec 2026 measurements.
+- Browser CSS sprints 1–19 merged: CSS2 396/416 (95.2%),
+  flexbox 987/1013 (97.4%), dom/nodes 5162/5638 (91.6%) —
+  17 Dec 2026 measurements.
 - Office suite vs LibreOffice (16 Dec estimates): Writer
   ~92%, Calc ~90%, Impress ~85%, Draw ~85%, Math ~75%,
   Base ~75%.
@@ -66,10 +66,14 @@ time.
   (`opus_range.rs`, CELT header symbols verified on real
   libopus frames), as is CELT header + coarse-energy
   decoding (`opus_celt_energy.rs`, §4.3.2.1 Laplace band
-  energies verified on real libopus frames), but PCM
-  decoding (CELT allocation/fine energy/PVQ/IMDCT,
-  SILK LPC/LTP) and Vorbis are not done, so
-  playback remains silent.
+  energies verified on real libopus frames), as are
+  TF resolution / spreading / dynamic allocation
+  boosts / allocation trim (`opus_celt_alloc.rs`,
+  §4.3.3, distributions verified on real libopus
+  frames), but PCM decoding (CELT allocation
+  computation/fine energy/PVQ/IMDCT, SILK LPC/LTP)
+  and Vorbis are not done, so playback remains
+  silent.
   No H.264, by decision.
 - [ ] **Translations** — machine-drafted, native review
   welcome; Welsh excluded, Indic shaping is later work.
