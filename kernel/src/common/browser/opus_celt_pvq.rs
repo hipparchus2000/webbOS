@@ -61,13 +61,16 @@
 //! in the reference — the −28 energy floor is what
 //! makes it silent, at denormalisation.
 //!
-//! Honest limits: anti-collapse, energy
+//! Honest limits: slice 7 (`opus_celt_synth.rs`)
+//! finishes the frame — anti-collapse, energy
 //! finalisation, denormalisation, IMDCT /
-//! overlap-add, deemphasis and post-filter
-//! application are not decoded, and neither is
-//! SILK, so still no PCM and WebM playback is still
-//! silent; `opus::decode_packet` still errors by
-//! name. Hybrid frames are rejected by name in
+//! overlap-add, de-emphasis and post-filter
+//! application to real PCM. SILK is still not
+//! decoded, and the player has no audio sink / A/V
+//! sync yet, so WebM playback is still silent even
+//! though CELT PCM decodes; the stateless
+//! `opus::decode_packet` names the stateful entry
+//! point. Hybrid frames are rejected by name in
 //! `opus_celt_energy.rs` (shared SILK range stream).
 //! Coefficient values follow the float reference to
 //! float rounding (own sqrt/cos, no libm in the

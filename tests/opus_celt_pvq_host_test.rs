@@ -51,6 +51,8 @@ mod opus_celt_pvq;
 mod opus_celt_rate;
 #[path = "../kernel/src/common/browser/opus_range.rs"]
 mod opus_range;
+#[path = "../kernel/src/common/browser/opus_celt_synth.rs"]
+mod opus_celt_synth;
 #[path = "../kernel/src/common/browser/webm.rs"]
 mod webm;
 

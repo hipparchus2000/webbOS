@@ -49,6 +49,8 @@ mod opus_celt_alloc;
 mod opus_celt_rate;
 #[path = "../kernel/src/common/browser/opus_celt_pvq.rs"]
 mod opus_celt_pvq;
+#[path = "../kernel/src/common/browser/opus_celt_synth.rs"]
+mod opus_celt_synth;
 #[path = "../kernel/src/common/browser/webm.rs"]
 mod webm;
 

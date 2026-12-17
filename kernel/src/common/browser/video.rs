@@ -10,13 +10,21 @@
 //! the references but are not displayed). Decoded frame
 //! counts are reported in the player state.
 //!
-//! Audio tracks in the WebM (Opus/Vorbis) are inventoried
-//! by the demuxer but not decoded to PCM yet, so playback
-//! is silent. Opus packets are parsed and validated
+//! Audio tracks in the WebM are inventoried by the
+//! demuxer. Opus packets are parsed and validated
 //! (opus.rs: OpusHead + RFC 6716 framing + exact packet
-//! durations) and the player reports that inventory;
-//! SILK/CELT sample decoding is the next slice. No H.264
-//! anywhere: royalty-free VP8 first.
+//! durations), the player reports that inventory, and
+//! CELT-only Opus packets now decode to real 48 kHz PCM
+//! (`decode_opus_pcm`, slice 7: anti-collapse,
+//! finalisation, denormalisation, IMDCT/overlap-add,
+//! post-filter, de-emphasis — verified against libopus
+//! fixtures to 16-bit quantisation). SILK-only and
+//! hybrid packets are counted and named, not faked
+//! (no SILK LPC/LTP yet), and Vorbis is inventoried
+//! only. Playback is still silent: there is no audio
+//! sink / A/V sync wiring in the player tick yet, so
+//! decoded PCM is available but not yet heard. No
+//! H.264 anywhere: royalty-free VP8 first.
 //!
 //! The player is a pure state machine over (file bytes,
 //! demuxed frame index, tick clock) so the host test
@@ -27,13 +35,31 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::image::Image;
-use super::{opus, vp8, webm};
+use super::{opus, opus_celt_synth, vp8, webm};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayState {
     Paused,
     Playing,
     Ended,
+}
+
+/// Decoded Opus audio for a WebM track: interleaved
+/// f32 PCM at 48 kHz from the CELT-only packets, with
+/// the packet-mode mix counted honestly. SILK-only
+/// and hybrid packets contribute no samples yet (no
+/// SILK decoding), so a mixed-mode track's PCM has
+/// gaps where those packets sat; `silk_packets` /
+/// `hybrid_packets` say how many. Nothing is faked.
+#[derive(Debug, Clone)]
+pub struct OpusPcm {
+    pub pcm: Vec<f32>,
+    pub channels: usize,
+    pub sample_rate: u32,
+    pub samples_per_channel: usize,
+    pub celt_packets: u64,
+    pub silk_packets: u64,
+    pub hybrid_packets: u64,
 }
 
 /// One <video> element's player.
@@ -119,7 +145,7 @@ impl VideoPlayer {
         self.webm.audio_codec.as_deref()
     }
     /// Audio packets retained by the demuxer (first audio
-    /// track, file order). Counted, not yet decoded.
+    /// track, file order).
     pub fn audio_packet_count(&self) -> usize {
         self.webm.audio_frame_refs.len()
     }
@@ -135,8 +161,8 @@ impl VideoPlayer {
     /// Validate every retained Opus packet and total the
     /// inventory (packets/frames/48 kHz samples/mode mix).
     /// None for non-Opus audio; Err names the first bad
-    /// packet's framing error. This is inventory, not
-    /// playback: no PCM is produced yet.
+    /// packet's framing error. For PCM see
+    /// `decode_opus_pcm`.
     pub fn opus_inventory(&self) -> Option<Result<opus::OpusInventory, &'static str>> {
         let track = self.webm.audio_track.as_ref()?;
         if track.codec != "A_OPUS" {
@@ -149,6 +175,54 @@ impl VideoPlayer {
             }
         }
         Some(Ok(inv))
+    }
+
+    /// Decode the retained Opus track to PCM. CELT-only
+    /// packets decode through the stateful slice-7
+    /// decoder in file order; SILK-only and hybrid
+    /// packets are counted and skipped (named in the
+    /// counts, no samples invented), which also means
+    /// CELT state does not carry across them exactly as
+    /// a full Opus decoder's would. None for non-Opus
+    /// audio; Err names the first framing/decode error.
+    /// This produces samples; hearing them needs the
+    /// audio-sink / A/V-sync slice, so browser playback
+    /// is still silent.
+    pub fn decode_opus_pcm(&self) -> Option<Result<OpusPcm, &'static str>> {
+        let track = self.webm.audio_track.as_ref()?;
+        if track.codec != "A_OPUS" {
+            return None;
+        }
+        let mut dec = opus_celt_synth::CeltPcmDecoder::new();
+        let mut out = OpusPcm {
+            pcm: Vec::new(),
+            channels: 0,
+            sample_rate: 48_000,
+            samples_per_channel: 0,
+            celt_packets: 0,
+            silk_packets: 0,
+            hybrid_packets: 0,
+        };
+        for f in &self.webm.audio_frame_refs {
+            let packet = self.webm.frame_bytes(&self.data, f);
+            let info = match opus::parse_packet(packet) {
+                Ok(i) => i,
+                Err(e) => return Some(Err(e)),
+            };
+            match info.mode {
+                opus::Mode::CeltOnly => {
+                    out.celt_packets += 1;
+                    out.channels = if info.stereo { 2 } else { 1 };
+                    match dec.decode_packet(packet, &mut out.pcm) {
+                        Ok(n) => out.samples_per_channel += n,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
+                opus::Mode::SilkOnly => out.silk_packets += 1,
+                opus::Mode::Hybrid => out.hybrid_packets += 1,
+            }
+        }
+        Some(Ok(out))
     }
 
     /// Index of the last displayed frame at or before `ms`

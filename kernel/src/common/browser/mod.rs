@@ -26,6 +26,7 @@ pub mod opus_celt_energy;
 pub mod opus_celt_alloc;
 pub mod opus_celt_rate;
 pub mod opus_celt_pvq;
+pub mod opus_celt_synth;
 pub mod video;
 
 use crate::println;

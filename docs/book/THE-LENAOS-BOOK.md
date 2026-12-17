@@ -141,10 +141,13 @@ encodings: gzip, deflate, Brotli. Video: WebM/VP8 with
 native controls and a JS media API — key and inter frames
 decoded (30/30 frames of the test sample checked against
 ffmpeg, docs/VIDEO-BT.md); playback is decode-bound in
-software and WebM audio is still silent — Opus packets
-are parsed/validated, the RFC 6716 range decoder and
-CELT coarse-energy decoding are in, and the rest of
-SILK/CELT sample decoding is next (Chapter 10). No
+software and WebM playback is still silent (no audio
+sink / A/V sync yet) — but CELT-only Opus now decodes
+to real PCM (anti-collapse, finalisation,
+denormalisation, IMDCT/overlap-add, post-filter,
+de-emphasis; verified against libopus to 16-bit
+quantisation), while SILK/hybrid and the player
+wiring are next (Chapter 10). No
 H.264 anywhere. WebAssembly execution is deferred; a parser
 exists.
 
@@ -528,10 +531,12 @@ and the book does not pretend otherwise.
 
 ## 10. Honest limits
 
-- **Video is decode-bound, and silent.** VP8 key and inter
+- **Video is decode-bound, and playback is silent.** VP8 key and inter
   frames decode (30/30 test frames vs ffmpeg), but in
   software on the browser tick, so large frames and long
-  seeks can drop display frames. WebM audio is silent —
+  seeks can drop display frames. WebM playback is
+  silent (no audio sink / A/V sync in the player tick
+  yet), although CELT PCM now decodes —
   Opus tracks are inventoried, their packets retained by
   the demuxer and parsed/validated (OpusHead, framing,
   exact 48 kHz durations; 151/151 packets of an ffmpeg
@@ -556,11 +561,22 @@ and the book does not pretend otherwise.
   host checks; on real fixtures every frame decodes
   unit-norm band shapes without over-consuming the
   frame, non-transient frames ending with ~2 bits
-  left for finalisation), but the rest of
-  SILK/CELT sample decoding (anti-collapse,
-  finalisation, denormalisation, IMDCT, SILK)
-  is not done yet, so no PCM;
-  Vorbis is inventoried only.
+  left for finalisation), and CELT synthesis to PCM
+  is in (266 deterministic host checks; anti-collapse
+  flag/fill, energy finalisation, denormalisation,
+  IMDCT with low-overlap window + overlap-add, pitch
+  post-filter and de-emphasis; the player decodes
+  retained CELT-only packets to 48 kHz PCM via
+  `decode_opus_pcm`, and against libopus fixtures —
+  tone, pink noise, click train, stereo music at
+  2.5/5/10/20 ms — correlation is 1.000000, RMS
+  ratio 1.0000, max error 2e-5, i.e. 16-bit WAV
+  quantisation; silence decodes silent). What
+  remains: SILK LPC/LTP, so SILK-only and hybrid
+  packets are counted and named with no samples
+  faked, Vorbis is inventoried only, and the player
+  still needs audio-sink / A/V-sync wiring before
+  decoded PCM is heard.
   VP9, AV1 and H.264 are rejected by name; royalty-free
   first, no H.264 anywhere.
 - **Bluetooth is unproven over the air.** The full sequence

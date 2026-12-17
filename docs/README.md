@@ -53,6 +53,9 @@ a link. Date-stamp every measured number.
   setup, signed updates; host SD/USB installer in
   `../tools/lenaos-installer/`, Pi emulator in
   `../tools/pi-emu/`
+- [1.0 beta release plan](RELEASE-1.0-BETA.md) — decided
+  17 Dec 2026: GitHub Release with installer binaries,
+  Pi/x86 images and QEMU bundles once development concludes
 
 ## Dated records (history, not current status)
 

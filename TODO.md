@@ -22,9 +22,10 @@ time.
 - In-tree TLS 1.3 with the Mozilla root store, wired into
   the browser; no silent HTTP fallback.
 - LBA48 + exFAT (to 2 TiB) and ext4 second drive at `/linux`.
-- Browser CSS sprints 1–19 merged, sprints 20–21 on the
-  `css-s21` branch: CSS2 397/416 (95.4%),
-  flexbox 993/1013 (98.0%), dom/nodes 5162/5638 (91.6%) —
+- Browser CSS sprints 1–21 merged, sprint 22 on the
+  `css-s22` branch: CSS2 397/416 (95.4%),
+  flexbox 993/1013 (98.0%), dom/nodes 5162/5638 (91.6%),
+  css-grid 555/1837 (30.2%, first baseline 496/1837) —
   17 Dec 2026 measurements.
 - Office suite vs LibreOffice (16 Dec estimates): Writer
   ~92%, Calc ~90%, Impress ~85%, Draw ~85%, Math ~75%,
@@ -60,7 +61,9 @@ time.
   real model on real hardware.
 - [ ] **Video limits** — VP8 decode is software on the
   browser tick (large frames/long seeks can drop display
-  frames); WebM audio is still silent: Opus packets are
+  frames); WebM playback is still silent (no audio
+  sink / A/V sync in the player tick yet), but CELT
+  PCM now decodes: Opus packets are
   parsed/validated (OpusHead, RFC 6716 framing, exact
   durations; demuxer retains audio packets/CodecPrivate)
   and the RFC 6716 §4.1 range decoder is in
@@ -79,10 +82,25 @@ time.
   band-shape decoding (`opus_celt_pvq.rs`, §4.3.4 —
   theta splits, pulse unranking, spreading
   rotation, lowband folding, unit-norm shapes
-  verified on real libopus frames), but PCM
-  decoding (CELT anti-collapse/finalisation/
-  denormalisation/IMDCT, SILK LPC/LTP) and Vorbis
-  are not done, so playback remains silent.
+  verified on real libopus frames), and CELT
+  synthesis to PCM is done (`opus_celt_synth.rs`,
+  §4.3.5/§4.3.6/§4.3.7 — anti-collapse flag/fill,
+  energy finalisation, denormalisation, IMDCT with
+  low-overlap window + overlap-add, pitch
+  post-filter, de-emphasis; `VideoPlayer::
+  decode_opus_pcm` decodes retained CELT-only
+  packets to 48 kHz interleaved f32, verified
+  against libopus fixtures: correlation 1.000000,
+  RMS ratio 1.0000, max error 2e-5 = 16-bit WAV
+  quantisation on tone/noise/clicks/music at
+  2.5/5/10/20 ms, mono and stereo, silence silent;
+  266 deterministic host checks). What remains:
+  SILK LPC/LTP (SILK-only and hybrid packets are
+  counted/named, no samples faked), Vorbis, and
+  player audio-sink / A/V-sync wiring so decoded
+  PCM is actually heard — playback remains silent
+  until then. Next slice: A/V sync + audio sink
+  (CELT audible), then SILK.
   No H.264, by decision.
 - [ ] **Translations** — machine-drafted, native review
   welcome; Welsh excluded, Indic shaping is later work.
@@ -92,6 +110,15 @@ time.
 - [ ] **Approaching a big partner** — hardware plan drafted
   (ARM board at least Pi 5 8GB class, premium tier above);
   Jeff said talk about it later.
+- [ ] **1.0 beta release** — decided 17 Dec 2026: when
+  development concludes at the current level, release
+  `v1.0-beta` on GitHub Releases with Windows/macOS/Linux
+  installer binaries (Pi image included), Pi SD and x86_64
+  images, and QEMU bundles for x86_64 and Pi 3/4/5 (Pi 4/5
+  via bundled `tools/pi-emu` — upstream QEMU has no
+  raspi4b/raspi5). Sequence: dev finishes → screenshots
+  retaken → book regenerated → release. Full plan:
+  [docs/RELEASE-1.0-BETA.md](docs/RELEASE-1.0-BETA.md).
 
 ## Decided / out of scope (do not re-offer)
 

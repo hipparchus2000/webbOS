@@ -59,6 +59,18 @@ mod browser {
     pub mod webm;
     #[path = "../../kernel/src/common/browser/opus.rs"]
     pub mod opus;
+    #[path = "../../kernel/src/common/browser/opus_range.rs"]
+    pub mod opus_range;
+    #[path = "../../kernel/src/common/browser/opus_celt_alloc.rs"]
+    pub mod opus_celt_alloc;
+    #[path = "../../kernel/src/common/browser/opus_celt_energy.rs"]
+    pub mod opus_celt_energy;
+    #[path = "../../kernel/src/common/browser/opus_celt_pvq.rs"]
+    pub mod opus_celt_pvq;
+    #[path = "../../kernel/src/common/browser/opus_celt_rate.rs"]
+    pub mod opus_celt_rate;
+    #[path = "../../kernel/src/common/browser/opus_celt_synth.rs"]
+    pub mod opus_celt_synth;
     #[path = "../../kernel/src/common/browser/video.rs"]
     pub mod video;
 }

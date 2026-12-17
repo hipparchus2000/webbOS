@@ -45,10 +45,12 @@
 //! fine energy — via `decode_frame_with_fine`;
 //! slice 6, `opus_celt_pvq.rs`, adds the PVQ band
 //! shapes via `decode_frame_with_shape`).
-//! Anti-collapse, energy finalisation,
-//! denormalisation and IMDCT are not decoded, and
-//! neither is SILK, so still no PCM and WebM
-//! playback is still silent. What this slice
+//! Slice 7 (`opus_celt_synth.rs`) finishes the CELT
+//! frame — anti-collapse, energy finalisation,
+//! denormalisation, IMDCT/overlap-add to PCM.
+//! SILK is still not decoded, and the player has no
+//! audio sink / A/V sync yet, so WebM playback is
+//! still silent even though CELT PCM decodes. What this slice
 //! guarantees is that the range decoder is left
 //! exactly where the allocation computation expects
 //! it, with the exact `tf_res` / spread / offsets /

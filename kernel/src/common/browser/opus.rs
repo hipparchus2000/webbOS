@@ -21,25 +21,27 @@
 //!   it validates each one and totals packets, frames,
 //!   samples and per-mode packet counts.
 //!
-//! What is NOT here yet, honestly: no SILK or CELT sample
-//! decoding, so no PCM comes out of this module and WebM
-//! playback is still silent. The entropy layer both
+//! What is NOT here yet, honestly: no SILK sample
+//! decoding, so SILK-only and hybrid packets produce
+//! no PCM. CELT-only packets do, via the stateful
+//! decoder in `opus_celt_synth.rs` (slice 7); WebM
+//! playback in the browser is still silent because
+//! the player has no audio sink / A/V sync yet. The entropy layer both
 //! sub-codecs share landed as slice 2 in `opus_range.rs`
 //! (RFC 6716 §4.1 range decoder + raw bits + tell/tell_frac,
 //! CELT header symbols verified on real libopus frames),
 //! and CELT header + coarse-energy decoding as slice 3
 //! in `opus_celt_energy.rs` (§4.3.2.1, Laplace-coded band
 //! energies verified on real libopus frames).
-//! Slices 4–6 added CELT TF/spread/dynalloc/trim,
-//! allocation + fine energy, and PVQ band shapes.
-//! Next slices: CELT anti-collapse / finalisation /
-//! denormalisation / IMDCT, then SILK (LPC/LTP), in
-//! that order of usefulness for WebM, where most
-//! real-world tracks are CELT or
-//! hybrid at 20 ms.
-//! Nothing in this module fakes samples: a caller that
-//! wants audio gets a named error from `decode_packet`
-//! until a real decoder lands.
+//! Slices 4-6 added CELT TF/spread/dynalloc/trim,
+//! allocation + fine energy, and PVQ band shapes;
+//! slice 7 added anti-collapse / finalisation /
+//! denormalisation / IMDCT to PCM for CELT-only
+//! frames. Next: SILK (LPC/LTP) for SILK-only and
+//! hybrid packets, then player A/V sync.
+//! Nothing in this module fakes samples: the
+//! stateless `decode_packet` below only validates
+//! framing and names the stateful entry point.
 //!
 //! Self-delimited packets (RFC 6716 Appendix B, used by
 //! Ogg) are not parsed: WebM blocks already carry the
@@ -477,12 +479,13 @@ impl OpusInventory {
     }
 }
 
-/// PCM decode entry point, named honestly until the
-/// SILK/CELT decoders exist: validates the packet framing
-/// (so callers get the real framing errors first), then
-/// reports that sample decoding is not implemented yet.
-/// It never returns invented samples.
+/// Stateless packet check, named honestly: PCM decode
+/// is stateful (energy prediction, overlap-add,
+/// post-filter), so it lives in
+/// `opus_celt_synth::CeltPcmDecoder::decode_packet`.
+/// This validates framing, then names that entry
+/// point. It never returns invented samples.
 pub fn decode_packet(packet: &[u8]) -> Result<PacketInfo, &'static str> {
     parse_packet(packet)?;
-    Err("opus: SILK/CELT sample decoding not implemented yet")
+    Err("opus: PCM decode is stateful, use CeltPcmDecoder (CELT-only; SILK/hybrid not implemented yet)")
 }

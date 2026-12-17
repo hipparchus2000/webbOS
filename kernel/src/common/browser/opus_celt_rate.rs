@@ -51,12 +51,14 @@
 //! decoding starts (slice 6, `opus_celt_pvq.rs`,
 //! runs it — split/theta symbols and pulse
 //! vectors — via `decode_frame_with_shape`).
-//! Anti-collapse, energy finalisation (the last
-//! raw-bit pass, which needs the bits left after
-//! PVQ), denormalisation and IMDCT are not
-//! decoded, and
-//! neither is SILK, so still no PCM and WebM
-//! playback is still silent. Two consequences:
+//! Slice 7 (`opus_celt_synth.rs`) finishes the CELT
+//! frame — anti-collapse, energy finalisation (the
+//! last raw-bit pass, which needs the bits left
+//! after PVQ), denormalisation, IMDCT/overlap-add
+//! to PCM. SILK is still not decoded, and the
+//! player has no audio sink / A/V sync yet, so WebM
+//! playback is still silent even though CELT PCM
+//! decodes. Two consequences:
 //! (1) the prediction state fed back is
 //! coarse+fine, where the reference also adds the
 //! finalisation offset, so reconstructed energies

@@ -33,11 +33,13 @@
 //!   off. A freshly initialised decoder reports 1 bit
 //!   used (the encoder's termination bit).
 //!
-//! What is NOT here yet, honestly: no SILK or CELT symbol
-//! *meanings* in this file — band energies landed as
-//! slice 3 in `opus_celt_energy.rs`; PVQ, IMDCT and
-//! LPC/LTP have not — so still no PCM and WebM playback
-//! is still silent.
+//! What is NOT here, honestly: no SILK or CELT symbol
+//! *meanings* in this file — those landed as slices
+//! 3-7 (`opus_celt_energy.rs` through
+//! `opus_celt_synth.rs`, CELT-only PCM); SILK LPC/LTP
+//! has not, and the player has no audio sink / A/V
+//! sync yet, so WebM playback is still silent even
+//! though CELT PCM decodes.
 //!
 //! Verification: `tests/opus_range_host_test.rs` carries
 //! a test-only range *encoder* written from RFC 6716

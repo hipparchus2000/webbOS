@@ -335,11 +335,12 @@ fn vectors() {
     check(inv.stereo_packets == 2, "inventory stereo");
     check(inv.max_frame_bytes == 3, "inventory max frame");
 
-    // decode_packet: honest not-implemented, framing
-    // errors still surface first.
+    // decode_packet: stateless framing validation only;
+    // PCM is stateful (CeltPcmDecoder, CELT-only), and
+    // framing errors still surface first.
     check_err(
         opus::decode_packet(&[toc(31, true, 0), 1, 2]),
-        "opus: SILK/CELT sample decoding not implemented yet",
+        "opus: PCM decode is stateful, use CeltPcmDecoder (CELT-only; SILK/hybrid not implemented yet)",
     );
     check_err(opus::decode_packet(&[]), "opus: empty packet");
 }

@@ -44,11 +44,17 @@
 //! computation and fine energy via
 //! `decode_frame_with_fine`; slice 6,
 //! `opus_celt_pvq.rs`, adds the PVQ band shapes via
-//! `decode_frame_with_shape`). Finalisation,
-//! anti-collapse, denormalisation and IMDCT are not
-//! decoded, and neither is SILK, so still no PCM and
-//! WebM playback is still silent;
-//! `opus::decode_packet` still errors by name. Two
+//! `decode_frame_with_shape`; slice 7,
+//! `opus_celt_synth.rs`, finishes the frame via
+//! `decode_frame_pcm` — anti-collapse flag, energy
+//! finalisation, anti-collapse fill,
+//! denormalisation, IMDCT/overlap-add, post-filter
+//! and de-emphasis to real PCM). SILK is still not
+//! decoded, and the player has no audio sink / A/V
+//! sync yet, so WebM playback is still silent even
+//! though CELT PCM decodes; the stateless
+//! `opus::decode_packet` names the stateful entry
+//! point. Two
 //! consequences to know: (1) the inter-frame prediction
 //! state depends on which entry point is used —
 //! coarse-only for `decode_frame` /
@@ -84,6 +90,7 @@ use super::opus_celt_pvq::{decode_shape, CeltShape};
 use super::opus_celt_rate::{
     compute_allocation, decode_fine_energy, CeltAllocation, CeltFineEnergy,
 };
+use super::opus_celt_synth::{anti_collapse, finalise_energy, CeltPcmFrame, CeltSynth};
 use super::opus_range::RangeDecoder;
 
 /// CELT bands in the normal (non-custom) mode.
@@ -267,7 +274,7 @@ impl CeltEnergyDecoder {
         info: &PacketInfo,
         frame: &[u8],
     ) -> Result<CeltCoarseFrame, &'static str> {
-        Ok(self.decode_frame_inner(info, frame, 0)?.0)
+        Ok(self.decode_frame_inner(info, frame, 0, None)?.0)
     }
 
     /// Header + coarse energy + allocation header
@@ -281,7 +288,7 @@ impl CeltEnergyDecoder {
         info: &PacketInfo,
         frame: &[u8],
     ) -> Result<(CeltCoarseFrame, CeltAllocHeader), &'static str> {
-        let (coarse, alloc, _, _) = self.decode_frame_inner(info, frame, 1)?;
+        let (coarse, alloc, _, _, _) = self.decode_frame_inner(info, frame, 1, None)?;
         Ok((coarse, alloc.expect("alloc header decoded")))
     }
 
@@ -308,7 +315,7 @@ impl CeltEnergyDecoder {
         ),
         &'static str,
     > {
-        let (coarse, alloc, fine, _) = self.decode_frame_inner(info, frame, 2)?;
+        let (coarse, alloc, fine, _, _) = self.decode_frame_inner(info, frame, 2, None)?;
         let (allocation, fine) = fine.expect("allocation + fine decoded");
         Ok((
             coarse,
@@ -342,7 +349,7 @@ impl CeltEnergyDecoder {
         ),
         &'static str,
     > {
-        let (coarse, alloc, fine, shape) = self.decode_frame_inner(info, frame, 3)?;
+        let (coarse, alloc, fine, shape, _) = self.decode_frame_inner(info, frame, 3, None)?;
         let (allocation, fine) = fine.expect("allocation + fine decoded");
         Ok((
             coarse,
@@ -353,17 +360,37 @@ impl CeltEnergyDecoder {
         ))
     }
 
+    /// Full CELT-only frame decode to PCM (slice 7):
+    /// header + coarse + allocation + fine + PVQ +
+    /// anti-collapse flag + energy finalisation +
+    /// anti-collapse fill + denormalisation / IMDCT /
+    /// overlap-add / post-filter / de-emphasis, via
+    /// the synthesis state in `synth`. The finalised
+    /// energies become the inter-frame prediction
+    /// state, exactly as in the reference.
+    pub fn decode_frame_pcm(
+        &mut self,
+        info: &PacketInfo,
+        frame: &[u8],
+        synth: &mut CeltSynth,
+    ) -> Result<CeltPcmFrame, &'static str> {
+        let (_, _, _, _, pcm) = self.decode_frame_inner(info, frame, 4, Some(synth))?;
+        Ok(pcm.expect("PCM decoded"))
+    }
+
     fn decode_frame_inner(
         &mut self,
         info: &PacketInfo,
         frame: &[u8],
         stage: u8,
+        synth: Option<&mut CeltSynth>,
     ) -> Result<
         (
             CeltCoarseFrame,
             Option<CeltAllocHeader>,
             Option<(CeltAllocation, CeltFineEnergy)>,
             Option<CeltShape>,
+            Option<CeltPcmFrame>,
         ),
         &'static str,
     > {
@@ -397,7 +424,7 @@ impl CeltEnergyDecoder {
                 return Err("opus celt energy: medium bandwidth is SILK-only")
             }
         };
-        self.decode_celt_frame(frame, 0, end, lm, if info.stereo { 2 } else { 1 }, stage)
+        self.decode_celt_frame(frame, 0, end, lm, if info.stereo { 2 } else { 1 }, stage, synth)
     }
 
     /// Header + coarse energy with explicit band range
@@ -413,12 +440,14 @@ impl CeltEnergyDecoder {
         lm: usize,
         channels: usize,
         stage: u8,
+        synth: Option<&mut CeltSynth>,
     ) -> Result<
         (
             CeltCoarseFrame,
             Option<CeltAllocHeader>,
             Option<(CeltAllocation, CeltFineEnergy)>,
             Option<CeltShape>,
+            Option<CeltPcmFrame>,
         ),
         &'static str,
     > {
@@ -607,7 +636,89 @@ impl CeltEnergyDecoder {
         } else {
             None
         };
-        Ok((out, alloc, fine, shape))
+        let pcm = if stage >= 4 {
+            let synth = synth.expect("synthesis state for PCM stage");
+            let header = alloc.as_ref().expect("alloc header decoded");
+            let (allocation, fine_energy) = fine.as_ref().expect("allocation decoded");
+            let mut shape = shape.clone().expect("PVQ shape decoded");
+            // Anti-collapse flag: one raw bit, only
+            // when the allocation reserved it.
+            let anti_collapse_on = header.anti_collapse_rsv > 0 && dec.bits(1) != 0;
+            // Energy finalisation with the bits left.
+            let mut energy_rel = fine_energy.energy_rel;
+            let bits_left = total_bits - dec.tell();
+            let finalise_bits = finalise_energy(
+                &mut dec,
+                start,
+                end,
+                channels,
+                &allocation.ebits,
+                &allocation.fine_priority,
+                bits_left,
+                &mut energy_rel,
+            );
+            if channels == 1 {
+                energy_rel[1] = energy_rel[0];
+            }
+            // Anti-collapse fill uses the LCG state
+            // left by PVQ folding/noise.
+            let filled = if anti_collapse_on {
+                anti_collapse(
+                    &mut shape,
+                    start,
+                    end,
+                    lm,
+                    channels,
+                    &allocation.pvq_bits,
+                    &energy_rel,
+                    &synth.prev_log_e,
+                    &synth.prev2_log_e,
+                    &mut self.seed,
+                )
+            } else {
+                0
+            };
+            if silence {
+                energy_rel = [[-28.0; NB_EBANDS]; 2];
+            }
+            // Finalised energies are the prediction
+            // state; bands outside the coded range
+            // reset as in the reference.
+            self.old = energy_rel;
+            for c in 0..2 {
+                for i in 0..start {
+                    self.old[c][i] = 0.0;
+                }
+                for i in end..NB_EBANDS {
+                    self.old[c][i] = 0.0;
+                }
+            }
+            if channels == 1 {
+                self.old[1] = self.old[0];
+            }
+            let mut pcm_buf = [[0.0f32; super::opus_celt_synth::MAX_FRAME_SAMPLES]; 2];
+            let samples = synth.synthesise(&out, &shape, &energy_rel, &mut pcm_buf);
+            Some(CeltPcmFrame {
+                pcm: pcm_buf,
+                samples,
+                channels,
+                transient,
+                silence,
+                anti_collapse_on,
+                anti_collapse_filled: filled,
+                finalise_bits,
+                tell: dec.tell(),
+                error: dec.error(),
+            })
+        } else {
+            None
+        };
+        // The reference reseeds the folding/noise LCG
+        // from the range decoder at frame end.
+        if stage >= 3 {
+            self.seed = dec.rng();
+        }
+        Ok((out, alloc, fine, shape, pcm))
     }
 }
 

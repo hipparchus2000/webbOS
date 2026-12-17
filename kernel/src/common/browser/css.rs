@@ -1011,8 +1011,8 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
         "padding" | "padding-inline" | "padding-block" => {
             sup_lengths(val, 4, &[])
         }
-        "gap" => sup_lengths(val, 2, &["normal"]),
-        "row-gap" | "column-gap" => sup_lengths(val, 1, &["normal"]),
+        "gap" | "grid-gap" => sup_lengths(val, 2, &["normal"]),
+        "row-gap" | "column-gap" | "grid-row-gap" | "grid-column-gap" => sup_lengths(val, 1, &["normal"]),
         "column-width" => sup_lengths(val, 1, &["auto"]),
         "letter-spacing" => sup_lengths(val, 1, &["normal"]),
         "border-spacing" => sup_lengths(val, 2, &[]),
@@ -1311,7 +1311,8 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
             low == "auto"
                 || (low.starts_with("rect(") && val.ends_with(')'))
         }
-        "grid-template-columns" | "grid-template-rows" => {
+        "grid-template-columns" | "grid-template-rows"
+        | "grid-auto-columns" | "grid-auto-rows" => {
             // Track list: lengths, fr, %, minmax(), repeat(),
             // auto/min/max-content, line names. `subgrid` and
             // `masonry` are not implemented.
