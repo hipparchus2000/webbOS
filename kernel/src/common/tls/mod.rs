@@ -5,8 +5,9 @@
 //! certificates, no HelloRetryRequest.
 //!
 //! Certificate validation is REAL, not a trust-all stub: the
-//! server's chain must terminate at the compiled-in TEST-ONLY CA
-//! (`test_ca.rs` — local test server only), signatures are verified
+//! server's chain must terminate at a Mozilla root (or, only in a
+//! build with the off-by-default `test-ca` feature, the TEST-ONLY
+//! local test CA in `test_ca.rs`), signatures are verified
 //! with RSA PKCS#1 v1.5 / PSS (see `crypto::rsa`, `tls::x509`),
 //! expiry is checked against the CMOS RTC, and the hostname is
 //! checked against SAN (or CN). ECDSA chains are rejected.
@@ -24,7 +25,14 @@
 
 pub mod roots;
 pub mod server;
+/// TEST-ONLY local test CA. Compiled in only with the
+/// off-by-default `test-ca` feature; `kernel/build.rs` plus the
+/// guard below make that feature a compile error in release
+/// builds, so this anchor can never ship in one.
+#[cfg(feature = "test-ca")]
 pub mod test_ca;
+#[cfg(all(feature = "test-ca", lenaos_release))]
+compile_error!("feature `test-ca` (TEST-ONLY TLS trust anchor) must not be enabled in a release build");
 pub mod x509;
 
 use alloc::string::String;
@@ -1302,7 +1310,10 @@ fn verify_certificate_message(
 pub fn init() {
     println!("[tls] TLS 1.3 subsystem initialized");
     println!("[tls] Supported: TLS 1.3 only, TLS_CHACHA20_POLY1305_SHA256, X25519");
-    println!("[tls] Trust anchor: TEST-ONLY local CA (see tls::test_ca) — public hosts NOT trusted");
+    #[cfg(feature = "test-ca")]
+    println!("[tls] Trust anchor: Mozilla roots + TEST-ONLY local CA (test-ca feature) — test builds only");
+    #[cfg(not(feature = "test-ca"))]
+    println!("[tls] Trust anchor: Mozilla roots only (TEST-ONLY CA not compiled in)");
     println!("[tls] No session resumption; no TLS 1.2; Mozilla root store (113 roots), ECDSA P-256/384/521");
 }
 

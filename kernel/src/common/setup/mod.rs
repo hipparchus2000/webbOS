@@ -10,6 +10,13 @@
 //! `/users.txt`, so the well-known `admin`/`admin` and `user`/`user`
 //! defaults do not survive first boot on an installed system.
 //!
+//! A pending wizard cannot be skipped: Ctrl-C/Ctrl-D aborts only the
+//! current attempt and the boot hook restarts the wizard, so the
+//! login screen (and the network-service pump behind it) is never
+//! reached while the default accounts are still live. The only way
+//! past a pending first boot is completing setup, which replaces
+//! those accounts.
+//!
 //! Detection is deliberately marker-based, not absence-based: images
 //! with no `/SETUP.TXT` at all are legacy/dev images (the long-lived
 //! `webbos.img` has neither `SETUP.TXT` nor `USERS.TXT`) and boot
@@ -300,7 +307,7 @@ impl WizardUi {
             driver.draw_text_prop(&self.error, card_x + 32, y + 4, colors::rgb(190, 30, 30), 1);
         }
         driver.draw_text_prop(
-            "Enter: next field    Ctrl-C: abort (setup stays pending)",
+            "Enter: next field    Ctrl-C: restart setup (cannot be skipped)",
             card_x + 32,
             card_y + card_h - 30,
             colors::rgb(110, 110, 120),
@@ -355,17 +362,19 @@ impl WizardUi {
     }
 }
 
-/// Run the first-boot wizard. On success the admin account has
-/// replaced the default users and `state=done` is persisted; returns
-/// true. On abort/failure nothing is persisted as done (the image
-/// stays pending and the wizard runs again next boot); returns
-/// false. The caller still proceeds to the login screen either way —
-/// a machine that cannot be set up must not be a brick, but the log
-/// says loudly that defaults are still live.
+/// Run one attempt of the first-boot wizard. On success the admin
+/// account has replaced the default users and `state=done` is
+/// persisted; returns true. On abort/failure nothing is persisted
+/// as done and it returns false. The boot-time caller
+/// (`maybe_run_first_boot`) retries until an attempt succeeds, so
+/// an aborted attempt never reaches the login screen with the
+/// default accounts live; only the post-login `setup run` shell
+/// command may leave an aborted attempt behind (the operator is
+/// already authenticated then, and setup stays pending).
 pub fn run_wizard() -> bool {
     println!();
     println!("[setup] First-boot setup.");
-    println!("[setup] Ctrl-C aborts (setup stays pending for next boot).");
+    println!("[setup] Ctrl-C restarts setup; it cannot be skipped.");
     let mut ui = WizardUi::new();
 
     // Hostname, with a default.
@@ -473,14 +482,19 @@ pub fn run_wizard() -> bool {
 }
 
 /// Boot-time hook: run the wizard if this image is pending. Called
-/// from `kernel_main` before the login screen is shown.
+/// from `kernel_main` before the login screen is shown. A pending
+/// wizard is not skippable: aborted/failed attempts restart here,
+/// so control never returns to `kernel_main` (login screen, then
+/// the net/bundle2 service pump) while the well-known default
+/// accounts are still active. Completing setup — which replaces
+/// every account — is the only way through.
 pub fn maybe_run_first_boot() {
     let cfg = load();
     match cfg.state {
         SetupState::Pending => {
             println!("[setup] First boot detected ({} state=pending).", SETUP_FILE);
-            if !run_wizard() {
-                println!("[setup] WARNING: setup not completed; default accounts may still be live.");
+            while !run_wizard() {
+                println!("[setup] Setup not completed; restarting. First-boot setup cannot be skipped while default accounts are live.");
             }
         }
         SetupState::Done => {

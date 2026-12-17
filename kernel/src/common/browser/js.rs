@@ -3040,6 +3040,12 @@ impl JsContext {
     }
 
     fn run_inner(&mut self, code: &[u8]) -> Result<(), BrowserError> {
+        // HTML/JS is untrusted: write policy App caller for the
+        // whole script run (only web storage may be written
+        // directly; granted file access goes via the broker).
+        let _app = crate::fs::boot_disk::as_caller(
+            crate::fs::boot_disk::WriteCaller::App,
+        );
         self.steps = 0;
         let mut tokenizer = Tokenizer::new(code);
         let tokens = tokenizer.tokenize();
@@ -8763,6 +8769,9 @@ impl JsContext {
     /// allowed, exports recorded under `url`). An uncaught JS
     /// exception is logged and reported, like `run`.
     pub fn run_as_module(&mut self, code: &[u8], url: &str) -> Result<(), BrowserError> {
+        let _app = crate::fs::boot_disk::as_caller(
+            crate::fs::boot_disk::WriteCaller::App,
+        );
         self.steps = 0;
         let outcome = match self.run_module(code, url) {
             Ok(_) => Ok(()),
@@ -23340,7 +23349,18 @@ fn native_crypto(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>)
 
 fn native_css_global(_ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>) -> Result<Value, JsErr> {
     if kind == 1 {
-        return Ok(Value::Boolean(true));
+        // CSS.supports(property, value) | CSS.supports(condition).
+        // Honest answers from css::supports_* (what the CSS
+        // engine actually consumes), not always-yes.
+        let supported = if args.len() >= 2 {
+            crate::browser::css::supports_declaration(
+                &arg_str(&args, 0), &arg_str(&args, 1))
+        } else if args.len() == 1 {
+            crate::browser::css::supports_condition(&arg_str(&args, 0))
+        } else {
+            false
+        };
+        return Ok(Value::Boolean(supported));
     }
     let s = arg_str(&args, 0);
     let mut out = String::new();

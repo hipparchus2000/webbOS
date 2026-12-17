@@ -189,7 +189,10 @@ fn load_catalog() -> Result<CatalogLoad, String> {
             ));
         }
         if v > seen {
-            let _ = crate::fs::boot_disk::write_file("/STOREVER.TXT", format!("{}\n", v).as_bytes());
+            let _sys = crate::fs::boot_disk::as_caller(
+        crate::fs::boot_disk::WriteCaller::System,
+    );
+    let _ = crate::fs::boot_disk::write_file("/STOREVER.TXT", format!("{}\n", v).as_bytes());
         }
     }
     Ok(CatalogLoad {
@@ -234,6 +237,9 @@ fn save_registry(lines: &[String]) {
     } else {
         format!("{}\n", lines.join("\n"))
     };
+    let _sys = crate::fs::boot_disk::as_caller(
+        crate::fs::boot_disk::WriteCaller::System,
+    );
     let _ = super::permissions::with_system_broker(|| {
         crate::fs::boot_disk::write_file("/APPS/ADDED/REG.TXT", text.as_bytes())
     });
@@ -289,6 +295,9 @@ pub fn install_approved(id: &str, approve_new_permissions: bool) -> Result<Strin
             ));
         }
     }
+    let _sys = crate::fs::boot_disk::as_caller(
+        crate::fs::boot_disk::WriteCaller::System,
+    );
     let _ = super::permissions::with_system_broker(|| {
         crate::fs::boot_disk::create_dir("/APPS/ADDED")
     });
@@ -327,6 +336,9 @@ pub fn remove(id: &str) -> Result<String, String> {
         super::permissions::revoke_all(&app);
         let _ = super::permissions::clear_app_data(&app);
     }
+    let _sys = crate::fs::boot_disk::as_caller(
+        crate::fs::boot_disk::WriteCaller::System,
+    );
     let existed = super::permissions::with_system_broker(|| {
         crate::fs::boot_disk::delete_file(&dst)
     });

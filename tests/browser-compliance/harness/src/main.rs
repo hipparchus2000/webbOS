@@ -53,6 +53,16 @@ pub mod fs {
         use std::collections::HashMap;
         use std::sync::Mutex;
         static FILES: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
+        // Write-caller policy (dark-glass) stub: same API as the
+        // kernel's fs::boot_disk, no enforcement — the harness
+        // disk is in-memory and per-process, and the real policy
+        // is covered by tests/appearance_policy_qemu.py.
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        pub enum WriteCaller { System, User, App }
+        pub struct CallerGuard;
+        pub fn as_caller(_caller: WriteCaller) -> CallerGuard {
+            CallerGuard
+        }
         pub fn read_file(path: &str) -> Option<Vec<u8>> {
             FILES.lock().unwrap().as_ref()?.get(path).cloned()
         }
@@ -368,6 +378,8 @@ pub mod browser {
     pub mod vp8;
     #[path = "../../../../../kernel/src/common/browser/webm.rs"]
     pub mod webm;
+    #[path = "../../../../../kernel/src/common/browser/opus.rs"]
+    pub mod opus;
     #[path = "../../../../../kernel/src/common/browser/video.rs"]
     pub mod video;
     #[path = "../../../../../kernel/src/common/browser/js.rs"]

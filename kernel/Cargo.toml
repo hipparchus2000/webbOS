@@ -39,6 +39,12 @@ lto = true
 board-pi3 = []
 board-pi4 = []
 board-pi5 = []
+# Local TLS test server only: compiles in the TEST-ONLY CA
+# (tls::test_ca) as an extra trust anchor. OFF by default, so a
+# normal dev or release build neither trusts nor contains it;
+# kernel/build.rs makes `--release --features test-ca` a compile
+# error, so it cannot ship in a release build even if requested.
+test-ca = []
 
 [lints]
 workspace = true

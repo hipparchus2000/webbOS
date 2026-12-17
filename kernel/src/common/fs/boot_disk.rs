@@ -413,6 +413,180 @@ impl BlockDevice for OffsetDiskWrapper {
     }
 }
 
+// ==================== write policy (16 Dec 2026) ====================
+//
+// Jeff: HTML apps and normal (non-admin) users must not write
+// system files. Single address space, so this is a caller-context
+// policy enforced at the one choke point every write goes through
+// (this module), not a hardware boundary — it stops the realistic
+// attacks: a web page / HTML app reaching a file API, a normal
+// user deleting /users.txt or the kernel from Files/Terminal, an
+// SMB client or Drive restore overwriting config.
+//
+// Callers:
+// - System: kernel services writing their own config/state (they
+//   elevate explicitly with `as_caller(WriteCaller::System)`),
+//   boot/setup, serial console, admin session.
+// - User: a logged-in non-admin session (derived automatically),
+//   and network clients (SMB) acting for a user.
+// - App: HTML/JS execution (browser wraps script runs). Apps may
+//   write only their own storage file; everything else is refused
+//   — including ordinary user documents, which an app reaches
+//   only through the user's own save actions, not directly.
+
+use core::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum WriteCaller {
+    System,
+    User,
+    App,
+}
+
+/// Explicit caller override (0 = derive from session).
+static CALLER_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// RAII caller-context guard; restores the previous context.
+pub struct CallerGuard(u8);
+
+pub fn as_caller(caller: WriteCaller) -> CallerGuard {
+    let v = match caller {
+        WriteCaller::System => 1,
+        WriteCaller::User => 2,
+        WriteCaller::App => 3,
+    };
+    CallerGuard(CALLER_OVERRIDE.swap(v, AtomicOrdering::Relaxed))
+}
+
+impl Drop for CallerGuard {
+    fn drop(&mut self) {
+        CALLER_OVERRIDE.store(self.0, AtomicOrdering::Relaxed);
+    }
+}
+
+pub fn effective_caller() -> WriteCaller {
+    match CALLER_OVERRIDE.load(AtomicOrdering::Relaxed) {
+        1 => WriteCaller::System,
+        2 => WriteCaller::User,
+        3 => WriteCaller::App,
+        // No override: a logged-in non-admin is a normal user;
+        // admin session, setup and serial are system.
+        _ => {
+            if crate::users::session_is_normal_user() {
+                WriteCaller::User
+            } else {
+                WriteCaller::System
+            }
+        }
+    }
+}
+
+/// Normalise a path for policy checks: upper-case (FAT is
+/// case-insensitive), backslashes to slashes, `.`/`..` resolved
+/// lexically so `/home/../users.txt` cannot sneak past.
+pub fn normalize_path(path: &str) -> alloc::string::String {
+    use alloc::string::String;
+    let mut parts: Vec<String> = Vec::new();
+    for comp in path.split(|c| c == '/' || c == '\\') {
+        match comp {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c.to_ascii_uppercase()),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&parts.join("/"));
+    out
+}
+
+/// System paths a normal user / app must never write: boot and
+/// kernel files, the vendored system tree, installed apps and
+/// the store, and every kernel config/state file at the root.
+pub fn is_system_path(path: &str) -> bool {
+    let p = normalize_path(path);
+    // /data is the user's data partition: not system, except the
+    // mount point itself. /linux is a second OS: its system
+    // directories are protected the same way.
+    if p.starts_with("/DATA/") {
+        return false; // user data partition
+    }
+    let p = if p == "/DATA" {
+        return true;
+    } else if let Some(rest) = p.strip_prefix("/LINUX/") {
+        // Protect Linux system dirs; /linux/home stays writable.
+        let first = rest.split('/').next().unwrap_or("");
+        return matches!(
+            first,
+            "ETC" | "BOOT" | "USR" | "BIN" | "SBIN" | "LIB" | "LIB64"
+                | "VAR" | "ROOT" | "PROC" | "SYS" | "DEV"
+        );
+    } else if p == "/LINUX" {
+        return true;
+    } else {
+        p
+    };
+    for dir in ["/EFI", "/BOOT", "/SYSTEM", "/APPS", "/GAMES", "/STORE", "/SYNC", "/KNOWLEDGE"] {
+        if p == dir || p.starts_with(&alloc::format!("{}/", dir)) {
+            return true;
+        }
+    }
+    // Root-level system files (config, state, models, keys).
+    if !p[1..].contains('/') {
+        let name = &p[1..];
+        const SYSTEM_FILES: &[&str] = &[
+            "USERS.TXT", "SETTINGS.CFG", "BUNDLE2.TXT", "DRIVE.TXT",
+            "FACEPIN.TXT", "NOTIFY.TXT", "PODCAST.TXT", "SMB.TXT",
+            "VNC.TXT", "WG.TXT", "SETUP.TXT", "JOBS.TXT", "JOBS.LOG",
+            "COOKIES.TXT", "WEBSTOR.TXT", "OTAKEY.TXT", "OTASTATE.TXT",
+            "STOREKEY.TXT", "STOREVER.TXT", "APPPERM.TXT", "APPKEY.TXT",
+            "VAULT.IMG", "KNOWLEDG.LKB",
+            "KNOWLEDG.IDX", "KNOWLEDG.CFG", "QWEN.GGUF",
+            "PIPER.GGUF", "TOKENS.BIN", "BACKUP.BIN", "MANIFEST.TXT",
+            "KERNEL", "KERNEL.ELF", "KERNEL8.IMG", "BOOTX64.EFI",
+        ];
+        if SYSTEM_FILES.contains(&name) {
+            return true;
+        }
+        // Executables / model weights at the root are system.
+        for ext in [".EFI", ".GGUF", ".ELF", ".IMG"] {
+            if name.ends_with(ext) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Pure policy decision (selftest covers this table).
+pub fn write_allowed_for(caller: WriteCaller, path: &str) -> bool {
+    match caller {
+        WriteCaller::System => true,
+        WriteCaller::User => !is_system_path(path),
+        // HTML apps: only their own web storage (localStorage /
+        // cookies persistence, written by the browser on their
+        // behalf). No documents, no system files, nothing else.
+        WriteCaller::App => {
+            matches!(normalize_path(path).as_str(), "/WEBSTOR.TXT" | "/COOKIES.TXT")
+        }
+    }
+}
+
+fn check_write(path: &str) -> bool {
+    let caller = effective_caller();
+    if write_allowed_for(caller, path) {
+        true
+    } else {
+        println!(
+            "[policy] BLOCKED {:?} write to system path {}",
+            caller, path
+        );
+        false
+    }
+}
+
+
 /// Read a whole file from the boot disk, e.g. "/hello.html".
 /// Returns None if the disk is not mounted or the file is not found.
 pub fn read_file(path: &str) -> Option<Vec<u8>> {
@@ -453,6 +627,9 @@ pub fn write_file(path: &str, data: &[u8]) -> bool {
         println!("[boot_disk] write_file {} denied by app permissions", path);
         return false;
     }
+    if !check_write(path) {
+        return false;
+    }
     let Some((fs, rel)) = fs_for(path) else {
         println!("[boot_disk] write_file {} failed: disk not mounted", path);
         return false;
@@ -490,6 +667,9 @@ pub fn delete_file(path: &str) -> bool {
         println!("[boot_disk] delete_file {} denied by app permissions", path);
         return false;
     }
+    if !check_write(path) {
+        return false;
+    }
     let Some((fs, rel)) = fs_for(path) else {
         println!("[boot_disk] delete_file {} failed: disk not mounted", path);
         return false;
@@ -511,6 +691,9 @@ pub fn rename_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
         || !crate::platform::permissions::guard_write(dst)
     {
         println!("[boot_disk] rename {} -> {} denied by app permissions", src, dst);
+        return Err(crate::fs::FsError::InvalidArgument);
+    }
+    if !check_write(src) || !check_write(dst) {
         return Err(crate::fs::FsError::InvalidArgument);
     }
     if mount_id(src) != mount_id(dst) {
@@ -540,7 +723,7 @@ pub fn rename_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
 
 /// Create a directory on the boot disk.
 pub fn create_dir(path: &str) -> Result<(), crate::fs::FsError> {
-    if !crate::platform::permissions::guard_write(path) {
+    if !crate::platform::permissions::guard_write(path) || !check_write(path) {
         return Err(crate::fs::FsError::InvalidArgument);
     }
     let Some((fs, rel)) = fs_for(path) else {
@@ -560,7 +743,7 @@ pub fn create_dir(path: &str) -> Result<(), crate::fs::FsError> {
 /// reader/writer pair (Stage 77), so / <-> /data works for
 /// files of any size without holding them in heap.
 pub fn copy_file(src: &str, dst: &str) -> Result<(), crate::fs::FsError> {
-    if !crate::platform::permissions::guard_write(dst) {
+    if !crate::platform::permissions::guard_write(dst) || !check_write(dst) {
         return Err(crate::fs::FsError::InvalidArgument);
     }
     if mount_id(src) != mount_id(dst) {
@@ -736,6 +919,9 @@ pub fn open_reader_quiet(path: &str) -> Option<StreamReader> {
 pub fn create_writer(path: &str, size: u64) -> Option<StreamWriter> {
     if !crate::platform::permissions::guard_write(path) {
         println!("[boot_disk] create_writer {} denied by app permissions", path);
+        return None;
+    }
+    if !check_write(path) {
         return None;
     }
     let (fs, rel) = fs_for(path)?;

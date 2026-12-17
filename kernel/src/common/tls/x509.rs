@@ -8,7 +8,8 @@
 //!
 //! Every parse is bounds-checked; a malformed certificate fails
 //! closed with `X509Error`, never a panic. Trust anchors are the
-//! compiled-in TEST-ONLY CA (`test_ca.rs`) — see that file's warning.
+//! Mozilla root store, plus the TEST-ONLY CA (`test_ca.rs`) only
+//! when the off-by-default `test-ca` feature is compiled in.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -767,8 +768,10 @@ fn check_validity(cert: &Certificate, now: Option<u64>) -> Result<(), X509Error>
 }
 
 /// Verify a presented chain (leaf first) against the full Mozilla
-/// root store (roots.rs, Stage 69), falling back to the compiled-in
-/// TEST-ONLY anchor for local test servers (logged loudly).
+/// root store (roots.rs, Stage 69). Only a `test-ca` feature build
+/// additionally falls back to the TEST-ONLY anchor for local test
+/// servers (logged loudly); default and release builds reject any
+/// chain that does not terminate at a Mozilla root.
 /// Path building: DFS over presented certs (extras/cross-signs
 /// tolerated, unparseable certs skipped) terminating at a store
 /// root whose key verifies the last signature, respecting root
@@ -808,13 +811,18 @@ pub fn verify_chain(
     if build_path(&certs, 0, &mut visited, now_unix, 0) {
         return Ok(certs[0].clone());
     }
-    // Local-test fallback.
-    crate::println!("[x509] WARNING: chain does not terminate at a Mozilla root; trying TEST-ONLY anchor");
-    let anchor = parse_certificate(crate::tls::test_ca::TEST_CA_DER)?;
-    let mut visited: Vec<usize> = alloc::vec![0];
-    if build_path_test(&certs, 0, &mut visited, now_unix, &anchor) {
-        crate::println!("[x509] WARNING: accepted via TEST-ONLY anchor");
-        return Ok(certs[0].clone());
+    // Local-test fallback: test-ca feature builds only. In every
+    // other build (including all release builds) the TEST-ONLY
+    // anchor is neither trusted nor compiled in.
+    #[cfg(feature = "test-ca")]
+    {
+        crate::println!("[x509] WARNING: chain does not terminate at a Mozilla root; trying TEST-ONLY anchor");
+        let anchor = parse_certificate(crate::tls::test_ca::TEST_CA_DER)?;
+        let mut visited: Vec<usize> = alloc::vec![0];
+        if build_path_test(&certs, 0, &mut visited, now_unix, &anchor) {
+            crate::println!("[x509] WARNING: accepted via TEST-ONLY anchor");
+            return Ok(certs[0].clone());
+        }
     }
     Err(X509Error::ChainDoesNotTerminateAtAnchor)
 }
@@ -876,6 +884,7 @@ fn build_path(
     false
 }
 
+#[cfg(feature = "test-ca")]
 fn build_path_test(
     certs: &[Certificate],
     idx: usize,

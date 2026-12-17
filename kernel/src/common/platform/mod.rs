@@ -285,6 +285,9 @@ pub(crate) fn save_settings() {
         if bundle1::mic_muted() { "on" } else { "off" },
         if bundle1::wake_armed() { "on" } else { "off" }
     );
+    let _sys = crate::fs::boot_disk::as_caller(
+        crate::fs::boot_disk::WriteCaller::System,
+    );
     let _ = crate::fs::boot_disk::write_file("/settings.cfg", text.as_bytes());
 }
 

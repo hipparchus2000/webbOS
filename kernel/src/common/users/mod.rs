@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 use alloc::format;
 use alloc::collections::BTreeMap;
 use spin::Mutex;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use lazy_static::lazy_static;
 
 use crate::println;
@@ -18,6 +19,41 @@ use crate::crypto::sha256;
 /// rewritten after every mutation, so users created in User Manager
 /// survive a reboot. Before this fix the user list was in-memory only.
 const USERS_FILE: &str = "/users.txt";
+
+/// Session privilege mirrors (atomics, so the boot-disk write
+/// policy can ask without taking USER_MANAGER — save_to_disk runs
+/// with that lock held). Updated on login/logout/setup.
+static SESSION_LOGGED_IN: AtomicBool = AtomicBool::new(false);
+static SESSION_IS_ADMIN: AtomicBool = AtomicBool::new(false);
+static SESSION_USER_ID: AtomicU32 = AtomicU32::new(0);
+
+fn note_session(user: Option<&User>) {
+    match user {
+        Some(u) => {
+            SESSION_USER_ID.store(u.id, Ordering::Relaxed);
+            SESSION_IS_ADMIN.store(u.is_admin, Ordering::Relaxed);
+            SESSION_LOGGED_IN.store(true, Ordering::Relaxed);
+        }
+        None => {
+            SESSION_LOGGED_IN.store(false, Ordering::Relaxed);
+            SESSION_IS_ADMIN.store(false, Ordering::Relaxed);
+            SESSION_USER_ID.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// True when a non-admin user is logged in (write-policy input).
+pub fn session_is_normal_user() -> bool {
+    SESSION_LOGGED_IN.load(Ordering::Relaxed)
+        && !SESSION_IS_ADMIN.load(Ordering::Relaxed)
+}
+
+/// True when user management is allowed: admin session, or no
+/// session at all (first-boot setup / serial console).
+pub fn session_can_administer() -> bool {
+    !SESSION_LOGGED_IN.load(Ordering::Relaxed)
+        || SESSION_IS_ADMIN.load(Ordering::Relaxed)
+}
 
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -210,6 +246,9 @@ impl UserManager {
                 groups.join(","),
             ));
         }
+        let _sys = crate::fs::boot_disk::as_caller(
+            crate::fs::boot_disk::WriteCaller::System,
+        );
         if crate::fs::boot_disk::write_file(USERS_FILE, text.as_bytes()) {
             println!("[users] Saved {} users to {}", self.users.len(), USERS_FILE);
         } else {
@@ -306,6 +345,7 @@ impl UserManager {
             
             self.sessions.insert(session_id, session);
             self.current_user = Some(user_id);
+            note_session(self.users.get(&user_id));
             
             println!("[users] User '{}' logged in (session {})", username, session_id);
             Some(session_id)
@@ -323,6 +363,7 @@ impl UserManager {
             
             if self.sessions.is_empty() {
                 self.current_user = None;
+                note_session(None);
             }
             
             true
@@ -437,6 +478,7 @@ pub enum UserError {
     WeakPassword,
     CannotDeleteLastAdmin,
     NotAuthenticated,
+    PermissionDenied,
 }
 
 // Global user manager
@@ -497,6 +539,10 @@ pub fn current_user() -> Option<User> {
 
 /// Create new user (requires admin)
 pub fn create_user(username: &str, password: &str, is_admin: bool) -> Result<UserId, UserError> {
+    if !session_can_administer() {
+        println!("[users] BLOCKED create_user by normal user");
+        return Err(UserError::PermissionDenied);
+    }
     USER_MANAGER.lock().create_user(username, password, is_admin)
 }
 
@@ -507,19 +553,42 @@ pub fn list_users() -> Vec<User> {
 
 /// Delete user
 pub fn delete_user(user_id: UserId) -> Result<(), UserError> {
+    if !session_can_administer() {
+        println!("[users] BLOCKED delete_user by normal user");
+        return Err(UserError::PermissionDenied);
+    }
     USER_MANAGER.lock().delete_user(user_id)
 }
 
 /// Activate / deactivate a user (Stage 11, User Manager window)
 pub fn set_user_admin(user_id: UserId, admin: bool) -> Result<(), UserError> {
-    USER_MANAGER.lock().set_user_admin(user_id, admin)
+    if !session_can_administer() {
+        println!("[users] BLOCKED set_user_admin by normal user");
+        return Err(UserError::PermissionDenied);
+    }
+    let r = USER_MANAGER.lock().set_user_admin(user_id, admin);
+    if r.is_ok() && SESSION_USER_ID.load(Ordering::Relaxed) == user_id {
+        SESSION_IS_ADMIN.store(admin, Ordering::Relaxed);
+    }
+    r
 }
 pub fn set_user_active(user_id: UserId, active: bool) -> Result<(), UserError> {
+    if !session_can_administer() {
+        println!("[users] BLOCKED set_user_active by normal user");
+        return Err(UserError::PermissionDenied);
+    }
     USER_MANAGER.lock().set_user_active(user_id, active)
 }
 
 /// Change password
 pub fn change_password(user_id: UserId, new_password: &str) -> Result<(), UserError> {
+    // Own password, or an admin/setup session.
+    if !session_can_administer()
+        && SESSION_USER_ID.load(Ordering::Relaxed) != user_id
+    {
+        println!("[users] BLOCKED change_password for another user");
+        return Err(UserError::PermissionDenied);
+    }
     USER_MANAGER.lock().change_password(user_id, new_password)
 }
 
@@ -540,6 +609,7 @@ pub fn replace_all_with_admin(username: &str, password: &str) -> Result<UserId, 
     manager.users.clear();
     manager.sessions.clear();
     manager.current_user = None;
+    note_session(None);
     manager.next_user_id = 1000;
     let home = format!("/home/{}", username);
     let id = manager.create_user_internal(username, password, &home, "/bin/shell", true);

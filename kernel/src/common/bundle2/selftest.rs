@@ -77,6 +77,57 @@ pub fn run() {
             "wallpaper scale_cover size/corners",
             scaled.len() == 16 && scaled[0] == 0xFF000000 && scaled[15] == 0xFF000000,
         );
+        t.check(
+            "wallpaper coastal/glass presets differ",
+            wallpaper::preset_pixel("coastal", 0.1, 0.1)
+                != wallpaper::preset_pixel("glass", 0.1, 0.1),
+        );
+        t.check(
+            "icon theme cycle coastal->darkglass->warmpaper",
+            wallpaper::IconTheme::Coastal.next() == wallpaper::IconTheme::DarkGlass
+                && wallpaper::IconTheme::DarkGlass.next()
+                    == wallpaper::IconTheme::WarmPaper
+                && wallpaper::IconTheme::WarmPaper.next()
+                    == wallpaper::IconTheme::Coastal,
+        );
+    }
+
+    // Write policy: HTML apps + normal users cannot write
+    // system files; system services can; user files stay open.
+    {
+        use crate::fs::boot_disk::{is_system_path, write_allowed_for, WriteCaller};
+        let sys = ["/users.txt", "/EFI/BOOT/BOOTX64.EFI", "/system/apps/write.htm",
+                   "/APPS/ADDED/REG.TXT", "/settings.cfg", "/BUNDLE2.TXT",
+                   "/home/../users.txt", "\\system\\x", "/QWEN.GGUF",
+                   "/linux/etc/passwd", "/STORE/CATALOG.TXT"];
+        t.check("policy system paths recognised",
+                sys.iter().all(|p| is_system_path(p)));
+        t.check("policy user paths open",
+                !is_system_path("/home/user/notes.txt")
+                    && !is_system_path("/paint.png")
+                    && !is_system_path("/data/users.txt")
+                    && !is_system_path("/linux/home/jeff/file.txt"));
+        t.check("policy normal user blocked from system",
+                sys.iter().all(|p| !write_allowed_for(WriteCaller::User, p))
+                    && write_allowed_for(WriteCaller::User, "/home/user/a.txt"));
+        t.check("policy html app only web storage",
+                write_allowed_for(WriteCaller::App, "/WEBSTOR.TXT")
+                    && !write_allowed_for(WriteCaller::App, "/users.txt")
+                    && !write_allowed_for(WriteCaller::App, "/home/user/a.txt")
+                    && !write_allowed_for(WriteCaller::App, "/system/apps/x.htm"));
+        t.check("policy system service allowed",
+                sys.iter().all(|p| write_allowed_for(WriteCaller::System, p)));
+        // Live enforcement at the choke point (no file is created
+        // for the blocked writes; the user write is cleaned up).
+        let blocked_sys = {
+            let _u = crate::fs::boot_disk::as_caller(WriteCaller::User);
+            !crate::fs::boot_disk::delete_file("/users.txt")
+        };
+        let blocked_app = {
+            let _a = crate::fs::boot_disk::as_caller(WriteCaller::App);
+            !crate::fs::boot_disk::write_file("/home/user/app.txt", b"x")
+        };
+        t.check("policy live block user+app", blocked_sys && blocked_app);
     }
 
     // Face+PIN: both required, liveness, wrong face/challenge.

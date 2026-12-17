@@ -57,6 +57,8 @@ mod browser {
     pub mod vp8;
     #[path = "../../kernel/src/common/browser/webm.rs"]
     pub mod webm;
+    #[path = "../../kernel/src/common/browser/opus.rs"]
+    pub mod opus;
     #[path = "../../kernel/src/common/browser/video.rs"]
     pub mod video;
 }

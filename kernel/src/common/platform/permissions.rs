@@ -1273,6 +1273,13 @@ pub fn with_system_broker<R>(f: impl FnOnce() -> R) -> R {
         let mut d = SYSTEM_BROKER_DEPTH.lock();
         *d += 1;
     }
+    // Broker writes are system-service writes: elevate the
+    // boot_disk write-caller too, or the dark-glass policy
+    // would block e.g. grant persistence / app private data
+    // when invoked from an App or normal-user context.
+    let _sys = crate::fs::boot_disk::as_caller(
+        crate::fs::boot_disk::WriteCaller::System,
+    );
     let r = f();
     {
         let mut d = SYSTEM_BROKER_DEPTH.lock();

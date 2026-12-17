@@ -358,6 +358,24 @@ impl<'a> Tokenizer<'a> {
                         let is_raw = (tag == "script" || tag == "style"
                             || tag == "textarea" || tag == "title") && !self_closing;
                         tokens.push(Token::StartTag(tag.clone(), attrs, self_closing));
+                        if !self_closing
+                            && (tag == "pre" || tag == "listing")
+                        {
+                            // HTML parsing: a newline immediately
+                            // following a <pre>/<listing> start
+                            // tag is stripped (it is authoring
+                            // convenience, not content). Without
+                            // this every such block gained a
+                            // blank first line.
+                            if self.input[self.pos..].starts_with(b"\r\n") {
+                                self.pos += 2;
+                            } else if matches!(
+                                self.input.get(self.pos),
+                                Some(b'\n') | Some(b'\r')
+                            ) {
+                                self.pos += 1;
+                            }
+                        }
                         if is_raw {
                             // Raw text until the matching end tag:
                             // script/style content is not HTML, and
@@ -377,6 +395,19 @@ impl<'a> Tokenizer<'a> {
                                 _ => "</title",
                             };
                             let text = self.consume_raw_until(end);
+                            // A newline immediately following a
+                            // <textarea> start tag is stripped,
+                            // as for <pre> (before entity
+                            // decoding: &#10; is content).
+                            let text = if tag == "textarea" {
+                                text.strip_prefix("\r\n")
+                                    .or_else(|| text.strip_prefix('\n'))
+                                    .or_else(|| text.strip_prefix('\r'))
+                                    .map(|t| t.to_string())
+                                    .unwrap_or(text)
+                            } else {
+                                text
+                            };
                             // script/style are raw text (no entity
                             // decoding); textarea/title are RCDATA
                             // (entities decoded, tags not parsed).

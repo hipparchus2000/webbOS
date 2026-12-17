@@ -24,10 +24,10 @@ mod palette {
     fn hc() -> bool {
         crate::platform::high_contrast()
     }
-    pub fn menu_bar_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFFEFEFEF } }
-    pub fn menu_bar_text() -> u32 { if hc() { 0xFFFFFF00 } else { 0xFF000000 } }
-    pub fn dock_bg() -> u32 { if hc() { 0xFF000000 } else { 0xCC1A1A1A } }
-    pub fn dock_border() -> u32 { if hc() { 0xFFFFFF00 } else { 0x99000000 } }
+    pub fn menu_bar_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFF16222F } }
+    pub fn menu_bar_text() -> u32 { if hc() { 0xFFFFFF00 } else { 0xFFF2F6FA } }
+    pub fn dock_bg() -> u32 { if hc() { 0xFF000000 } else { 0xE60A1119 } }
+    pub fn dock_border() -> u32 { if hc() { 0xFFFFFF00 } else { 0xFF2A3B4D } }
     pub fn icon_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFFFFFFFF } }
     pub fn desktop_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFF2B5B84 } }
     pub fn window_bg() -> u32 { if hc() { 0xFF000000 } else { 0xFFFFFFFF } }
@@ -245,6 +245,192 @@ const FM_Y: i32 = 100;
 const WINDOW_RADIUS: i32 = 12;
 const BUTTON_RADIUS: i32 = 6;
 
+// ---- dock glyph SDF helpers (100x100 glyph box, distances in
+// glyph units, negative = inside) ----
+
+fn sdf_sqrt(v: f32) -> f32 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    let mut g = v * 0.5 + 0.5;
+    for _ in 0..6 {
+        g = 0.5 * (g + v / g);
+    }
+    g
+}
+
+fn sdf_seg(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32, w: f32) -> f32 {
+    let (dx, dy) = (bx - ax, by - ay);
+    let len2 = dx * dx + dy * dy;
+    let t = if len2 > 0.0 {
+        (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (ex, ey) = (px - (ax + dx * t), py - (ay + dy * t));
+    sdf_sqrt(ex * ex + ey * ey) - w / 2.0
+}
+
+fn sdf_disc(px: f32, py: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    sdf_sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy)) - r
+}
+
+fn sdf_ring(px: f32, py: f32, cx: f32, cy: f32, r: f32, w: f32) -> f32 {
+    let d = sdf_sqrt((px - cx) * (px - cx) + (py - cy) * (py - cy));
+    (d - r).abs() - w / 2.0
+}
+
+fn sdf_ellipse(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32) -> f32 {
+    let (dx, dy) = ((px - cx) / rx, (py - cy) / ry);
+    (sdf_sqrt(dx * dx + dy * dy) - 1.0) * rx.min(ry)
+}
+
+fn sdf_ellipse_ring(px: f32, py: f32, cx: f32, cy: f32, rx: f32, ry: f32, w: f32) -> f32 {
+    sdf_ellipse(px, py, cx, cy, rx, ry).abs() - w / 2.0
+}
+
+fn sdf_rrect(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let (cx, cy) = (x + w / 2.0, y + h / 2.0);
+    let qx = (px - cx).abs() - (w / 2.0 - r);
+    let qy = (py - cy).abs() - (h / 2.0 - r);
+    let ax = qx.max(0.0);
+    let ay = qy.max(0.0);
+    sdf_sqrt(ax * ax + ay * ay) + qx.max(qy).min(0.0) - r
+}
+
+fn sdf_poly(px: f32, py: f32, pts: &[(f32, f32)]) -> f32 {
+    let mut d = f32::MAX;
+    let mut inside = false;
+    let n = pts.len();
+    for i in 0..n {
+        let (ax, ay) = pts[i];
+        let (bx, by) = pts[(i + 1) % n];
+        d = d.min(sdf_seg(px, py, ax, ay, bx, by, 0.0));
+        if (ay > py) != (by > py) {
+            let xint = ax + (py - ay) * (bx - ax) / (by - ay);
+            if px < xint {
+                inside = !inside;
+            }
+        }
+    }
+    if inside { -d } else { d }
+}
+
+fn lerp_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |sh: u32| -> u32 {
+        let av = ((a >> sh) & 0xFF) as f32;
+        let bv = ((b >> sh) & 0xFF) as f32;
+        (av + (bv - av) * t) as u32
+    };
+    0xFF00_0000 | (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// The nine dock glyphs as SDF shape lists (paint order).
+/// `thin` = dark-glass line weight. Returns the shape count.
+fn glyph_shapes(
+    app: usize,
+    px: f32,
+    py: f32,
+    fg: u32,
+    ac: u32,
+    thin: bool,
+    out: &mut [(f32, u32); 24],
+) -> usize {
+    let lw = if thin { 5.0 } else { 7.0 };
+    let mut n = 0usize;
+    let push = |d: f32, c: u32, out: &mut [(f32, u32); 24], n: &mut usize| {
+        if *n < out.len() {
+            out[*n] = (d, c);
+            *n += 1;
+        }
+    };
+    match app {
+        0 => {
+            // Browser: globe, meridians, parallels.
+            push(sdf_ring(px, py, 50.0, 50.0, 32.0, lw), fg, out, &mut n);
+            push(sdf_ellipse_ring(px, py, 50.0, 50.0, 12.0, 32.0, lw - 2.0), fg, out, &mut n);
+            push(sdf_seg(px, py, 18.0, 50.0, 82.0, 50.0, lw - 2.0), fg, out, &mut n);
+            push(sdf_seg(px, py, 25.0, 32.0, 75.0, 32.0, lw - 3.0), fg, out, &mut n);
+            push(sdf_seg(px, py, 25.0, 68.0, 75.0, 68.0, lw - 3.0), fg, out, &mut n);
+        }
+        1 => {
+            // Files: folder with tab, front flap in accent.
+            push(sdf_poly(px, py, &[(16.0, 30.0), (42.0, 30.0), (50.0, 40.0),
+                                    (84.0, 40.0), (84.0, 76.0), (16.0, 76.0)]), fg, out, &mut n);
+            push(sdf_poly(px, py, &[(16.0, 46.0), (84.0, 46.0),
+                                    (78.0, 76.0), (16.0, 76.0)]), ac, out, &mut n);
+        }
+        2 => {
+            // Notepad: page, ruled lines, pencil.
+            push(sdf_rrect(px, py, 28.0, 14.0, 44.0, 72.0, 6.0), fg, out, &mut n);
+            push(sdf_seg(px, py, 38.0, 34.0, 62.0, 34.0, 5.0), ac, out, &mut n);
+            push(sdf_seg(px, py, 38.0, 48.0, 62.0, 48.0, 5.0), ac, out, &mut n);
+            push(sdf_seg(px, py, 38.0, 62.0, 54.0, 62.0, 5.0), ac, out, &mut n);
+            push(sdf_seg(px, py, 64.0, 72.0, 84.0, 52.0, 8.0), ac, out, &mut n);
+            push(sdf_poly(px, py, &[(84.0, 52.0), (88.0, 44.0), (78.0, 50.0)]), ac, out, &mut n);
+        }
+        3 => {
+            // Terminal: prompt chevron + cursor bar.
+            push(sdf_seg(px, py, 28.0, 32.0, 48.0, 50.0, 9.0), fg, out, &mut n);
+            push(sdf_seg(px, py, 48.0, 50.0, 28.0, 68.0, 9.0), fg, out, &mut n);
+            push(sdf_seg(px, py, 56.0, 68.0, 78.0, 68.0, 9.0), ac, out, &mut n);
+        }
+        4 => {
+            // Tasks: clipboard, clip, one big tick.
+            let board = sdf_rrect(px, py, 28.0, 16.0, 44.0, 70.0, 7.0);
+            push(board.abs() - lw / 2.0, fg, out, &mut n);
+            push(sdf_rrect(px, py, 40.0, 10.0, 20.0, 14.0, 5.0), ac, out, &mut n);
+            push(sdf_seg(px, py, 37.0, 52.0, 47.0, 62.0, 8.0), ac, out, &mut n);
+            push(sdf_seg(px, py, 47.0, 62.0, 66.0, 38.0, 8.0), ac, out, &mut n);
+        }
+        5 => {
+            // Users: two head-and-shoulders silhouettes.
+            push(sdf_disc(px, py, 34.0, 44.0, 14.0), fg, out, &mut n);
+            push(sdf_ellipse(px, py, 34.0, 74.0, 20.0, 15.0), fg, out, &mut n);
+            push(sdf_disc(px, py, 69.0, 39.0, 15.0), ac, out, &mut n);
+            push(sdf_ellipse(px, py, 69.0, 72.0, 21.0, 17.0), ac, out, &mut n);
+        }
+        6 => {
+            // Paint: palette, colour dots, brush.
+            push(sdf_ellipse(px, py, 44.0, 50.0, 28.0, 30.0), fg, out, &mut n);
+            push(sdf_disc(px, py, 34.0, 38.0, 7.0), ac, out, &mut n);
+            push(sdf_disc(px, py, 54.0, 34.0, 7.0), 0xFFFF5A5A, out, &mut n);
+            push(sdf_disc(px, py, 30.0, 58.0, 7.0), 0xFFFFBE3C, out, &mut n);
+            push(sdf_seg(px, py, 58.0, 66.0, 86.0, 30.0, 9.0), ac, out, &mut n);
+            push(sdf_poly(px, py, &[(86.0, 30.0), (90.0, 18.0), (76.0, 26.0)]), ac, out, &mut n);
+        }
+        7 => {
+            // Settings: gear (body + 8 teeth), accent hub.
+            let mut gear = sdf_disc(px, py, 50.0, 50.0, 26.0);
+            const DIRS: [(f32, f32); 8] = [
+                (1.0, 0.0), (0.7071, 0.7071), (0.0, 1.0), (-0.7071, 0.7071),
+                (-1.0, 0.0), (-0.7071, -0.7071), (0.0, -1.0), (0.7071, -0.7071),
+            ];
+            for (dx, dy) in DIRS {
+                gear = gear.min(sdf_seg(px, py,
+                    50.0 + dx * 18.0, 50.0 + dy * 18.0,
+                    50.0 + dx * 34.0, 50.0 + dy * 34.0, 11.0));
+            }
+            push(gear, fg, out, &mut n);
+            push(sdf_disc(px, py, 50.0, 50.0, 12.0), ac, out, &mut n);
+        }
+        _ => {
+            // App Store: shopping bag, handle, rivets.
+            push(sdf_poly(px, py, &[(26.0, 36.0), (74.0, 36.0),
+                                    (80.0, 84.0), (20.0, 84.0)]), fg, out, &mut n);
+            // Handle: top half of a ring, capped at the bag mouth.
+            let ring = sdf_ring(px, py, 50.0, 36.0, 14.0, lw);
+            let cap = sdf_seg(px, py, 36.0, 36.0, 36.0, 36.0, lw)
+                .min(sdf_seg(px, py, 64.0, 36.0, 64.0, 36.0, lw));
+            push(if py <= 36.0 { ring } else { cap }, ac, out, &mut n);
+            push(sdf_disc(px, py, 39.0, 49.0, 5.0), ac, out, &mut n);
+            push(sdf_disc(px, py, 61.0, 49.0, 5.0), ac, out, &mut n);
+        }
+    }
+    n
+}
+
 impl DesktopUI {
     pub fn new() -> Self {
         let mut ui = Self {
@@ -440,11 +626,14 @@ impl DesktopUI {
     }
 
     fn setup_desktop_icons(&mut self) {
-        // Desktop icons on the right side
+        // Desktop icons: left-hand column (was anchored to old
+        // 1024x768-era right-side coordinates, stranded mid-screen
+        // at HD). Left margin + fixed grid works at any size and
+        // leaves the centre/right clear for windows.
         self.desktop_icons = vec![
             Icon {
-                x: 1120,
-                y: 40,
+                x: 24,
+                y: 48,
                 width: 64,
                 height: 80,
                 label: "Documents".to_string(),
@@ -454,8 +643,8 @@ impl DesktopUI {
                 is_folder: true,
             },
             Icon {
-                x: 1120,
-                y: 140,
+                x: 24,
+                y: 148,
                 width: 64,
                 height: 80,
                 label: "Downloads".to_string(),
@@ -1337,7 +1526,7 @@ impl DesktopUI {
                 } else if app.set_tab == 1 {
                     // General tab: real platform settings, persisted
                     // by platform::save_settings on every change.
-                    let rows: [(&str, String); 12] = [
+                    let rows: [(&str, String); 13] = [
                         ("High contrast", if crate::platform::high_contrast() { "on".into() } else { "off".into() }),
                         ("Text scale", format!("{}", crate::platform::text_scale())),
                         ("Screen reader", if crate::platform::screen_reader() { "on".into() } else { "off".into() }),
@@ -1346,6 +1535,7 @@ impl DesktopUI {
                         ("Keyboard layout", crate::platform::keyboard_layout().name().into()),
                         ("App store", crate::platform::appstore::store_url()),
                         ("Wallpaper", crate::bundle2::wallpaper::describe()),
+                        ("Dock icons", crate::bundle2::wallpaper::icon_theme().label().into()),
                         ("Drive mirror", crate::bundle2::drive::settings_value().into()),
                         ("On-screen keyboard", if crate::bundle2::touch::osk_on() { "on".into() } else { "off".into() }),
                         ("Microphone", if crate::platform::bundle1::mic_muted() { "MUTED".into() } else { "explicit only".into() }),
@@ -1362,7 +1552,7 @@ impl DesktopUI {
                             driver.draw_text_prop(&shown, x + 300, ry + 6, palette::text_black(), 1);
                         }
                         btn(driver, x + 560, ry, 110, if i == 6 { "Open" } else { "Change" }, false);
-                        ry += 28;
+                        ry += 26;
                     }
                     let modes = crate::platform::display_modes();
                     let cur = crate::platform::display_current_index();
@@ -1527,10 +1717,9 @@ impl DesktopUI {
         // Menu bar background
         driver.fill_rect(0, 0, screen_w, self.menu_bar_height, palette::menu_bar_bg());
 
-        // TK2-45: the full title, not a lone "W" — "WebbOS" is
-        // 43 px in the proportional font (#86), and the clock
-        // starts at the right.
-        driver.draw_text_prop("WebbOS", 10, 6, palette::menu_bar_text(), crate::platform::text_scale());
+        // Full title (was still "WebbOS" after the rename —
+        // design review, 16 Dec 2026).
+        driver.draw_text_prop("LenaOS", 10, 6, palette::menu_bar_text(), crate::platform::text_scale());
 
         // TK-15: show the real time from the CMOS RTC instead of the
         // hardcoded "12:00" placeholder. QEMU's RTC is UTC, which is
@@ -1580,156 +1769,135 @@ impl DesktopUI {
         }
     }
 
+    /// Dock icon, drawn procedurally in the user's chosen theme
+    /// (Settings → General → Dock icons; coastal gradient by
+    /// default, dark glass / warm paper the alternatives — the
+    /// three drawn options of 16 Dec 2026). One tile system for
+    /// all nine apps: same squircle, padding and optical weight,
+    /// bold glyphs defined as signed-distance shapes in a
+    /// 100x100 box and anti-aliased per pixel, so they stay
+    /// crisp at any dock size with no image files to ship.
+    /// High contrast overrides to black tiles, yellow glyphs.
     fn draw_dock_icon(&self, driver: &mut VesaDriver, icon: &Icon) {
-        use crate::desktop::embedded_icons;
-
-        // Icon background
-        driver.fill_rect(
-            icon.x,
-            icon.y,
-            icon.width,
-            icon.height,
-            palette::icon_bg()
-        );
-
-        // Icon border
-        driver.draw_rect(
-            icon.x,
-            icon.y,
-            icon.width,
-            icon.height,
-            palette::dock_border()
-        );
-
-        // Draw embedded icon if available based on icon_path.
-        // Issue #82: every dock app now has a pictorial icon
-        // (generated by tests/make_dock_icons.py into
-        // embedded_icons.rs); the single-letter fallback below only
-        // runs if no icon matches the path.
-        let icon_drawn = if let Some(ref path) = icon.icon_path {
-            if path.contains("settings") {
-                // Settings: procedural gear (draw_gear_icon),
-                // not the old single-letter 'S' fallback.
-                self.draw_gear_icon(driver, icon.x, icon.y, icon.width, icon.height);
-                return self.draw_dock_label(driver, icon);
-            }
-            // (path fragment, icon data, width, height)
-            let art: Option<(&[u8], u32, u32)> = if path.contains("globe") {
-                Some((embedded_icons::GLOBE_ICON_DATA,
-                    embedded_icons::GLOBE_ICON_WIDTH,
-                    embedded_icons::GLOBE_ICON_HEIGHT))
-            } else if path.contains("filemanager") {
-                Some((embedded_icons::FILEMANAGER_ICON_DATA,
-                    embedded_icons::FILEMANAGER_ICON_WIDTH,
-                    embedded_icons::FILEMANAGER_ICON_HEIGHT))
-            } else if path.contains("notepad") {
-                Some((embedded_icons::NOTEPAD_ICON_DATA,
-                    embedded_icons::NOTEPAD_ICON_WIDTH,
-                    embedded_icons::NOTEPAD_ICON_HEIGHT))
-            } else if path.contains("terminal") {
-                Some((embedded_icons::TERMINAL_ICON_DATA,
-                    embedded_icons::TERMINAL_ICON_WIDTH,
-                    embedded_icons::TERMINAL_ICON_HEIGHT))
-            } else if path.contains("taskmanager") {
-                Some((embedded_icons::TASKMANAGER_ICON_DATA,
-                    embedded_icons::TASKMANAGER_ICON_WIDTH,
-                    embedded_icons::TASKMANAGER_ICON_HEIGHT))
-            } else if path.contains("usermanager") {
-                Some((embedded_icons::USERMANAGER_ICON_DATA,
-                    embedded_icons::USERMANAGER_ICON_WIDTH,
-                    embedded_icons::USERMANAGER_ICON_HEIGHT))
-            } else if path.contains("paint") {
-                Some((embedded_icons::PAINT_ICON_DATA,
-                    embedded_icons::PAINT_ICON_WIDTH,
-                    embedded_icons::PAINT_ICON_HEIGHT))
-            } else if path.contains("appstore") {
-                Some((embedded_icons::APPSTORE_ICON_DATA,
-                    embedded_icons::APPSTORE_ICON_WIDTH,
-                    embedded_icons::APPSTORE_ICON_HEIGHT))
-            } else {
-                None
-            };
-            if let Some((data, w, h)) = art {
-                // TK2-45: the embedded icons are 64x64 but the dock
-                // tile is 48x48 — drawing them 1:1 overflowed the
-                // tile and neighbouring tiles clipped the artwork.
-                // Scale down to fit, centred in the tile.
-                self.draw_rgba_icon_fit(driver, icon.x, icon.y,
-                    icon.width, icon.height, data, w, h);
-                true
-            } else {
-                false
-            }
-        } else {
-            false
+        use crate::bundle2::wallpaper::IconTheme;
+        let app = match icon.label.as_str() {
+            "Browser" => 0,
+            "Files" => 1,
+            "Notepad" => 2,
+            "Terminal" => 3,
+            "Tasks" => 4,
+            "Users" => 5,
+            "Paint" => 6,
+            "Settings" => 7,
+            _ => 8, // App Store
         };
-
-        // Fallback to character display if no icon was drawn
-        if !icon_drawn {
-            let label = alloc::string::String::from(icon.icon_char);
-            driver.draw_text_px(&label, icon.x + (icon.width as i32 / 2) - 7,
-                                icon.y + (icon.height as i32 / 2) - 11,
-                                palette::text_black(), 22.0);
+        let theme = crate::bundle2::wallpaper::icon_theme();
+        let hc = crate::platform::high_contrast();
+        // Per-app colours. Coastal: saturated gradient tile, white
+        // glyph, accent = a dark shade of the tile (or a pop colour
+        // where white-on-white would vanish). Dark glass: near-black
+        // tile, neon glyph + rim, white accent. Warm paper: cream
+        // tile, slate glyph, single accent.
+        const COASTAL_TILE: [(u32, u32); 9] = [
+            (0xFF0F6FD6, 0xFF38C6E8), (0xFFF2A51A, 0xFFF7C948),
+            (0xFFE4572E, 0xFFF28C5A), (0xFF12202E, 0xFF274B63),
+            (0xFF0E9F8A, 0xFF35D0B2), (0xFF6C5CE7, 0xFF9A7BFF),
+            (0xFF8E44AD, 0xFFE05AA0), (0xFF5B6B7C, 0xFF93A5B8),
+            (0xFF1463E6, 0xFF4DA3FF),
+        ];
+        const COASTAL_ACCENT: [u32; 9] = [
+            0xFFFFFFFF, 0xFF9A6503, 0xFF8F2F0E, 0xFF3DDC84,
+            0xFF065F52, 0xFFFFFFFF, 0xFF4A1E5C, 0xFF2E3B47,
+            0xFF0B3D91,
+        ];
+        const NEON: [u32; 9] = [
+            0xFF38C6E8, 0xFFF7C948, 0xFFFF8A5C, 0xFF3DDC84,
+            0xFF35D0B2, 0xFF9A7BFF, 0xFFFF5AA0, 0xFFC7D3E0,
+            0xFF4DA3FF,
+        ];
+        const PAPER_ACCENT: [u32; 9] = [
+            0xFF0F6FD6, 0xFFD98A06, 0xFFE4572E, 0xFF1D7A4F,
+            0xFF0E9F8A, 0xFF6C5CE7, 0xFFC2187A, 0xFF5B6B7C,
+            0xFF1463E6,
+        ];
+        let (tile_top, tile_bot, fg, accent, rim) = if hc {
+            (0xFF000000, 0xFF000000, 0xFFFFFF00, 0xFFFFFFFF, 0xFFFFFF00)
+        } else {
+            match theme {
+                IconTheme::Coastal => {
+                    let (a, b) = COASTAL_TILE[app];
+                    (a, b, 0xFFFFFFFF, COASTAL_ACCENT[app], 0)
+                }
+                IconTheme::DarkGlass => {
+                    (0xFF1A2432, 0xFF0D141F, NEON[app], 0xFFFFFFFF, NEON[app])
+                }
+                IconTheme::WarmPaper => {
+                    (0xFFFBF5E8, 0xFFEFE3CB, 0xFF263242, PAPER_ACCENT[app], 0)
+                }
+            }
+        };
+        let (x, y, w, h) = (icon.x, icon.y, icon.width as i32, icon.height as i32);
+        let radius = (w as f32) * 0.22;
+        // Glyph box: inset like the drawn options (14/128 of tile).
+        let inset = w as f32 * 14.0 / 128.0;
+        let gscale = (w as f32 - 2.0 * inset) / 100.0; // px per glyph unit
+        for py in 0..h {
+            for px in 0..w {
+                let (sx, sy) = (x + px, y + py);
+                if sx < 0 || sy < 0 {
+                    continue;
+                }
+                let fx = px as f32 + 0.5;
+                let fy = py as f32 + 0.5;
+                // Tile: rounded-rect SDF, vertical gradient, soft
+                // top highlight, neon rim on dark glass.
+                let d_tile = sdf_rrect(fx, fy, 0.0, 0.0, w as f32, h as f32, radius);
+                if d_tile > 1.0 {
+                    continue;
+                }
+                let t = fy / h as f32;
+                let mut col = lerp_rgb(tile_top, tile_bot, t);
+                // Highlight: pale ellipse bleeding from the top.
+                let hl = sdf_ellipse(fx, fy, w as f32 / 2.0, -h as f32 * 0.18,
+                                     w as f32 * 0.72, h as f32 * 0.42);
+                if hl < 0.0 {
+                    let a = if theme == IconTheme::WarmPaper && !hc { 0.10 } else { 0.16 };
+                    col = lerp_rgb(col, 0xFFFFFFFF, a * (-hl / (h as f32 * 0.42)).min(1.0));
+                }
+                if rim != 0 && d_tile > -1.4 {
+                    col = lerp_rgb(col, rim, 0.55);
+                }
+                // Glyph shapes in order; later shapes paint over.
+                let gx = (fx - inset) / gscale;
+                let gy = (fy - inset) / gscale;
+                let mut shapes = [(f32::MAX, 0u32); 24];
+                let n = glyph_shapes(app, gx, gy, fg, accent,
+                                     theme == IconTheme::DarkGlass && !hc,
+                                     &mut shapes);
+                for (d, c) in shapes.iter().take(n) {
+                    // d is in glyph units; 1 px = 1/gscale units.
+                    let cov = (0.5 - d * gscale).clamp(0.0, 1.0);
+                    if cov > 0.0 {
+                        col = lerp_rgb(col, *c, cov);
+                    }
+                }
+                // Anti-aliased tile edge against the dock.
+                let cov = (0.5 - d_tile).clamp(0.0, 1.0);
+                if cov < 1.0 {
+                    let dst = driver.get_pixel(sx as u32, sy as u32);
+                    col = lerp_rgb(dst, col, cov);
+                }
+                driver.set_pixel(sx as u32, sy as u32, col);
+            }
         }
-
         self.draw_dock_label(driver, icon);
     }
+
 
     fn draw_dock_label(&self, driver: &mut VesaDriver, icon: &Icon) {
         // Label (below icon), AA proportional font.
         let label_x = icon.x + (icon.width as i32 / 2) - (crate::drivers::vesa::prop_text_width(&icon.label, 1) / 2);
         driver.draw_text_prop(&icon.label, label_x, icon.y + icon.height as i32 + 4, palette::text_white(), 1);
-    }
-
-    /// Settings gear icon, drawn procedurally with 4x4
-    /// supersampling (anti-aliased edges at any tile size):
-    /// slate rounded tile, light gear = disc + 8 teeth
-    /// (4 axes, both signs; projections only, no trig),
-    /// centre hole showing the tile colour.
-    fn draw_gear_icon(&self, driver: &mut VesaDriver, x: i32, y: i32, w: u32, h: u32) {
-        driver.fill_rounded_rect(x + 1, y + 1, w - 2, h - 2, 8, 0xFF54626E);
-        let gear: u32 = 0xFFF2F5F7;
-        // (cos, sin) for 0, 45, 90, 135 degrees.
-        const AXES: [(f32, f32); 4] = [
-            (1.0, 0.0), (0.7071, 0.7071), (0.0, 1.0), (-0.7071, 0.7071),
-        ];
-        let inside = |dx: f32, dy: f32| -> bool {
-            let r2 = dx * dx + dy * dy;
-            if r2 < 0.30 * 0.30 { return false; } // centre hole
-            if r2 < 0.66 * 0.66 { return true; }  // gear body
-            for (c, s) in AXES {
-                let u = dx * c + dy * s;   // along tooth axis
-                let v = -dx * s + dy * c;  // across tooth
-                if u.abs() > 0.55 && u.abs() < 0.92 && v.abs() < 0.17 {
-                    return true;
-                }
-            }
-            false
-        };
-        for py in 0..h as i32 {
-            for px in 0..w as i32 {
-                let mut hits = 0u32;
-                for sy in 0..4 {
-                    for sx in 0..4 {
-                        // Normalised coords: centre 0, tile edge +-1.
-                        let dx = ((px as f32 + (sx as f32 + 0.5) / 4.0) / w as f32) * 2.0 - 1.0;
-                        let dy = ((py as f32 + (sy as f32 + 0.5) / 4.0) / h as f32) * 2.0 - 1.0;
-                        if inside(dx, dy) { hits += 1; }
-                    }
-                }
-                if hits == 0 { continue; }
-                let a = hits * 255 / 16;
-                let (sx, sy) = (x + px, y + py);
-                if sx < 0 || sy < 0 { continue; }
-                let dst = driver.get_pixel(sx as u32, sy as u32);
-                let blend = |fg: u32, bg: u32| (fg * a + bg * (255 - a)) / 255;
-                let out = 0xFF000000
-                    | (blend((gear >> 16) & 0xFF, (dst >> 16) & 0xFF) << 16)
-                    | (blend((gear >> 8) & 0xFF, (dst >> 8) & 0xFF) << 8)
-                    | blend(gear & 0xFF, dst & 0xFF);
-                driver.set_pixel(sx as u32, sy as u32, out);
-            }
-        }
     }
 
     /// Draw an RGBA icon scaled down to fit a box (never scaled up),
@@ -2086,10 +2254,10 @@ impl DesktopUI {
                         }
                     }
                 } else if app.set_tab == 1 {
-                    // General rows: y+74, 28px each, Change at x+560.
+                    // General rows: y+74, 26px each, Change at x+560.
                     if x >= ox + 560 && x < ox + 670 {
-                        let row = (y - (oy + 74)) / 28;
-                        if y >= oy + 74 && (0..12).contains(&row) {
+                        let row = (y - (oy + 74)) / 26;
+                        if y >= oy + 74 && (0..13).contains(&row) {
                             match row {
                                 0 => crate::platform::set_high_contrast(!crate::platform::high_contrast()),
                                 1 => crate::platform::set_text_scale(if crate::platform::text_scale() == 1 { 2 } else { 1 }),
@@ -2102,15 +2270,16 @@ impl DesktopUI {
                                     println!("[desktop] Settings app store {}", crate::platform::appstore::store_url());
                                 }
                                 7 => crate::bundle2::wallpaper::cycle(),
-                                8 => {
+                                8 => crate::bundle2::wallpaper::cycle_icon_theme(),
+                                9 => {
                                     let on = crate::bundle2::drive::toggle_enabled();
                                     app.set_status = format!("Drive mirror {} (off by default; setup/unlock via serial drive commands)", if on { "on" } else { "off" });
                                 }
-                                9 => crate::bundle2::touch::set_osk(!crate::bundle2::touch::osk_on()),
-                                10 => crate::platform::bundle1::set_mic_muted(!crate::platform::bundle1::mic_muted()),
+                                10 => crate::bundle2::touch::set_osk(!crate::bundle2::touch::osk_on()),
+                                11 => crate::platform::bundle1::set_mic_muted(!crate::platform::bundle1::mic_muted()),
                                 _ => crate::platform::bundle1::set_wake_armed(!crate::platform::bundle1::wake_armed()),
                             }
-                            if row != 6 && row != 8 {
+                            if row != 6 && row != 9 {
                                 app.set_status = String::from("Setting changed and saved");
                             }
                             println!("[desktop] Settings general row {} changed", row);

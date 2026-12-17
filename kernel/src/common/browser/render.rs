@@ -884,7 +884,19 @@ fn render_box_inner<'a>(
     let x_f = ((b.x + b.visual_dx + origin_dx) * scale.0) + offset_x;
     let y_f = ((b.y + b.visual_dy + origin_dy) * scale.1) + offset_y;
     let x = snap_px(x_f);
-    let frac_x = x_f - x as f32;
+    // A position a hair below an integer is f32 arithmetic
+    // noise (e.g. wrap-reverse mirroring: 800 - 533.333 -
+    // 266.667 = -0.00006, not 0), not a fractional placement.
+    // Left in frac_x it truncates every glyph origin in the
+    // box a pixel left (multi-line-wrap-reverse-column-
+    // reverse: the last column's Ahem text painted 47px wide
+    // instead of 48). Snap that epsilon to the integer the
+    // border box already snapped to; genuine fractions
+    // (thirds, halves) are far larger and untouched.
+    let frac_x = {
+        let f = x_f - x as f32;
+        if f < 0.0 && f > -0.01 { 0.0 } else { f }
+    };
     let y = snap_px(y_f);
     let w = (snap_px(x_f + b.width * sx) - x).max(0);
     let h = (snap_px(y_f + b.height * sy) - y).max(0);

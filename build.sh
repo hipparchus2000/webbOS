@@ -1,7 +1,11 @@
 #!/bin/bash
 # build.sh — one build script for all LenaOS targets (Stage 51).
 #
-#   ./build.sh --target x86_64 | pi3 | pi4 | pi5 [--bringup]
+#   ./build.sh --target x86_64 | pi3 | pi4 | pi5 [--bringup] [--test-ca]
+#
+# --test-ca: compile in the TEST-ONLY TLS trust anchor for local
+# TLS test servers (kernel feature test-ca). Off by default and
+# refused in release builds; never use for a shipped image.
 #
 # x86_64: the UEFI bootloader + the full webbOS kernel (the M5 baseline).
 # pi3/pi4/pi5: the Pi bootloader (bootloader-pi) + the FULL kernel
@@ -38,17 +42,19 @@ LLVM_BIN="$HOME/.rustup/toolchains/nightly-2025-01-15-x86_64-unknown-linux-gnu/l
 export PATH="$LLVM_BIN:$PATH"
 
 usage() {
-    echo "Usage: $0 --target x86_64 | pi3 | pi4 | pi5 [--bringup]" >&2
+    echo "Usage: $0 --target x86_64 | pi3 | pi4 | pi5 [--bringup] [--test-ca]" >&2
     exit 1
 }
 
 TARGET=""
 BRINGUP=0
+TEST_CA=0
 while [ $# -gt 0 ]; do
     case "$1" in
         --target) TARGET="${2:-}"; shift 2 ;;
         --target=*) TARGET="${1#--target=}"; shift ;;
         --bringup) BRINGUP=1; shift ;;
+        --test-ca) TEST_CA=1; shift ;;
         -h|--help) usage ;;
         *) echo "Unknown argument: $1" >&2; usage ;;
     esac
@@ -61,10 +67,20 @@ esac
 
 CARGO="cargo +nightly-2025-01-15"
 
+KERNEL_FEATURES=""
+if [ "$TEST_CA" = "1" ]; then
+    if [ "$BRINGUP" = "1" ]; then
+        echo "ERROR: --test-ca applies to the full kernel, not --bringup" >&2
+        exit 1
+    fi
+    KERNEL_FEATURES="test-ca"
+    echo "WARNING: --test-ca build: TEST-ONLY TLS anchor compiled in; do not ship"
+fi
+
 if [ "$TARGET" = "x86_64" ]; then
     echo "=== Building x86_64 (bootloader + kernel) ==="
     $CARGO build -p bootloader --target x86_64-unknown-uefi -Z build-std=core,compiler_builtins,alloc
-    $CARGO build -p kernel --target x86_64-unknown-none -Z build-std=core,compiler_builtins,alloc
+    $CARGO build -p kernel ${KERNEL_FEATURES:+--features "$KERNEL_FEATURES"} --target x86_64-unknown-none -Z build-std=core,compiler_builtins,alloc
     # Stage a stripped copy for the disk image (Stage 74, same as the
     # Pi path): the dev ELF is ~40 MB, mostly DWARF the bootloader
     # never loads; stripped it is ~4.5 MB, which keeps small images
@@ -105,7 +121,7 @@ else
     # Same per-crate .cargo/config.toml arrangement as kernel-pi:
     # kernel/.cargo/config.toml carries the aarch64 linker script.
     (cd "$ROOT/kernel" && \
-        $CARGO build --features "board-$BOARD" --target aarch64-unknown-none \
+        $CARGO build --features "board-$BOARD $KERNEL_FEATURES" --target aarch64-unknown-none \
             -Z build-std=core,compiler_builtins,alloc)
     KERN_ELF="$ROOT/target/aarch64-unknown-none/debug/kernel"
     KERN_NAME="kernel.elf"

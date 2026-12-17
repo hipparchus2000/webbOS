@@ -140,6 +140,11 @@ pub fn write_kv(path: &str, kv: &[(String, String)]) -> bool {
     for (k, v) in kv {
         text.push_str(&format!("{}={}\n", k, v));
     }
+    // System service writing its own config file (write policy:
+    // normal users/apps cannot write these paths directly).
+    let _sys = crate::fs::boot_disk::as_caller(
+        crate::fs::boot_disk::WriteCaller::System,
+    );
     crate::fs::boot_disk::write_file(path, text.as_bytes())
 }
 

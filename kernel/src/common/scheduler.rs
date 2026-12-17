@@ -399,6 +399,9 @@ fn save(jobs: &[Job]) -> bool {
             esc(&j.last_result),
         ));
     }
+    let _sys = crate::fs::boot_disk::as_caller(
+        crate::fs::boot_disk::WriteCaller::System,
+    );
     crate::platform::permissions::with_system_broker(|| {
         crate::fs::boot_disk::write_file(JOBS_PATH, out.as_bytes())
     })
@@ -609,6 +612,9 @@ fn append_log(line: &str) {
             None => break,
         }
     }
+    let _sys = crate::fs::boot_disk::as_caller(
+        crate::fs::boot_disk::WriteCaller::System,
+    );
     crate::fs::boot_disk::write_file(JOBS_LOG_PATH, text.as_bytes());
 }
 

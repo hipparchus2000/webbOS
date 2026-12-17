@@ -141,7 +141,10 @@ encodings: gzip, deflate, Brotli. Video: WebM/VP8 with
 native controls and a JS media API — key and inter frames
 decoded (30/30 frames of the test sample checked against
 ffmpeg, docs/VIDEO-BT.md); playback is decode-bound in
-software and WebM audio is still silent (Chapter 10). No
+software and WebM audio is still silent — Opus packets
+are parsed/validated, the RFC 6716 range decoder and
+CELT coarse-energy decoding are in, and the rest of
+SILK/CELT sample decoding is next (Chapter 10). No
 H.264 anywhere. WebAssembly execution is deferred; a parser
 exists.
 
@@ -529,7 +532,21 @@ and the book does not pretend otherwise.
   frames decode (30/30 test frames vs ffmpeg), but in
   software on the browser tick, so large frames and long
   seeks can drop display frames. WebM audio is silent —
-  Opus/Vorbis tracks are inventoried and named, not decoded.
+  Opus tracks are inventoried, their packets retained by
+  the demuxer and parsed/validated (OpusHead, framing,
+  exact 48 kHz durations; 151/151 packets of an ffmpeg
+  sample, effective duration exact after pre-skip and
+  discard padding), the RFC 6716 §4.1 range decoder
+  is in (11,491 host checks; CELT header symbols decode
+  from real libopus frames, silence/post-filter counts
+  exact on tone, noise and silent samples), and CELT
+  header + coarse-energy decoding is in (7,018 host
+  checks; band energies on real libopus fixtures peak
+  in the right band for a 440 Hz tone and stay broad
+  for pink noise), but the rest of SILK/CELT sample
+  decoding (allocation, fine energy, PVQ, IMDCT, SILK)
+  is not done yet, so no PCM;
+  Vorbis is inventoried only.
   VP9, AV1 and H.264 are rejected by name; royalty-free
   first, no H.264 anywhere.
 - **Bluetooth is unproven over the air.** The full sequence
@@ -541,11 +558,10 @@ and the book does not pretend otherwise.
 - **Pi results are emulation.** Real hardware untested;
   brcmstb RC reset, Cadence GEM Ethernet, large SD cards,
   mic fidelity and LAN services outstanding.
-- **Browser CSS is at ~78%** on the measured CSS2/flexbox
-  WPT subsets (16 Dec 2026, sprints still running);
-  full-suite numbers are a 14 December baseline.
-  `CSS.supports` always says yes. WebAssembly execution is
-  deferred.
+- **Browser CSS** on the measured WPT subsets
+  (16 Dec 2026, sprints 1-15): CSS2 394/416 (94.7%),
+  flexbox 972/1013 (96.0%); full-suite numbers are a
+  14 December baseline. WebAssembly execution is deferred.
 - **The model is small.** 0.5B/1.5B local models with
   entropy-triggered retrieval and an honest don't-know are
   the design, not a stepping stone to pretending otherwise.

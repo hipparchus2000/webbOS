@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html><head><title>conditional at-rules honesty</title>
+<style>
+  /* Every probe element starts black. A conditional block that is
+     entered turns its element red; a skipped block leaves it
+     black. Controls that must be entered turn green. */
+  .p { color: rgb(0, 0, 0); }
+
+  /* @layer: no cascade-layer ordering is implemented, so named,
+     anonymous and nested-name layer blocks are all skipped,
+     exactly as a browser without @layer would skip them. */
+  @layer utilities { #layer-named { color: rgb(255, 0, 0); } }
+  @layer { #layer-anon { color: rgb(255, 0, 0); } }
+  @layer a.b { #layer-nested-name { color: rgb(255, 0, 0); } }
+  @LAYER upper { #layer-upper { color: rgb(255, 0, 0); } }
+  /* Statement form declares order only; the plain rule after it
+     must still apply. */
+  @layer one, two;
+  #after-layer-statement { color: rgb(0, 128, 0); }
+  /* Custom properties must not leak out of a skipped block. */
+  @layer vars { :root { --layer-var: rgb(255, 0, 0); } }
+  #layer-var { color: var(--layer-var, rgb(0, 128, 0)); }
+
+  /* @container: container-type/container-name are not consumed
+     and no container size/style is ever evaluated, so size,
+     named and style queries are all skipped — including one
+     whose condition would match any plausible container. */
+  @container (min-width: 1px) { #container-size { color: rgb(255, 0, 0); } }
+  @container sidebar (min-width: 1px) { #container-named { color: rgb(255, 0, 0); } }
+  @container style(--flag: 1) { #container-style { color: rgb(255, 0, 0); } }
+  @Container (max-width: 99999px) { #container-case { color: rgb(255, 0, 0); } }
+  @container (min-width: 1px) { :root { --container-var: rgb(255, 0, 0); } }
+  #container-var { color: var(--container-var, rgb(0, 128, 0)); }
+  #after-container { color: rgb(0, 128, 0); }
+
+  /* @scope: no scoping root/limit is implemented (:scope in
+     querySelector is unrelated), so scoped blocks are skipped
+     even for elements inside the would-be scope. */
+  @scope (.card) { .scope-in { color: rgb(255, 0, 0); } }
+  @scope (.card) to (.limit) { .scope-limit { color: rgb(255, 0, 0); } }
+  @scope { .scope-bare { color: rgb(255, 0, 0); } }
+  @SCOPE (.card) { .scope-upper { color: rgb(255, 0, 0); } }
+
+  /* Nesting: a supported wrapper does not rescue an unsupported
+     inner block, an unsupported wrapper swallows a supported
+     inner block, and sibling rules in the supported wrapper
+     still apply. */
+  @supports (display: flex) {
+    @layer inner { #supports-layer { color: rgb(255, 0, 0); } }
+    #supports-sibling { color: rgb(0, 128, 0); }
+  }
+  @layer outer {
+    @media (min-width: 1px) { #layer-media { color: rgb(255, 0, 0); } }
+  }
+  @media (min-width: 1px) {
+    @container (min-width: 1px) { #media-container { color: rgb(255, 0, 0); } }
+    #media-sibling { color: rgb(0, 128, 0); }
+  }
+
+  /* Controls: @media/@supports keep their honest behaviour. */
+  @media (min-width: 1px) { #media-true { color: rgb(0, 128, 0); } }
+  @media (min-width: 99999px) { #media-false { color: rgb(255, 0, 0); } }
+  @supports (display: flex) { #supports-true { color: rgb(0, 128, 0); } }
+  @supports (container-type: inline-size) { #supports-container { color: rgb(255, 0, 0); } }
+  @unknown-rule { #unknown { color: rgb(255, 0, 0); } }
+</style></head><body>
+<div class="p" id="layer-named"></div>
+<div class="p" id="layer-anon"></div>
+<div class="p" id="layer-nested-name"></div>
+<div class="p" id="layer-upper"></div>
+<div class="p" id="after-layer-statement"></div>
+<div class="p" id="layer-var"></div>
+<div class="p" id="container-size"></div>
+<div class="p" id="container-named"></div>
+<div class="p" id="container-style"></div>
+<div class="p" id="container-case"></div>
+<div class="p" id="container-var"></div>
+<div class="p" id="after-container"></div>
+<div class="card">
+  <div class="p scope-in" id="scope-in"></div>
+  <div class="p scope-limit" id="scope-limit"></div>
+  <div class="p scope-upper" id="scope-upper"></div>
+</div>
+<div class="p scope-bare" id="scope-bare"></div>
+<div class="p" id="supports-layer"></div>
+<div class="p" id="supports-sibling"></div>
+<div class="p" id="layer-media"></div>
+<div class="p" id="media-container"></div>
+<div class="p" id="media-sibling"></div>
+<div class="p" id="media-true"></div>
+<div class="p" id="media-false"></div>
+<div class="p" id="supports-true"></div>
+<div class="p" id="supports-container"></div>
+<div class="p" id="unknown"></div>
+<script>
+// Run with the compliance harness in page mode:
+//   lenaos-browser-compliance page tests/browser-compliance/css-conditionals.html
+var pass = 0, total = 0, failed = [];
+function rgb(id) {
+  var c = getComputedStyle(document.getElementById(id)).color || '';
+  var nums = c.match(/\d+/g) || [];
+  return nums.slice(0, 3).join(',');
+}
+function check(name, id, want) {
+  total++;
+  var got = rgb(id);
+  if (got === want) { pass++; }
+  else { failed.push(name + ' (' + id + ' color=' + got + ' want ' + want + ')'); }
+}
+var BLACK = '0,0,0', GREEN = '0,128,0';
+// Skipped: @layer / @container / @scope in all their forms.
+check('layer named skipped', 'layer-named', BLACK);
+check('layer anonymous skipped', 'layer-anon', BLACK);
+check('layer nested name skipped', 'layer-nested-name', BLACK);
+check('layer uppercase skipped', 'layer-upper', BLACK);
+check('container size skipped', 'container-size', BLACK);
+check('container named skipped', 'container-named', BLACK);
+check('container style skipped', 'container-style', BLACK);
+check('container mixed-case skipped', 'container-case', BLACK);
+check('scope root skipped', 'scope-in', BLACK);
+check('scope limit skipped', 'scope-limit', BLACK);
+check('scope bare skipped', 'scope-bare', BLACK);
+check('scope uppercase skipped', 'scope-upper', BLACK);
+check('layer inside supports skipped', 'supports-layer', BLACK);
+check('media inside layer skipped', 'layer-media', BLACK);
+check('container inside media skipped', 'media-container', BLACK);
+check('media false skipped', 'media-false', BLACK);
+check('supports container-type skipped', 'supports-container', BLACK);
+check('unknown at-rule skipped', 'unknown', BLACK);
+// Entered/applied: everything around the skipped blocks.
+check('rule after layer statement applies', 'after-layer-statement', GREEN);
+check('no custom property leak from layer', 'layer-var', GREEN);
+check('no custom property leak from container', 'container-var', GREEN);
+check('rule after container applies', 'after-container', GREEN);
+check('supports sibling applies', 'supports-sibling', GREEN);
+check('media sibling applies', 'media-sibling', GREEN);
+check('media true entered', 'media-true', GREEN);
+check('supports true entered', 'supports-true', GREEN);
+console.log('css-conditionals: ' + pass + '/' + total +
+            (failed.length ? ' FAILED=[' + failed.join('; ') + ']' : ''));
+</script>
+</body></html>

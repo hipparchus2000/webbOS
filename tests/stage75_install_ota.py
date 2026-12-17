@@ -3,8 +3,10 @@
 
 Legs, in order (each prints PASS/FAIL; exit 0 iff all pass):
 
-  A. First-boot setup on a fresh --setup-pending image: wizard
-     (hostname/timezone/admin), default admin/admin then FAILS,
+  A. First-boot setup on a fresh --setup-pending image: Ctrl-C
+     cannot skip the wizard (it restarts, no login screen), then
+     the wizard (hostname/timezone/admin) completes, default
+     admin/admin then FAILS,
      new admin logs in, answers persisted; reboot shows no wizard
      and the new admin still logs in.
   B. Installer: boot install media with a blank 256 MiB target as
@@ -63,8 +65,8 @@ def login_to_shell(vm, user, password, timeout=180):
     return vm.wait_for("Exited desktop mode", 90, since=m)
 
 
-def run_wizard(vm, hostname, timezone, admin, password):
-    if not vm.wait_for("Hostname [lenaos]:", 180):
+def run_wizard(vm, hostname, timezone, admin, password, at_prompt=False):
+    if not at_prompt and not vm.wait_for("Hostname [lenaos]:", 180):
         return False
     vm.cmd(hostname)
     if not vm.wait_for("Timezone [Europe/London]:", 30):
@@ -148,7 +150,19 @@ def main():
     # --- A. first-boot setup ---
     vm = VM([w("setup.img")], log_path=w("a1-setup.log"))
     try:
-        ok = run_wizard(vm, "testbox", "Europe/London", "jefftest", "testpass123")
+        # A0: Ctrl-C must not skip setup into a login with the
+        # default accounts live; the wizard restarts instead.
+        ok = vm.wait_for("Hostname [lenaos]:", 180)
+        m = vm.mark()
+        vm.send("\x03")
+        ok = ok and vm.wait_for(
+            "First-boot setup cannot be skipped while default accounts are live",
+            30, since=m)
+        ok = ok and vm.wait_for("Hostname [lenaos]:", 30, since=m)
+        ok = ok and "Showing login screen" not in vm.text()[m:]
+        leg("A0 Ctrl-C restarts wizard, no login with defaults live", ok)
+        ok = run_wizard(vm, "testbox", "Europe/London", "jefftest",
+                        "testpass123", at_prompt=True)
         leg("A1 wizard completes on fresh image", ok)
         # Default credentials must now fail.
         vm.wait_for("Showing login screen", 120)

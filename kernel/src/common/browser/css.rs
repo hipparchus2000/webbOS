@@ -560,14 +560,1117 @@ pub fn split_value_tokens(s: &str) -> Vec<String> {
     out
 }
 
+// ---------------------------------------------------------------------
+// @supports / CSS.supports() — honest feature queries
+// ---------------------------------------------------------------------
+//
+// The answer is based on what this engine actually consumes:
+// the property arms in layout.rs `apply_declaration`, the
+// shorthands expanded by `expand_declaration` above, the
+// pseudo-classes/elements `make_pseudo` recognises (and layout
+// generates content for), and the value forms those code paths
+// parse (lengths via `eval_length`, colours via `Color::parse`,
+// gradients, transforms, ...). A property that is merely stored
+// in the cascade but never affects layout/paint (e.g.
+// `text-transform`, `cursor`, `outline-*`, `justify-self`,
+// `container-type`) answers false, as do unknown properties,
+// unknown keywords/functions, and malformed values. When a new
+// property starts being consumed, add it here in the same change.
+//
+// Deliberate approximations, all in the "false unless sure"
+// direction except where noted: value grammars are checked per
+// property category (keyword set / length / colour / number /
+// token soup for shorthands), not full CSS grammar; `var(--x)`
+// in a value of a known property answers true (valid at parse
+// time, substitution decides later — same as browsers).
+
+/// Balanced parentheses/brackets and closed quotes?
+fn sup_balanced(s: &str) -> bool {
+    let mut depth = 0i32;
+    let mut quote: u8 = 0;
+    let mut escaped = false;
+    for ch in s.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' && quote == 0 {
+            escaped = true;
+            continue;
+        }
+        if quote != 0 {
+            if ch as u32 == quote as u32 {
+                quote = 0;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = ch as u8,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                depth -= 1;
+                if depth < 0 {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+    }
+    depth == 0 && quote == 0
+}
+
+/// A length/percentage token the length evaluator accepts, with
+/// a unit (unitless non-zero is not a length in CSS, even though
+/// the layout evaluator tolerates it). `calc()`/`min()`/`max()`/
+/// `clamp()` go through the real evaluator.
+fn sup_is_length(tok: &str) -> bool {
+    let t = tok.trim();
+    let low = t.to_ascii_lowercase();
+    if low.starts_with("calc(") || low.starts_with("min(")
+        || low.starts_with("max(") || low.starts_with("clamp(")
+    {
+        if !sup_balanced(t) || !t.ends_with(')') {
+            return false;
+        }
+        let ctx = LengthCtx {
+            percent_basis: 100.0,
+            font_size: 16.0,
+            root_font_size: 16.0,
+            viewport_width: 1024.0,
+            viewport_height: 768.0,
+        };
+        return eval_length(t, &ctx).is_some();
+    }
+    match parse_length_token(t) {
+        Some((num, unit)) => {
+            if unit.is_empty() {
+                num == 0.0
+            } else {
+                matches!(
+                    unit.as_str(),
+                    "px" | "em" | "rem" | "%" | "vw" | "vh" | "vmin" | "vmax"
+                        | "svw" | "lvw" | "dvw" | "svh" | "lvh" | "dvh"
+                        | "pt" | "pc" | "cm" | "mm" | "in" | "q" | "ch" | "ex"
+                )
+            }
+        }
+        None => false,
+    }
+}
+
+fn sup_is_number(tok: &str) -> bool {
+    tok.trim().parse::<f32>().is_ok()
+}
+
+fn sup_is_integer(tok: &str) -> bool {
+    tok.trim().parse::<i64>().is_ok()
+}
+
+fn sup_is_color(tok: &str) -> bool {
+    let t = tok.trim();
+    t.eq_ignore_ascii_case("currentcolor") || Color::parse(t).is_some()
+}
+
+/// Every whitespace token of `value` is in `words` (1..=max).
+fn sup_keywords(value: &str, words: &[&str], max: usize) -> bool {
+    let toks = split_value_tokens(value);
+    !toks.is_empty()
+        && toks.len() <= max
+        && toks.iter().all(|t| {
+            let low = t.to_ascii_lowercase();
+            words.iter().any(|w| *w == low)
+        })
+}
+
+/// 1..=max length tokens, optionally also allowing keywords.
+fn sup_lengths(value: &str, max: usize, words: &[&str]) -> bool {
+    let toks = split_value_tokens(value);
+    !toks.is_empty()
+        && toks.len() <= max
+        && toks.iter().all(|t| {
+            sup_is_length(t)
+                || words.iter().any(|w| *w == t.to_ascii_lowercase())
+        })
+}
+
+fn sup_is_image(tok: &str) -> bool {
+    let t = tok.trim();
+    let low = t.to_ascii_lowercase();
+    if low == "none" {
+        return true;
+    }
+    if !sup_balanced(t) || !t.ends_with(')') {
+        return false;
+    }
+    if low.starts_with("url(") {
+        return t.len() > 5;
+    }
+    // Gradients layout parses (parse_linear/radial/conic_gradient)
+    // plus image-set/cross-fade. Require at least one colour stop
+    // so `linear-gradient(foo)` is not claimed.
+    let gradient = [
+        "linear-gradient(", "repeating-linear-gradient(",
+        "radial-gradient(", "repeating-radial-gradient(",
+        "conic-gradient(", "repeating-conic-gradient(",
+    ]
+    .iter()
+    .any(|p| low.starts_with(p));
+    if gradient {
+        return split_value_tokens(t).iter().any(|tok| {
+            split_top_level(tok, ',')
+                .iter()
+                .any(|part| sup_is_color(part.trim().trim_end_matches(')')))
+        }) || Color::parse(&low).is_some()
+            || low.split(|c: char| c == ',' || c.is_whitespace())
+                .any(|part| sup_is_color(part.trim_matches(|c| c == '(' || c == ')')));
+    }
+    low.starts_with("image-set(")
+        || low.starts_with("-webkit-image-set(")
+        || low.starts_with("cross-fade(")
+}
+
+/// `selector(...)` argument: does the selector engine understand
+/// it? Unknown pseudo-classes/elements never match here, so a
+/// selector using one is not supported. Generated-content
+/// pseudo-elements layout actually produces (::before/::after/
+/// ::first-line/::first-letter/::marker/::placeholder) count;
+/// ::selection/::backdrop are parsed but never generated.
+fn sup_selector_supported(sel: &str) -> bool {
+    let sel = sel.trim();
+    if sel.is_empty() || !sup_balanced(sel) {
+        return false;
+    }
+    // A selector list is supported only if every member is.
+    for part in split_top_level(sel, ',') {
+        let Some(parsed) = parse_selector(part.trim()) else {
+            return false;
+        };
+        for comp in &parsed.compounds {
+            for pseudo in &comp.pseudos {
+                let ok = match pseudo {
+                    Pseudo::Unknown(_) => false,
+                    Pseudo::PseudoElement(name) => matches!(
+                        name.as_str(),
+                        "before" | "after" | "first-line" | "first-letter"
+                            | "marker" | "placeholder"
+                    ),
+                    Pseudo::Not(sels) | Pseudo::Is(sels) | Pseudo::Where(sels) => {
+                        !sels.is_empty()
+                            && sels.iter().all(|s| {
+                                s.compounds.iter().all(|c| {
+                                    c.pseudos.iter().all(|p| {
+                                        !matches!(p, Pseudo::Unknown(_))
+                                    })
+                                })
+                            })
+                    }
+                    Pseudo::Has(sels) => {
+                        !sels.is_empty()
+                            && sels.iter().all(|(_, s)| {
+                                s.compounds.iter().all(|c| {
+                                    c.pseudos.iter().all(|p| {
+                                        !matches!(p, Pseudo::Unknown(_))
+                                    })
+                                })
+                            })
+                    }
+                    Pseudo::Lang(ranges) => !ranges.is_empty(),
+                    Pseudo::Dir(d) => d == "ltr" || d == "rtl",
+                    _ => true,
+                };
+                if !ok {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Does the engine support declaration `property: value`?
+/// Backs `CSS.supports(property, value)` and the declaration
+/// form inside `@supports (...)` / `CSS.supports("(prop: value)")`.
+pub fn supports_declaration(property: &str, value: &str) -> bool {
+    let prop = property.trim().to_ascii_lowercase();
+    let mut val = value.trim();
+    // A trailing !important is not part of the value grammar.
+    let vlow_full = val.to_ascii_lowercase();
+    if vlow_full.ends_with("!important") {
+        val = val[..val.len() - "!important".len()].trim();
+    } else if vlow_full.ends_with("! important") {
+        val = val[..val.len() - "! important".len()].trim();
+    }
+    if prop.is_empty() || val.is_empty() || !sup_balanced(val) {
+        // Custom properties may have an empty value.
+        if !(prop.starts_with("--") && sup_balanced(val)) {
+            return false;
+        }
+    }
+    // Custom properties: any balanced value is stored and
+    // substituted by var(); the name must be a valid --ident.
+    if let Some(rest) = prop.strip_prefix("--") {
+        return !rest.is_empty()
+            && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+    }
+    if !prop.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        || prop.starts_with(|c: char| c.is_ascii_digit())
+    {
+        return false;
+    }
+    let low = val.to_ascii_lowercase();
+    // CSS-wide keywords are honoured for the stored properties
+    // (inherit/initial/unset/revert handling in apply_declaration);
+    // they do not make an unknown property known, so this is
+    // checked after the known-property match below via `known`.
+    let css_wide = matches!(low.as_str(), "inherit" | "initial" | "unset" | "revert");
+    let has_var = low.contains("var(--");
+    let toks = split_value_tokens(val);
+    let one = toks.len() == 1;
+    let known_value = match prop.as_str() {
+        // --- keyword-valued properties (layout match arms) ---
+        "display" => sup_keywords(
+            val,
+            &[
+                "none", "block", "inline", "inline-block", "flex",
+                "inline-flex", "grid", "inline-grid", "table",
+                "inline-table", "table-cell", "table-row",
+                "table-caption", "table-row-group", "table-header-group",
+                "table-footer-group", "table-column",
+                "table-column-group", "contents", "list-item",
+                "flow-root", "-webkit-box", "-webkit-inline-box",
+            ],
+            2,
+        ),
+        "position" => sup_keywords(
+            val, &["static", "relative", "absolute", "fixed", "sticky"], 1),
+        "visibility" => sup_keywords(val, &["visible", "hidden", "collapse"], 1),
+        "float" => sup_keywords(
+            val,
+            &["none", "left", "right", "inline-start", "inline-end",
+              "block-start", "block-end"],
+            1,
+        ),
+        "clear" => sup_keywords(
+            val,
+            &["none", "left", "right", "both", "inline-start",
+              "inline-end"],
+            1,
+        ),
+        "box-sizing" => sup_keywords(val, &["content-box", "border-box"], 1),
+        "overflow" | "overflow-x" | "overflow-y" => sup_keywords(
+            val, &["visible", "hidden", "scroll", "auto", "clip"], 2),
+        "flex-direction" => sup_keywords(
+            val, &["row", "row-reverse", "column", "column-reverse"], 1),
+        "flex-wrap" => sup_keywords(
+            val, &["nowrap", "wrap", "wrap-reverse", "balance"], 1),
+        "flex-flow" | "-webkit-flex-flow" => sup_keywords(
+            val,
+            &["row", "row-reverse", "column", "column-reverse",
+              "nowrap", "wrap", "wrap-reverse", "balance"],
+            2,
+        ),
+        "justify-content" | "justify-items" | "align-content" => {
+            // parse_justify: safe/unsafe prefix + alignment keyword.
+            let body = low.strip_prefix("safe ")
+                .or_else(|| low.strip_prefix("unsafe "))
+                .unwrap_or(low.as_str());
+            matches!(
+                body,
+                "normal" | "flex-start" | "flex-end" | "start" | "end"
+                    | "center" | "space-between" | "space-around"
+                    | "space-evenly" | "stretch" | "baseline"
+                    | "first baseline" | "last baseline" | "left" | "right"
+            )
+        }
+        "align-items" | "align-self" => {
+            let body = low.strip_prefix("safe ")
+                .or_else(|| low.strip_prefix("unsafe "))
+                .unwrap_or(low.as_str());
+            matches!(
+                body,
+                "normal" | "stretch" | "flex-start" | "flex-end"
+                    | "start" | "end" | "self-start" | "self-end"
+                    | "center" | "baseline" | "first baseline"
+                    | "last baseline" | "auto"
+            )
+        }
+        "place-items" | "place-content" => {
+            // Shorthand expands to align + justify, both consumed.
+            // (place-self expands to justify-self, which layout
+            // does not consume — not claimed.)
+            toks.len() <= 4
+                && toks.iter().all(|t| {
+                    matches!(
+                        t.to_ascii_lowercase().as_str(),
+                        "normal" | "stretch" | "flex-start" | "flex-end"
+                            | "start" | "end" | "self-start" | "self-end"
+                            | "center" | "baseline" | "first" | "last"
+                            | "space-between" | "space-around"
+                            | "space-evenly" | "safe" | "unsafe" | "auto"
+                            | "left" | "right"
+                    )
+                })
+        }
+        "text-align" | "text-align-last" => sup_keywords(
+            val,
+            &["left", "right", "center", "justify", "start", "end",
+              "auto", "-webkit-center"],
+            1,
+        ),
+        "white-space" => sup_keywords(
+            val,
+            &["normal", "nowrap", "pre", "pre-wrap", "pre-line",
+              "break-spaces"],
+            1,
+        ),
+        "font-style" => {
+            sup_keywords(val, &["normal", "italic", "oblique"], 1)
+                || (toks.len() == 2
+                    && toks[0].eq_ignore_ascii_case("oblique"))
+        }
+        "font-weight" => {
+            sup_keywords(val, &["normal", "bold", "bolder", "lighter"], 1)
+                || (one && sup_is_number(val)
+                    && val.parse::<f32>().map(|n| (1.0..=1000.0).contains(&n)).unwrap_or(false))
+        }
+        "writing-mode" => sup_keywords(
+            val,
+            &["horizontal-tb", "vertical-rl", "vertical-lr",
+              "sideways-rl", "sideways-lr", "tb-rl", "tb-lr"],
+            1,
+        ),
+        "direction" => sup_keywords(val, &["ltr", "rtl"], 1),
+        "text-orientation" => sup_keywords(
+            val, &["mixed", "upright"], 1),
+        "unicode-bidi" => sup_keywords(
+            val,
+            &["normal", "embed", "bidi-override"],
+            1,
+        ),
+        "border-collapse" => sup_keywords(val, &["separate", "collapse"], 1),
+        "caption-side" => sup_keywords(val, &["top", "bottom"], 1),
+        "table-layout" => sup_keywords(val, &["auto", "fixed"], 1),
+        "object-fit" => sup_keywords(
+            val, &["fill", "contain", "cover", "none", "scale-down"], 1),
+        "list-style-position" => sup_keywords(val, &["inside", "outside"], 1),
+        "column-fill" => sup_keywords(val, &["balance", "auto"], 1),
+        "column-span" => sup_keywords(val, &["none", "all"], 1),
+        "break-inside" | "page-break-inside" => sup_keywords(
+            val, &["auto", "avoid", "avoid-page", "avoid-column"], 1),
+        "break-before" | "break-after" | "page-break-before"
+        | "page-break-after" => sup_keywords(
+            val,
+            &["auto", "avoid", "always", "all", "page", "left",
+              "right", "recto", "verso", "column", "avoid-page",
+              "avoid-column"],
+            1,
+        ),
+        "text-overflow" => sup_keywords(val, &["clip", "ellipsis"], 1),
+        "overflow-wrap" | "word-wrap" => sup_keywords(
+            val, &["normal", "break-word", "anywhere"], 1),
+        "word-break" => sup_keywords(
+            val, &["normal", "break-all", "keep-all", "break-word"], 1),
+        "background-repeat" => sup_keywords(
+            val,
+            &["repeat", "repeat-x", "repeat-y", "no-repeat", "space",
+              "round"],
+            2,
+        ),
+        "background-attachment" => sup_keywords(
+            val, &["scroll", "fixed", "local"], 1),
+        "background-clip" | "background-origin" => sup_keywords(
+            val, &["border-box", "padding-box", "content-box", "text"], 1),
+        "-webkit-box-orient" => sup_keywords(
+            val, &["horizontal", "vertical", "inline-axis", "block-axis"], 1),
+        "-webkit-box-direction" => sup_keywords(val, &["normal", "reverse"], 1),
+        "-webkit-box-pack" => sup_keywords(
+            val, &["start", "end", "center", "justify"], 1),
+        "-webkit-box-align" => sup_keywords(
+            val, &["start", "end", "center", "baseline", "stretch"], 1),
+        // --- length-valued properties ---
+        "width" | "height" | "min-width" | "min-height" | "max-width"
+        | "max-height" | "inline-size" | "block-size"
+        | "min-inline-size" | "max-inline-size" | "min-block-size"
+        | "max-block-size" | "flex-basis" => {
+            sup_lengths(
+                val, 1,
+                &["auto", "none", "max-content", "min-content",
+                  "fit-content", "stretch", "content"],
+            ) || (low.starts_with("fit-content(") && val.ends_with(')'))
+        }
+        "top" | "right" | "bottom" | "left" | "inset-inline-start"
+        | "inset-inline-end" | "inset-block-start" | "inset-block-end" => {
+            sup_lengths(val, 1, &["auto"])
+        }
+        "inset" | "inset-inline" | "inset-block" => {
+            sup_lengths(val, 4, &["auto"])
+        }
+        "margin" | "margin-inline" | "margin-block" => {
+            sup_lengths(val, 4, &["auto"])
+        }
+        "padding" | "padding-inline" | "padding-block" => {
+            sup_lengths(val, 4, &[])
+        }
+        "gap" => sup_lengths(val, 2, &["normal"]),
+        "row-gap" | "column-gap" => sup_lengths(val, 1, &["normal"]),
+        "column-width" => sup_lengths(val, 1, &["auto"]),
+        "letter-spacing" => sup_lengths(val, 1, &["normal"]),
+        "border-spacing" => sup_lengths(val, 2, &[]),
+        "text-indent" => {
+            // Length, optionally with hanging/each-line (parsed
+            // but not modelled — still a valid declaration the
+            // engine applies the length from).
+            toks.iter().any(|t| sup_is_length(t))
+                && toks.iter().all(|t| {
+                    sup_is_length(t)
+                        || matches!(t.to_ascii_lowercase().as_str(),
+                                    "hanging" | "each-line")
+                })
+        }
+        "vertical-align" => {
+            sup_keywords(
+                val,
+                &["baseline", "sub", "super", "top", "text-top",
+                  "middle", "bottom", "text-bottom"],
+                1,
+            ) || sup_lengths(val, 1, &[])
+        }
+        "font-size" => {
+            sup_lengths(val, 1, &[])
+                || sup_keywords(
+                    val,
+                    &["xx-small", "x-small", "small", "medium", "large",
+                      "x-large", "xx-large", "xxx-large", "larger",
+                      "smaller"],
+                    1,
+                )
+        }
+        "line-height" => {
+            sup_lengths(val, 1, &["normal"])
+                || (one && sup_is_number(val))
+        }
+        "border-radius" => {
+            // 1-4 lengths, optional / 1-4 lengths (first radius
+            // is what layout stores).
+            let parts: Vec<&str> = val.split('/').collect();
+            parts.len() <= 2
+                && parts.iter().all(|p| sup_lengths(p.trim(), 4, &[]))
+        }
+        // --- border longhands (physical + logical) ---
+        _ if is_border_longhand(&prop) => {
+            if prop.ends_with("-width") {
+                sup_lengths(val, 1, &["thin", "medium", "thick"])
+            } else if prop.ends_with("-style") {
+                sup_keywords(
+                    val,
+                    &["none", "hidden", "solid", "dashed", "dotted",
+                      "double", "groove", "ridge", "inset", "outset"],
+                    1,
+                )
+            } else {
+                one && sup_is_color(val)
+            }
+        }
+        "border-width" => sup_lengths(val, 4, &["thin", "medium", "thick"]),
+        "border-style" => sup_keywords(
+            val,
+            &["none", "hidden", "solid", "dashed", "dotted", "double",
+              "groove", "ridge", "inset", "outset"],
+            4,
+        ),
+        "border-color" => {
+            !toks.is_empty() && toks.len() <= 4
+                && toks.iter().all(|t| sup_is_color(t))
+        }
+        // Border/column-rule shorthands: width/style/colour tokens.
+        "border" | "border-top" | "border-right" | "border-bottom"
+        | "border-left" | "border-inline" | "border-block"
+        | "border-inline-start" | "border-inline-end"
+        | "border-block-start" | "border-block-end" | "column-rule" => {
+            !toks.is_empty()
+                && toks.len() <= 3
+                && toks.iter().all(|t| {
+                    sup_is_length(t)
+                        || sup_is_color(t)
+                        || matches!(
+                            t.to_ascii_lowercase().as_str(),
+                            "none" | "hidden" | "solid" | "dashed"
+                                | "dotted" | "double" | "groove" | "ridge"
+                                | "inset" | "outset" | "thin" | "medium"
+                                | "thick"
+                        )
+                })
+        }
+        "column-rule-width" => sup_lengths(val, 1, &["thin", "medium", "thick"]),
+        "column-rule-style" => sup_keywords(
+            val,
+            &["none", "hidden", "solid", "dashed", "dotted", "double",
+              "groove", "ridge", "inset", "outset"],
+            1,
+        ),
+        "column-rule-color" => one && sup_is_color(val),
+        // --- colour-valued ---
+        "color" | "background-color" => one && sup_is_color(val),
+        // --- numeric ---
+        "opacity" => {
+            one && (sup_is_number(val)
+                || val.strip_suffix('%')
+                    .map(|n| sup_is_number(n))
+                    .unwrap_or(false))
+        }
+        "flex-grow" | "flex-shrink" | "-webkit-box-flex" => {
+            one && sup_is_number(val)
+                && val.parse::<f32>().map(|n| n >= 0.0).unwrap_or(false)
+        }
+        "order" | "z-index" => {
+            sup_keywords(val, &["auto"], 1) || (one && sup_is_integer(val))
+        }
+        "column-count" => {
+            sup_keywords(val, &["auto"], 1)
+                || (one && sup_is_integer(val)
+                    && val.parse::<i64>().map(|n| n > 0).unwrap_or(false))
+        }
+        "flex-line-count" => one && sup_is_integer(val),
+        "aspect-ratio" => {
+            let body = low.trim_start_matches("auto").trim()
+                .trim_start_matches("&&").trim();
+            if body.is_empty() {
+                low == "auto"
+            } else if let Some((a, b)) = body.split_once('/') {
+                sup_is_number(a) && sup_is_number(b)
+            } else {
+                sup_is_number(body)
+            }
+        }
+        // --- shorthands / token-soup properties layout parses ---
+        "flex" | "-webkit-flex" => {
+            if matches!(low.as_str(), "none" | "auto" | "initial") {
+                true
+            } else {
+                !toks.is_empty() && toks.len() <= 3
+                    && toks.iter().all(|t| {
+                        sup_is_number(t) || sup_is_length(t)
+                            || t.eq_ignore_ascii_case("content")
+                            || t.eq_ignore_ascii_case("auto")
+                    })
+            }
+        }
+        "font" => {
+            // Needs a size token (length/percentage/keyword,
+            // optionally size/line-height) — layout extracts
+            // style/weight/size/family from that shape.
+            toks.iter().any(|t| {
+                let size = t.split('/').next().unwrap_or(t);
+                sup_is_length(size)
+                    || matches!(
+                        size.to_ascii_lowercase().as_str(),
+                        "xx-small" | "x-small" | "small" | "medium"
+                            | "large" | "x-large" | "xx-large"
+                            | "xxx-large"
+                    )
+            })
+        }
+        "font-family" => {
+            // Family names / quoted strings, comma list.
+            !val.is_empty()
+                && val.chars().all(|c| {
+                    c.is_alphanumeric() || " -_,'\"".contains(c)
+                })
+        }
+        "background" => {
+            // Comma layers of colour/image/position/size/repeat/
+            // attachment/box tokens (parse_background_shorthand).
+            split_top_level(val, ',').iter().all(|layer| {
+                let layer = layer.trim();
+                !layer.is_empty()
+                    && split_value_tokens(layer).iter().all(|tok| {
+                        // position/size pair: center/cover etc.
+                        let pieces: Vec<&str> = if tok.contains('(') {
+                            { let mut v = Vec::new(); v.push(tok.as_str()); v }
+                        } else {
+                            tok.split('/').collect()
+                        };
+                        pieces.iter().all(|p| {
+                            sup_is_color(p)
+                                || sup_is_image(p)
+                                || sup_is_length(p)
+                                || matches!(
+                                    p.to_ascii_lowercase().as_str(),
+                                    "left" | "right" | "top" | "bottom"
+                                        | "center" | "cover" | "contain"
+                                        | "auto" | "repeat" | "repeat-x"
+                                        | "repeat-y" | "no-repeat"
+                                        | "space" | "round" | "scroll"
+                                        | "fixed" | "local" | "border-box"
+                                        | "padding-box" | "content-box"
+                                        | "text" | "none"
+                                )
+                        })
+                    })
+            })
+        }
+        "background-image" => {
+            split_top_level(val, ',')
+                .iter()
+                .all(|part| sup_is_image(part.trim()))
+        }
+        "background-size" => {
+            split_top_level(val, ',').iter().all(|part| {
+                sup_keywords(part.trim(), &["cover", "contain"], 1)
+                    || sup_lengths(part.trim(), 2, &["auto"])
+            })
+        }
+        "background-position" | "background-position-x"
+        | "background-position-y" => {
+            split_top_level(val, ',').iter().all(|part| {
+                let part = part.trim();
+                !part.is_empty()
+                    && split_value_tokens(part).iter().all(|t| {
+                        sup_is_length(t)
+                            || matches!(
+                                t.to_ascii_lowercase().as_str(),
+                                "left" | "right" | "top" | "bottom"
+                                    | "center"
+                            )
+                    })
+            })
+        }
+        "columns" => {
+            !toks.is_empty() && toks.len() <= 2
+                && toks.iter().all(|t| {
+                    sup_is_length(t)
+                        || (sup_is_integer(t)
+                            && t.parse::<i64>().map(|n| n > 0).unwrap_or(false))
+                        || t.eq_ignore_ascii_case("auto")
+                })
+        }
+        "list-style" => {
+            !toks.is_empty()
+                && toks.iter().all(|t| {
+                    // type keyword / string / position; a url()
+                    // image is parsed but not painted, so a
+                    // declaration relying on it is not claimed.
+                    !t.to_ascii_lowercase().starts_with("url(")
+                        && (t.starts_with('"') || t.starts_with('\'')
+                            || t.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || c == '-' || c == '_'
+                            }))
+                })
+        }
+        "list-style-type" => {
+            // Keyword, counter-style name, string, or none —
+            // layout renders the common types and named counters.
+            one && (val.starts_with('"') || val.starts_with('\'')
+                || val.chars().all(|c| {
+                    c.is_ascii_alphanumeric() || c == '-' || c == '_'
+                }))
+        }
+        "text-decoration" | "text-decoration-line" => {
+            sup_keywords(
+                val,
+                &["none", "underline", "overline", "line-through",
+                  "blink"],
+                4,
+            )
+        }
+        "content" => {
+            // Strings, attr(), counter(s)(), open/close-quote,
+            // none/normal — generated content in layout.
+            !toks.is_empty()
+                && toks.iter().all(|t| {
+                    let l = t.to_ascii_lowercase();
+                    t.starts_with('"') || t.starts_with('\'')
+                        || matches!(l.as_str(),
+                                    "none" | "normal" | "open-quote"
+                                        | "close-quote" | "no-open-quote"
+                                        | "no-close-quote")
+                        || ((l.starts_with("attr(")
+                            || l.starts_with("counter(")
+                            || l.starts_with("counters("))
+                            && t.ends_with(')'))
+                })
+        }
+        "counter-reset" | "counter-increment" | "counter-set" => {
+            low == "none"
+                || (!toks.is_empty()
+                    && toks.iter().all(|t| {
+                        sup_is_integer(t)
+                            || t.chars().all(|c| {
+                                c.is_ascii_alphanumeric() || c == '-' || c == '_'
+                            })
+                    }))
+        }
+        "quotes" => {
+            low == "none" || low == "auto"
+                || (!toks.is_empty()
+                    && toks.iter().all(|t| {
+                        t.starts_with('"') || t.starts_with('\'')
+                    }))
+        }
+        "clip" => {
+            low == "auto"
+                || (low.starts_with("rect(") && val.ends_with(')'))
+        }
+        "grid-template-columns" | "grid-template-rows" => {
+            // Track list: lengths, fr, %, minmax(), repeat(),
+            // auto/min/max-content, line names. `subgrid` and
+            // `masonry` are not implemented.
+            low == "none"
+                || (!toks.is_empty()
+                    && toks.iter().all(|t| {
+                        let l = t.to_ascii_lowercase();
+                        sup_is_length(t)
+                            || l.ends_with("fr")
+                                && sup_is_number(&l[..l.len() - 2])
+                            || matches!(l.as_str(),
+                                        "auto" | "min-content"
+                                            | "max-content")
+                            || ((l.starts_with("minmax(")
+                                || l.starts_with("repeat(")
+                                || l.starts_with("fit-content("))
+                                && t.ends_with(')'))
+                            || (t.starts_with('[') && t.ends_with(']'))
+                    }))
+        }
+        "grid-column" | "grid-column-start" | "grid-row"
+        | "grid-row-start" => {
+            // Line number / span / name / auto (layout stores the
+            // placement string; grid-column-end/-row-end are not
+            // consumed, so they are not claimed).
+            !toks.is_empty() && toks.len() <= 4
+                && toks.iter().all(|t| {
+                    sup_is_integer(t)
+                        || t == "/"
+                        || t.chars().all(|c| {
+                            c.is_ascii_alphanumeric() || c == '-' || c == '_'
+                        })
+                })
+        }
+        "transform" => {
+            // Functions parse_transform handles; 3D functions
+            // (rotateX, translateZ, perspective, matrix3d, ...)
+            // are not modelled.
+            low == "none"
+                || (!toks.is_empty()
+                    && toks.iter().all(|t| {
+                        let l = t.to_ascii_lowercase();
+                        t.ends_with(')')
+                            && [
+                                "translate(", "translatex(", "translatey(",
+                                "scale(", "scalex(", "scaley(",
+                                "rotate(", "matrix(",
+                            ]
+                            .iter()
+                            .any(|p| l.starts_with(p))
+                    }))
+        }
+        "rotate" => {
+            low == "none"
+                || (one && (val.ends_with("deg") || val.ends_with("rad")
+                    || val.ends_with("turn") || val.ends_with("grad")
+                    || sup_is_number(val)))
+        }
+        "transform-origin" => {
+            !toks.is_empty() && toks.len() <= 3
+                && toks.iter().all(|t| {
+                    sup_is_length(t)
+                        || matches!(
+                            t.to_ascii_lowercase().as_str(),
+                            "left" | "right" | "top" | "bottom" | "center"
+                        )
+                })
+        }
+        "box-shadow" => {
+            // First shadow is painted (parse_shadow); multiple
+            // shadows parse but only the first is drawn, so a
+            // multi-shadow value is still a supported declaration
+            // shape — claim it, the approximation is in paint.
+            low == "none"
+                || split_top_level(val, ',').iter().all(|shadow| {
+                    let stoks = split_value_tokens(shadow.trim());
+                    let lengths = stoks.iter()
+                        .filter(|t| sup_is_length(t)).count();
+                    lengths >= 2
+                        && stoks.iter().all(|t| {
+                            sup_is_length(t)
+                                || sup_is_color(t)
+                                || t.eq_ignore_ascii_case("inset")
+                        })
+                })
+        }
+        // SVG presentation properties consumed for SVG subtrees
+        // (SvgNode styles in layout/render).
+        "fill" | "stroke" | "stop-color" => {
+            one && (sup_is_color(val) || low == "none"
+                || low.starts_with("url("))
+        }
+        "fill-opacity" | "stroke-opacity" | "stop-opacity" => {
+            one && sup_is_number(val)
+        }
+        "stroke-width" => sup_lengths(val, 1, &[]),
+        "text-anchor" => sup_keywords(val, &["start", "middle", "end"], 1),
+        // Margin/padding longhands (physical + logical).
+        _ if is_box_longhand(&prop) => {
+            if prop.starts_with("margin") {
+                sup_lengths(val, 1, &["auto"])
+            } else {
+                sup_lengths(val, 1, &[])
+            }
+        }
+        _ => {
+            // Unknown or stored-but-never-consumed property.
+            // CSS-wide keywords / var() do not rescue it.
+            return false;
+        }
+    };
+    if css_wide {
+        return true;
+    }
+    if has_var {
+        // Known property, value pending substitution.
+        return true;
+    }
+    known_value
+}
+
+fn is_border_longhand(prop: &str) -> bool {
+    let Some(rest) = prop.strip_prefix("border-") else {
+        return false;
+    };
+    let Some((side, kind)) = rest.rsplit_once('-') else {
+        return false;
+    };
+    matches!(
+        side,
+        "top" | "right" | "bottom" | "left" | "inline-start"
+            | "inline-end" | "block-start" | "block-end"
+    ) && matches!(kind, "width" | "style" | "color")
+}
+
+fn is_box_longhand(prop: &str) -> bool {
+    matches!(
+        prop,
+        "margin-top" | "margin-right" | "margin-bottom" | "margin-left"
+            | "margin-inline-start" | "margin-inline-end"
+            | "margin-block-start" | "margin-block-end"
+            | "padding-top" | "padding-right" | "padding-bottom"
+            | "padding-left" | "padding-inline-start"
+            | "padding-inline-end" | "padding-block-start"
+            | "padding-block-end"
+    )
+}
+
+/// Evaluate a `<supports-condition>`: the text after `@supports`
+/// or the single-string form `CSS.supports(conditionText)`.
+/// Grammar: `not <cond>`, `<cond> and/or <cond>`, parenthesised
+/// declarations `(prop: value)`, `selector(...)`, and general
+/// enclosed `font-tech(...)` / `font-format(...)` (false — no
+/// such support). Malformed input is false.
+pub fn supports_condition(text: &str) -> bool {
+    let text = strip_comments(text);
+    let mut parser = SupportsParser { s: &text, i: 0 };
+    let result = parser.parse_condition();
+    parser.skip_ws();
+    // Trailing garbage makes the whole condition malformed.
+    result.unwrap_or(false) && parser.i >= parser.s.len()
+}
+
+struct SupportsParser<'a> {
+    s: &'a str,
+    i: usize,
+}
+
+impl SupportsParser<'_> {
+    fn skip_ws(&mut self) {
+        while self.i < self.s.len()
+            && self.s.as_bytes()[self.i].is_ascii_whitespace()
+        {
+            self.i += 1;
+        }
+    }
+
+    fn peek_word(&self) -> String {
+        let rest = &self.s[self.i..];
+        rest.chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .collect::<String>()
+            .to_ascii_lowercase()
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        self.skip_ws();
+        if self.peek_word() == word {
+            // Word boundary: next char is not an ident char.
+            let after = self.i + word.len();
+            if after >= self.s.len()
+                || !matches!(self.s.as_bytes()[after],
+                             b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9'
+                                 | b'-' | b'_')
+            {
+                self.i = after;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// condition := [not] term ( (and|or) term )*  — mixing and/or
+    /// without parentheses is invalid per spec; be lenient and
+    /// evaluate left to right only when the operator is uniform,
+    /// otherwise malformed.
+    fn parse_condition(&mut self) -> Option<bool> {
+        self.skip_ws();
+        if self.eat_word("not") {
+            let inner = self.parse_term()?;
+            // `not A and B` is invalid; a following operator
+            // makes it malformed rather than silently regrouped.
+            self.skip_ws();
+            let w = self.peek_word();
+            if w == "and" || w == "or" {
+                return None;
+            }
+            return Some(!inner);
+        }
+        let mut result = self.parse_term()?;
+        let mut op: Option<bool> = None; // true = and, false = or
+        loop {
+            self.skip_ws();
+            let is_and = if self.peek_word() == "and" {
+                self.eat_word("and");
+                true
+            } else if self.peek_word() == "or" {
+                self.eat_word("or");
+                false
+            } else {
+                break;
+            };
+            match op {
+                None => op = Some(is_and),
+                Some(prev) if prev != is_and => return None,
+                _ => {}
+            }
+            let term = self.parse_term()?;
+            result = if is_and { result && term } else { result || term };
+        }
+        Some(result)
+    }
+
+    fn parse_term(&mut self) -> Option<bool> {
+        self.skip_ws();
+        let rest = &self.s[self.i..];
+        if rest.is_empty() {
+            return None;
+        }
+        // Functional forms: selector(...), font-tech(...),
+        // font-format(...), and any other ident(...) general
+        // enclosed (unsupported function => false, but it must
+        // still parse as a term so `not foo(x)` works).
+        let word = self.peek_word();
+        if !word.is_empty() && word != "not" && word != "and" && word != "or" {
+            let after = self.i + word.len();
+            if self.s[after..].starts_with('(') {
+                let inner = self.take_parens(after)?;
+                return Some(match word.as_str() {
+                    "selector" => sup_selector_supported(&inner),
+                    _ => false,
+                });
+            }
+            // A bare ident is not a valid supports term.
+            return None;
+        }
+        if rest.starts_with('(') {
+            let inner = self.take_parens(self.i)?;
+            let inner = inner.trim();
+            // Parenthesised condition, or a declaration
+            // `prop: value`. A declaration has a top-level ':'
+            // whose left side is a single property ident.
+            if let Some(colon) = top_level_colon(inner) {
+                let prop = inner[..colon].trim();
+                if !prop.is_empty()
+                    && prop.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || c == '-' || c == '_'
+                    })
+                {
+                    return Some(supports_declaration(
+                        prop,
+                        inner[colon + 1..].trim(),
+                    ));
+                }
+            }
+            // Nested condition: `(not (...))`, `((a: b) and (c: d))`.
+            let mut sub = SupportsParser { s: inner, i: 0 };
+            let result = sub.parse_condition()?;
+            sub.skip_ws();
+            if sub.i < sub.s.len() {
+                return None;
+            }
+            return Some(result);
+        }
+        None
+    }
+
+    /// Consume `(...)` starting at byte `open`; return inner text.
+    fn take_parens(&mut self, open: usize) -> Option<String> {
+        debug_assert_eq!(self.s.as_bytes()[open], b'(');
+        let mut depth = 0i32;
+        let mut quote: u8 = 0;
+        let mut i = open;
+        let b = self.s.as_bytes();
+        while i < b.len() {
+            let c = b[i];
+            if quote != 0 {
+                if c == quote {
+                    quote = 0;
+                }
+            } else if c == b'"' || c == b'\'' {
+                quote = c;
+            } else if c == b'(' {
+                depth += 1;
+            } else if c == b')' {
+                depth -= 1;
+                if depth == 0 {
+                    let inner = String::from(&self.s[open + 1..i]);
+                    self.i = i + 1;
+                    return Some(inner);
+                }
+            }
+            i += 1;
+        }
+        None
+    }
+}
+
+/// Byte index of the first ':' at paren/bracket depth 0.
+fn top_level_colon(s: &str) -> Option<usize> {
+    let mut depth = 0i32;
+    let mut quote: u8 = 0;
+    for (idx, ch) in s.char_indices() {
+        if quote != 0 {
+            if ch as u32 == quote as u32 {
+                quote = 0;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => quote = ch as u8,
+            '(' | '[' => depth += 1,
+            ')' | ']' => depth -= 1,
+            ':' if depth <= 0 => return Some(idx),
+            _ => {}
+        }
+    }
+    None
+}
+
 /// Parse a stylesheet. Error recovery: unknown at-rules and
 /// malformed rules/declarations are skipped, never discarding the
 /// whole sheet. `@media` is evaluated against the viewport given
 /// to [`parse_viewport`] (1024x768 for plain [`parse`]);
-/// `@supports` blocks are entered (we claim support and let
-/// unknown declarations be ignored downstream, which renders
-/// closer than dropping the block); `@keyframes`, `@font-face`,
-/// `@page` etc. are skipped.
+/// `@supports` blocks are entered only when
+/// [`supports_condition`] says the engine implements the
+/// condition; `@layer`, `@container` and `@scope` are not
+/// implemented and are skipped whole, as are `@keyframes`,
+/// `@font-face`, `@page` etc.
 pub fn parse(input: &str) -> Result<Stylesheet, BrowserError> {
     parse_viewport(input, 1024.0, 768.0)
 }
@@ -701,8 +1804,35 @@ fn parse_rule_list(text: &str, vw: f32, vh: f32, sheet: &mut Stylesheet) {
                         parse_rule_list(block, vw, vh, sheet);
                     }
                 }
-                "supports" | "layer" | "container" | "scope" => {
-                    parse_rule_list(block, vw, vh, sheet);
+                "supports" => {
+                    if supports_condition(rest) {
+                        parse_rule_list(block, vw, vh, sheet);
+                    }
+                }
+                "layer" | "container" | "scope" => {
+                    // Not implemented, so skipped whole — the
+                    // way a browser without the feature treats
+                    // an unknown at-rule — rather than entered
+                    // as if the semantics held. None of the
+                    // three has partial support to preserve:
+                    // cascade-layer ordering is not tracked
+                    // (rules carry no layer, and the cascade
+                    // sorts by importance/inline/specificity/
+                    // order only, so entering @layer would
+                    // give layered rules unlayered precedence);
+                    // `container-type`/`container-name` are
+                    // never consumed and no container size or
+                    // style is ever evaluated (CSS.supports
+                    // already answers false for them); and no
+                    // scoping root or limit is applied to
+                    // selectors (`:scope` in querySelector is
+                    // unrelated). The statement form
+                    // (`@layer a, b;`) never reaches here: it
+                    // ends at the `;` above. When one of these
+                    // is implemented, enter it here in the
+                    // same change that adds the semantics —
+                    // and, for @container, flip the
+                    // CSS.supports answer with it.
                 }
                 _ => {} // keyframes/font-face/page/… skipped.
             }

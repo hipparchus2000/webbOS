@@ -51,12 +51,41 @@ never enables a network service for you.
 
 ## Wallpaper — `wallpaper`, Settings → General
 
-Presets (`dusk`, `ocean`, `forest`, `sunset`, `slate`, `rose`),
-a custom image file (PNG/JPEG/GIF/WebP, validated by decoding at
+Presets (`coastal` — the default sea gradient, `glass` near-black,
+`dusk`, `ocean`, `forest`, `sunset`, `slate`, `rose`), all
+procedural (gradient + sine-ridge hills, no image assets), a
+custom image file (PNG/JPEG/GIF/WebP, validated by decoding at
 set time, cover-cropped and scaled), or `off` for the flat
 colour. Persisted in `/BUNDLE2.TXT`; drawn behind the desktop
 and the login card. Settings → General → Wallpaper cycles
 presets then off.
+
+## Dock icon themes — Settings → General → Dock icons
+
+Three procedural icon sets (one squircle tile system, SDF glyphs
+anti-aliased per pixel, no image files): **Coastal gradient**
+(default — saturated sea/sand tiles, white glyphs), **Dark glass**
+(near-black tiles, neon glyphs and rims) and **Warm paper**
+(cream tiles, slate glyphs). Settings → General → Dock icons
+cycles them; serial `wallpaper icons <coastal|darkglass|warmpaper>`;
+persisted as `icon_theme=` in `/BUNDLE2.TXT`. High contrast
+overrides to black tiles with yellow glyphs.
+
+## Write policy — system files
+
+HTML apps and normal (non-admin) users cannot write system
+files. Enforced centrally in `fs::boot_disk` (every write/delete/
+rename/copy/streaming-writer goes through it) by caller context:
+system services elevate explicitly for their own config/state,
+a logged-in non-admin is a normal user, JS execution is an app
+(only its web-storage file may be written), and SMB clients act
+as normal users. Protected: `/EFI`, `/BOOT`, `/SYSTEM`, `/APPS`,
+`/STORE`, kernel/config/state files at the root, and Linux
+system directories under `/linux`. User files (home, `/data`,
+`/linux/home`) stay writable. User management (create/delete/
+admin/active, other users' passwords) requires an admin session.
+This is a caller-context policy in a single address space, not a
+hardware boundary.
 
 ## Face+PIN unlock — `facepin` (both required)
 

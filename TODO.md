@@ -52,16 +52,25 @@ time.
   in real LibreOffice Math. (Base has no ODB; CSV is the
   door. Microsoft formats are not wanted.)
 - [ ] **Browser compliance, continuing** — more CSS sprints
-  against the ranked WPT clusters; `CSS.supports` currently
-  always says yes. WebAssembly execution deferred (parser
-  exists).
+  against the ranked WPT clusters. WebAssembly execution
+  deferred (parser exists).
 - [ ] **Model calibration on hardware** — entropy/retrieval
   thresholds are set from emulation; recalibrate on the
   real model on real hardware.
 - [ ] **Video limits** — VP8 decode is software on the
   browser tick (large frames/long seeks can drop display
-  frames); WebM audio (Opus/Vorbis) is inventoried, not
-  decoded. No H.264, by decision.
+  frames); WebM audio is still silent: Opus packets are
+  parsed/validated (OpusHead, RFC 6716 framing, exact
+  durations; demuxer retains audio packets/CodecPrivate)
+  and the RFC 6716 §4.1 range decoder is in
+  (`opus_range.rs`, CELT header symbols verified on real
+  libopus frames), as is CELT header + coarse-energy
+  decoding (`opus_celt_energy.rs`, §4.3.2.1 Laplace band
+  energies verified on real libopus frames), but PCM
+  decoding (CELT allocation/fine energy/PVQ/IMDCT,
+  SILK LPC/LTP) and Vorbis are not done, so
+  playback remains silent.
+  No H.264, by decision.
 - [ ] **Translations** — machine-drafted, native review
   welcome; Welsh excluded, Indic shaping is later work.
 - [ ] **Visual eyeball** — mahjongg and the newer office

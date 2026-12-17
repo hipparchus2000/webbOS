@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html><head><title>CSS.supports honesty (regression page)</title>
+<style>
+  .p { color: rgb(0, 0, 0); }
+  @supports (display: flex) { #sup-flex { color: rgb(0, 128, 0); } }
+  @supports (container-type: inline-size) { #sup-container { color: rgb(255, 0, 0); } }
+  @supports not (display: flex) { #sup-not-flex { color: rgb(255, 0, 0); } }
+  @supports (display: grid) and (color: oklch(0.5 0.1 180)) { #sup-and { color: rgb(255, 0, 0); } }
+  @supports selector(:has(div)) { #sup-has { color: rgb(0, 128, 0); } }
+</style></head><body>
+<div class="p" id="sup-flex"></div>
+<div class="p" id="sup-container"></div>
+<div class="p" id="sup-not-flex"></div>
+<div class="p" id="sup-and"></div>
+<div class="p" id="sup-has"></div>
+<script>
+// Regression page for the honest CSS.supports/@supports work
+// (commit 1e0b0d4). Run with the compliance harness in page mode:
+//   lenaos-browser-compliance page tests/browser-compliance/css-supports.html
+var pass = 0, total = 0, failed = [];
+function check(name, got, want) {
+  total++;
+  if (got === want) { pass++; }
+  else { failed.push(name + ' (got ' + got + ' want ' + want + ')'); }
+}
+function sup(p, v) { return CSS.supports(p, v); }
+// Implemented: answers true.
+check('display flex', sup('display', 'flex'), true);
+check('display grid', sup('display', 'grid'), true);
+check('width calc', sup('width', 'calc(1px + 1px)'), true);
+check('custom property', sup('--x', '1'), true);
+check('color named', sup('color', 'red'), true);
+check('background gradient', sup('background', 'linear-gradient(red, blue)'), true);
+check('position sticky', sup('position', 'sticky'), true);
+check('condition flex', CSS.supports('(display: flex)'), true);
+check('condition not container', CSS.supports('not (container-type: inline-size)'), true);
+check('condition or', CSS.supports('(container-type: inline-size) or (display: flex)'), true);
+check('selector has', CSS.supports('selector(:has(div))'), true);
+// Not implemented / unknown / malformed: answers false.
+check('container-type', sup('container-type', 'inline-size'), false);
+check('container-name', sup('container-name', 'sidebar'), false);
+check('color oklch', sup('color', 'oklch(0.5 0.1 180)'), false);
+check('color color-mix', sup('color', 'color-mix(in srgb, red, blue)'), false);
+check('grid subgrid', sup('grid-template-columns', 'subgrid'), false);
+check('unknown property', sup('made-up-property', '1'), false);
+check('unknown keyword', sup('display', 'made-up'), false);
+check('condition and with unsupported', CSS.supports('(display: grid) and (container-type: size)'), false);
+check('font-tech', CSS.supports('font-tech(color-COLRv1)'), false);
+check('malformed', CSS.supports('(display flex)'), false);
+// @supports blocks entered/skipped to match.
+function rgb(id) {
+  var c = getComputedStyle(document.getElementById(id)).color || '';
+  return (c.match(/\d+/g) || []).slice(0, 3).join(',');
+}
+check('@supports flex entered', rgb('sup-flex'), '0,128,0');
+check('@supports container skipped', rgb('sup-container'), '0,0,0');
+check('@supports not flex skipped', rgb('sup-not-flex'), '0,0,0');
+check('@supports and-unsupported skipped', rgb('sup-and'), '0,0,0');
+check('@supports selector entered', rgb('sup-has'), '0,128,0');
+console.log('css-supports: ' + pass + '/' + total +
+            (failed.length ? ' FAILED=[' + failed.join('; ') + ']' : ''));
+</script>
+</body></html>

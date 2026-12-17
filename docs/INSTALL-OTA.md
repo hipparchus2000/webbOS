@@ -61,7 +61,10 @@ framebuffer is up the wizard is a graphical form (focused field
 highlighted, password fields masked) with the serial console
 mirroring the same prompts; input merges serial/PS/2/USB, so the
 QEMU serial harness drives the identical path. No framebuffer
-means serial-only, as before. On completion:
+means serial-only, as before. The wizard cannot be skipped:
+Ctrl-C/Ctrl-D aborts only the current attempt and it restarts, so
+the login screen and network services are never reached while the
+default accounts are still live. On completion:
 
 - the admin account **replaces all existing accounts**, including
   the built-in `admin`/`admin` and `user`/`user` defaults

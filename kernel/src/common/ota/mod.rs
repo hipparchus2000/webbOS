@@ -454,6 +454,10 @@ fn backup_path(path: &str) -> String {
 /// streaming throughout (Stage 76): the package and the files it
 /// carries are never held whole in heap.
 pub fn apply(pkg_path: &str, force: bool) -> Result<(), String> {
+    // Signed update service: system writes (kernel/EFI) by design.
+    let _sys = crate::fs::boot_disk::as_caller(
+        crate::fs::boot_disk::WriteCaller::System,
+    );
     let heap_before = crate::mm::allocator::free_heap();
     println!("[ota] {}: streaming verify ({} KiB chunks)...", pkg_path, CHUNK / 1024);
     let pkg = verify_package_streaming(pkg_path)?;

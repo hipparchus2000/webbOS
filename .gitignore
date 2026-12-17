@@ -37,3 +37,6 @@ eval/full/
 # Python tooling (tools/pi-emu etc.)
 __pycache__/
 .venv/
+
+# Local agent/tool settings (per-machine, never shared)
+.claude/settings.local.json

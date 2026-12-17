@@ -198,6 +198,12 @@ pub struct LayoutBox {
     /// against it (in a vertical writing mode that is the
     /// containing height, not the width).
     pub pct_inline_basis: Option<f32>,
+    /// Text box whose vertical-align came from an inline
+    /// element it was flattened out of (span.super and the
+    /// like), as opposed to anonymous text carrying its
+    /// block parent's vertical-align. Flex-item layout must
+    /// reset only the latter.
+    pub text_va_own: bool,
 }
 
 /// One winning collapsed-border segment (CSS2 17.6.2): the
@@ -266,6 +272,7 @@ impl LayoutBox {
             suppress_border_paint: false,
             collapsed_orig_border: None,
             pct_inline_basis: None,
+            text_va_own: false,
         }
     }
     fn clone_box_shallow(&self) -> Self {
@@ -278,6 +285,7 @@ impl LayoutBox {
         b.attrs = self.attrs.clone();
         b.is_link = self.is_link;
         b.inline_decorated = self.inline_decorated;
+        b.text_va_own = self.text_va_own;
         b
     }
     fn clone_box_deep(&self) -> Self {
@@ -1833,6 +1841,7 @@ fn build_layout_tree<'a>(
                 }
                 let mut text_box =
                     LayoutBox::new(&element.tag, BoxType::Inline, text_styles, dom_path);
+                text_box.text_va_own = layout_box.box_type == BoxType::Inline;
                 text_box.text = Some(text.clone());
                 text_box.is_link = layout_box.is_link;
                 layout_box.children.push(text_box);
@@ -6484,9 +6493,11 @@ fn natural_width_hb_inner(
         }
     }
     let content = natural_content_width_hb(b, height_basis, forced_h, ctx);
-    // A classic scrollbar gutter sits inside the intrinsic
-    // size, reducing the content box; it does not add to it.
-    let mut w = (content + extras_estimate_w(b, ctx)).max(0.0);
+    // A classic vertical scrollbar gutter adds to the
+    // content-based intrinsic width (the content keeps its
+    // size and the bar sits beside it); a definite width
+    // above already includes the gutter inside it.
+    let mut w = (content + extras_estimate_w(b, ctx) + scrollbar_thickness(b).1).max(0.0);
     // Aspect-ratio box with auto width and auto (or indefinite
     // percentage) height: the max-content width is floored by
     // the ratio applied to its content height, not just by
@@ -6661,7 +6672,7 @@ fn min_content_width_inner(
         return clamp_intrinsic_width(b, extras_estimate_w(b, ctx), ctx);
     }
     let content = min_content_content_width(b, height_basis, forced_h, ctx);
-    let mut w = content + extras_estimate_w(b, ctx);
+    let mut w = content + extras_estimate_w(b, ctx) + scrollbar_thickness(b).1;
     // Transferred min-content through the ratio from a
     // definite min/max-height constraint.
     if intrinsic_ratio(b, ctx).is_some()
@@ -8401,6 +8412,347 @@ fn update_scroll_extent(b: &mut LayoutBox, content_height: f32) {
     b.scroll_height = (used_max_y - used_min_y).max(visible_h);
 }
 
+/// Estimated scrollable-overflow rect of `b` at a known used
+/// border-box size, relative to its border box, before layout.
+/// Mirrors `overflow_rect` semantics (descendant margin boxes,
+/// per-axis clipping by intermediate scroll containers) with
+/// estimated child positions/sizes: block children stack,
+/// flex items run along the physical main axis. Specified
+/// sizes are respected, so overflow from a descendant of a
+/// specified-size box only counts where it actually lands —
+/// unlike the max-content extent, which counts it at full
+/// intrinsic size wherever it sits. Returns None for shapes
+/// the estimate does not model (grid/table/multicol, text or
+/// inline runs, floats, wrapping flex, vertical block flow);
+/// callers fall back to the intrinsic extent there.
+fn estimate_overflow_rect(
+    b: &LayoutBox,
+    used_w: f32,
+    used_h: f32,
+    ctx: &Ctx,
+    depth: usize,
+) -> Option<(f32, f32, f32, f32)> {
+    if depth > 24
+        || matches!(
+            b.box_type,
+            BoxType::Grid | BoxType::InlineGrid | BoxType::Table | BoxType::InlineTable
+        )
+        || b.styles.is_multicol()
+        || b.text.is_some()
+    {
+        return None;
+    }
+    let side = |arr: &[String; 4], i: usize, basis: f32| -> f32 {
+        eval(&arr[i], basis, b.styles.font_size, ctx).unwrap_or(0.0)
+    };
+    let border = [
+        border_estimate(b, [0, 0], ctx) / 2.0,
+        border_estimate(b, [1, 1], ctx) / 2.0,
+        border_estimate(b, [2, 2], ctx) / 2.0,
+        border_estimate(b, [3, 3], ctx) / 2.0,
+    ];
+    // Percentage padding resolves against the containing
+    // inline size, unknown here; the used width is the
+    // closest available basis.
+    let padding = [
+        side(&b.styles.padding, 0, used_w).max(0.0),
+        side(&b.styles.padding, 1, used_w).max(0.0),
+        side(&b.styles.padding, 2, used_w).max(0.0),
+        side(&b.styles.padding, 3, used_w).max(0.0),
+    ];
+    // A known (overflow:scroll) gutter already sits inside
+    // the used size, reducing the content box children lay
+    // out in; an auto gutter is what the caller is deciding.
+    let (thick_x, thick_y) = scrollbar_thickness(b);
+    let vbar_left = if b.styles.is_vertical() {
+        b.styles.block_rtl()
+    } else {
+        b.styles.direction_rtl
+    };
+    let hbar_top = b.styles.is_vertical() && b.styles.inline_bottom_to_top();
+    let content_x = border[3] + padding[3] + if vbar_left { thick_y } else { 0.0 };
+    let content_y = border[0] + padding[0] + if hbar_top { thick_x } else { 0.0 };
+    let content_w =
+        (used_w - border[3] - border[1] - padding[3] - padding[1] - thick_y).max(0.0);
+    let content_h =
+        (used_h - border[0] - border[2] - padding[0] - padding[2] - thick_x).max(0.0);
+    // Start from the content box; the caller unions the
+    // scrollport when comparing extents, and end padding is
+    // added only when a child margin box actually overflows
+    // the content box.
+    let mut rect = (
+        content_x,
+        content_y,
+        content_x + content_w,
+        content_y + content_h,
+    );
+    let child_margin = |c: &LayoutBox| -> [f32; 4] {
+        [
+            eval(&c.styles.margin[0], content_w, c.styles.font_size, ctx).unwrap_or(0.0),
+            eval(&c.styles.margin[1], content_w, c.styles.font_size, ctx).unwrap_or(0.0),
+            eval(&c.styles.margin[2], content_w, c.styles.font_size, ctx).unwrap_or(0.0),
+            eval(&c.styles.margin[3], content_w, c.styles.font_size, ctx).unwrap_or(0.0),
+        ]
+    };
+    // Used border-box size of a child in block flow at the
+    // container content width.
+    let block_child_size = |c: &LayoutBox| -> (f32, f32) {
+        let m = child_margin(c);
+        let w = if let Some(dw) = definite_width_value(c, Some(content_w), ctx) {
+            dw
+        } else if c.is_inline_level()
+            || c.styles.float != Float::None
+            || is_replaced(c)
+            || c.styles.width.as_ref().map(|x| sizing_keyword(x).is_some()).unwrap_or(false)
+        {
+            let max_c = natural_width(c, ctx);
+            let min_c = min_content_width(c, ctx);
+            max_c.min(min_c.max(content_w - m[3] - m[1]))
+        } else {
+            (content_w - m[3] - m[1]).max(0.0)
+        };
+        let w = clamp_explicit_width(c, w, Some(content_w), ctx);
+        let h = definite_height_value(c, Some(content_h), ctx).unwrap_or_else(|| {
+            if matches!(c.box_type, BoxType::Flex | BoxType::InlineFlex) && !c.styles.flex_wrap {
+                // Auto height from item used sizes: the
+                // intrinsic height counts a flex-shrink:0
+                // item's overflowing content at full size,
+                // but the used main/cross size does not grow
+                // to fit it.
+                let (row, _, _) = flex_axes(c);
+                let inner_w = (w - extras_estimate_w(c, ctx)).max(0.0);
+                let mut total = 0.0f32;
+                let mut count = 0usize;
+                for item in c
+                    .children
+                    .iter()
+                    .filter(|i| !i.is_out_of_flow() && !is_whitespace_text(i) && i.text.is_none())
+                {
+                    let iw = definite_width_value(item, Some(inner_w), ctx)
+                        .unwrap_or_else(|| {
+                            if row {
+                                flex_item_width_contribution(item, c, None, false, ctx)
+                            } else {
+                                flex_item_cross_width(item, c, Some(inner_w), ctx)
+                            }
+                        });
+                    let ih = definite_height_value(item, None, ctx)
+                        .unwrap_or_else(|| natural_height(item, iw, ctx))
+                        + margin_estimate_v(item, ctx);
+                    total = if row { total.max(ih) } else { total + ih };
+                    count += 1;
+                }
+                if !row && count > 1 {
+                    total += gap_value(&c.styles.row_gap, c, 0.0, ctx) * (count - 1) as f32;
+                }
+                total + extras_estimate_h(c, ctx)
+            } else {
+                natural_height(c, w, ctx)
+            }
+        });
+        let h = clamp_explicit_height(c, h, Some(content_h), w, ctx);
+        (w, h)
+    };
+    let place = |rect: &mut (f32, f32, f32, f32),
+                     c: &LayoutBox,
+                     x: f32,
+                     y: f32,
+                     w: f32,
+                     h: f32|
+     -> Option<()> {
+        let m = child_margin(c);
+        rect.0 = rect.0.min(x - m[3]);
+        rect.1 = rect.1.min(y - m[0]);
+        rect.2 = rect.2.max(x + w + m[1]);
+        rect.3 = rect.3.max(y + h + m[2]);
+        if c.text.is_none() && !c.children.is_empty() {
+            let (ox, oy) = computed_overflow(c);
+            if ox == Overflow::Visible || oy == Overflow::Visible {
+                let sub = estimate_overflow_rect(c, w, h, ctx, depth + 1)?;
+                if ox == Overflow::Visible {
+                    rect.0 = rect.0.min(x + sub.0);
+                    rect.2 = rect.2.max(x + sub.2);
+                }
+                if oy == Overflow::Visible {
+                    rect.1 = rect.1.min(y + sub.1);
+                    rect.3 = rect.3.max(y + sub.3);
+                }
+            }
+        }
+        Some(())
+    };
+    let children: Vec<&LayoutBox> = b
+        .children
+        .iter()
+        .filter(|c| c.box_type != BoxType::None)
+        .collect();
+    for c in &children {
+        if c.styles.float != Float::None {
+            return None;
+        }
+        if c.is_out_of_flow()
+            && (b.styles.position != Position::Static || !b.styles.transform.is_identity())
+        {
+            return None;
+        }
+    }
+    let in_flow: Vec<&LayoutBox> = children
+        .into_iter()
+        .filter(|c| !c.is_out_of_flow() && !is_whitespace_text(c))
+        .collect();
+    if matches!(b.box_type, BoxType::Flex | BoxType::InlineFlex) {
+        if b.styles.flex_wrap {
+            return None;
+        }
+        let (row, reverse, cross_start_is_end) = flex_axes(b);
+        let main_gap = if row {
+            gap_value(&b.styles.column_gap, b, content_w, ctx)
+        } else {
+            gap_value(&b.styles.row_gap, b, content_h, ctx)
+        };
+        let mut cursor = if row {
+            if reverse { content_x + content_w } else { content_x }
+        } else if reverse {
+            content_y + content_h
+        } else {
+            content_y
+        };
+        for (i, c) in in_flow.iter().enumerate() {
+            if c.text.is_some() {
+                return None;
+            }
+            let m = child_margin(c);
+            let (w, h) = if row {
+                let mut w = definite_width_value(c, Some(content_w), ctx)
+                    .unwrap_or_else(|| flex_item_width_contribution(c, b, Some(content_h), false, ctx));
+                if w + m[3] + m[1] > content_w && c.styles.flex_shrink > 0.0 {
+                    w = (content_w - m[3] - m[1]).max(min_content_width(c, ctx));
+                }
+                let w = clamp_explicit_width(c, w, Some(content_w), ctx);
+                let align = resolve_align(
+                    c,
+                    c.styles.align_self.unwrap_or(b.styles.align_items),
+                    true,
+                );
+                let h = if align == Align::Stretch && c.styles.height.is_none() {
+                    (content_h - m[0] - m[2]).max(0.0)
+                } else {
+                    definite_height_value(c, Some(content_h), ctx)
+                        .unwrap_or_else(|| natural_height(c, w, ctx))
+                };
+                (w, clamp_explicit_height(c, h, Some(content_h), w, ctx))
+            } else {
+                let align = resolve_align(
+                    c,
+                    c.styles.align_self.unwrap_or(b.styles.align_items),
+                    false,
+                );
+                let w = if let Some(dw) = definite_width_value(c, Some(content_w), ctx) {
+                    dw
+                } else if align == Align::Stretch {
+                    (content_w - m[3] - m[1]).max(0.0)
+                } else {
+                    flex_item_cross_width(c, b, Some(content_w), ctx)
+                };
+                let w = clamp_explicit_width(c, w, Some(content_w), ctx);
+                let h = definite_height_value(c, Some(content_h), ctx)
+                    .unwrap_or_else(|| natural_height(c, w, ctx));
+                (w, clamp_explicit_height(c, h, Some(content_h), w, ctx))
+            };
+            let gap = if i == 0 { 0.0 } else { main_gap };
+            let (x, y) = if row {
+                let x = if reverse {
+                    cursor - gap - m[1] - w
+                } else {
+                    cursor + gap + m[3]
+                };
+                cursor = if reverse { x - m[3] } else { x + w + m[1] };
+                let y = if cross_start_is_end {
+                    content_y + content_h - m[2] - h
+                } else {
+                    content_y + m[0]
+                };
+                (x, y)
+            } else {
+                let y = if reverse {
+                    cursor - gap - m[2] - h
+                } else {
+                    cursor + gap + m[0]
+                };
+                cursor = if reverse { y - m[0] } else { y + h + m[2] };
+                let x = if cross_start_is_end {
+                    content_x + content_w - m[1] - w
+                } else {
+                    content_x + m[3]
+                };
+                (x, y)
+            };
+            place(&mut rect, c, x, y, w, h)?;
+        }
+        return Some(rect);
+    }
+    if b.styles.is_vertical() {
+        // Vertical block flow: children stack along the
+        // horizontal block axis (right-to-left in vertical-rl),
+        // filling the vertical inline size.
+        let block_rtl = b.styles.block_rtl();
+        let mut cursor_x = if block_rtl {
+            content_x + content_w
+        } else {
+            content_x
+        };
+        for c in in_flow {
+            if c.text.is_some() || c.is_inline_level() {
+                return None;
+            }
+            let m = child_margin(c);
+            let w = definite_width_value(c, Some(content_h), ctx)
+                .unwrap_or_else(|| natural_width(c, ctx));
+            let w = clamp_explicit_width(c, w, Some(content_h), ctx);
+            let h = if let Some(dh) = definite_height_value(c, Some(content_w), ctx) {
+                dh
+            } else if is_replaced(c)
+                || c.styles.height.as_ref().map(|x| sizing_keyword(x).is_some()).unwrap_or(false)
+            {
+                natural_height(c, w, ctx)
+            } else {
+                (content_h - m[0] - m[2]).max(0.0)
+            };
+            let h = clamp_explicit_height(c, h, Some(content_w), w, ctx);
+            let x = if block_rtl {
+                cursor_x - m[1] - w
+            } else {
+                cursor_x + m[3]
+            };
+            let y = if b.styles.inline_bottom_to_top() && h + m[0] + m[2] < content_h {
+                content_y + content_h - m[2] - h
+            } else {
+                content_y + m[0]
+            };
+            place(&mut rect, c, x, y, w, h)?;
+            cursor_x = if block_rtl { x - m[3] } else { x + w + m[1] };
+        }
+        return Some(rect);
+    }
+    let mut cursor_y = content_y;
+    for c in in_flow {
+        if c.text.is_some() || c.is_inline_level() {
+            return None;
+        }
+        let m = child_margin(c);
+        let (w, h) = block_child_size(c);
+        let x = if b.styles.direction_rtl && w + m[3] + m[1] < content_w {
+            content_x + content_w - m[1] - w
+        } else {
+            content_x + m[3]
+        };
+        let y = cursor_y + m[0];
+        place(&mut rect, c, x, y, w, h)?;
+        cursor_y = y + h + m[2];
+    }
+    Some(rect)
+}
+
 fn calculate_layout(
     b: &mut LayoutBox,
     containing: &Dimensions,
@@ -8474,6 +8826,50 @@ fn calculate_layout(
     let spec_height = containing
         .forced_height
         .or_else(|| specified_height(b, containing, ctx));
+    // Direct children's percentage margin/padding basis is
+    // this box's content inline size. In a vertical writing
+    // mode that is the content height, which for an auto
+    // height is determined by the content itself: a
+    // vertical-rl block's auto height encompasses its
+    // children, and percentage padding resolves against
+    // that used height, not against the width and not as
+    // zero (percentage-padding-003/004). Estimate the used
+    // content height before width determination so both
+    // intrinsic sizing (which reads pct_inline_basis) and
+    // the children's own layout resolve against it. Only
+    // when a child actually has percentage margin/padding,
+    // so ordinary vertical layout is untouched.
+    if b.styles.is_vertical() {
+        let basis = match spec_height {
+            Some(h) => Some((h - extras_h(b)).max(0.0)),
+            None if b.children.iter().any(|c| {
+                !c.is_out_of_flow()
+                    && c.box_type != BoxType::None
+                    && c.styles
+                        .padding
+                        .iter()
+                        .chain(c.styles.margin.iter())
+                        .any(|v| v.contains('%'))
+            }) =>
+            {
+                let avail_w = specified_width(b, containing.width, ctx)
+                    .unwrap_or(0.0);
+                Some(
+                    (natural_height_raw(b, avail_w, ctx)
+                        - extras_estimate_h(b, ctx))
+                    .max(0.0),
+                )
+            }
+            None => None,
+        };
+        if let Some(basis) = basis {
+            for child in b.children.iter_mut() {
+                if !child.is_out_of_flow() {
+                    child.pct_inline_basis = Some(basis);
+                }
+            }
+        }
+    }
     let width_keyword = b.styles.width.as_ref().and_then(|w| sizing_keyword(w));
     let mut width = if let Some(forced) = containing.forced_width {
         forced
@@ -8850,13 +9246,69 @@ fn calculate_layout(
                         }
                     })
                 });
+            // Position-aware overflow estimate at the used
+            // size, when the shape is modelled; the intrinsic
+            // extent below is the fallback. The intrinsic
+            // extent counts descendant overflow at full
+            // max-content size even when it lands inside the
+            // box (flexbox-overflow-padding), reserving bars
+            // that should not exist.
+            let est_h = definite_height
+                .or_else(|| cap_h.map(|c| c + extras_h(b)))
+                .unwrap_or_else(|| natural_height(b, b.width, ctx));
+            let est_rect = estimate_overflow_rect(b, b.width, est_h, ctx, 0).map(|mut r| {
+                // End padding added to overflowing direct
+                // children's margin boxes, as in
+                // update_scroll_extent.
+                let content_right = b.border.left + b.padding.left + b.content_width;
+                let content_bottom = b.border.top + b.padding.top
+                    + (est_h - extras_h(b)).max(0.0);
+                if r.2 > content_right + 0.5 {
+                    r.2 += b.padding.right;
+                }
+                if r.0 < b.border.left + b.padding.left - 0.5 {
+                    r.0 -= b.padding.left;
+                }
+                if r.3 > content_bottom + 0.5 {
+                    r.3 += b.padding.bottom;
+                }
+                if r.1 < b.border.top + b.padding.top - 0.5 {
+                    r.1 -= b.padding.top;
+                }
+                r
+            });
+            let (origin_x_end, origin_y_end) = scroll_origin_end(b);
             for _ in 0..3 {
                 let mut changed = false;
                 if computed_y == Overflow::Auto && gutter_y == 0.0 {
                     if let Some(cap) = cap_h {
-                        let extent_h = natural_height_raw(b, b.width, ctx)
-                            - extras_estimate_h(b, ctx);
-                        if extent_h > cap - gutter_x + 1.0 {
+                        // The position-aware estimate vetoes
+                        // intrinsic false positives; it does
+                        // not add bars the intrinsic extent
+                        // missed (flex item cross overflow
+                        // paints its bar over the content in
+                        // the reference rendering).
+                        let intrinsic_over = natural_height_raw(b, b.width, ctx)
+                            - extras_estimate_h(b, ctx)
+                            > cap - gutter_x + 1.0;
+                        let over = intrinsic_over
+                            && match est_rect {
+                                Some(r) => {
+                                    // Scrollport: padding box
+                                    // minus the horizontal gutter.
+                                    let port_h = cap + b.padding.vertical();
+                                    let visible = port_h - gutter_x;
+                                    let extent = if origin_y_end {
+                                        (b.border.top + port_h)
+                                            - r.1.min(b.border.top + gutter_x)
+                                    } else {
+                                        r.3.max(b.border.top + visible) - b.border.top
+                                    };
+                                    extent > visible + 1.0
+                                }
+                                None => true,
+                            };
+                        if over {
                             gutter_y = 10.0;
                             changed = true;
                         }
@@ -8864,9 +9316,25 @@ fn calculate_layout(
                 }
                 if computed_x == Overflow::Auto && gutter_x == 0.0 {
                     if let Some(cap) = cap_w {
-                        let extent_w = natural_width_content_raw(b, None, None, ctx)
-                            - extras_estimate_w(b, ctx);
-                        if extent_w > cap - gutter_y + 1.0 {
+                        let intrinsic_over = natural_width_content_raw(b, None, None, ctx)
+                            - extras_estimate_w(b, ctx)
+                            > cap - gutter_y + 1.0;
+                        let over = intrinsic_over
+                            && match est_rect {
+                                Some(r) => {
+                                    let port_w = cap + b.padding.horizontal();
+                                    let visible = port_w - gutter_y;
+                                    let extent = if origin_x_end {
+                                        (b.border.left + port_w)
+                                            - r.0.min(b.border.left + gutter_y)
+                                    } else {
+                                        r.2.max(b.border.left + visible) - b.border.left
+                                    };
+                                    extent > visible + 1.0
+                                }
+                                None => true,
+                            };
+                        if over {
                             gutter_x = 10.0;
                             changed = true;
                         }
@@ -9801,40 +10269,68 @@ fn merge_escaping(floats: &mut Vec<FloatBox>, child: &LayoutBox, content_x: f32)
     }
 }
 
-/// Extra x offset from auto horizontal margins: both auto
-/// centres the box in the containing width, left-only pushes
-/// it to the right edge. (Self-collapsing boxes take this
-/// path too: a float-only block with margin:0 auto centres.)
+/// Extra x offset from auto horizontal margins, relative to
+/// the specified margin-left: both auto centres the box in
+/// the containing width, left-only pushes it to the right
+/// edge. (Self-collapsing boxes take this path too: a
+/// float-only block with margin:0 auto centres.)
+///
+/// The auto margin on the inline-start side never resolves
+/// negative (CSS2.1 10.3.3 as amended; margin-auto-on-block-
+/// box): when the box is wider than its containing block,
+/// margin-left:auto in LTR (margin-right:auto in RTL) is 0
+/// and the inline-end margin absorbs the over-constraint,
+/// going negative if it must. The inline-end auto margin
+/// may resolve negative.
 fn auto_margin_offset(child: &LayoutBox, content_w: f32, rtl: bool) -> f32 {
     let leftover = content_w - child.width - child.margin.horizontal();
-    if leftover <= 0.0
-        && !(rtl
-            && child
-                .styles
-                .width
-                .as_ref()
-                .map(|w| sizing_keyword(w).is_none())
-                .unwrap_or(false))
-    {
-        0.0
-    } else if child.margin_auto_left && child.margin_auto_right {
-        leftover / 2.0
-    } else if child.margin_auto_left {
-        leftover
-    } else if rtl
-        && !child.margin_auto_right
-        && child
-            .styles
-            .width
-            .as_ref()
-            .map(|w| sizing_keyword(w).is_none())
-            .unwrap_or(false)
-    {
-        // Over-constrained in RTL: margin-left is ignored, so
-        // a definite-width block packs against the right.
-        leftover
-    } else {
-        0.0
+    match (child.margin_auto_left, child.margin_auto_right) {
+        (true, true) => {
+            if leftover >= 0.0 {
+                leftover / 2.0
+            } else if rtl {
+                // margin-right:auto clamps to 0; margin-left
+                // takes the whole negative leftover.
+                leftover
+            } else {
+                0.0
+            }
+        }
+        (true, false) => {
+            if rtl {
+                // Inline-end auto margin: may go negative.
+                leftover
+            } else {
+                leftover.max(0.0)
+            }
+        }
+        (false, true) => {
+            if rtl && leftover < 0.0 {
+                // Inline-start auto margin clamps to 0, so
+                // the box packs against the right edge and
+                // the specified margin-left is ignored.
+                leftover
+            } else {
+                0.0
+            }
+        }
+        (false, false) => {
+            if rtl
+                && child
+                    .styles
+                    .width
+                    .as_ref()
+                    .map(|w| sizing_keyword(w).is_none())
+                    .unwrap_or(false)
+            {
+                // Over-constrained in RTL: margin-left is
+                // ignored, so a definite-width block packs
+                // against the right.
+                leftover
+            } else {
+                0.0
+            }
+        }
     }
 }
 
@@ -10865,30 +11361,14 @@ fn layout_block_children(
             &floats, content_x, child.x, child.y, child,
         );
         calculate_layout(child, &dims, ctx, abs_cb, child_abs, &inh);
-        // Horizontal placement incl. auto margins / specified width.
-        let leftover = avail_w - child.width - child.margin.horizontal();
+        // Horizontal placement incl. auto margins / specified
+        // width (auto inline-start margin never negative:
+        // see auto_margin_offset).
         let mut x = match bfc_x_offset {
             Some(off) => content_x + off,
             None => content_x + bfc_left + child.margin.left,
         };
-        if leftover != 0.0 {
-            if child.margin_auto_left && child.margin_auto_right {
-                x += leftover / 2.0;
-            } else if child.margin_auto_left {
-                x += leftover;
-            } else if b.styles.direction_rtl
-                && !child.margin_auto_right
-                && child
-                    .styles
-                    .width
-                    .as_ref()
-                    .map(|w| sizing_keyword(w).is_none())
-                    .unwrap_or(false)
-            {
-                // Over-constrained RTL: margin-left ignored.
-                x += leftover;
-            }
-        }
+        x += auto_margin_offset(child, avail_w, b.styles.direction_rtl);
         child.x = match bfc_forced_x {
             Some(off) => content_x + off,
             None => x,
@@ -11122,9 +11602,30 @@ fn layout_vertical_block(
     let content_w = b.content_width;
     let content_h_def = definite_height.map(|h| (h - extras_h(b)).max(0.0));
     let block_rtl = b.styles.block_rtl();
+    let bottom_to_top = b.styles.inline_bottom_to_top();
     // Used block size from the block-start edge.
     let mut cursor = 0.0f32;
     let mut extent = 0.0f32;
+    // Floats in logical coordinates: (inline_start_side,
+    // block_offset, inline_offset, block_size, inline_size),
+    // offsets measured from the block-start / inline-start
+    // edges. In a vertical writing mode float:left floats to
+    // the physical top and float:right to the physical bottom
+    // (the physical values map through the writing mode, not
+    // direction: flexbox-writing-mode-011's reference floats
+    // left in an ltr container, 012's floats right in an rtl
+    // one, both stacking from the inline-start edge); floats
+    // stack along the inline axis in a column at the
+    // block-start edge, wrapping to the next column when the
+    // inline size is exhausted.
+    let mut floats: Vec<(bool, f32, f32, f32, f32)> = Vec::new();
+    // Placed float children, for final inline placement when
+    // the container inline size is indefinite:
+    // (child index, block_offset, inline_offset).
+    let mut placed_floats: Vec<(usize, f32, f32)> = Vec::new();
+    // Block children to shift to the inline-start (bottom)
+    // edge once an indefinite inline size is known.
+    let mut bottom_pack: Vec<usize> = Vec::new();
     let mut i = 0usize;
     while i < b.children.len() {
         if b.children[i].box_type == BoxType::None {
@@ -11141,9 +11642,126 @@ fn layout_vertical_block(
             i += 1;
             continue;
         }
-        if b.children[i].is_inline_level()
-            && b.children[i].styles.float == Float::None
-        {
+        if b.children[i].styles.float != Float::None {
+            // Physical top side is float:left; that is the
+            // inline-start side unless the inline progression
+            // is bottom-to-top.
+            let top_side = b.children[i].styles.float == Float::Left;
+            let start_side = top_side != bottom_to_top;
+            let clear = b.children[i].styles.clear.clone();
+            let dims = Dimensions {
+                width: content_w,
+                height: content_h_def,
+                forced_width: None,
+                forced_height: None,
+                shrink: true,
+                indefinite_height: false,
+                pct_max_only: false,
+            };
+            let child = &mut b.children[i];
+            child.x = content_x;
+            child.y = content_y;
+            let child_abs = (abs_pos.0 + content_x, abs_pos.1 + content_y);
+            calculate_layout(child, &dims, ctx, abs_cb, child_abs, &[]);
+            let dv = child.width + child.margin.horizontal();
+            let du = child.height + child.margin.vertical();
+            // Clearance: clear:left clears top floats,
+            // clear:right bottom floats (physical sides, as
+            // with float itself).
+            let mut u0 = 0.0f32;
+            let mut u_limit = content_h_def.unwrap_or(f32::INFINITY);
+            for f in &floats {
+                let f_top = f.0 != bottom_to_top;
+                if (clear == "left" && f_top)
+                    || (clear == "right" && !f_top)
+                    || clear == "both"
+                {
+                    if f.0 {
+                        u0 = u0.max(f.2 + f.4);
+                    } else {
+                        u_limit = u_limit.min(f.2);
+                    }
+                }
+            }
+            // As close to the block-start edge as possible,
+            // then as close to its inline side as possible:
+            // try each existing column, then a fresh column
+            // past the widest float so far.
+            let mut v_candidates: Vec<f32> = vec![cursor];
+            for f in &floats {
+                if f.1 + f.3 > cursor {
+                    v_candidates.push(f.1 + f.3);
+                }
+            }
+            v_candidates.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            v_candidates.dedup();
+            let mut placed: Option<(f32, f32)> = None;
+            for &v in &v_candidates {
+                let mut u_start = u0;
+                let mut u_end = u_limit;
+                for f in &floats {
+                    if v < f.1 + f.3 - 0.5 && v + dv > f.1 + 0.5 {
+                        if f.0 {
+                            u_start = u_start.max(f.2 + f.4);
+                        } else {
+                            u_end = u_end.min(f.2);
+                        }
+                    }
+                }
+                if du <= u_end - u_start + 0.5
+                    || v == *v_candidates.last().unwrap()
+                {
+                    let u = if start_side {
+                        u_start
+                    } else if u_end.is_finite() {
+                        (u_end - du).max(u_start)
+                    } else {
+                        u_start
+                    };
+                    placed = Some((v, u));
+                    break;
+                }
+            }
+            let (v, u) = placed.unwrap_or((cursor, u0));
+            floats.push((start_side, v, u, dv, du));
+            placed_floats.push((i, v, u));
+            extent = extent.max(u + du);
+            i += 1;
+            continue;
+        }
+        // Non-float content after floats starts past the float
+        // columns in the block axis rather than overlapping
+        // them (line-box shortening around vertical floats is
+        // not modelled; this keeps the previous no-overlap
+        // approximation for following content).
+        // A whitespace-only inline run between floats is not
+        // content and must not end the float column.
+        let meaningful = if b.children[i].is_inline_level() {
+            let mut j = i;
+            let mut any = false;
+            while j < b.children.len()
+                && b.children[j].box_type != BoxType::None
+                && !b.children[j].is_out_of_flow()
+                && b.children[j].styles.float == Float::None
+                && b.children[j].is_inline_level()
+            {
+                if !is_whitespace_text(&b.children[j]) {
+                    any = true;
+                }
+                j += 1;
+            }
+            any
+        } else {
+            true
+        };
+        if meaningful && !floats.is_empty() {
+            let float_block_extent = floats
+                .iter()
+                .map(|f| f.1 + f.3)
+                .fold(0.0f32, f32::max);
+            cursor = cursor.max(float_block_extent);
+        }
+        if b.children[i].is_inline_level() {
             let start = i;
             while i < b.children.len()
                 && b.children[i].box_type != BoxType::None
@@ -11161,13 +11779,10 @@ fn layout_vertical_block(
             extent = extent.max(run_extent);
             continue;
         }
-        // Block-level child (floats approximated as block-level
-        // in the block progression; physical float placement in
-        // vertical writing modes is not modelled).
+        // Block-level child.
         let child_is_vertical = b.children[i].styles.is_vertical();
         let forced_height = if child_is_vertical
             && b.children[i].styles.height.is_none()
-            && b.children[i].styles.float == Float::None
         {
             content_h_def.map(|h| {
                 (h - margin_estimate_v(&b.children[i], ctx)).max(0.0)
@@ -11194,24 +11809,69 @@ fn layout_vertical_block(
         } else {
             content_x + cursor + child.margin.left
         };
-        // Inline-axis placement: start edge, with auto margins
-        // absorbing leftover definite inline size.
+        // Inline-axis placement: pack against the inline-start
+        // edge (bottom when the inline progression is
+        // bottom-to-top, e.g. direction:rtl in vertical-lr --
+        // flexbox-writing-mode-015 reference), with auto
+        // margins absorbing leftover definite inline size.
         let leftover = content_h_def
             .map(|h| (h - child.height - child.margin.vertical()).max(0.0))
             .unwrap_or(0.0);
-        child.y = content_y + child.margin.top
-            + if child.margin_auto_top && child.margin_auto_bottom {
-                leftover / 2.0
-            } else if child.margin_auto_top {
-                leftover
-            } else {
-                0.0
-            };
+        if child.margin_auto_top || child.margin_auto_bottom {
+            child.y = content_y + child.margin.top
+                + if child.margin_auto_top && child.margin_auto_bottom {
+                    leftover / 2.0
+                } else if child.margin_auto_top {
+                    leftover
+                } else {
+                    0.0
+                };
+        } else if bottom_to_top {
+            match content_h_def {
+                Some(h) => {
+                    child.y = content_y + h - child.margin.bottom - child.height;
+                }
+                None => {
+                    child.y = content_y + child.margin.top;
+                    bottom_pack.push(i);
+                }
+            }
+        } else {
+            child.y = content_y + child.margin.top;
+        }
         cursor += child.width + child.margin.horizontal();
         extent = extent.max(child.height + child.margin.vertical());
         i += 1;
     }
-    b.scroll_width = cursor.max(content_w);
+    // Final inline placement of floats (and bottom-packed
+    // block children) now the inline size is known.
+    let inline_size = content_h_def.unwrap_or(extent);
+    for (idx, v, u) in placed_floats {
+        let child = &mut b.children[idx];
+        child.x = if block_rtl {
+            content_x + content_w - v - child.margin.horizontal() - child.width
+                + child.margin.left
+        } else {
+            content_x + v + child.margin.left
+        };
+        child.y = if bottom_to_top {
+            content_y + inline_size - u - child.margin.vertical() - child.height
+                + child.margin.top
+        } else {
+            content_y + u + child.margin.top
+        };
+    }
+    if content_h_def.is_none() {
+        for idx in bottom_pack {
+            let child = &mut b.children[idx];
+            child.y = content_y + extent - child.margin.bottom - child.height;
+        }
+    }
+    let float_block_extent = floats
+        .iter()
+        .map(|f| f.1 + f.3)
+        .fold(0.0f32, f32::max);
+    b.scroll_width = cursor.max(float_block_extent).max(content_w);
     extent
 }
 
@@ -12645,6 +13305,7 @@ fn clone_text_box(src: &LayoutBox, text: &str) -> LayoutBox {
     let mut atom = LayoutBox::new(&src.tag, BoxType::Inline, styles, "");
     atom.dom_path = src.dom_path.clone();
     atom.is_link = src.is_link;
+    atom.text_va_own = src.text_va_own;
     atom.text = Some(String::from(text));
     atom
 }
@@ -14198,21 +14859,71 @@ fn flex_item_baseline_cross(
     // Baseline position of the first/last text column, from
     // the laid-out text atoms: the column's centre is the
     // synthesized baseline for upright vertical text, and
-    // close to it for rotated text.
+    // close to it for rotated text. An atomic inline-level
+    // box with no text (a lone inline-block) establishes a
+    // line box whose baseline sits half the line-height
+    // from the block-start edge (the strut: sideways and
+    // upright ascent are both half an em, so the offset is
+    // (line-height - font-size)/2 + font-size/2), or at
+    // the atom's own baseline when that reaches further:
+    // its centre for mixed/upright, its line-under edge
+    // for sideways. That gives baseline-synthesis-002
+    // (line-height:100px, font-size:0) a baseline in the
+    // item's middle, -003 (line-height:0, 10px atom at the
+    // block-start edge) one on that edge, and -004 (mixed,
+    // 100px atom) one in the middle. Synthesizing from the
+    // item width instead gets -002/-003 wrong.
+    let sideways = child.styles.text_orientation_sideways;
     let mut best: Option<(f32, f32)> = None; // (dist from block-start, base)
+    fn has_text(b: &LayoutBox) -> bool {
+        (b.text.is_some() && !is_whitespace_text(b))
+            || b.children.iter().any(has_text)
+    }
+    #[allow(clippy::too_many_arguments)]
     fn scan(
         b: &LayoutBox,
         off_x: f32,
         child_w: f32,
         margin_bs: f32,
         block_start_is_right: bool,
+        sideways: bool,
         last: bool,
+        ctx: &Ctx,
         best: &mut Option<(f32, f32)>,
     ) {
         for c in &b.children {
             let x = off_x + c.x;
-            if c.text.is_some() && !is_whitespace_text(c) {
-                let pos = x + c.width / 2.0;
+            let atomic = c.text.is_none()
+                && !c.is_out_of_flow()
+                && c.box_type != BoxType::None
+                && (matches!(
+                    c.box_type,
+                    BoxType::InlineBlock
+                        | BoxType::InlineFlex
+                        | BoxType::InlineGrid
+                        | BoxType::InlineTable
+                ) || is_replaced(c))
+                && !has_text(c);
+            if (c.text.is_some() && !is_whitespace_text(c)) || atomic {
+                let pos = if atomic {
+                    // Atom sits at the block-start edge of
+                    // its line column; baseline distance
+                    // from that edge as described above.
+                    let strut = b.styles.line_height(ctx) / 2.0;
+                    let atom_ascent = if sideways {
+                        if block_start_is_right { c.width } else { 0.0 }
+                    } else {
+                        c.width / 2.0
+                    };
+                    let dist = strut.max(atom_ascent);
+                    if block_start_is_right {
+                        x + c.width - dist
+                    } else {
+                        x + dist
+                    }
+                } else {
+                    x + c.width / 2.0
+                };
                 let base = margin_bs
                     + if block_start_is_right {
                         child_w - pos
@@ -14229,12 +14940,15 @@ fn flex_item_baseline_cross(
                     *best = Some((base, base));
                 }
             }
-            scan(c, x, child_w, margin_bs, block_start_is_right, last, best);
+            scan(
+                c, x, child_w, margin_bs, block_start_is_right,
+                sideways, last, ctx, best,
+            );
         }
     }
     scan(
         child, 0.0, child.width, margin_bs,
-        block_start_is_right, last, &mut best,
+        block_start_is_right, sideways, last, ctx, &mut best,
     );
     let base_from_block_start = match best {
         Some((_, base)) => base,
@@ -14243,16 +14957,11 @@ fn flex_item_baseline_cross(
         // the line-under edge for sideways (block-end in
         // vertical-rl, block-start in vertical-lr).
         None => {
-            fn has_content(b: &LayoutBox) -> bool {
-                b.children.iter().any(|c| {
-                    c.box_type != BoxType::None
-                        && !c.is_out_of_flow()
-                        && !is_whitespace_text(c)
-                })
-            }
-            if has_content(child) {
-                margin_bs + child.width / 2.0
-            } else if child.styles.text_orientation_sideways {
+            // No text or atomic content establishes a
+            // baseline: synthesize by text orientation,
+            // whether the box is empty or holds only
+            // block-level content with no baseline.
+            if child.styles.text_orientation_sideways {
                 if block_start_is_right {
                     margin_bs + child.width
                 } else {
@@ -14476,10 +15185,18 @@ fn layout_flex(
         child.styles.vertical_align = VerticalAlign::Baseline;
         child.styles.vertical_align_len = None;
         // Anonymous text directly in the item carries the
-        // item's vertical-align in its styles; reset that too
-        // (nested inline boxes keep their own alignment).
+        // item's vertical-align in its styles; reset that too.
+        // Text flattened out of an inline element (span.super)
+        // keeps that element's alignment, as do nested inline
+        // boxes. Text whose dom_path is the item's own is the
+        // item's content even when the item is itself an
+        // inline element (span flex item with vertical-align:
+        // flex-item-vertical-align), so reset that as well.
         for grandchild in &mut child.children {
-            if grandchild.text.is_some() {
+            if grandchild.text.is_some()
+                && (!grandchild.text_va_own
+                    || grandchild.dom_path == child.dom_path)
+            {
                 grandchild.styles.vertical_align = VerticalAlign::Baseline;
                 grandchild.styles.vertical_align_len = None;
             }
@@ -14502,7 +15219,11 @@ fn layout_flex(
             if b.styles.box_sizing_border {
                 (v - extras_h(b)).max(0.0)
             } else {
-                v
+                // The scrollbar gutter sits inside the
+                // content-box min/max size (as in
+                // clamp_height), so the content available
+                // to items is the size minus the gutter.
+                (v - b.gutter[0] - b.gutter[2]).max(0.0)
             }
         })
     };
@@ -16697,13 +17418,21 @@ fn merge_text_items(b: &mut LayoutBox) {
 /// content: text lines at the given width, block children stacked,
 /// flex row = tallest item, etc.
 fn natural_height(b: &LayoutBox, avail_width: f32, ctx: &Ctx) -> f32 {
-    natural_height_inner(b, avail_width, false, false, ctx)
+    let h = natural_height_inner(b, avail_width, false, false, ctx);
+    // Content-based height includes the horizontal scrollbar
+    // gutter beside the content; a definite height already
+    // includes it inside.
+    if definite_height_value(b, None, ctx).is_some() {
+        h
+    } else {
+        h + scrollbar_thickness(b).0
+    }
 }
 
 /// Content height ignoring the box's own height property
 /// (automatic minimum size in column flex).
 fn natural_height_raw(b: &LayoutBox, avail_width: f32, ctx: &Ctx) -> f32 {
-    natural_height_inner(b, avail_width, true, false, ctx)
+    natural_height_inner(b, avail_width, true, false, ctx) + scrollbar_thickness(b).0
 }
 
 /// Content height at a known used border-box width (flex
@@ -16711,7 +17440,7 @@ fn natural_height_raw(b: &LayoutBox, avail_width: f32, ctx: &Ctx) -> f32 {
 /// natural_height_raw, avail_width is not the containing
 /// width, so a percentage width does not resolve again.
 fn natural_height_at_width(b: &LayoutBox, used_width: f32, ctx: &Ctx) -> f32 {
-    natural_height_inner(b, used_width, true, true, ctx)
+    natural_height_inner(b, used_width, true, true, ctx) + scrollbar_thickness(b).0
 }
 
 fn natural_height_inner(

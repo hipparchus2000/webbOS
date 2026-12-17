@@ -62,8 +62,49 @@ no whole-disk encryption work.
   `invisible=`).
 - **WebM audio is silent.** Opus/Vorbis tracks are
   inventoried and named in the status/controls label
-  ("silent: audio track not decoded yet"); no audio decode
-  or A/V sync yet.
+  ("silent: audio track not decoded yet"); no PCM decode
+  or A/V sync yet. First slice landed 16 Dec 2026
+  (branch `webm-audio`): the demuxer retains the first
+  audio track's packets plus CodecPrivate / CodecDelay /
+  SeekPreRoll / DiscardPadding, and `opus.rs` parses the
+  OpusHead header and every Opus packet's RFC 6716
+  framing (all 32 configurations, packing codes 0-3,
+  VBR/CBR, padding) with exact 48 kHz packet durations.
+  `tests/opus_host_test.rs`: 308 deterministic vector
+  checks; against ffmpeg samples every packet validates
+  and counts match ffprobe (151 CELT stereo packets,
+  101 SILK mono packets), and packet samples minus
+  pre-skip minus discard padding land exactly on the
+  true duration (144000 samples = 3.000 s; 96000 =
+  2.000 s). Vorbis packets are retained/inventoried only.
+  Second slice (17 Dec 2026, branch `webm-audio2`): the
+  RFC 6716 §4.1 range decoder (`opus_range.rs` — symbol,
+  icdf/icdf16, bit_logp, raw-bits-from-frame-end, uint,
+  tell/tell_frac) that SILK and CELT both sit on.
+  `tests/opus_range_host_test.rs`: 11,491 deterministic
+  checks (test-only §5.1 range encoder; randomised
+  streams round-trip with rng/tell/tell_frac matching
+  the encoder after every symbol), and the CELT header
+  symbols (silence, post-filter, octave, period, gain,
+  tapset) decode from real ffmpeg/libopus frames —
+  151/151 silence flags set on a silent track, 0/151 on
+  tone/noise, post-filter 151/151 on a pure sine vs
+  1/151 on pink noise. Third slice (17 Dec 2026, branch
+  `webm-audio3`): CELT frame header (silence/post-filter/
+  transient/intra, reference bit-budget gates) + coarse
+  energy (`opus_celt_energy.rs` — §4.3.2.1 Laplace-coded
+  per-band prediction errors, intra/inter prediction,
+  low-budget fallbacks, state across frames).
+  `tests/opus_celt_energy_host_test.rs`: 7,018
+  deterministic checks (test-only range+Laplace encoder;
+  crafted frames reproduce exact qi and tell), and on
+  real ffmpeg/libopus fixtures the energies match the
+  signal — 440 Hz tone peaks in its 400–600 Hz band
+  (mean log2 amplitude 7.43 vs −3.35 at 5.6–6.8 kHz),
+  pink noise broad and loud in high bands (8.15 there),
+  silence 151/151 at the floor, mean |qi| 0.36–0.92.
+  Still no PCM: CELT allocation/fine energy/PVQ/IMDCT
+  and SILK are the next slices, playback stays silent.
 - **VP9, AV1 and H.264 are rejected by name** in the
   demuxer. No H.264 decoder was added (royalty-free first,
   per brief).
@@ -189,7 +230,10 @@ image range (`[kernel_addr, kernel_size)`, where
 
 ## Remaining work (in order)
 
-1. Opus (then Vorbis) decode + A/V sync for WebM audio.
+1. Opus SILK/CELT sample decoding (CELT allocation/
+   fine energy/PVQ/IMDCT, SILK LPC/LTP) on the landed
+   packet layer + range decoder + coarse energy, then
+   Vorbis, then A/V sync.
 2. Physical dongle + speaker test; fix pairing/negotiation
    quirks; persistent link-key store.
 3. Pi onboard BT: UART driver + firmware loading on the

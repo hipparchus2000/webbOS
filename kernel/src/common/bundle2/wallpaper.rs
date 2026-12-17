@@ -1,4 +1,10 @@
-//! Wallpaper: procedural presets + a custom image file.
+//! Wallpaper + dock icon theme: procedural presets + custom image.
+//!
+//! Appearance choices persist together in /BUNDLE2.TXT: the
+//! wallpaper (`wallpaper=...`) and the dock icon theme
+//! (`icon_theme=coastal|darkglass|warmpaper`, coastal gradient by
+//! default — Jeff's pick, 16 Dec 2026; dark glass and warm paper
+//! are the other two drawn options, selectable in Settings).
 //!
 //! Presets are drawn per-pixel from a gradient + soft shapes (no
 //! assets to ship, scales to any framebuffer). A custom image
@@ -17,7 +23,9 @@ use crate::drivers::vesa::VesaDriver;
 use crate::println;
 
 pub const CONFIG: &str = "/BUNDLE2.TXT";
-pub const PRESETS: [&str; 6] = ["dusk", "ocean", "forest", "sunset", "slate", "rose"];
+pub const PRESETS: [&str; 8] = [
+    "coastal", "glass", "dusk", "ocean", "forest", "sunset", "slate", "rose",
+];
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Wallpaper {
@@ -26,8 +34,51 @@ pub enum Wallpaper {
     File(String),
 }
 
+/// Dock icon themes (drawn options, 16 Dec 2026). Coastal
+/// gradient is the default; the user picks in Settings → General
+/// (or serial `wallpaper icons <theme>`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IconTheme {
+    Coastal,
+    DarkGlass,
+    WarmPaper,
+}
+
+impl IconTheme {
+    pub fn name(self) -> &'static str {
+        match self {
+            IconTheme::Coastal => "coastal",
+            IconTheme::DarkGlass => "darkglass",
+            IconTheme::WarmPaper => "warmpaper",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            IconTheme::Coastal => "Coastal gradient",
+            IconTheme::DarkGlass => "Dark glass",
+            IconTheme::WarmPaper => "Warm paper",
+        }
+    }
+    pub fn next(self) -> IconTheme {
+        match self {
+            IconTheme::Coastal => IconTheme::DarkGlass,
+            IconTheme::DarkGlass => IconTheme::WarmPaper,
+            IconTheme::WarmPaper => IconTheme::Coastal,
+        }
+    }
+    pub fn from_name(name: &str) -> Option<IconTheme> {
+        match name {
+            "coastal" => Some(IconTheme::Coastal),
+            "darkglass" | "dark-glass" | "glass" => Some(IconTheme::DarkGlass),
+            "warmpaper" | "warm-paper" | "paper" => Some(IconTheme::WarmPaper),
+            _ => None,
+        }
+    }
+}
+
 struct State {
     choice: Wallpaper,
+    icon_theme: IconTheme,
     /// Custom image scaled to (w,h); invalidated on resize/choice.
     cache: Option<(u32, u32, Vec<u32>)>,
     loaded: bool,
@@ -35,6 +86,7 @@ struct State {
 
 static STATE: Mutex<State> = Mutex::new(State {
     choice: Wallpaper::Preset(String::new()),
+    icon_theme: IconTheme::Coastal,
     cache: None,
     loaded: false,
 });
@@ -47,15 +99,19 @@ pub fn init() {
         Some(v) if v.starts_with("preset:") && PRESETS.contains(&&v[7..]) => {
             Wallpaper::Preset(String::from(&v[7..]))
         }
-        // Default: the dusk gradient (close to the old flat colour,
-        // so an untouched system looks familiar, just richer).
-        _ => Wallpaper::Preset(String::from("dusk")),
+        // Default: coastal (sea gradient matching the default
+        // coastal dock icons).
+        _ => Wallpaper::Preset(String::from("coastal")),
     };
+    let icon_theme = kv_get(&kv, "icon_theme")
+        .and_then(IconTheme::from_name)
+        .unwrap_or(IconTheme::Coastal);
     let mut st = STATE.lock();
     st.choice = choice;
+    st.icon_theme = icon_theme;
     st.cache = None;
     st.loaded = true;
-    println!("[wallpaper] {:?}", st.choice);
+    println!("[wallpaper] {:?} icons {}", st.choice, st.icon_theme.name());
 }
 
 pub fn choice() -> Wallpaper {
@@ -68,6 +124,23 @@ pub fn describe() -> String {
         Wallpaper::Preset(n) => n,
         Wallpaper::File(p) => format!("file {}", p),
     }
+}
+
+pub fn icon_theme() -> IconTheme {
+    STATE.lock().icon_theme
+}
+
+pub fn set_icon_theme(theme: IconTheme) {
+    STATE.lock().icon_theme = theme;
+    if !kv_set(CONFIG, "icon_theme", theme.name()) {
+        println!("[wallpaper] WARNING: could not persist icon theme to {}", CONFIG);
+    }
+    println!("[wallpaper] dock icons {}", theme.name());
+}
+
+/// Settings "Change" button for the dock icon theme row.
+pub fn cycle_icon_theme() {
+    set_icon_theme(icon_theme().next());
 }
 
 fn persist(choice: &Wallpaper) {
@@ -162,6 +235,12 @@ fn rgb(r: u8, g: u8, b: u8) -> u32 {
 /// selftest checks corners/midpoints differ and stay in gamut.
 pub fn preset_pixel(name: &str, x: f32, y: f32) -> u32 {
     let (top, mid, bot): ((u8, u8, u8), (u8, u8, u8), (u8, u8, u8)) = match name {
+        // Coastal: Aberystwyth sea — deep slate-blue up top,
+        // sea-teal mid, dark water below; pairs with the default
+        // coastal dock icons.
+        "coastal" => ((18, 42, 68), (22, 96, 124), (10, 34, 56)),
+        // Glass: near-black blue-grey, pairs with dark-glass icons.
+        "glass" => ((22, 30, 42), (16, 24, 36), (8, 12, 20)),
         "ocean" => ((16, 60, 110), (20, 110, 150), (10, 40, 80)),
         "forest" => ((24, 70, 44), (44, 110, 64), (14, 44, 30)),
         "sunset" => ((70, 40, 110), (200, 100, 80), (240, 170, 90)),
@@ -262,7 +341,7 @@ pub fn draw(driver: &mut VesaDriver) -> bool {
     let choice = {
         let st = STATE.lock();
         if !st.loaded {
-            Wallpaper::Preset(String::from("dusk"))
+            Wallpaper::Preset(String::from("coastal"))
         } else {
             st.choice.clone()
         }
@@ -314,7 +393,7 @@ pub fn draw(driver: &mut VesaDriver) -> bool {
                         STATE.lock().cache = Some((w, h, px));
                     }
                     _ => {
-                        println!("[wallpaper] {} unreadable now; dusk fallback", path);
+                        println!("[wallpaper] {} unreadable now; coastal fallback", path);
                         return draw_preset_fallback(driver, w, h);
                     }
                 }
@@ -332,7 +411,7 @@ fn draw_preset_fallback(driver: &mut VesaDriver, w: u32, h: u32) -> bool {
         let ny = y as f32 / h as f32;
         let mut x = 0;
         while x < w {
-            driver.fill_rect(x as i32, y as i32, 8.min(w - x), 1, preset_pixel("dusk", x as f32 / w as f32, ny));
+            driver.fill_rect(x as i32, y as i32, 8.min(w - x), 1, preset_pixel("coastal", x as f32 / w as f32, ny));
             x += 8;
         }
     }
@@ -358,11 +437,18 @@ pub fn handle_command(rest: &str) {
             },
             None => println!("Usage: wallpaper file <path.png|jpg|gif|webp>"),
         },
+        Some("icons") => match parts.next() {
+            Some(name) => match IconTheme::from_name(name) {
+                Some(t) => set_icon_theme(t),
+                None => println!("Usage: wallpaper icons <coastal|darkglass|warmpaper>"),
+            },
+            None => println!("[wallpaper] dock icons {}", icon_theme().name()),
+        },
         Some("off") => set_off(),
         Some("cycle") => {
             cycle();
             println!("[wallpaper] current: {}", describe());
         }
-        _ => println!("Usage: wallpaper [list|set <preset>|file <path>|off|cycle]"),
+        _ => println!("Usage: wallpaper [list|set <preset>|file <path>|off|cycle|icons <coastal|darkglass|warmpaper>]"),
     }
 }

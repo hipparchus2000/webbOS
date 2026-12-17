@@ -397,22 +397,29 @@ fn run_tls_tests() {
 /// X.509 KATs — x86_64 only (see the call site in run_tls_tests).
 #[cfg(target_arch = "x86_64")]
 fn add_x509_tests(suite: &mut TestSuite) {
-    // X.509: the compiled-in TEST-ONLY CA parses, is a CA, and has
-    // the expected CN.
-    let ca = crate::tls::x509::parse_certificate(crate::tls::test_ca::TEST_CA_DER);
-    suite.add_test(
-        "X.509 parse TEST-ONLY CA",
-        match ca {
-            Ok(c) => {
-                if c.common_name == "WebbOS TLS Test CA" && c.is_ca == Some(true) {
-                    TestResult::Passed
-                } else {
-                    TestResult::Failed
+    // X.509: with the test-ca feature, the TEST-ONLY CA parses, is
+    // a CA, and has the expected CN. Without it (default/release)
+    // the anchor is not compiled in at all — record that instead,
+    // so a default build's test run proves the gating.
+    #[cfg(feature = "test-ca")]
+    {
+        let ca = crate::tls::x509::parse_certificate(crate::tls::test_ca::TEST_CA_DER);
+        suite.add_test(
+            "X.509 parse TEST-ONLY CA",
+            match ca {
+                Ok(c) => {
+                    if c.common_name == "WebbOS TLS Test CA" && c.is_ca == Some(true) {
+                        TestResult::Passed
+                    } else {
+                        TestResult::Failed
+                    }
                 }
-            }
-            Err(_) => TestResult::Failed,
-        },
-    );
+                Err(_) => TestResult::Failed,
+            },
+        );
+    }
+    #[cfg(not(feature = "test-ca"))]
+    suite.add_test("TEST-ONLY CA not compiled in", TestResult::Passed);
     // Hostname matching incl. wildcard rules.
     let hn_ok = crate::tls::x509::hostname_matches("*.example.com", "a.example.com")
         && !crate::tls::x509::hostname_matches("*.example.com", "a.b.example.com")

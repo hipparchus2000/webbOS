@@ -20,6 +20,9 @@ pub mod render;
 pub mod image;
 pub mod vp8;
 pub mod webm;
+pub mod opus;
+pub mod opus_range;
+pub mod opus_celt_energy;
 pub mod video;
 
 use crate::println;

@@ -1291,6 +1291,11 @@ pub fn poll() {
     if !enabled() {
         return;
     }
+    // Network client writes are normal-user writes: system paths
+    // stay blocked even if the share root is moved to /.
+    let _user = crate::fs::boot_disk::as_caller(
+        crate::fs::boot_disk::WriteCaller::User,
+    );
     {
         let mut st = STATE.lock();
         for id in tcp::established_on(Port::new(PORT)) {

@@ -2945,7 +2945,7 @@ fn process_command(cmd: &[u8]) {
             println!("  netstat    - Show network connections");
             println!("  storage    - Show storage devices");
             println!("  tls        - TLS 1.3 handshake test (e.g., tls 10.0.2.2:8443)");
-            println!("  tlsanchor  - Show the TEST-ONLY TLS trust anchor fingerprint");
+            println!("  tlsanchor  - Show TLS trust anchors (TEST-ONLY CA only in test-ca builds)");
             println!("  http       - HTTP client usage");
             println!("  fetch      - Fetch a URL (e.g., fetch http://example.com)");
             println!("  graphics   - Show graphics info");
@@ -3057,10 +3057,14 @@ fn process_command(cmd: &[u8]) {
             println!("failed handshake is reported, never silently retried.");
         }
         "tlsanchor" => {
-            println!("[tls] TEST-ONLY trust anchor (local test server CA):");
-            println!("[tls]   SHA-256: {}", crate::tls::test_ca::TEST_CA_SHA256_HEX);
-            println!("[tls]   This CA is NOT a real trust anchor. Public hosts");
-            println!("[tls]   are NOT trusted until a real root bundle is added.");
+            #[cfg(feature = "test-ca")]
+            {
+                println!("[tls] TEST-ONLY trust anchor compiled in (test-ca feature, local test server CA):");
+                println!("[tls]   SHA-256: {}", crate::tls::test_ca::TEST_CA_SHA256_HEX);
+                println!("[tls]   Test builds only; release builds refuse this feature.");
+            }
+            #[cfg(not(feature = "test-ca"))]
+            println!("[tls] Mozilla root store only; TEST-ONLY CA not compiled in (enable the test-ca feature for local TLS tests).");
         }
         "http" => {
             println!("Usage: http <url>");

@@ -23,7 +23,12 @@
 //! Caps fail closed: input <= 64 MiB, <= 200_000 frames,
 //! <= 16 tracks. Audio tracks (Opus/Vorbis) are inventoried
 //! but not decoded by this module; see video.rs for the
-//! honest playback limits.
+//! honest playback limits. The first audio track's packets
+//! are retained as frame refs (with its CodecPrivate, e.g.
+//! the OpusHead header, CodecDelay and SeekPreRoll) so an
+//! audio decoder can be fed without re-demuxing; opus.rs
+//! parses/validates Opus packets today, PCM decode is the
+//! next slice.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -31,6 +36,11 @@ use alloc::vec::Vec;
 pub const MAX_WEBM_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_FRAMES: usize = 200_000;
 pub const MAX_TRACKS: usize = 16;
+/// CodecPrivate is stored per track (OpusHead is 19+
+/// bytes; Vorbis setup headers are the large case).
+/// Anything bigger is dropped, not truncated, so a parser
+/// never sees half a header.
+pub const MAX_CODEC_PRIVATE_BYTES: usize = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackKind {
@@ -51,6 +61,16 @@ pub struct Track {
     pub channels: u32,
     /// DefaultDuration in nanoseconds (0 = absent).
     pub default_duration_ns: u64,
+    /// CodecPrivate bytes (empty when absent or over
+    /// MAX_CODEC_PRIVATE_BYTES). For A_OPUS this is the
+    /// OpusHead identification header.
+    pub codec_private: Vec<u8>,
+    /// CodecDelay in nanoseconds (0 = absent): encoder
+    /// delay to trim from the decoded audio start.
+    pub codec_delay_ns: u64,
+    /// SeekPreRoll in nanoseconds (0 = absent): audio to
+    /// decode and discard before a seek target.
+    pub seek_pre_roll_ns: u64,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -66,6 +86,10 @@ pub struct FrameRef {
     /// Byte range of the frame payload in the input.
     pub start: usize,
     pub len: usize,
+    /// BlockGroup DiscardPadding in nanoseconds (signed;
+    /// 0 = absent). Audio blocks use it to mark samples
+    /// to trim from the end of the block's decoded audio.
+    pub discard_padding_ns: i64,
 }
 
 #[derive(Debug, Clone)]
@@ -75,6 +99,12 @@ pub struct Webm {
     pub frames: Vec<FrameRef>,
     /// Audio-track frame count (inventoried, not decoded).
     pub audio_frames: usize,
+    /// First audio track's packets, in file order, as byte
+    /// ranges into the input (same cap as video frames).
+    pub audio_frame_refs: Vec<FrameRef>,
+    /// First audio track entry, if any (codec, rate,
+    /// channels, CodecPrivate, delay/pre-roll).
+    pub audio_track: Option<Track>,
     pub duration_ms: u64,
     pub width: u32,
     pub height: u32,
@@ -125,6 +155,10 @@ const ID_PIXEL_HEIGHT: u32 = 0xBA;
 const ID_AUDIO: u32 = 0xE1;
 const ID_SAMPLING_FREQ: u32 = 0xB5;
 const ID_CHANNELS: u32 = 0x9F;
+const ID_CODEC_PRIVATE: u32 = 0x63A2;
+const ID_CODEC_DELAY: u32 = 0x56AA;
+const ID_SEEK_PRE_ROLL: u32 = 0x56BB;
+const ID_DISCARD_PADDING: u32 = 0x75A2;
 const ID_CLUSTER: u32 = 0x1F43_B675;
 const ID_CLUSTER_TIMESTAMP: u32 = 0xE7;
 const ID_SIMPLE_BLOCK: u32 = 0xA3;
@@ -145,7 +179,11 @@ struct Reader<'a> {
 
 impl<'a> Reader<'a> {
     fn new(data: &'a [u8], start: usize, end: usize) -> Self {
-        Reader { data, pos: start, end: end.min(data.len()) }
+        Reader {
+            data,
+            pos: start,
+            end: end.min(data.len()),
+        }
     }
     fn remaining(&self) -> usize {
         self.end.saturating_sub(self.pos)
@@ -189,7 +227,11 @@ impl<'a> Reader<'a> {
             raw = (raw << 8) | self.data[self.pos + i] as u64;
         }
         let data_bits = 7 * width;
-        let mask = if data_bits >= 64 { u64::MAX } else { (1u64 << data_bits) - 1 };
+        let mask = if data_bits >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << data_bits) - 1
+        };
         let all_ones = (raw & mask) == mask;
         for i in 1..width {
             value = (value << 8) | self.data[self.pos + i] as u64;
@@ -295,6 +337,7 @@ struct Demux {
     tracks: Vec<Track>,
     frames: Vec<FrameRef>,
     audio_frames: usize,
+    audio_frame_refs: Vec<FrameRef>,
     timestamp_scale_ns: u64,
     duration_ms: u64,
 }
@@ -315,6 +358,9 @@ impl Demux {
                 sample_rate: 0,
                 channels: 0,
                 default_duration_ns: 0,
+                codec_private: Vec::new(),
+                codec_delay_ns: 0,
+                seek_pre_roll_ns: 0,
             };
             let mut tr = Reader::new(data, s, e);
             while let Some((tid, ts, te)) = tr.next_element() {
@@ -329,6 +375,13 @@ impl Demux {
                     }
                     ID_CODEC_ID => track.codec = tr.text(ts, te),
                     ID_DEFAULT_DURATION => track.default_duration_ns = tr.uint(ts, te),
+                    ID_CODEC_PRIVATE => {
+                        if te - ts <= MAX_CODEC_PRIVATE_BYTES {
+                            track.codec_private = data[ts..te].to_vec();
+                        }
+                    }
+                    ID_CODEC_DELAY => track.codec_delay_ns = tr.uint(ts, te),
+                    ID_SEEK_PRE_ROLL => track.seek_pre_roll_ns = tr.uint(ts, te),
                     ID_VIDEO => {
                         let mut vr = Reader::new(data, ts, te);
                         while let Some((vid, vs, ve)) = vr.next_element() {
@@ -343,9 +396,7 @@ impl Demux {
                         let mut ar = Reader::new(data, ts, te);
                         while let Some((aid, a_s, a_e)) = ar.next_element() {
                             match aid {
-                                ID_SAMPLING_FREQ => {
-                                    track.sample_rate = ar.float(a_s, a_e) as u32
-                                }
+                                ID_SAMPLING_FREQ => track.sample_rate = ar.float(a_s, a_e) as u32,
                                 ID_CHANNELS => track.channels = ar.uint(a_s, a_e) as u32,
                                 _ => {}
                             }
@@ -366,6 +417,7 @@ impl Demux {
         cluster_ts: u64,
         video_track: Option<u64>,
         audio_track: Option<u64>,
+        discard_padding_ns: i64,
     ) {
         // Block header: track vint, int16 timestamp, flags.
         let mut pos = start;
@@ -480,9 +532,21 @@ impl Demux {
                     invisible,
                     start: pos,
                     len: size,
+                    discard_padding_ns,
                 });
             } else {
                 self.audio_frames += 1;
+                if self.audio_frame_refs.len() < MAX_FRAMES {
+                    self.audio_frame_refs.push(FrameRef {
+                        track,
+                        timestamp_ms,
+                        keyframe,
+                        invisible,
+                        start: pos,
+                        len: size,
+                        discard_padding_ns,
+                    });
+                }
             }
             pos += size;
         }
@@ -502,21 +566,42 @@ impl Demux {
             match id {
                 ID_CLUSTER_TIMESTAMP => cluster_ts = r.uint(s, e),
                 ID_SIMPLE_BLOCK => {
-                    self.parse_block(data, s, e, cluster_ts, video_track, audio_track)
+                    self.parse_block(data, s, e, cluster_ts, video_track, audio_track, 0)
                 }
                 ID_BLOCK_GROUP => {
+                    // DiscardPadding may precede or follow
+                    // the Block, so collect both first.
+                    let mut block: Option<(usize, usize)> = None;
+                    let mut discard_padding_ns: i64 = 0;
                     let mut br = Reader::new(data, s, e);
                     while let Some((bid, bs, be)) = br.next_element() {
-                        if bid == ID_BLOCK {
-                            self.parse_block(
-                                data,
-                                bs,
-                                be,
-                                cluster_ts,
-                                video_track,
-                                audio_track,
-                            );
+                        match bid {
+                            ID_BLOCK => block = Some((bs, be)),
+                            ID_DISCARD_PADDING => {
+                                // Signed big-endian integer.
+                                let mut v: i64 = if be > bs && data[bs] & 0x80 != 0 {
+                                    -1
+                                } else {
+                                    0
+                                };
+                                for &b in &data[bs..be.min(bs + 8)] {
+                                    v = (v << 8) | b as i64;
+                                }
+                                discard_padding_ns = v;
+                            }
+                            _ => {}
                         }
+                    }
+                    if let Some((bs, be)) = block {
+                        self.parse_block(
+                            data,
+                            bs,
+                            be,
+                            cluster_ts,
+                            video_track,
+                            audio_track,
+                            discard_padding_ns,
+                        );
                     }
                 }
                 _ => {}
@@ -540,6 +625,7 @@ pub fn demux(data: &[u8]) -> Result<Webm, &'static str> {
         tracks: Vec::new(),
         frames: Vec::new(),
         audio_frames: 0,
+        audio_frame_refs: Vec::new(),
         timestamp_scale_ns: 1_000_000,
         duration_ms: 0,
     };
@@ -585,10 +671,8 @@ pub fn demux(data: &[u8]) -> Result<Webm, &'static str> {
                             // Duration is in TimestampScale units.
                             let units = ir.float(is, ie);
                             if units > 0.0 {
-                                demux.duration_ms = (units
-                                    * demux.timestamp_scale_ns as f64
-                                    / 1_000_000.0)
-                                    as u64;
+                                demux.duration_ms =
+                                    (units * demux.timestamp_scale_ns as f64 / 1_000_000.0) as u64;
                             }
                         }
                         _ => {}
@@ -597,8 +681,8 @@ pub fn demux(data: &[u8]) -> Result<Webm, &'static str> {
             }
             ID_TRACKS => demux.parse_tracks(data, s, e),
             ID_CLUSTER => clusters.push((s, e)),
-            ID_SEEKHEAD | ID_CUES | ID_TAGS | ID_CHAPTERS | ID_ATTACHMENTS | ID_VOID
-            | ID_CRC32 => {}
+            ID_SEEKHEAD | ID_CUES | ID_TAGS | ID_CHAPTERS | ID_ATTACHMENTS | ID_VOID | ID_CRC32 => {
+            }
             _ => {}
         }
     }
@@ -614,9 +698,7 @@ pub fn demux(data: &[u8]) -> Result<Webm, &'static str> {
             return Err(match t.codec.as_str() {
                 "V_VP9" => "webm: VP9 video not supported (VP8 only)",
                 "V_AV1" => "webm: AV1 video not supported (VP8 only)",
-                "V_MPEG4/ISO/AVC" => {
-                    "webm: H.264 video not supported (royalty-free VP8 only)"
-                }
+                "V_MPEG4/ISO/AVC" => "webm: H.264 video not supported (royalty-free VP8 only)",
                 _ => "webm: unsupported video codec (VP8 only)",
             });
         }
@@ -653,11 +735,13 @@ pub fn demux(data: &[u8]) -> Result<Webm, &'static str> {
         tracks: demux.tracks,
         frames: demux.frames,
         audio_frames: demux.audio_frames,
+        audio_frame_refs: demux.audio_frame_refs,
+        audio_codec: audio.as_ref().map(|t| t.codec.clone()),
+        audio_track: audio,
         duration_ms: demux.duration_ms,
         width: video.width,
         height: video.height,
         video_codec: video.codec,
-        audio_codec: audio.map(|t| t.codec),
     })
 }
 

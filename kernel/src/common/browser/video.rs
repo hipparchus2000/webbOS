@@ -11,8 +11,12 @@
 //! counts are reported in the player state.
 //!
 //! Audio tracks in the WebM (Opus/Vorbis) are inventoried
-//! by the demuxer but not decoded yet, so playback is
-//! silent. No H.264 anywhere: royalty-free VP8 first.
+//! by the demuxer but not decoded to PCM yet, so playback
+//! is silent. Opus packets are parsed and validated
+//! (opus.rs: OpusHead + RFC 6716 framing + exact packet
+//! durations) and the player reports that inventory;
+//! SILK/CELT sample decoding is the next slice. No H.264
+//! anywhere: royalty-free VP8 first.
 //!
 //! The player is a pure state machine over (file bytes,
 //! demuxed frame index, tick clock) so the host test
@@ -23,7 +27,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::image::Image;
-use super::{vp8, webm};
+use super::{opus, vp8, webm};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayState {
@@ -113,6 +117,38 @@ impl VideoPlayer {
     }
     pub fn audio_codec(&self) -> Option<&str> {
         self.webm.audio_codec.as_deref()
+    }
+    /// Audio packets retained by the demuxer (first audio
+    /// track, file order). Counted, not yet decoded.
+    pub fn audio_packet_count(&self) -> usize {
+        self.webm.audio_frame_refs.len()
+    }
+    /// Parsed OpusHead for an A_OPUS track, when the
+    /// CodecPrivate carries a valid one.
+    pub fn opus_head(&self) -> Option<opus::OpusHead> {
+        let track = self.webm.audio_track.as_ref()?;
+        if track.codec != "A_OPUS" {
+            return None;
+        }
+        opus::parse_opus_head(&track.codec_private).ok()
+    }
+    /// Validate every retained Opus packet and total the
+    /// inventory (packets/frames/48 kHz samples/mode mix).
+    /// None for non-Opus audio; Err names the first bad
+    /// packet's framing error. This is inventory, not
+    /// playback: no PCM is produced yet.
+    pub fn opus_inventory(&self) -> Option<Result<opus::OpusInventory, &'static str>> {
+        let track = self.webm.audio_track.as_ref()?;
+        if track.codec != "A_OPUS" {
+            return None;
+        }
+        let mut inv = opus::OpusInventory::new();
+        for f in &self.webm.audio_frame_refs {
+            if let Err(e) = inv.feed(self.webm.frame_bytes(&self.data, f)) {
+                return Some(Err(e));
+            }
+        }
+        Some(Ok(inv))
     }
 
     /// Index of the last displayed frame at or before `ms`
