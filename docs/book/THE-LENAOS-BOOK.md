@@ -141,13 +141,18 @@ encodings: gzip, deflate, Brotli. Video: WebM/VP8 with
 native controls and a JS media API — key and inter frames
 decoded (30/30 frames of the test sample checked against
 ffmpeg, docs/VIDEO-BT.md); playback is decode-bound in
-software and WebM playback is still silent (no audio
-sink / A/V sync yet) — but CELT-only Opus now decodes
+software; WebM CELT audio is audible through the
+player's A/V sync and a non-blocking HDA/AC97 sink
+(240 ms target buffer, drift hold, stale-audio drop
+and counted silence-padding; QEMU wav capture of the
+test tone: RMS 2597, dominant 440 Hz), though
+decode-bound in emulation. CELT-only Opus decodes
 to real PCM (anti-collapse, finalisation,
 denormalisation, IMDCT/overlap-add, post-filter,
 de-emphasis; verified against libopus to 16-bit
-quantisation), while SILK/hybrid and the player
-wiring are next (Chapter 10). No
+quantisation), while SILK/hybrid packets are
+silence-padded and counted until SILK lands
+(Chapter 10). No
 H.264 anywhere. WebAssembly execution is deferred; a parser
 exists.
 
@@ -531,12 +536,23 @@ and the book does not pretend otherwise.
 
 ## 10. Honest limits
 
-- **Video is decode-bound, and playback is silent.** VP8 key and inter
+- **Video is decode-bound; CELT audio plays, SILK does
+  not yet.** VP8 key and inter
   frames decode (30/30 test frames vs ffmpeg), but in
   software on the browser tick, so large frames and long
-  seeks can drop display frames. WebM playback is
-  silent (no audio sink / A/V sync in the player tick
-  yet), although CELT PCM now decodes —
+  seeks can drop display frames, and in QEMU the same
+  tick decodes CELT audio, so sync drops stale audio
+  (counted) rather than playing it late — sustained
+  realtime in emulation is not claimed and real
+  hardware audibility is untested. WebM CELT audio is
+  audible via player A/V sync + a non-blocking
+  HDA/AC97 DMA-ring sink (host fake-sink simulation:
+  312 checks, submitted frames within 0.1% of the
+  timeline, 0 drops steady-state; QEMU wav capture:
+  RMS 2597, dominant 440 Hz; pause/seek/loop flush
+  the sink, decoder warmup before seek targets).
+  USB/UAC has no non-blocking sink yet, so Pi-only
+  audio stays silent. The decode stack under it:
   Opus tracks are inventoried, their packets retained by
   the demuxer and parsed/validated (OpusHead, framing,
   exact 48 kHz durations; 151/151 packets of an ffmpeg
@@ -573,10 +589,12 @@ and the book does not pretend otherwise.
   ratio 1.0000, max error 2e-5, i.e. 16-bit WAV
   quantisation; silence decodes silent). What
   remains: SILK LPC/LTP, so SILK-only and hybrid
-  packets are counted and named with no samples
-  faked, Vorbis is inventoried only, and the player
-  still needs audio-sink / A/V-sync wiring before
-  decoded PCM is heard.
+  packets are counted, named and silence-padded in
+  playback with no samples faked (an 8 kbit/s SILK
+  sample submits the exact timeline as silence,
+  RMS 0), Vorbis is inventoried only and silent,
+  and decode speed (IMDCT FFT) bounds realtime
+  playback in emulation.
   VP9, AV1 and H.264 are rejected by name; royalty-free
   first, no H.264 anywhere.
 - **Bluetooth is unproven over the air.** The full sequence

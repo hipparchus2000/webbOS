@@ -60,10 +60,13 @@ no whole-disk encryption work.
   display frames. The status line counts decoded key /
   inter / invisible frames (`decoded=`, `inter_decoded=`,
   `invisible=`).
-- **WebM audio is silent.** Opus/Vorbis tracks are
-  inventoried and named in the status/controls label
-  ("silent: audio track not decoded yet"); no PCM decode
-  or A/V sync yet. First slice landed 16 Dec 2026
+- **WebM CELT audio is audible; SILK/Vorbis are not.**
+  Opus tracks are inventoried and named in the
+  status/controls label ("Opus audio"; Vorbis reads
+  "silent: audio codec not decoded yet"). Slices 1-7
+  built packet parsing through CELT PCM; slice 8
+  (below) adds A/V sync + the audio sink. First slice
+  landed 16 Dec 2026
   (branch `webm-audio`): the demuxer retains the first
   audio track's packets plus CodecPrivate / CodecDelay /
   SeekPreRoll / DiscardPadding, and `opus.rs` parses the
@@ -174,9 +177,46 @@ no whole-disk encryption work.
   (90/151 dual frames) decode in sync, with
   larger transient leftovers that are allocation-
   cap/partition-capacity padding, not desync.
-  Still no PCM: CELT anti-collapse/finalisation/
-  denormalisation/IMDCT and SILK are the next
-  slices, playback stays silent.
+  Seventh slice (17 Dec 2026, branch
+  `webm-audio7`): CELT anti-collapse/finalisation/
+  denormalisation/IMDCT/overlap-add/post-filter/
+  de-emphasis to real 48 kHz PCM
+  (`opus_celt_synth.rs`, `VideoPlayer::decode_opus_pcm`;
+  266 host checks, correlation 1.000000 vs libopus,
+  max error 2e-5). Eighth slice (17 Dec 2026, branch
+  `webm-audio8`): player audio-sink + A/V sync, CELT
+  audible. `VideoPlayer::take_audio` (pure, host-tested
+  with a fake sink) keeps a media-timeline stereo PCM
+  queue — OpusHead pre-skip and output gain applied,
+  mono duplicated, volume/mute at submit — and each
+  browser tick submits toward a 240 ms target buffer
+  in a new non-blocking sink (`drivers/audio`
+  `stream_start/write/buffered/played/stop`: HDA cyclic
+  page ring polled by LPIB, AC97 by CIV/LVI, one-page /
+  two-page playhead guard, underrun fast-forward
+  counted; blocking `play_pcm` pre-empts the stream).
+  Drift/stall policy, all counted in `audio_stats` and
+  logged on serial: hold submission while the sink
+  holds >400 ms (audio clock ahead), drop audio that
+  falls >120 ms behind the picture and re-align (never
+  play stale audio late), silence-pad timeline gaps,
+  SILK/hybrid packets and decode underrun so the
+  timeline never slips (no samples faked). Pause, seek,
+  loop and end bump `audio_generation`; the browser
+  flushes/restarts the sink and the next chunk
+  re-aligns, warming the CELT decoder on up to 50
+  packets before the target. First playing unmuted
+  Opus video owns the sink. Honest limits: playback is
+  decode-bound in QEMU TCG (VP8 + direct-IMDCT CELT on
+  one tick; the 3 s 320x240 sample drops much of its
+  audio to stay in sync — counted — so sustained
+  realtime in emulation is not claimed, and real
+  hardware audibility is untested); USB/UAC has no
+  non-blocking sink yet (Pi-only audio stays silent,
+  reported once); a sideloaded page cannot read a
+  same-directory file asset under app-permissions, so
+  local file-src video is blocked there (data:/http
+  src work; pre-existing, found by the QEMU test).
 - **VP9, AV1 and H.264 are rejected by name** in the
   demuxer. No H.264 decoder was added (royalty-free first,
   per brief).
@@ -197,6 +237,21 @@ long-GOP 2-pass altref (invisible frames decoded, first
 8 displayed frames MAD 2.85–3.20), odd dimensions
 322×242 (MAD 2.79–3.13), realtime 100 kbit/s
 (MAD 2.87–3.28).
+
+Host A/V sync: the harness fake-sink simulation
+(312 checks on the 3 s VP8+Opus sample: 144,528 frames
+submitted vs 144,384 expected, 0 drops steady-state,
+RMS 2888; over-buffer hold, 1 s stall drop, pause,
+seek-align to target+240 ms and mute legs; an
+8 kbit/s SILK sample submits the exact timeline as
+counted silence — 101 SILK packets, RMS 0). QEMU
+audio: `tests/video_audio_qemu.py` (needs
+`bash build.sh --target x86_64`; sample embedded as a
+data: URL, intel-hda + QEMU wav capture): sink starts
+on hda, sync stats logged (`sub/drop/pad/celt/...`),
+pause stops the sink, captured WAV loudest 0.5 s
+window RMS 2597 with dominant frequency 440 Hz.
+All legs pass (17 Dec 2026).
 
 QEMU: `tests/video_bt_qemu.py` boots a copied image with
 `VIDEO.HTM` + `SAMPLE.WBM`, navigates, screenshots the
@@ -302,12 +357,11 @@ image range (`[kernel_addr, kernel_size)`, where
 
 ## Remaining work (in order)
 
-1. Opus SILK/CELT sample decoding (CELT
-   anti-collapse/finalisation/denormalisation/
-   IMDCT to first PCM, SILK LPC/LTP) on the landed
-   packet layer + range decoder + coarse energy +
-   TF/spread/dynalloc/trim + allocation/fine
-   energy + PVQ shapes, then Vorbis, then A/V sync.
+1. Opus SILK sample decoding (LPC/LTP) for
+   SILK-only and hybrid packets (currently
+   silence-padded and counted in playback), then
+   Vorbis; UAC non-blocking sink for Pi audio;
+   CELT IMDCT FFT optimisation for decode speed.
 2. Physical dongle + speaker test; fix pairing/negotiation
    quirks; persistent link-key store.
 3. Pi onboard BT: UART driver + firmware loading on the

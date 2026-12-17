@@ -167,7 +167,8 @@ def main():
             check(f"{name} frame {i} matches ffmpeg", mad < 12.0,
                   f"mean_abs_diff={mad:.2f}")
 
-    # VP8 + Opus: loads, audio inventoried, silent playback.
+    # VP8 + Opus: loads, CELT audio plays through the
+    # A/V-sync path (fake-sink simulation in the harness).
     av = os.path.join(d, "sample_av.webm")
     r = run(["ffmpeg", "-v", "error", "-y",
              "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=10:duration=3",
@@ -177,8 +178,10 @@ def main():
              "-c:a", "libopus", "-shortest", av])
     check("av sample generated", r.returncode == 0, r.stderr[-300:])
     r = run([harness, av, os.path.join(d, "avframe")])
-    check("opus track inventoried (silent)", "audio=A_OPUS" in r.stdout,
+    check("opus track inventoried", "audio=A_OPUS" in r.stdout,
           r.stdout.splitlines()[0] if r.stdout else r.stderr[-200:])
+    check("avsync fake-sink simulation", "avsync PASS" in r.stdout,
+          [l for l in r.stdout.splitlines() if "avsync" in l].__str__())
 
     # VP9: rejected by name.
     vp9 = os.path.join(d, "vp9.webm")

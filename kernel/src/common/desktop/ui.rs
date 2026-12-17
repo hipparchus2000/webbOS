@@ -215,6 +215,16 @@ pub struct DesktopUI {
     save_buffer_valid: bool,
     save_buffer_x: i32,
     save_buffer_y: i32,
+    /// Sandbox permission prompt (Jeff, 17 Dec 2026): id of the
+    /// pending prompt the last full draw showed as a modal dialog,
+    /// so a prompt queued asynchronously (JS fetch/timer) triggers
+    /// one redraw on the next mouse move instead of waiting for an
+    /// unrelated repaint.
+    prompt_drawn_id: Option<u64>,
+    /// Last drawn screen size, for modal hit-testing without
+    /// re-locking the driver inside the click handler.
+    screen_w: i32,
+    screen_h: i32,
 }
 
 /// Browser window dimensions
@@ -474,6 +484,9 @@ impl DesktopUI {
             save_buffer_valid: false,
             save_buffer_x: 0,
             save_buffer_y: 0,
+            prompt_drawn_id: None,
+            screen_w: 1280,
+            screen_h: 800,
         };
 
         // Create dock icons (centered at bottom)
@@ -667,6 +680,8 @@ impl DesktopUI {
         let info = driver.info();
         let screen_w = info.width;
         let screen_h = info.height;
+        self.screen_w = screen_w as i32;
+        self.screen_h = screen_h as i32;
 
         // Draw desktop background (wallpaper preset/image, or flat).
         crate::bundle2::touch::set_screen(screen_w as i32, screen_h as i32);
@@ -709,6 +724,7 @@ impl DesktopUI {
         self.draw_dock(driver, screen_w, screen_h);
         crate::bundle2::notify::draw_toasts(driver, screen_w as i32);
         crate::bundle2::touch::draw_osk(driver, screen_w as i32, screen_h as i32);
+        self.draw_permission_prompt(driver, screen_w as i32, screen_h as i32);
 
         // Issue #79: refresh the cursor save-under buffer from the
         // freshly drawn frame BEFORE drawing the cursor on top.
@@ -1713,6 +1729,82 @@ impl DesktopUI {
         ]
     }
 
+    /// Sandbox permission prompt geometry (Jeff, 17 Dec 2026):
+    /// a centred modal panel with Allow once / While using /
+    /// Always / Deny, Android-style. Draw and hit-test share this
+    /// so they cannot drift apart. Panel is clamped to the screen
+    /// for small displays.
+    fn permission_prompt_panel(screen_w: i32, screen_h: i32) -> (i32, i32, i32, i32) {
+        let w = 580.min(screen_w - 16).max(280);
+        let h = 196;
+        ((screen_w - w) / 2, (screen_h - h) / 2, w, h)
+    }
+
+    fn permission_prompt_buttons(screen_w: i32, screen_h: i32) -> [(i32, i32, i32, i32); 4] {
+        let (px, py, pw, ph) = Self::permission_prompt_panel(screen_w, screen_h);
+        let bw = (pw - 40 - 3 * 10) / 4;
+        let by = py + ph - 52;
+        let mut out = [(0, 0, 0, 0); 4];
+        for i in 0..4 {
+            out[i] = (px + 20 + i as i32 * (bw + 10), by, bw, 34);
+        }
+        out
+    }
+
+    /// Draw the oldest pending permission prompt as a modal over
+    /// everything (below the cursor). The access that triggered it
+    /// has already failed closed; approving here records the grant
+    /// so the app's retry succeeds. Settings > Apps and the serial
+    /// `permissions approve` command resolve the same queue.
+    fn draw_permission_prompt(&mut self, driver: &mut VesaDriver, screen_w: i32, screen_h: i32) {
+        let prompts = crate::platform::permissions::pending_prompts();
+        let Some(q) = prompts.first() else {
+            self.prompt_drawn_id = None;
+            return;
+        };
+        self.prompt_drawn_id = Some(q.id);
+        let (px, py, pw, ph) = Self::permission_prompt_panel(screen_w, screen_h);
+        driver.fill_rounded_rect_blend(px + 4, py + 4, pw as u32, ph as u32, WINDOW_RADIUS);
+        driver.fill_rounded_rect_border(
+            px, py, pw as u32, ph as u32, WINDOW_RADIUS, 0xFF888888, palette::window_bg(),
+        );
+        driver.draw_text_prop("Permission request", px + 20, py + 16, palette::text_black(), 1);
+        let who: String = format!("{} ({})", q.principal.name, q.principal.tier.name())
+            .chars()
+            .take(72)
+            .collect();
+        driver.draw_text_prop(&who, px + 20, py + 42, palette::text_black(), 1);
+        let wants: String = format!(
+            "wants to {}",
+            crate::platform::permissions::describe_capability(&q.capability)
+        )
+        .chars()
+        .take(72)
+        .collect();
+        driver.draw_text_prop(&wants, px + 20, py + 64, palette::text_black(), 1);
+        driver.draw_text_prop(
+            "Apps are sandboxed to their own folder. Allow this",
+            px + 20, py + 90, 0xFF666666, 1,
+        );
+        driver.draw_text_prop(
+            "only if you expected it. Deny is remembered.",
+            px + 20, py + 108, 0xFF666666, 1,
+        );
+        if prompts.len() > 1 {
+            driver.draw_text_prop(
+                &format!("{} more request(s) waiting", prompts.len() - 1),
+                px + 20, py + 126, 0xFF666666, 1,
+            );
+        }
+        for (i, label) in ["Allow once", "While using", "Always", "Deny"].iter().enumerate() {
+            let (bx, by, bw, bh) = Self::permission_prompt_buttons(screen_w, screen_h)[i];
+            driver.fill_rounded_rect_border(
+                bx, by, bw as u32, bh as u32, BUTTON_RADIUS, 0xFFCCCCCC, 0xFFE0E0E0,
+            );
+            driver.draw_text_prop(label, bx + 8, by + 10, palette::text_black(), 1);
+        }
+    }
+
     fn draw_menu_bar(&self, driver: &mut VesaDriver, screen_w: u32) {
         // Menu bar background
         driver.fill_rect(0, 0, screen_w, self.menu_bar_height, palette::menu_bar_bg());
@@ -2615,6 +2707,34 @@ impl DesktopUI {
 
     /// Handle mouse click (now launches apps on single click)
     pub fn handle_click(&mut self, x: i32, y: i32) -> bool {
+        // Sandbox permission prompt is modal (Jeff, 17 Dec 2026):
+        // while one is pending, clicks go to its buttons only, so
+        // a page cannot trick the user into clicking through it.
+        if let Some(q) = crate::platform::permissions::pending_prompts().first() {
+            // Screen geometry cached by draw() (the caller holds
+            // the driver lock; re-locking here would deadlock).
+            let (sw, sh) = (self.screen_w, self.screen_h);
+            let modes = [
+                crate::platform::permissions::GrantMode::Once,
+                crate::platform::permissions::GrantMode::WhileUsing,
+                crate::platform::permissions::GrantMode::Always,
+                crate::platform::permissions::GrantMode::Deny,
+            ];
+            for (i, (bx, by, bw, bh)) in
+                Self::permission_prompt_buttons(sw, sh).iter().enumerate()
+            {
+                if x >= *bx && x < bx + bw && y >= *by && y < by + bh {
+                    if let Some(msg) =
+                        crate::platform::permissions::resolve_prompt(q.id, modes[i])
+                    {
+                        println!("[desktop] Permission prompt: {}", msg);
+                    }
+                    self.prompt_drawn_id = None;
+                    break;
+                }
+            }
+            return true; // modal: swallow the click, redraw
+        }
         // Clicking a visible part of a window raises it (TK-10),
         // then the click goes to that window alone: a covered
         // window never receives a click meant for the one on top.
@@ -2954,6 +3074,14 @@ impl DesktopUI {
     /// traversal, scrolling); everything else takes the existing
     /// chrome/app/URL-bar/dock path on press.
     pub fn handle_key_event(&mut self, ev: &KeyEvent) -> bool {
+        // Modal permission prompt swallows rich key events too
+        // (Escape denies, via handle_key).
+        if !crate::platform::permissions::pending_prompts().is_empty() {
+            if ev.down {
+                self.handle_key(ev.ascii);
+            }
+            return true;
+        }
         // Tab from the URL bar moves into the page focus order;
         // Ctrl+L from the page focuses the URL bar.
         if ev.down && ev.ascii == 9 && self.browser_open && self.browser_url_focused
@@ -3108,6 +3236,22 @@ impl DesktopUI {
     /// Route a typed key to the browser URL bar when it has focus.
     /// Returns true if the key was consumed (redraw needed).
     pub fn handle_key(&mut self, ascii: u8) -> bool {
+        // Modal permission prompt: Escape denies (remembered),
+        // every other key is swallowed so it cannot reach the
+        // page underneath. Approving is a deliberate click (or
+        // Settings/serial), never a stray Enter.
+        if let Some(q) = crate::platform::permissions::pending_prompts().first() {
+            if ascii == 27 {
+                if let Some(msg) = crate::platform::permissions::resolve_prompt(
+                    q.id,
+                    crate::platform::permissions::GrantMode::Deny,
+                ) {
+                    println!("[desktop] Permission prompt: {}", msg);
+                }
+                self.prompt_drawn_id = None;
+            }
+            return true;
+        }
         // Stage 75 clipboard (Ctrl+C/X/V/A arrive as control
         // codes 3/24/22/1 from the input driver) + keyboard-only
         // navigation (Tab cycles dock focus, Enter activates).
@@ -3375,6 +3519,9 @@ impl DesktopUI {
     /// only when a handler ran or the page repainted, so plain
     /// cursor motion over a static page stays cursor-only.
     pub fn handle_mouse_move(&mut self, x: i32, y: i32, buttons: u8) -> bool {
+        if !crate::platform::permissions::pending_prompts().is_empty() {
+            return false; // modal permission prompt is up
+        }
         if !self.browser_open {
             return false;
         }
@@ -3670,6 +3817,12 @@ pub fn update_mouse(x: i32, y: i32) {
     if desktop.handle_mouse_move(x, y, buttons) {
         desktop.draw(&mut driver);
     }
+    // A prompt queued asynchronously (JS fetch/timer) appears on
+    // the next mouse move rather than waiting for a repaint.
+    let pending = crate::platform::permissions::pending_prompts();
+    if pending.first().map(|q| q.id) != desktop.prompt_drawn_id {
+        desktop.draw(&mut driver);
+    }
 
     if should_trace {
         crate::println!("[mouse-trace] update_mouse done");
@@ -3821,6 +3974,12 @@ pub fn handle_click(x: i32, y: i32) {
         let info = driver.info();
         (info.width as i32, info.height as i32)
     };
+    // Sandbox permission prompt is modal above every overlay.
+    if !crate::platform::permissions::pending_prompts().is_empty() {
+        desktop.handle_click(x, y);
+        desktop.draw(&mut driver);
+        return;
+    }
     // Bundle2 overlays sit above windows: OSK first, then toasts.
     if let Some(chars) = crate::bundle2::touch::osk_click(screen_w, screen_h, x, y) {
         for ch in chars {
@@ -3853,6 +4012,11 @@ pub fn handle_double_click(x: i32, y: i32) {
     }
     
     let mut desktop = DESKTOP_UI.lock();
+    if !crate::platform::permissions::pending_prompts().is_empty() {
+        desktop.handle_click(x, y);
+        desktop.draw(&mut driver);
+        return;
+    }
     let needs_redraw = desktop.handle_double_click(x, y);
 
     if needs_redraw {

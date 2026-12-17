@@ -869,7 +869,7 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
               "nowrap", "wrap", "wrap-reverse", "balance"],
             2,
         ),
-        "justify-content" | "justify-items" | "align-content" => {
+        "justify-content" | "align-content" => {
             // parse_justify: safe/unsafe prefix + alignment keyword.
             let body = low.strip_prefix("safe ")
                 .or_else(|| low.strip_prefix("unsafe "))
@@ -882,7 +882,7 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
                     | "first baseline" | "last baseline" | "left" | "right"
             )
         }
-        "align-items" | "align-self" => {
+        "align-items" | "align-self" | "justify-items" | "justify-self" => {
             let body = low.strip_prefix("safe ")
                 .or_else(|| low.strip_prefix("unsafe "))
                 .unwrap_or(low.as_str());
@@ -894,10 +894,8 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
                     | "last baseline" | "auto"
             )
         }
-        "place-items" | "place-content" => {
+        "place-items" | "place-content" | "place-self" => {
             // Shorthand expands to align + justify, both consumed.
-            // (place-self expands to justify-self, which layout
-            // does not consume — not claimed.)
             toks.len() <= 4
                 && toks.iter().all(|t| {
                     matches!(
@@ -1333,12 +1331,31 @@ pub fn supports_declaration(property: &str, value: &str) -> bool {
                             || (t.starts_with('[') && t.ends_with(']'))
                     }))
         }
-        "grid-column" | "grid-column-start" | "grid-row"
-        | "grid-row-start" => {
-            // Line number / span / name / auto (layout stores the
-            // placement string; grid-column-end/-row-end are not
-            // consumed, so they are not claimed).
-            !toks.is_empty() && toks.len() <= 4
+        "grid-template-areas" => {
+            low == "none"
+                || (!toks.is_empty()
+                    && toks.iter().all(|t| t.starts_with('"') || t.starts_with('\'')))
+        }
+        "grid-auto-flow" => {
+            sup_keywords(val, &["row", "column", "dense"], 2)
+        }
+        "grid-lanes-direction" => {
+            sup_keywords(val, &["row", "column", "fill-reverse",
+                                "fill-normal", "track-reverse",
+                                "track-normal"], 3)
+        }
+        "grid-lanes-pack" => {
+            sup_keywords(val, &["normal", "dense"], 1)
+        }
+        "fit-tolerance" => {
+            matches!(low.as_str(), "normal" | "infinite")
+                || sup_lengths(val, 1, &[])
+        }
+        "grid-column" | "grid-column-start" | "grid-column-end"
+        | "grid-row" | "grid-row-start" | "grid-row-end"
+        | "grid-area" => {
+            // Line number / span / name / auto, slash-separated.
+            !toks.is_empty() && toks.len() <= 10
                 && toks.iter().all(|t| {
                     sup_is_integer(t)
                         || t == "/"
@@ -3483,9 +3500,34 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
                 idx += 1;
                 if let Some((size, lh)) = size_part.split_once('/') {
                     push(out, "font-size", size);
-                    push(out, "line-height", lh);
+                    if lh.is_empty() {
+                        // "200px/ 1 Ahem": line-height is the
+                        // next token.
+                        if idx < toks.len() {
+                            push(out, "line-height", &toks[idx]);
+                            idx += 1;
+                        }
+                    } else {
+                        push(out, "line-height", lh);
+                    }
                 } else {
                     push(out, "font-size", &size_part);
+                    // "200px / 1 Ahem" / "200px /1 Ahem": the
+                    // slash may be spaced or glued to the
+                    // line-height (table-anonymous-objects-214).
+                    if idx < toks.len() && toks[idx] == "/" {
+                        idx += 1;
+                        if idx < toks.len() {
+                            push(out, "line-height", &toks[idx]);
+                            idx += 1;
+                        }
+                    } else if idx < toks.len()
+                        && toks[idx].starts_with('/')
+                        && toks[idx].len() > 1
+                    {
+                        push(out, "line-height", &toks[idx][1..]);
+                        idx += 1;
+                    }
                 }
             }
             if idx < toks.len() {

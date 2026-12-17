@@ -24,9 +24,12 @@
 //! What is NOT here yet, honestly: no SILK sample
 //! decoding, so SILK-only and hybrid packets produce
 //! no PCM. CELT-only packets do, via the stateful
-//! decoder in `opus_celt_synth.rs` (slice 7); WebM
-//! playback in the browser is still silent because
-//! the player has no audio sink / A/V sync yet. The entropy layer both
+//! decoder in `opus_celt_synth.rs` (slice 7), and
+//! slice 8 wires that PCM through the player's A/V
+//! sync (`video.rs` `take_audio`) to the non-blocking
+//! HDA/AC97 sink, so CELT WebM audio is audible;
+//! SILK/hybrid packets are silence-padded and counted
+//! until SILK lands. The entropy layer both
 //! sub-codecs share landed as slice 2 in `opus_range.rs`
 //! (RFC 6716 §4.1 range decoder + raw bits + tell/tell_frac,
 //! CELT header symbols verified on real libopus frames),
@@ -37,8 +40,13 @@
 //! allocation + fine energy, and PVQ band shapes;
 //! slice 7 added anti-collapse / finalisation /
 //! denormalisation / IMDCT to PCM for CELT-only
-//! frames. Next: SILK (LPC/LTP) for SILK-only and
-//! hybrid packets, then player A/V sync.
+//! frames; slice 8 added player A/V sync + audio
+//! sink; slice 9 added the SILK bitstream parser
+//! (`opus_silk.rs`: header/LBRR, side information
+//! and excitation pulses, hybrid stopping at the
+//! CELT section). Next: SILK reconstruction to PCM
+//! (NLSF-to-LPC, LTP/LPC synthesis, unmixing,
+//! resampling), then the hybrid CELT section.
 //! Nothing in this module fakes samples: the
 //! stateless `decode_packet` below only validates
 //! framing and names the stateful entry point.

@@ -21,10 +21,20 @@
 //! fixtures to 16-bit quantisation). SILK-only and
 //! hybrid packets are counted and named, not faked
 //! (no SILK LPC/LTP yet), and Vorbis is inventoried
-//! only. Playback is still silent: there is no audio
-//! sink / A/V sync wiring in the player tick yet, so
-//! decoded PCM is available but not yet heard. No
-//! H.264 anywhere: royalty-free VP8 first.
+//! only. Slice 8 wires that PCM to the audio sink
+//! with A/V sync (see `take_audio`): the player keeps
+//! a media-timeline PCM queue, submits stereo i16
+//! ahead of the video position to a target buffer,
+//! drops audio that falls more than 120 ms behind
+//! the picture, holds submission when the sink is
+//! already over-buffered (drift), and silence-pads
+//! timeline gaps (missing packets, SILK/hybrid
+//! packets, decode underrun) so the timeline never
+//! slips. Pause/seek/loop bump `audio_generation`
+//! so the browser flushes the sink; the next chunk
+//! re-aligns to the new position, warming the CELT
+//! decoder on up to 50 packets before the target.
+//! No H.264 anywhere: royalty-free VP8 first.
 //!
 //! The player is a pure state machine over (file bytes,
 //! demuxed frame index, tick clock) so the host test
@@ -62,6 +72,48 @@ pub struct OpusPcm {
     pub hybrid_packets: u64,
 }
 
+/// Audio sample rate: Opus always decodes at 48 kHz
+/// and the HDA/AC97 sink runs at 48 kHz, so no
+/// resampling sits between decoder and DMA ring.
+pub const AUDIO_RATE: u32 = 48_000;
+const SAMPLES_PER_MS: i64 = 48;
+/// Keep this much audio queued in the sink ahead of
+/// the video position. The HDA ring holds ~341 ms,
+/// so 240 ms leaves refill headroom on both sides.
+pub const AUDIO_TARGET_BUFFER_MS: i64 = 240;
+/// Sink already holding more than this: submit
+/// nothing this tick (audio clock ahead of the video
+/// clock — drift correction by holding, not by
+/// resampling or duplicating samples).
+pub const AUDIO_MAX_BUFFER_MS: i64 = 400;
+/// Next audio to submit is more than this behind the
+/// video position (stall, long decode): drop it and
+/// re-align to the picture instead of playing stale
+/// audio late.
+pub const AUDIO_DROP_LATE_MS: i64 = 120;
+/// CELT packets decoded-and-discarded before a seek
+/// target to warm energy/synth state (~1 s at the
+/// usual 20 ms packet size).
+const AUDIO_WARMUP_PACKETS: usize = 50;
+
+/// Honest counters for the A/V-sync path, reported
+/// in the status line / serial log. Silence frames
+/// are timeline gaps padded with zeros (missing or
+/// SILK/hybrid packets, underrun) — never invented
+/// signal.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AudioSyncStats {
+    pub submitted_frames: u64,
+    pub dropped_frames: u64,
+    pub silence_frames: u64,
+    pub celt_packets: u64,
+    pub silk_packets: u64,
+    pub hybrid_packets: u64,
+    pub underruns: u64,
+    pub holds: u64,
+    pub flushes: u64,
+}
+
 /// One <video> element's player.
 pub struct VideoPlayer {
     data: Vec<u8>,
@@ -90,6 +142,39 @@ pub struct VideoPlayer {
     pub volume: f32,
     /// Last decode error, if any (shown in controls).
     pub error: Option<&'static str>,
+    // ---- A/V sync (slice 8) ----
+    /// Stateful CELT decoder for the streaming path
+    /// (separate from `decode_opus_pcm`'s one-shot).
+    audio_dec: opus_celt_synth::CeltPcmDecoder,
+    /// Next retained audio packet to decode into the
+    /// queue.
+    audio_next_packet: usize,
+    /// Decoded stereo f32 PCM on the media timeline.
+    /// Frame `audio_queue_head` sits at media sample
+    /// `audio_queue_start`; frames before the head are
+    /// already submitted (compacted periodically).
+    audio_queue: Vec<f32>,
+    audio_queue_head: usize,
+    audio_queue_start: i64,
+    /// Next media sample (48 kHz) to submit to the sink.
+    audio_cursor: i64,
+    /// Cursor/queue aligned to the current position.
+    /// Cleared by play-from-pause/seek/loop/end; the
+    /// next `take_audio` re-aligns (with warmup).
+    audio_started: bool,
+    audio_eof: bool,
+    /// OpusHead pre-skip frames still to discard at
+    /// the very start of the stream.
+    audio_skip: i64,
+    /// OpusHead output gain as a linear factor.
+    audio_gain: f32,
+    /// Last audio decode error, if any.
+    pub audio_error: Option<&'static str>,
+    pub audio_stats: AudioSyncStats,
+    /// Bumped whenever queued sink audio becomes stale
+    /// (pause, seek, loop, end, restart). The browser
+    /// watches it and flushes/restarts the sink.
+    pub audio_generation: u64,
 }
 
 impl VideoPlayer {
@@ -112,6 +197,19 @@ impl VideoPlayer {
             muted: false,
             volume: 1.0,
             error: None,
+            audio_dec: opus_celt_synth::CeltPcmDecoder::new(),
+            audio_next_packet: 0,
+            audio_queue: Vec::new(),
+            audio_queue_head: 0,
+            audio_queue_start: 0,
+            audio_cursor: 0,
+            audio_started: false,
+            audio_eof: false,
+            audio_skip: 0,
+            audio_gain: 1.0,
+            audio_error: None,
+            audio_stats: AudioSyncStats::default(),
+            audio_generation: 0,
         };
         p.show_frame_at(0);
         Ok(p)
@@ -185,9 +283,8 @@ impl VideoPlayer {
     /// CELT state does not carry across them exactly as
     /// a full Opus decoder's would. None for non-Opus
     /// audio; Err names the first framing/decode error.
-    /// This produces samples; hearing them needs the
-    /// audio-sink / A/V-sync slice, so browser playback
-    /// is still silent.
+    /// This is the one-shot decode; playback uses the
+    /// streaming sync path (`take_audio`).
     pub fn decode_opus_pcm(&self) -> Option<Result<OpusPcm, &'static str>> {
         let track = self.webm.audio_track.as_ref()?;
         if track.codec != "A_OPUS" {
@@ -223,6 +320,312 @@ impl VideoPlayer {
             }
         }
         Some(Ok(out))
+    }
+
+    /// True when this player has an Opus audio track
+    /// the sync path can play (CELT packets audible;
+    /// SILK/hybrid packets silence-padded, counted).
+    pub fn has_opus_audio(&self) -> bool {
+        matches!(&self.webm.audio_track, Some(t) if t.codec == "A_OPUS")
+            && !self.webm.audio_frame_refs.is_empty()
+    }
+
+    /// Force the next `take_audio` to re-align to the
+    /// current position and tell the browser (via
+    /// `audio_generation`) to flush the sink.
+    pub fn audio_flush(&mut self) {
+        self.audio_started = false;
+        self.audio_generation = self.audio_generation.wrapping_add(1);
+        self.audio_stats.flushes += 1;
+    }
+
+    fn audio_queue_end(&self) -> i64 {
+        self.audio_queue_start
+            + (self.audio_queue.len() / 2 - self.audio_queue_head) as i64
+    }
+
+    /// Align cursor/queue/decoder to `position_ms`.
+    /// Finds the first packet ending after the target,
+    /// warms the CELT decoder on up to
+    /// AUDIO_WARMUP_PACKETS packets before it
+    /// (decoded and discarded, so overlap-add /
+    /// post-filter / energy state is near-exact), and
+    /// arms OpusHead pre-skip + output gain at the
+    /// stream start.
+    fn audio_reset(&mut self, position_ms: i64) {
+        self.audio_queue.clear();
+        self.audio_queue_head = 0;
+        self.audio_cursor = position_ms.max(0) * SAMPLES_PER_MS;
+        self.audio_queue_start = self.audio_cursor;
+        self.audio_eof = false;
+        self.audio_error = None;
+        self.audio_skip = 0;
+        self.audio_gain = 1.0;
+        if let Some(head) = self.opus_head() {
+            // Output gain: Q8 dB -> linear 2^(dB/6.0206).
+            let db = head.output_gain_q8 as f32 / 256.0;
+            self.audio_gain = opus_celt_synth::exp2_f32(db / 6.020_6);
+            if position_ms <= 0 {
+                self.audio_skip = head.pre_skip as i64;
+            }
+        }
+        // First packet whose end is after the cursor.
+        let mut idx = self.webm.audio_frame_refs.len();
+        for (i, f) in self.webm.audio_frame_refs.iter().enumerate() {
+            let dur = opus::parse_packet(self.webm.frame_bytes(&self.data, f))
+                .map(|info| info.total_samples() as i64)
+                .unwrap_or(0);
+            if f.timestamp_ms * SAMPLES_PER_MS + dur > self.audio_cursor {
+                idx = i;
+                break;
+            }
+        }
+        self.audio_dec.reset();
+        let warm_start = idx.saturating_sub(AUDIO_WARMUP_PACKETS);
+        let mut scratch: Vec<f32> = Vec::new();
+        for i in warm_start..idx {
+            let f = self.webm.audio_frame_refs[i];
+            let packet: Vec<u8> = self.webm.frame_bytes(&self.data, &f).to_vec();
+            if let Ok(info) = opus::parse_packet(&packet) {
+                if info.mode == opus::Mode::CeltOnly {
+                    scratch.clear();
+                    let _ = self.audio_dec.decode_packet(&packet, &mut scratch);
+                }
+            }
+        }
+        self.audio_next_packet = idx;
+        self.audio_eof = idx >= self.webm.audio_frame_refs.len();
+        self.audio_started = true;
+    }
+
+    /// Decode packets until the queue covers
+    /// `end_sample` on the media timeline (or EOF /
+    /// decode error). Timeline gaps and SILK/hybrid
+    /// packets become counted silence of exactly the
+    /// right length; overlapping packets (lacing,
+    /// duplicate timestamps) are trimmed, never
+    /// double-played.
+    fn audio_ensure_until(&mut self, end_sample: i64) {
+        // Compact submitted frames occasionally.
+        if self.audio_queue_head > 48_000 {
+            let head = self.audio_queue_head;
+            self.audio_queue.drain(..head * 2);
+            self.audio_queue_head = 0;
+        }
+        while self.audio_queue_end() < end_sample
+            && self.audio_next_packet < self.webm.audio_frame_refs.len()
+        {
+            let f = self.webm.audio_frame_refs[self.audio_next_packet];
+            let packet: Vec<u8> = self.webm.frame_bytes(&self.data, &f).to_vec();
+            self.audio_next_packet += 1;
+            let info = match opus::parse_packet(&packet) {
+                Ok(i) => i,
+                Err(e) => {
+                    self.audio_error = Some(e);
+                    self.audio_eof = true;
+                    break;
+                }
+            };
+            let dur = info.total_samples() as i64;
+            let mut seg_start = f.timestamp_ms * SAMPLES_PER_MS;
+            // Decode to stereo f32 (mono duplicated).
+            let mut pcm: Vec<f32> = Vec::new();
+            match info.mode {
+                opus::Mode::CeltOnly => {
+                    self.audio_stats.celt_packets += 1;
+                    let mut raw: Vec<f32> = Vec::new();
+                    match self.audio_dec.decode_packet(&packet, &mut raw) {
+                        Ok(n) => {
+                            let ch = if info.stereo { 2 } else { 1 };
+                            pcm.reserve(n * 2);
+                            for s in 0..n {
+                                let l = raw.get(s * ch).copied().unwrap_or(0.0);
+                                let r = if ch == 2 {
+                                    raw.get(s * ch + 1).copied().unwrap_or(l)
+                                } else {
+                                    l
+                                };
+                                pcm.push(l);
+                                pcm.push(r);
+                            }
+                            // Decoder may return fewer samples
+                            // than the TOC promises only on a
+                            // malformed packet; pad to the
+                            // timeline length honestly.
+                            while (pcm.len() / 2) < dur as usize {
+                                pcm.push(0.0);
+                                pcm.push(0.0);
+                                self.audio_stats.silence_frames += 1;
+                            }
+                        }
+                        Err(e) => {
+                            self.audio_error = Some(e);
+                            self.audio_eof = true;
+                            break;
+                        }
+                    }
+                }
+                opus::Mode::SilkOnly => {
+                    self.audio_stats.silk_packets += 1;
+                    pcm = alloc::vec![0.0; (dur * 2) as usize];
+                    self.audio_stats.silence_frames += dur as u64;
+                }
+                opus::Mode::Hybrid => {
+                    self.audio_stats.hybrid_packets += 1;
+                    pcm = alloc::vec![0.0; (dur * 2) as usize];
+                    self.audio_stats.silence_frames += dur as u64;
+                }
+            }
+            // OpusHead pre-skip: encoder delay at the
+            // stream start is not part of the timeline.
+            if self.audio_skip > 0 {
+                let skip = self.audio_skip.min(dur);
+                seg_start += skip;
+                pcm.drain(..(skip as usize) * 2);
+                self.audio_skip -= skip;
+            }
+            let seg_frames = (pcm.len() / 2) as i64;
+            let queue_end = self.audio_queue_end();
+            if seg_start + seg_frames <= queue_end {
+                continue; // entirely already covered
+            }
+            if seg_start > queue_end {
+                let gap = seg_start - queue_end;
+                self.audio_queue
+                    .resize(self.audio_queue.len() + (gap as usize) * 2, 0.0);
+                self.audio_stats.silence_frames += gap as u64;
+            }
+            let trim = (self.audio_queue_end() - seg_start).max(0) as usize;
+            self.audio_queue.extend_from_slice(&pcm[trim * 2..]);
+        }
+        if self.audio_next_packet >= self.webm.audio_frame_refs.len() {
+            self.audio_eof = true;
+        }
+    }
+
+    /// A/V-sync submission decision for one player
+    /// tick. `sink_buffered_frames` is how much audio
+    /// the sink already holds unplayed. Returns the
+    /// next stereo i16 chunk to write to the sink
+    /// (possibly empty), already volume/mute/gain
+    /// applied. Pure over (position, sink state) so
+    /// the host test drives exactly this logic with a
+    /// fake sink.
+    ///
+    /// Policy: keep AUDIO_TARGET_BUFFER_MS queued
+    /// ahead of the video position; hold when the sink
+    /// holds over AUDIO_MAX_BUFFER_MS (audio clock
+    /// ahead — drift); drop and re-align when the
+    /// next audio is over AUDIO_DROP_LATE_MS behind
+    /// the picture; silence-pad underrun (counted)
+    /// rather than stall the timeline. At track EOF
+    /// returns what remains, then empty.
+    pub fn take_audio(&mut self, sink_buffered_frames: usize) -> Vec<i16> {
+        if self.state != PlayState::Playing || !self.has_opus_audio() {
+            return Vec::new();
+        }
+        if !self.audio_started {
+            let pos = self.position_ms;
+            self.audio_reset(pos);
+        }
+        let pos_sample = self.position_ms.max(0) * SAMPLES_PER_MS;
+        // Drop stale audio after a stall.
+        if self.audio_cursor < pos_sample - AUDIO_DROP_LATE_MS * SAMPLES_PER_MS {
+            self.audio_stats.dropped_frames +=
+                (pos_sample - self.audio_cursor) as u64;
+            self.audio_cursor = pos_sample;
+            if self.audio_queue_end() <= self.audio_cursor {
+                self.audio_queue.clear();
+                self.audio_queue_head = 0;
+                self.audio_queue_start = self.audio_cursor;
+            }
+        }
+        // Advance the queue head to the cursor.
+        if self.audio_queue_start < self.audio_cursor {
+            let adv = ((self.audio_cursor - self.audio_queue_start) as usize)
+                .min(self.audio_queue.len() / 2 - self.audio_queue_head);
+            self.audio_queue_head += adv;
+            self.audio_queue_start += adv as i64;
+            if self.audio_queue_start < self.audio_cursor {
+                // Queue exhausted before the cursor:
+                // re-base (ensure pads from here).
+                self.audio_queue.clear();
+                self.audio_queue_head = 0;
+                self.audio_queue_start = self.audio_cursor;
+            }
+        }
+        if sink_buffered_frames as i64 > AUDIO_MAX_BUFFER_MS * SAMPLES_PER_MS {
+            self.audio_stats.holds += 1;
+            return Vec::new();
+        }
+        let mut want = AUDIO_TARGET_BUFFER_MS * SAMPLES_PER_MS
+            - sink_buffered_frames as i64;
+        // Never submit past target ahead of the picture,
+        // however empty the sink claims to be.
+        want = want.min(
+            pos_sample + AUDIO_TARGET_BUFFER_MS * SAMPLES_PER_MS
+                - self.audio_cursor,
+        );
+        if want <= 0 {
+            return Vec::new();
+        }
+        self.audio_ensure_until(self.audio_cursor + want);
+        let avail = (self.audio_queue_end() - self.audio_cursor).max(0);
+        let take = want.min(avail);
+        let gain = if self.muted {
+            0.0
+        } else {
+            self.volume.clamp(0.0, 1.0) * self.audio_gain
+        };
+        let mut out: Vec<i16> = Vec::with_capacity((want * 2) as usize);
+        for i in 0..take as usize {
+            let base = (self.audio_queue_head + i) * 2;
+            for c in 0..2 {
+                let s = self.audio_queue.get(base + c).copied().unwrap_or(0.0)
+                    * gain;
+                out.push((s.clamp(-1.0, 1.0) * 32767.0) as i16);
+            }
+        }
+        self.audio_queue_head += take as usize;
+        self.audio_queue_start += take;
+        self.audio_cursor += take;
+        let mut submitted = take;
+        if take < want && !self.audio_eof {
+            // Underrun (decode error / missing data):
+            // pad silence so A/V sync survives; counted.
+            let pad = want - take;
+            out.resize(out.len() + (pad as usize) * 2, 0);
+            self.audio_stats.silence_frames += pad as u64;
+            self.audio_stats.underruns += 1;
+            self.audio_cursor += pad;
+            self.audio_queue_start = self.audio_cursor;
+            submitted += pad;
+        }
+        self.audio_stats.submitted_frames += submitted as u64;
+        out
+    }
+
+    /// One-line audio-sync status for serial logs.
+    pub fn audio_status_line(&self) -> alloc::string::String {
+        let s = &self.audio_stats;
+        alloc::format!(
+            "audio sub={} drop={} pad={} celt={} silk={} hybrid={} under={} holds={} flush={} cursor_ms={} eof={}{}",
+            s.submitted_frames,
+            s.dropped_frames,
+            s.silence_frames,
+            s.celt_packets,
+            s.silk_packets,
+            s.hybrid_packets,
+            s.underruns,
+            s.holds,
+            s.flushes,
+            self.audio_cursor / SAMPLES_PER_MS,
+            self.audio_eof,
+            match self.audio_error {
+                Some(e) => alloc::format!(" err={}", e),
+                None => alloc::string::String::new(),
+            },
+        )
     }
 
     /// Index of the last displayed frame at or before `ms`
@@ -345,6 +748,11 @@ impl VideoPlayer {
             self.decoder = vp8::Vp8Decoder::new();
             self.show_frame_at(0);
         }
+        if self.state != PlayState::Playing {
+            // (Re)start audio aligned to the position;
+            // the browser flushes any stale sink audio.
+            self.audio_flush();
+        }
         self.state = PlayState::Playing;
         self.last_tick = now_tick;
     }
@@ -352,6 +760,11 @@ impl VideoPlayer {
     pub fn pause(&mut self) {
         if self.state == PlayState::Playing {
             self.state = PlayState::Paused;
+            // Browser stops/flushes the sink; resume
+            // re-aligns audio to the paused position
+            // (the ~240 ms that was queued is dropped,
+            // not played late).
+            self.audio_flush();
         }
     }
 
@@ -375,6 +788,10 @@ impl VideoPlayer {
         if self.state == PlayState::Ended && self.position_ms < dur {
             self.state = PlayState::Paused;
         }
+        // Queued sink audio is from the old position:
+        // flush it; next chunk re-aligns (with decoder
+        // warmup) to the seek target.
+        self.audio_flush();
         self.show_frame_at(self.position_ms)
     }
 
@@ -399,9 +816,11 @@ impl VideoPlayer {
                 self.displayed = usize::MAX;
                 self.decoded_upto = usize::MAX;
                 self.decoder = vp8::Vp8Decoder::new();
+                self.audio_flush();
             } else {
                 self.position_ms = dur;
                 self.state = PlayState::Ended;
+                self.audio_flush();
             }
         }
         self.show_frame_at(self.position_ms)

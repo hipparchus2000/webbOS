@@ -27,6 +27,7 @@ pub mod opus_celt_alloc;
 pub mod opus_celt_rate;
 pub mod opus_celt_pvq;
 pub mod opus_celt_synth;
+pub mod opus_silk;
 pub mod video;
 
 use crate::println;
@@ -121,6 +122,23 @@ pub struct Browser {
     pub animations: Vec<AnimState>,
     /// <video> players on the current page (max 2).
     pub videos: Vec<VideoState>,
+    /// Slice 8: DOM path of the video owning the
+    /// non-blocking audio sink (first playing Opus
+    /// video; one sink, so a second video stays
+    /// silent), the player audio_generation the sink
+    /// was started for, frames the sink would not
+    /// accept yet, last audio log tick, and whether
+    /// sink start failed for this generation (no
+    /// per-tick retry spam; retried on next
+    /// play/seek).
+    video_audio_owner: Option<String>,
+    video_audio_generation: u64,
+    video_audio_pending: Vec<i16>,
+    video_audio_log_tick: u64,
+    video_audio_failed: bool,
+    /// Last seek-bar repaint tick (throttled: layout +
+    /// render every tick starves audio feeding).
+    video_repaint_tick: u64,
     /// Stage 77: decoded-image budget spent on this page
     /// (count + pixels), shared by the initial load and the
     /// post-load sweep for JS-added images so a timer cannot
@@ -195,6 +213,12 @@ impl Browser {
             render_context,
             animations: Vec::new(),
             videos: Vec::new(),
+            video_audio_owner: None,
+            video_audio_generation: 0,
+            video_audio_pending: Vec::new(),
+            video_audio_log_tick: 0,
+            video_audio_failed: false,
+            video_repaint_tick: 0,
             img_count: 0,
             img_pixels: 0,
             a11y_focus: None,
@@ -277,8 +301,14 @@ impl Browser {
                 self.js = None;
                 self.animations.clear();
                 self.videos.clear();
+                if self.video_audio_owner.is_some() {
+                    crate::drivers::audio::stream_stop();
+                    self.video_audio_owner = None;
+                    self.video_audio_pending.clear();
+                }
                 self.img_count = 0;
                 self.img_pixels = 0;
+                layout::clear_background_images();
                 let document = html::parse(&content)?;
                 println!("[browser] navigate: parsed OK");
                 let document = Arc::new(Mutex::new(document));
@@ -716,10 +746,112 @@ impl Browser {
         }
     }
 
+    /// Fetch external CSS background/content images
+    /// (url(...) in stylesheets and style attributes) the
+    /// way <img> images are fetched, registering each under
+    /// its written URL for layout to paint. Same caps as
+    /// <img> (shared counters). Returns whether any image
+    /// was newly loaded (caller re-layouts/renders).
+    fn load_background_images(&mut self) -> bool {
+        let Some(doc_rc) = self.document.clone() else {
+            return false;
+        };
+        // (written url, base url) pairs, deduplicated by
+        // written url (the registry key).
+        let mut wanted: Vec<(String, String)> = Vec::new();
+        {
+            let doc = doc_rc.lock();
+            for sheet in &doc.stylesheets {
+                let base = match &sheet.href {
+                    Some(href) => resolve_url(&self.current_url, href),
+                    None => self.current_url.clone(),
+                };
+                for url in layout::extract_css_urls(&sheet.content) {
+                    if !wanted.iter().any(|(u, _)| *u == url) {
+                        wanted.push((url, base.clone()));
+                    }
+                }
+            }
+            fn scan(elem: &html::Element, base: &str,
+                    wanted: &mut Vec<(String, String)>) {
+                if let Some(style) = elem.get_attr("style") {
+                    for url in layout::extract_css_urls(style) {
+                        if !wanted.iter().any(|(u, _)| *u == url) {
+                            wanted.push((url, String::from(base)));
+                        }
+                    }
+                }
+                if elem.tag == "style" {
+                    for child in &elem.children {
+                        if let html::Node::Text(t) = child {
+                            for url in layout::extract_css_urls(t) {
+                                if !wanted.iter().any(|(u, _)| *u == url) {
+                                    wanted.push((url, String::from(base)));
+                                }
+                            }
+                        }
+                    }
+                }
+                for child in &elem.children {
+                    if let html::Node::Element(e) = child {
+                        scan(e, base, wanted);
+                    }
+                }
+            }
+            scan(&doc.root, &self.current_url.clone(), &mut wanted);
+        }
+        let mut changed = false;
+        for (written, base) in wanted {
+            if layout::background_image_attempted(&written) {
+                continue;
+            }
+            // @font-face and media sources are not images;
+            // do not fetch them as such (and do not record
+            // an attempt, so a later real use still loads).
+            let lower = written.to_ascii_lowercase();
+            if [".woff", ".woff2", ".ttf", ".otf", ".eot",
+                ".mp4", ".webm", ".mp3", ".ogg", ".wav"]
+                .iter().any(|ext| lower.ends_with(ext))
+            {
+                continue;
+            }
+            if self.img_count >= 32 {
+                layout::register_background_image(&written, None);
+                continue;
+            }
+            let resolved = resolve_url(&base, &written);
+            let bytes = Url::parse(&resolved)
+                .and_then(|u| self.fetch(&u)).ok();
+            let image = bytes
+                .and_then(|b| image::decode(&b).ok())
+                .and_then(|img| {
+                    let pixels = (img.width as usize)
+                        * (img.height as usize);
+                    if self.img_pixels + pixels > 2_097_152 {
+                        None
+                    } else {
+                        self.img_pixels += pixels;
+                        self.img_count += 1;
+                        println!(
+                            "[browser] bg image decoded {}x{} src={}",
+                            img.width, img.height, resolved
+                        );
+                        Some(Arc::new(img))
+                    }
+                });
+            if image.is_some() {
+                changed = true;
+            }
+            layout::register_background_image(&written, image);
+        }
+        changed
+    }
+
     fn load_new_images(&mut self) -> bool {
         if !self.config.images_enabled {
             return false;
         }
+        let bg_changed = self.load_background_images();
         let Some(doc_rc) = self.document.clone() else {
             return false;
         };
@@ -871,7 +1003,7 @@ impl Browser {
                 }
             }
         }
-        changed
+        changed || bg_changed
     }
 
     /// Stage 76: swap in the next frame of every animated
@@ -1073,7 +1205,7 @@ impl Browser {
                     p.state() == video::PlayState::Ended,
                     p.muted,
                     p.volume,
-                    p.audio_codec().is_some(),
+                    p.audio_codec().map(|c| c == "A_OPUS"),
                 )
             })
             .collect();
@@ -1095,10 +1227,10 @@ impl Browser {
                 (pos_ms / 1000) % 60,
                 dur_ms / 60000,
                 (dur_ms / 1000) % 60,
-                if has_audio {
-                    "  (silent: audio track not decoded yet)"
-                } else {
-                    ""
+                match has_audio {
+                    Some(true) => "  (Opus audio)",
+                    Some(false) => "  (silent: audio codec not decoded yet)",
+                    None => "",
                 }
             );
             overlays.insert(
@@ -1114,12 +1246,126 @@ impl Browser {
         render::set_video_overlays(overlays);
     }
 
+    /// Slice 8: feed the non-blocking audio sink from
+    /// the first playing, unmuted Opus video. The
+    /// player's `take_audio` makes the A/V-sync
+    /// decision (target buffer / hold / drop / pad);
+    /// this only owns the sink lifecycle: start on
+    /// play, flush+restart when the player's
+    /// audio_generation changes (seek/loop), stop on
+    /// pause/end/mute/navigation. If no sink exists
+    /// (e.g. USB-only audio), playback stays silent
+    /// and says so once per generation.
+    fn poll_video_audio(&mut self, now: u64) {
+        use crate::drivers::audio;
+        let want = self
+            .videos
+            .iter()
+            .find(|v| {
+                !v.player.is_paused()
+                    && v.player.has_opus_audio()
+                    && !v.player.muted
+            })
+            .map(|v| (v.path.clone(), v.player.audio_generation));
+        let Some((path, generation)) = want else {
+            if self.video_audio_owner.is_some() {
+                let stats = self
+                    .videos
+                    .iter()
+                    .find(|v| {
+                        Some(v.path.as_str())
+                            == self.video_audio_owner.as_deref()
+                    })
+                    .map(|v| v.player.audio_status_line())
+                    .unwrap_or_default();
+                audio::stream_stop();
+                println!("[browser] video audio stopped {}", stats);
+                self.video_audio_owner = None;
+                self.video_audio_pending.clear();
+                self.video_audio_failed = false;
+            }
+            return;
+        };
+        if self.video_audio_failed
+            && self.video_audio_owner.as_deref() == Some(path.as_str())
+            && self.video_audio_generation == generation
+        {
+            return; // already reported; retry next generation
+        }
+        if self.video_audio_owner.as_deref() != Some(path.as_str())
+            || self.video_audio_generation != generation
+            || !audio::stream_active()
+        {
+            match audio::stream_start() {
+                Ok(backend) => {
+                    let status = self
+                        .videos
+                        .iter()
+                        .find(|v| v.path == path)
+                        .map(|v| v.player.status_line())
+                        .unwrap_or_default();
+                    println!(
+                        "[browser] video audio start backend={} {}",
+                        backend, status
+                    );
+                    self.video_audio_failed = false;
+                }
+                Err(e) => {
+                    println!("[browser] video audio silent: {}", e);
+                    self.video_audio_failed = true;
+                }
+            }
+            self.video_audio_owner = Some(path.clone());
+            self.video_audio_generation = generation;
+            self.video_audio_pending.clear();
+            self.video_audio_log_tick = now;
+            if self.video_audio_failed {
+                return;
+            }
+        }
+        // Frames the sink would not accept last tick go
+        // first; only take a new chunk once they are in.
+        if !self.video_audio_pending.is_empty() {
+            let written = audio::stream_write(&self.video_audio_pending);
+            self.video_audio_pending.drain(..written * 2);
+            if !self.video_audio_pending.is_empty() {
+                return;
+            }
+        }
+        let buffered = audio::stream_buffered_frames();
+        let chunk = self
+            .videos
+            .iter_mut()
+            .find(|v| v.path == path)
+            .map(|v| v.player.take_audio(buffered))
+            .unwrap_or_default();
+        if !chunk.is_empty() {
+            let written = audio::stream_write(&chunk);
+            if written * 2 < chunk.len() {
+                self.video_audio_pending = chunk[written * 2..].to_vec();
+            }
+        }
+        if now.wrapping_sub(self.video_audio_log_tick) >= 2000 {
+            self.video_audio_log_tick = now;
+            if let Some(v) = self.videos.iter().find(|v| v.path == path) {
+                println!(
+                    "[browser] video audio pos={}ms buffered={} sink_played={} {}",
+                    v.player.position_ms(),
+                    audio::stream_buffered_frames(),
+                    audio::stream_played_frames(),
+                    v.player.audio_status_line()
+                );
+            }
+        }
+    }
+
     /// Advance playing videos; swap in new key frames.
     fn poll_videos(&mut self) -> bool {
+        let now = crate::drivers::timer::ticks();
         if self.videos.is_empty() {
+            self.poll_video_audio(now);
             return false;
         }
-        let now = crate::drivers::timer::ticks();
         let Some(doc_rc) = self.document.clone() else {
             return false;
         };
@@ -1171,12 +1417,19 @@ impl Browser {
                     v.player.status_line()
                 );
                 changed = true;
-            } else if was_playing {
-                // Position/seek bar moves even between key
-                // frames: repaint so controls stay honest.
+            } else if was_playing
+                && now.wrapping_sub(self.video_repaint_tick) >= 200
+            {
+                // Position/seek bar moves even between
+                // frames: repaint so controls stay honest,
+                // throttled to 5 Hz — a full layout+render
+                // every tick starves the audio sink feed
+                // (slice 8) and frame decode alike.
+                self.video_repaint_tick = now;
                 changed = true;
             }
         }
+        self.poll_video_audio(now);
         if changed {
             self.sync_video_props();
         }

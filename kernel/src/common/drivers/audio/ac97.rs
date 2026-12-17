@@ -76,7 +76,18 @@ pub struct Ac97 {
     bdl_phys: u64,
     /// BDL virtual base.
     bdl_virt: u64,
+    /// Non-blocking stream state (slice 8): cyclic
+    /// 32-page ring refilled from the browser tick.
+    /// Logical frame counts since stream start.
+    stream_ring: Option<PageRing>,
+    stream_written: u64,
+    stream_consumed_pages: u64,
+    stream_prev_civ: usize,
+    stream_underrun_frames: u64,
 }
+
+/// AC97 stream ring pages (BDL max).
+const AC97_STREAM_RING: usize = 32;
 
 impl Ac97 {
     /// Probe and initialise the controller + codec.
@@ -122,6 +133,11 @@ impl Ac97 {
             codec_id: ((vendor as u32) << 16) | device as u32,
             bdl_phys,
             bdl_virt: bdl_virt as u64,
+            stream_ring: None,
+            stream_written: 0,
+            stream_consumed_pages: 0,
+            stream_prev_civ: 0,
+            stream_underrun_frames: 0,
         })
     }
 
@@ -286,6 +302,147 @@ impl Ac97 {
         println!("[ac97] stream done: consumed {} / {} pages, civ {}, sr {:#06x}, timeout {}",
             consumed, total_pages, civ, sr, timed_out);
         Ok(Ac97PlayReport { frames, civ, sr, picb, timed_out })
+    }
+
+    // ---- Non-blocking stream (slice 8) ----
+    // Same cyclic BDL ring as play_stream, stateful:
+    // start once, browser tick writes as CIV frees
+    // pages. LVI is kept on the most recently written
+    // page so the channel keeps cycling (classic AC97
+    // streaming, as in play_stream); if CIV catches
+    // LVI and the channel halts (DCH), the next write
+    // restarts it. Played estimate: consumed pages
+    // plus progress within the current page from PICB
+    // (samples remaining). Underrun (playhead laps
+    // writer through silence) fast-forwards the
+    // writer, counted, like the HDA stream.
+
+    fn stream_poll_consumed(&mut self) {
+        if self.stream_ring.is_none() {
+            return;
+        }
+        let bm = self.nabmbar + BM_PCM_OUT;
+        let civ = (PortIo::inb(bm + BM_CIV) as usize) % AC97_STREAM_RING;
+        let steps = (civ + AC97_STREAM_RING - self.stream_prev_civ)
+            % AC97_STREAM_RING;
+        self.stream_consumed_pages += steps as u64;
+        self.stream_prev_civ = civ;
+    }
+
+    fn stream_played_est(&mut self) -> u64 {
+        self.stream_poll_consumed();
+        let bm = self.nabmbar + BM_PCM_OUT;
+        let picb = PortIo::inw(bm + BM_PICB) as u64; // samples left
+        let page_frames = (PAGE_BYTES / 4) as u64;
+        let in_page = page_frames.saturating_sub(picb / 2).min(page_frames);
+        self.stream_consumed_pages * page_frames + in_page
+    }
+
+    pub fn stream_active(&self) -> bool {
+        self.stream_ring.is_some()
+    }
+
+    pub fn stream_start(&mut self) -> Result<(), &'static str> {
+        self.stream_stop();
+        let ring = PageRing::new(AC97_STREAM_RING)
+            .ok_or("AC97 stream ring alloc failed")?;
+        ring.zero();
+        for i in 0..AC97_STREAM_RING {
+            unsafe {
+                let p = (self.bdl_virt as usize + i * 8) as *mut u32;
+                core::ptr::write_volatile(p, ring.phys(i) as u32);
+                core::ptr::write_volatile(p.add(1), (PAGE_BYTES / 2) as u32);
+            }
+        }
+        let bm = self.nabmbar + BM_PCM_OUT;
+        PortIo::outb(bm + BM_CR, CR_RESET);
+        timer::sleep_ms(5);
+        PortIo::outb(bm + BM_CR, 0);
+        PortIo::outl(bm + BM_BDBAR, self.bdl_phys as u32);
+        PortIo::outb(bm + BM_LVI, (AC97_STREAM_RING - 1) as u8);
+        PortIo::outw(bm + BM_SR, 0xFFFF);
+        self.stream_ring = Some(ring);
+        self.stream_written = 0;
+        self.stream_consumed_pages = 0;
+        self.stream_prev_civ = 0;
+        self.stream_underrun_frames = 0;
+        PortIo::outb(bm + BM_CR, CR_RUN | CR_LVBIE | CR_IOCE);
+        println!("[ac97] stream started ({} pages, {} ms ring)",
+            AC97_STREAM_RING, AC97_STREAM_RING * PAGE_BYTES / 4 / 48);
+        Ok(())
+    }
+
+    pub fn stream_played_frames(&mut self) -> u64 {
+        if self.stream_ring.is_none() {
+            return 0;
+        }
+        self.stream_played_est()
+    }
+
+    pub fn stream_buffered_frames(&mut self) -> usize {
+        if self.stream_ring.is_none() {
+            return 0;
+        }
+        let played = self.stream_played_est();
+        self.stream_written.saturating_sub(played) as usize
+    }
+
+    pub fn stream_underrun_frames(&self) -> u64 {
+        self.stream_underrun_frames
+    }
+
+    /// Write up to `stereo.len()/2` frames; returns
+    /// frames accepted. Two-page guard ahead of the
+    /// playhead (CIV can run ahead of QEMU's fetch —
+    /// the play_stream lesson).
+    pub fn stream_write(&mut self, stereo: &[i16]) -> usize {
+        if self.stream_ring.is_none() {
+            return 0;
+        }
+        let played = self.stream_played_est();
+        if played > self.stream_written {
+            self.stream_underrun_frames += played - self.stream_written;
+            self.stream_written = played;
+        }
+        let ring_frames = (AC97_STREAM_RING * PAGE_BYTES / 4) as u64;
+        let guard = 2 * (PAGE_BYTES / 4) as u64;
+        let buffered = self.stream_written - played;
+        let writable = ring_frames
+            .saturating_sub(buffered)
+            .saturating_sub(guard) as usize;
+        let accept = writable.min(stereo.len() / 2);
+        if accept == 0 {
+            return 0;
+        }
+        if let Some(ring) = &self.stream_ring {
+            ring.write_frames(self.stream_written, &stereo[..accept * 2]);
+        }
+        self.stream_written += accept as u64;
+        // Keep LVI on the most recently written page so
+        // the ring keeps cycling; restart if halted.
+        let bm = self.nabmbar + BM_PCM_OUT;
+        let page_frames = (PAGE_BYTES / 4) as u64;
+        let last_page = ((self.stream_written - 1) / page_frames)
+            as usize
+            % AC97_STREAM_RING;
+        PortIo::outb(bm + BM_LVI, last_page as u8);
+        let sr = PortIo::inw(bm + BM_SR);
+        if sr & SR_DCH != 0 {
+            PortIo::outw(bm + BM_SR, 0xFFFF);
+            PortIo::outb(bm + BM_CR, CR_RUN | CR_LVBIE | CR_IOCE);
+        }
+        accept
+    }
+
+    pub fn stream_stop(&mut self) {
+        if self.stream_ring.is_some() {
+            let played = self.stream_played_est();
+            PortIo::outb(self.nabmbar + BM_PCM_OUT + BM_CR, 0);
+            println!("[ac97] stream stopped written={} played~{} underrun={}",
+                self.stream_written, played,
+                self.stream_underrun_frames);
+            self.stream_ring = None;
+        }
     }
 
     pub fn codec_id(&self) -> u32 {

@@ -6,7 +6,7 @@ read Photos/system files, contact LAN/SMTP or silently send mail;
 store dangerous permissions prompt and can be granted/revoked;
 storage is partitioned per app.
 """
-import os, subprocess, sys
+import os, re, subprocess, sys
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 WORK = os.path.join(REPO, "target", "permissions-test")
 sys.path.insert(0, os.path.join(REPO, "scripts"))
@@ -42,7 +42,7 @@ def main():
     try:
         print("login:", login(vm), flush=True)
         steps = [
-            ("platformtest", "[permissiontest]"),
+            ("platformtest", "[permissiontest] 33 passed, 0 failed"),
             # First-party Writer: identity, documents, private data, no prompt.
             ("navigate file:///WRITE.HTM", "Navigated to"),
             ("browser eval LenaOS.identity().appId", "org.lenaos.writer"),
@@ -70,7 +70,7 @@ def main():
             ("browser eval LenaOS.identity().tier", "store"),
             ("browser eval LenaOS.requestPermission('notifications')", "eval => false"),
             ("permissions prompts", "Pomodoro"),
-            ("permissions approve 3 always", "always"),
+            ("APPROVE_POMODORO", None),
             ("browser eval LenaOS.hasPermission('notifications')", "eval => true"),
             ("permissions revoke pomodoro notifications", "revoked"),
             ("browser eval LenaOS.hasPermission('notifications')", "eval => false"),
@@ -78,6 +78,15 @@ def main():
             ("store remove pomodoro", "removed pomodoro"),
         ]
         for cmd, wait in steps:
+            if cmd == "APPROVE_POMODORO":
+                # Prompt ids are not fixed: sandbox-prompt checks in
+                # platformtest and the sideloaded page's blocked
+                # photo read queue prompts too. Parse Pomodoro's id
+                # from the serial log instead of assuming a number.
+                text = vm.buf.decode(errors="replace")
+                m = re.findall(r"PROMPT #(\d+): Pomodoro", text)
+                cmd = f"permissions approve {m[-1]} always" if m else "permissions prompts"
+                wait = "always"
             if wait is None:
                 cmd = "browser eval (localStorage.setItem('k','writer'),'set')"
                 wait = "set"

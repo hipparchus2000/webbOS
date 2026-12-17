@@ -150,6 +150,35 @@ impl PageRing {
         }
     }
 
+    /// Write stereo frames at logical frame offset
+    /// `start_frame` in the cyclic ring (slice 8
+    /// non-blocking stream): wraps across pages. The
+    /// caller guarantees the target region is not the
+    /// page the DMA playhead is currently reading
+    /// (guard page in the stream writers).
+    pub fn write_frames(&self, start_frame: u64, stereo: &[i16]) {
+        let frames_per_page = (PAGE_BYTES / 4) as u64;
+        let total_frames = frames_per_page * self.virt.len() as u64;
+        for (i, pair) in stereo.chunks_exact(2).enumerate() {
+            let logical = (start_frame + i as u64) % total_frames;
+            let slot = (logical / frames_per_page) as usize;
+            let within = (logical % frames_per_page) as usize;
+            let dst = self.virt[slot] as *mut i16;
+            unsafe {
+                core::ptr::write_volatile(dst.add(within * 2), pair[0]);
+                core::ptr::write_volatile(dst.add(within * 2 + 1), pair[1]);
+            }
+        }
+    }
+
+    /// Zero the whole ring (stream start: silence
+    /// until the first real frames are written).
+    pub fn zero(&self) {
+        for &v in &self.virt {
+            unsafe { core::ptr::write_bytes(v as *mut u8, 0, PAGE_BYTES) };
+        }
+    }
+
     /// Copy ring page `slot` out as stereo samples (capture path).
     pub fn copy_out(&self, slot: usize, out: &mut [i16]) {
         let src = self.virt[slot] as *const i16;
@@ -284,6 +313,7 @@ struct AudioState {
     hda_err: Option<&'static str>,
     ac97: Option<ac97::Ac97>,
     ac97_err: Option<&'static str>,
+    stream_backend: Option<StreamBackend>,
 }
 
 impl AudioState {
@@ -294,6 +324,7 @@ impl AudioState {
             hda_err: None,
             ac97: None,
             ac97_err: None,
+            stream_backend: None,
         }
     }
 }
@@ -460,6 +491,9 @@ fn play_tone(state: &mut AudioState, freq_hz: u32, dur_ms: u32, backend: &str) -
 fn play_pcm_locked(state: &mut AudioState, mono: &[i16], rate: u32, backend: &str, tag: &str)
     -> Result<&'static str, &'static str>
 {
+    // One sink owner: a blocking play pre-empts any
+    // non-blocking stream (WebM audio).
+    stream_stop_locked(state);
     let stereo = pcm::resample_to_stereo48(mono, rate);
     let frames = stereo.len() / 2;
     let try_hda = backend == "hda" || backend == "auto";
@@ -554,6 +588,128 @@ fn play_pcm_locked(state: &mut AudioState, mono: &[i16], rate: u32, backend: &st
     }
     let _ = frames;
     Err("no usable audio device")
+}
+
+
+// ---- Non-blocking stream sink (slice 8) ----
+// For WebM A/V sync: the browser tick writes stereo
+// 48 kHz frames as the DMA ring frees space, instead
+// of blocking in play_stream for a whole buffer.
+// HDA first, AC97 fallback, matching play_pcm. USB
+// (UAC) has no non-blocking path yet, so on a Pi-only
+// audio setup stream_start fails honestly and video
+// stays silent there until UAC streaming lands.
+// One stream owner at a time: blocking play_pcm
+// stops any active stream first.
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StreamBackend {
+    Hda,
+    Ac97,
+}
+
+fn stream_stop_locked(state: &mut AudioState) {
+    if let Some(h) = state.hda.as_mut() {
+        h.stream_stop();
+    }
+    if let Some(a) = state.ac97.as_mut() {
+        a.stream_stop();
+    }
+    state.stream_backend = None;
+}
+
+/// Start the non-blocking sink. Returns the backend.
+pub fn stream_start() -> Result<&'static str, &'static str> {
+    let mut state = STATE.lock();
+    if !state.probed {
+        probe_locked(&mut state);
+    }
+    stream_stop_locked(&mut state);
+    if let Some(h) = state.hda.as_mut() {
+        match h.stream_start() {
+            Ok(()) => {
+                state.stream_backend = Some(StreamBackend::Hda);
+                return Ok("hda");
+            }
+            Err(e) => println!("[audio] stream hda FAILED: {}", e),
+        }
+    }
+    if let Some(a) = state.ac97.as_mut() {
+        match a.stream_start() {
+            Ok(()) => {
+                state.stream_backend = Some(StreamBackend::Ac97);
+                return Ok("ac97");
+            }
+            Err(e) => println!("[audio] stream ac97 FAILED: {}", e),
+        }
+    }
+    Err("no non-blocking audio sink (HDA/AC97 absent; USB streaming not built yet)")
+}
+
+/// Write stereo 48 kHz frames; returns frames accepted
+/// (0 when the ring is full or no stream is active).
+pub fn stream_write(stereo: &[i16]) -> usize {
+    let mut state = STATE.lock();
+    match state.stream_backend {
+        Some(StreamBackend::Hda) => state
+            .hda
+            .as_mut()
+            .map(|h| h.stream_write(stereo))
+            .unwrap_or(0),
+        Some(StreamBackend::Ac97) => state
+            .ac97
+            .as_mut()
+            .map(|a| a.stream_write(stereo))
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// Frames in the sink ring not yet consumed by DMA.
+pub fn stream_buffered_frames() -> usize {
+    let mut state = STATE.lock();
+    match state.stream_backend {
+        Some(StreamBackend::Hda) => state
+            .hda
+            .as_mut()
+            .map(|h| h.stream_buffered_frames())
+            .unwrap_or(0),
+        Some(StreamBackend::Ac97) => state
+            .ac97
+            .as_mut()
+            .map(|a| a.stream_buffered_frames())
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+/// Frames DMA has consumed since stream start.
+pub fn stream_played_frames() -> u64 {
+    let mut state = STATE.lock();
+    match state.stream_backend {
+        Some(StreamBackend::Hda) => state
+            .hda
+            .as_mut()
+            .map(|h| h.stream_played_frames())
+            .unwrap_or(0),
+        Some(StreamBackend::Ac97) => state
+            .ac97
+            .as_mut()
+            .map(|a| a.stream_played_frames())
+            .unwrap_or(0),
+        None => 0,
+    }
+}
+
+pub fn stream_active() -> bool {
+    STATE.lock().stream_backend.is_some()
+}
+
+/// Stop/flush the sink (pause/seek/end): queued audio
+/// is discarded, not played out.
+pub fn stream_stop() {
+    let mut state = STATE.lock();
+    stream_stop_locked(&mut state);
 }
 
 /// Public `play_pcm` for other subsystems (voice loop): probe if

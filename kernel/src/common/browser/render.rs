@@ -2610,7 +2610,17 @@ fn paint_text_box(
         let lh = b.styles.line_height_factor
             .map(|f| font_size * f)
             .unwrap_or(font_size);
-        let gy = text_y + ((lh - font_size) / 2.0) as i32;
+        // A decorated inline box's border box is the content
+        // area (font-size tall): the em square fills it,
+        // whatever the line-height. A text atom's box is the
+        // line-height, so the square centres in it. Mixing
+        // the two offsets the glyph from its background by
+        // the half-leading (vertical-align-negative-leading-001).
+        let gy = if b.inline_decorated {
+            y + ((b.border.top + b.padding.top) * scale.1) as i32
+        } else {
+            text_y + ((lh - font_size) / 2.0) as i32
+        };
         let mut gx = text_x as f32 + frac_x;
         for ch in display.chars() {
             if ch != ' ' {

@@ -191,5 +191,120 @@ fn main() {
     player.poll(tick + 5000);
     assert_eq!(player.position_ms(), pos, "paused position frozen");
     println!("pause PASS pos={}", pos);
+
+    // ---- A/V sync (slice 8): fake sink simulation ----
+    // Only when the fixture carries an Opus track.
+    if player.has_opus_audio() {
+        let mut checks = 0u32;
+        // Restart from 0 and simulate a sink draining at
+        // exactly 48 frames/ms, ticked every 10 ms.
+        player.seek_ms(0, tick);
+        let gen0 = player.audio_generation;
+        player.play(tick);
+        assert!(player.audio_generation > gen0, "play flushes audio");
+        checks += 1;
+        let mut buffered: i64 = 0; // frames in fake sink
+        let mut submitted: i64 = 0;
+        let mut energy: f64 = 0.0;
+        let mut t = tick;
+        let dur = player.duration_ms() as i64;
+        while player.position_ms() < dur - 20 && t < tick + 60_000 {
+            t += 10;
+            player.poll(t);
+            buffered = (buffered - 480).max(0); // 10 ms drain
+            let chunk = player.take_audio(buffered as usize);
+            assert_eq!(chunk.len() % 2, 0, "stereo chunk");
+            buffered += (chunk.len() / 2) as i64;
+            submitted += (chunk.len() / 2) as i64;
+            energy += chunk.iter().map(|&s| (s as f64) * (s as f64)).sum::<f64>();
+            // Sink never over-filled beyond target + one tick.
+            assert!(buffered <= 240 * 48 + 480, "buffered {} over target", buffered);
+            checks += 1;
+        }
+        let expect = dur * 48;
+        println!(
+            "avsync submitted={} expect~{} buffered={} {}",
+            submitted,
+            expect,
+            buffered,
+            player.audio_status_line()
+        );
+        // Submitted covers the timeline up to ~position+target
+        // (minus pre-skip): within 300 ms of duration.
+        assert!(
+            (submitted - expect).abs() < 300 * 48,
+            "submitted {} vs duration frames {}",
+            submitted,
+            expect
+        );
+        checks += 1;
+        let rms = (energy / (submitted.max(1) * 2) as f64).sqrt();
+        println!("avsync rms={:.1}", rms);
+        assert!(rms > 100.0, "CELT audio is not silence, rms {}", rms);
+        checks += 1;
+        assert_eq!(player.audio_stats.dropped_frames, 0, "no drops in steady play");
+        checks += 1;
+
+        // Over-buffered sink: hold, submit nothing.
+        let holds0 = player.audio_stats.holds;
+        let chunk = player.take_audio(500 * 48);
+        assert!(chunk.is_empty(), "hold when sink over-buffered");
+        assert_eq!(player.audio_stats.holds, holds0 + 1);
+        checks += 2;
+
+        // Stall: jump position 1 s ahead without taking
+        // audio; next chunk drops stale audio and
+        // re-aligns instead of playing it late.
+        player.seek_ms(0, t);
+        player.play(t);
+        let _ = player.take_audio(0);
+        player.poll(t + 1000);
+        let drops0 = player.audio_stats.dropped_frames;
+        let chunk = player.take_audio(0);
+        assert!(!chunk.is_empty(), "chunk after stall");
+        assert!(
+            player.audio_stats.dropped_frames > drops0 + 500 * 48,
+            "stall drops stale audio: {} -> {}",
+            drops0,
+            player.audio_stats.dropped_frames
+        );
+        checks += 2;
+
+        // Pause: no audio submitted; generation bumps so
+        // the browser flushes the sink.
+        let gen1 = player.audio_generation;
+        player.pause();
+        assert!(player.audio_generation > gen1, "pause flushes audio");
+        assert!(player.take_audio(0).is_empty(), "no audio while paused");
+        checks += 2;
+
+        // Seek while paused, then play: audio aligns to
+        // the seek target (cursor near target+target buf).
+        let target = (dur / 2).max(0);
+        player.seek_ms(target, t);
+        player.play(t);
+        let chunk = player.take_audio(0);
+        assert!(!chunk.is_empty(), "audio after seek+play");
+        assert!(
+            player
+                .audio_status_line()
+                .contains(&format!("cursor_ms={}", target + 240)),
+            "cursor aligned to seek+buffer: {}",
+            player.audio_status_line()
+        );
+        checks += 2;
+
+        // Muted: timeline still advances, samples silent.
+        player.muted = true;
+        player.poll(t + 100);
+        let chunk = player.take_audio(0);
+        assert!(chunk.iter().all(|&s| s == 0), "muted chunk silent");
+        player.muted = false;
+        checks += 1;
+
+        println!("avsync PASS checks={} {}", checks, player.audio_status_line());
+    } else {
+        println!("avsync SKIP (no opus track in fixture)");
+    }
     println!("ALL PASS");
 }

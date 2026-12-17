@@ -1,6 +1,6 @@
 # LenaOS TODO — open work
 
-**Last updated:** 16 Dec 2026
+**Last updated:** 17 Dec 2026
 
 Status, features, standards and test evidence live in
 [The LenaOS Book](docs/book/THE-LENAOS-BOOK.md) (single source
@@ -22,11 +22,16 @@ time.
 - In-tree TLS 1.3 with the Mozilla root store, wired into
   the browser; no silent HTTP fallback.
 - LBA48 + exFAT (to 2 TiB) and ext4 second drive at `/linux`.
-- Browser CSS sprints 1–21 merged, sprint 22 on the
-  `css-s22` branch: CSS2 397/416 (95.4%),
-  flexbox 993/1013 (98.0%), dom/nodes 5162/5638 (91.6%),
-  css-grid 555/1837 (30.2%, first baseline 496/1837) —
-  17 Dec 2026 measurements.
+- Browser CSS sprints 1-26 merged (s25b because `css-s25`
+  was occupied by a parallel s23-based line, still to
+  reconcile) plus the CSS2-toward-Chrome slice: CSS2
+  401/416 (96.4%) on that slice, flexbox 993/1013
+  (98.0%), dom/nodes 5158/5626 (91.7%), css-grid
+  1131/1837 (61.6%, first baseline 496/1837) at sprint
+  26 — 17 Dec 2026 measurements; combined tree to be
+  re-measured. Detail:
+  `tests/browser-compliance/CLUSTERS-CSS-S26.md` and
+  `tests/browser-compliance/CLUSTERS-CSS2-CHROME.md`.
 - Office suite vs LibreOffice (16 Dec estimates): Writer
   ~92%, Calc ~90%, Impress ~85%, Draw ~85%, Math ~75%,
   Base ~75%.
@@ -53,17 +58,32 @@ time.
 - [ ] **Math ODF check** — Math export still awaits a check
   in real LibreOffice Math. (Base has no ODB; CSV is the
   door. Microsoft formats are not wanted.)
-- [ ] **Browser compliance, continuing** — more CSS sprints
-  against the ranked WPT clusters. WebAssembly execution
-  deferred (parser exists).
+- [ ] **Browser compliance, continuing** — Jeff set the
+  target on 17 Dec 2026: Chrome performance / conformance,
+  keep going until LenaOS matches Chrome. CSS2 goal
+  discussed the same day: 98% (408/416; at 401/416 on the
+  unmerged `css2-chrome` branch, seven passes short, the
+  remaining 15 failures mostly blocked on webfont metrics,
+  paged fragmentation and nested iframe painting). More
+  CSS sprints against the ranked WPT clusters.
+  WebAssembly execution deferred (parser exists).
 - [ ] **Model calibration on hardware** — entropy/retrieval
   thresholds are set from emulation; recalibrate on the
   real model on real hardware.
 - [ ] **Video limits** — VP8 decode is software on the
   browser tick (large frames/long seeks can drop display
-  frames); WebM playback is still silent (no audio
-  sink / A/V sync in the player tick yet), but CELT
-  PCM now decodes: Opus packets are
+  frames); WebM CELT audio is now audible (slice 8:
+  player A/V sync + non-blocking HDA/AC97 sink, below),
+  but playback is decode-bound in QEMU TCG (VP8 + CELT
+  IMDCT on one tick; sync drops stale audio, counted,
+  rather than playing it late — sustained realtime at
+  320x240 not achieved in emulation, real hardware
+  untested; USB/UAC has no non-blocking sink yet, so
+  Pi-only audio stays silent, and a sideloaded page
+  cannot read a same-directory file asset under
+  app-permissions, so local file-src video is blocked
+  there — data:/http src work). CELT PCM decodes:
+  Opus packets are
   parsed/validated (OpusHead, RFC 6716 framing, exact
   durations; demuxer retains audio packets/CodecPrivate)
   and the RFC 6716 §4.1 range decoder is in
@@ -94,14 +114,63 @@ time.
   RMS ratio 1.0000, max error 2e-5 = 16-bit WAV
   quantisation on tone/noise/clicks/music at
   2.5/5/10/20 ms, mono and stereo, silence silent;
-  266 deterministic host checks). What remains:
-  SILK LPC/LTP (SILK-only and hybrid packets are
-  counted/named, no samples faked), Vorbis, and
-  player audio-sink / A/V-sync wiring so decoded
-  PCM is actually heard — playback remains silent
-  until then. Next slice: A/V sync + audio sink
-  (CELT audible), then SILK.
-  No H.264, by decision.
+  266 deterministic host checks), and slice 8 wires
+  it to the sink: `VideoPlayer::take_audio` keeps a
+  media-timeline PCM queue (OpusHead pre-skip/gain,
+  mono duplicated to stereo, volume/mute at submit),
+  submits to a 240 ms target buffer in a non-blocking
+  HDA (LPIB) / AC97 (CIV) DMA ring polled from the
+  browser tick, holds when the sink holds >400 ms
+  (drift), drops audio >120 ms behind the picture
+  after a stall, silence-pads timeline gaps /
+  SILK/hybrid packets / underrun (all counted in
+  `audio_stats`), and flushes the sink on
+  pause/seek/loop/end (decoder warmup on up to 50
+  packets before a seek target). Verified: host
+  fake-sink simulation in `tests/video_host_test.rs`
+  (312 checks on the 3 s VP8+Opus sample: 144,528
+  frames submitted vs 144,384 expected, 0 drops in
+  steady play, RMS 2888; stall-drop, hold, pause,
+  seek-align and mute legs pass; an 8 kbit/s SILK
+  sample submits the exact timeline as counted
+  silence, 101 SILK packets, RMS 0) and QEMU
+  `tests/video_audio_qemu.py` (intel-hda + wav
+  capture: sink starts, stats logged, pause stops,
+  captured WAV loudest window RMS 2597, dominant
+  440 Hz). Slice 9 parses the whole SILK bitstream
+  (`opus_silk.rs`, RFC 6716 §4.2.2-4.2.7.8.5):
+  VAD/LBRR header and per-frame LBRR flags, LBRR and
+  regular frames interleaved mid/side (mid-only
+  side-skip and LBRR side-missing counted), stereo
+  prediction weights Q13, frame type, subframe
+  log-gains/Q16 gains, NLSF stage-1/stage-2 indices
+  and interpolation factor, voiced LTP pitch lags/
+  contour/periodicity/filter taps/scaling, LCG
+  seed, and the signed excitation pulse vector
+  (rate level, shell pulse counts with extra-LSB
+  escapes, locations, LSBs, signs), for SILK-only
+  and hybrid, mono/stereo, 10-60 ms; hybrid parsing
+  stops exactly where the CELT section begins.
+  Verified on real libopus packets
+  (`tests/opus_silk_host_test.rs`, 126,199 checks
+  over 18 known-input scenarios: 120 Hz harmonic
+  lag 133.0 WB / 67.0 NB and 200 Hz lag 60.0 MB,
+  noise unvoiced, silence inactive, loud/quiet
+  log-gain averages 35.7/12.7, identical-channel
+  stereo zero weights with side skipped 48/50,
+  stereo FEC LBRR frames parsed, SILK-layer
+  tell_frac at frame end on every SILK-only packet;
+  all 170 PDF tables sum to 256). What remains:
+  SILK reconstruction to PCM (NLSF-to-LPC,
+  excitation dequantization, LTP/LPC synthesis,
+  stereo unmixing, resampling — SILK-only and
+  hybrid packets are still counted/named and
+  silence-padded by the player, no samples faked),
+  then the hybrid CELT section after the SILK
+  layer, Vorbis (inventoried only, silent), UAC
+  streaming sink, and decode speed (IMDCT FFT).
+  Next slice: SILK reconstruction. No H.264, by
+  decision.
 - [ ] **Translations** — machine-drafted, native review
   welcome; Welsh excluded, Indic shaping is later work.
 - [ ] **Visual eyeball** — mahjongg and the newer office

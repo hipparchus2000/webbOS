@@ -12909,6 +12909,19 @@ impl JsContext {
                     | "list-style-image" | "text-indent" | "word-spacing"
                     | "text-transform" | "orphans" | "widows"
             );
+        // grid-template-columns/rows: derive from the
+        // grid/grid-template shorthand when no longhand is
+        // cascaded, and serialize a subgrid value with one
+        // line-name set per line of the subgridded range
+        // ("subgrid [] [] [] []" for a span-3 subgrid), as
+        // browsers report the used value.
+        if css == "grid-template-columns" || css == "grid-template-rows" {
+            if let Some(decls) = chain.last() {
+                if let Some(v) = grid_template_computed(decls, &css) {
+                    return Value::String(v);
+                }
+            }
+        }
         let levels: Vec<&Vec<(String, String)>> = if inherited {
             chain.iter().rev().collect()
         } else {
@@ -13666,6 +13679,164 @@ fn parent_path(path: &str) -> Option<String> {
 /// Serialize a cascaded value the way getComputedStyle does:
 /// colours as rgb()/rgba() (named/hex/hsl all canonicalised),
 /// everything else verbatim.
+/// Computed grid-template-columns/rows from cascaded
+/// declarations: the longhand if present, else the
+/// corresponding part of the grid/grid-template shorthand.
+/// A subgrid value serializes with one line-name set per
+/// line of the spanned range (specified sets expanded,
+/// repeat(auto-fill, [names]) filling the middle), matching
+/// the used value browsers report. Returns None to fall
+/// back to the generic lookup.
+fn grid_template_computed(decls: &[(String, String)], css: &str) -> Option<String> {
+    let cols = css == "grid-template-columns";
+    let find = |name: &str| -> Option<String> {
+        decls.iter().rev().find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.trim().is_empty())
+    };
+    let value = match find(css) {
+        Some(v) => v,
+        None => {
+            let shorthand = find("grid-template").or_else(|| find("grid"))?;
+            if shorthand.contains('"') || shorthand.contains('\'')
+                || shorthand.to_ascii_lowercase().contains("auto-flow")
+            {
+                return None;
+            }
+            let parts: Vec<&str> = shorthand.splitn(2, '/').collect();
+            if cols {
+                if parts.len() < 2 {
+                    return None;
+                }
+                String::from(parts[1].trim())
+            } else {
+                String::from(parts[0].trim())
+            }
+        }
+    };
+    if !value.to_ascii_lowercase().contains("subgrid") {
+        return Some(value);
+    }
+    // Span of the subgridded range from the placement
+    // declarations on the same element.
+    let side_span = |raw: &str| -> Option<usize> {
+        let toks: Vec<&str> = raw.split_whitespace().collect();
+        if toks.first().map(|t| t.eq_ignore_ascii_case("span")).unwrap_or(false) {
+            return toks.iter().skip(1)
+                .find_map(|t| t.parse::<usize>().ok())
+                .or(Some(1));
+        }
+        None
+    };
+    let side_line = |raw: &str| -> Option<i32> {
+        raw.split_whitespace().find_map(|t| t.parse::<i32>().ok())
+    };
+    let (start_raw, end_raw) = {
+        let axis = if cols { "grid-column" } else { "grid-row" };
+        if let Some(v) = find(axis) {
+            let parts: Vec<&str> = v.splitn(2, '/').collect();
+            (Some(String::from(parts[0].trim())),
+             parts.get(1).map(|s| String::from(s.trim())))
+        } else if let Some(area) = find("grid-area") {
+            let parts: Vec<&str> = area.split('/').collect();
+            let (si, ei) = if cols { (1, 3) } else { (0, 2) };
+            (parts.get(si).map(|s| String::from(s.trim())),
+             parts.get(ei).map(|s| String::from(s.trim())))
+        } else {
+            (find(&alloc::format!("{}-start", axis)),
+             find(&alloc::format!("{}-end", axis)))
+        }
+    };
+    let span = match (&start_raw, &end_raw) {
+        (Some(s), _) if side_span(s).is_some() => side_span(s).unwrap(),
+        (_, Some(e)) if side_span(e).is_some() => side_span(e).unwrap(),
+        (Some(s), Some(e)) => match (side_line(s), side_line(e)) {
+            (Some(a), Some(b)) if a > 0 && b > a => (b - a) as usize,
+            _ => 1,
+        },
+        _ => 1,
+    }.clamp(1, 64);
+    // Specified line-name sets, expanded to span+1.
+    let want = span + 1;
+    let mut before: Vec<Vec<String>> = Vec::new();
+    let mut after: Vec<Vec<String>> = Vec::new();
+    let mut fill: Vec<Vec<String>> = Vec::new();
+    let mut seen_fill = false;
+    let name_set = |tok: &str| -> Vec<String> {
+        tok.trim_start_matches('[').trim_end_matches(']')
+            .split_whitespace().map(String::from).collect()
+    };
+    for tok in crate::browser::css::split_value_tokens(&value) {
+        let t = tok.trim();
+        let low = t.to_ascii_lowercase();
+        if low == "subgrid" || low == "masonry" {
+            continue;
+        }
+        if t.starts_with('[') {
+            if seen_fill {
+                after.push(name_set(t));
+            } else {
+                before.push(name_set(t));
+            }
+            continue;
+        }
+        if low.starts_with("repeat(") && t.ends_with(')') {
+            let inner = &t[t.find('(').unwrap() + 1..t.len() - 1];
+            let parts = crate::browser::css::split_top_level(inner, ',');
+            if parts.len() >= 2 {
+                let count = parts[0].trim().to_ascii_lowercase();
+                let sets: Vec<Vec<String>> =
+                    crate::browser::css::split_value_tokens(&parts[1..].join(","))
+                        .iter()
+                        .filter(|x| x.trim().starts_with('['))
+                        .map(|x| name_set(x.trim()))
+                        .collect();
+                if count == "auto-fill" || count == "auto-fit" {
+                    seen_fill = true;
+                    fill = sets;
+                } else if let Ok(n) = count.parse::<usize>() {
+                    for _ in 0..n.min(64) {
+                        for set in &sets {
+                            if seen_fill {
+                                after.push(set.clone());
+                            } else {
+                                before.push(set.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let mut sets: Vec<Vec<String>> = Vec::new();
+    if before.len() + after.len() >= want {
+        sets.extend(before);
+        sets.extend(after);
+        sets.truncate(want);
+    } else {
+        let fill_count = want - before.len() - after.len();
+        sets.extend(before);
+        for i in 0..fill_count {
+            sets.push(if fill.is_empty() {
+                Vec::new()
+            } else {
+                fill[i % fill.len()].clone()
+            });
+        }
+        sets.extend(after);
+    }
+    while sets.len() < want {
+        sets.push(Vec::new());
+    }
+    let mut out = String::from("subgrid");
+    for set in &sets {
+        out.push_str(" [");
+        out.push_str(&set.join(" "));
+        out.push(']');
+    }
+    Some(out)
+}
+
 fn serialize_computed(css: &str, v: &str) -> String {
     let is_color = css == "color"
         || css.ends_with("-color")

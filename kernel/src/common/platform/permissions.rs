@@ -1178,17 +1178,17 @@ pub struct Prompt {
 static PROMPTS: Mutex<Vec<Prompt>> = Mutex::new(Vec::new());
 static NEXT_PROMPT: Mutex<u64> = Mutex::new(1);
 
-fn queue_prompt(p: &Principal, cap: &str) {
+fn queue_prompt(p: &Principal, cap: &str) -> u64 {
     let mut prompts = PROMPTS.lock();
-    if prompts
+    if let Some(q) = prompts
         .iter()
-        .any(|q| q.principal.app_id == p.app_id && q.principal.user == p.user && q.capability == cap)
+        .find(|q| q.principal.app_id == p.app_id && q.principal.user == p.user && q.capability == cap)
     {
-        return;
+        return q.id;
     }
     if prompts.len() >= 32 {
         println!("[permissions] prompt queue full — dropping request from {}", p.app_id);
-        return;
+        return 0;
     }
     let mut next = NEXT_PROMPT.lock();
     let id = *next;
@@ -1206,6 +1206,7 @@ fn queue_prompt(p: &Principal, cap: &str) {
         principal: p.clone(),
         capability: cap.to_string(),
     });
+    id
 }
 
 pub fn pending_prompts() -> Vec<Prompt> {
@@ -1336,6 +1337,14 @@ fn collection_cap(collection: &str, action: &str) -> String {
     format!("{}.{}", collection.to_ascii_lowercase(), action)
 }
 
+/// Allow-once file grants already spent, with the tick they were
+/// first used: (user, app, capability, first-use tick). The grant
+/// stays usable for ONCE_GRACE_MS so the repeated guard checks
+/// inside one operation all pass, then it is gone and the next
+/// access prompts again — Android's "only this time".
+static ONCE_SPENT: Mutex<Vec<(String, String, String, u64)>> = Mutex::new(Vec::new());
+const ONCE_GRACE_MS: u64 = 10_000;
+
 fn picker_grant(p: &Principal, path: &str, write: bool) -> bool {
     let canon = match canonical_path(path) {
         Some(c) => c,
@@ -1356,13 +1365,93 @@ fn picker_grant(p: &Principal, path: &str, write: bool) -> bool {
                 }
                 if let Some(gc) = canonical_path(granted) {
                     if path_under(&canon, &gc) {
+                        if g.mode == GrantMode::Once {
+                            let now = crate::drivers::timer::ticks();
+                            let mut spent = ONCE_SPENT.lock();
+                            spent.retain(|(_, _, _, t)| now.saturating_sub(*t) < ONCE_GRACE_MS);
+                            if let Some((_, _, _, t)) = spent.iter().find(|(u, a, c, _)| {
+                                u == &p.user && a == &p.app_id && c == &g.capability
+                            }) {
+                                return now.saturating_sub(*t) < ONCE_GRACE_MS;
+                            }
+                            spent.push((
+                                p.user.clone(),
+                                p.app_id.clone(),
+                                g.capability.clone(),
+                                now,
+                            ));
+                            drop(spent);
+                            // Spent: remove the persisted grant so a
+                            // reboot cannot resurrect it. The grace
+                            // entry above keeps this operation working.
+                            remove_grant(p, &g.capability);
+                        }
                         return true;
                     }
                 }
             }
         }
     }
-    false
+    // Grace window for a just-spent allow-once grant (its persisted
+    // grant is already removed above).
+    let now = crate::drivers::timer::ticks();
+    ONCE_SPENT.lock().iter().any(|(u, a, c, t)| {
+        u == &p.user
+            && a == &p.app_id
+            && now.saturating_sub(*t) < ONCE_GRACE_MS
+            && c.strip_prefix(if write { "file.write:" } else { "file.read:" })
+                .or_else(|| if write { None } else { c.strip_prefix("file.write:") })
+                .and_then(canonical_path)
+                .is_some_and(|gc| path_under(&canon, &gc))
+    })
+}
+
+/// Jeff, 17 Dec 2026: an app is sandboxed to its own folder; if it
+/// wants to reach outside, prompt the user like Android instead of
+/// silently blocking. Queue a just-in-time prompt for this one file
+/// (least privilege: the file, not the whole collection/folder).
+/// Never promptable, whatever the user might tap: protected system
+/// paths (code, settings, keys, vault), another app's private/cache
+/// data, Trash, and web pages reaching for local files (a website
+/// must not be able to social-engineer a file grant). A remembered
+/// Deny is respected and does not re-prompt. Returns the prompt id,
+/// or 0 when no prompt was queued. The access itself still fails
+/// closed until the user approves; the app's retry then succeeds.
+fn prompt_file_access(p: &Principal, canon: &str, write: bool) -> u64 {
+    if p.tier == Tier::Web || is_protected_path(canon) {
+        return 0;
+    }
+    let upper = canon.to_ascii_uppercase();
+    if path_under(&upper, "/APPDATA")
+        || path_under(&upper, "/APPCACHE")
+        || path_under(&upper, "/TRASH")
+    {
+        return 0;
+    }
+    // Normalised, as set_grant stores it — grant_mode matches
+    // capability strings exactly, so case must agree or a
+    // remembered Deny would not be recognised.
+    let cap = normalize_capability(&format!(
+        "file.{}:{}",
+        if write { "write" } else { "read" },
+        canon
+    ));
+    if grant_mode(p, &cap) == Some(GrantMode::Deny) {
+        return 0;
+    }
+    // Anti-spam: a page fetching many outside files must not stack
+    // an endless modal queue. Four pending per app is plenty for a
+    // human to work through; further accesses fail closed quietly
+    // until some are answered.
+    if pending_prompts()
+        .iter()
+        .filter(|q| q.principal.app_id == p.app_id && q.principal.user == p.user)
+        .count()
+        >= 4
+    {
+        return 0;
+    }
+    queue_prompt(p, &cap)
 }
 
 pub fn grant_file_access(p: &Principal, path: &str, write: bool, mode: GrantMode) {
@@ -1405,6 +1494,7 @@ pub fn check_file_read(p: &Principal, path: &str) -> Result<String, String> {
                 {
                     return Ok(canon);
                 }
+                prompt_file_access(p, &canon, false);
                 return Err(format!("no {} read permission", coll));
             }
         }
@@ -1412,6 +1502,7 @@ pub fn check_file_read(p: &Principal, path: &str) -> Result<String, String> {
     if picker_grant(p, &canon, false) {
         return Ok(canon);
     }
+    prompt_file_access(p, &canon, false);
     Err(format!("{} may not read {}", p.app_id, canon))
 }
 
@@ -1434,6 +1525,7 @@ pub fn check_file_write(p: &Principal, path: &str, add_only: bool) -> Result<Str
                 {
                     return Ok(canon);
                 }
+                prompt_file_access(p, &canon, true);
                 return Err(format!("no {} write permission", coll));
             }
         }
@@ -1441,6 +1533,7 @@ pub fn check_file_write(p: &Principal, path: &str, add_only: bool) -> Result<Str
     if picker_grant(p, &canon, true) {
         return Ok(canon);
     }
+    prompt_file_access(p, &canon, true);
     Err(format!("{} may not write {}", p.app_id, canon))
 }
 
@@ -1455,13 +1548,18 @@ pub fn check_file_delete(p: &Principal, path: &str) -> Result<String, String> {
     for coll in ["documents", "photos", "music", "downloads"] {
         if let Some(root) = p.collection_root(coll) {
             if path_under(&canon, &root) {
-                if p.can(&collection_cap(coll, "delete")) {
+                if p.can(&collection_cap(coll, "delete")) || picker_grant(p, &canon, true) {
                     return Ok(canon);
                 }
+                prompt_file_access(p, &canon, true);
                 return Err(format!("no {} delete permission", coll));
             }
         }
     }
+    if picker_grant(p, &canon, true) {
+        return Ok(canon);
+    }
+    prompt_file_access(p, &canon, true);
     Err(format!("{} may not delete {}", p.app_id, canon))
 }
 
@@ -2046,6 +2144,10 @@ pub fn handle_command(rest: &str) {
 // ---------------- self-test ----------------
 
 pub fn selftest() -> (u32, u32) {
+    // Prompts queued by the checks below are test artefacts:
+    // remember what was already pending so they can be dropped
+    // (not resolved — no grant/deny is recorded for them).
+    let pre_existing: Vec<u64> = pending_prompts().iter().map(|q| q.id).collect();
     let mut pass = 0u32;
     let mut fail = 0u32;
     let mut check = |name: &str, ok: bool| {
@@ -2137,6 +2239,83 @@ pub fn selftest() -> (u32, u32) {
     check("dangerous classification", is_dangerous("photos.read_library")
         && !is_dangerous("storage.private"));
 
+    // Sandbox prompt (Jeff, 17 Dec 2026): reaching outside the
+    // app's own folder prompts for that one file instead of
+    // silently blocking; protected paths, other apps' private
+    // data and web pages never prompt. Prompts made here are all
+    // resolved, so none is left modal on the desktop.
+    let prompt_app = principal_for_url("file:///DOWNLOAD/PROMPT.HTM");
+    let prompts_before = pending_prompts().len();
+    check(
+        "outside-sandbox read blocked pending prompt",
+        check_file_read(&prompt_app, "/PROMPTTEST.WBM").is_err(),
+    );
+    let queued: Vec<Prompt> = pending_prompts()
+        .into_iter()
+        .filter(|q| q.principal.app_id == prompt_app.app_id)
+        .collect();
+    check("outside-sandbox read queued one prompt", queued.len() == 1);
+    // A second attempt while the prompt is pending does not stack
+    // a duplicate prompt.
+    let _ = check_file_read(&prompt_app, "/PROMPTTEST.WBM");
+    check(
+        "pending prompt not duplicated",
+        pending_prompts().len() == prompts_before + 1,
+    );
+    if let Some(q) = queued.first() {
+        let _ = resolve_prompt(q.id, GrantMode::Always);
+    }
+    check(
+        "approved file read allowed",
+        check_file_read(&prompt_app, "/PROMPTTEST.WBM").is_ok(),
+    );
+    check(
+        "approval is for that file only",
+        check_file_read(&prompt_app, "/OTHER.WBM").is_err(),
+    );
+    for q in pending_prompts()
+        .into_iter()
+        .filter(|q| q.principal.app_id == prompt_app.app_id)
+    {
+        let _ = resolve_prompt(q.id, GrantMode::Deny);
+    }
+    let denied_at = pending_prompts().len();
+    check(
+        "remembered deny blocks without re-prompting",
+        check_file_read(&prompt_app, "/OTHER.WBM").is_err()
+            && pending_prompts().len() == denied_at,
+    );
+    remove_grant(&prompt_app, "file.read:/prompttest.wbm");
+    remove_grant(&prompt_app, "file.read:/other.wbm");
+    let never_at = pending_prompts().len();
+    check(
+        "protected path never prompts",
+        check_file_read(&prompt_app, "/APPKEY.TXT").is_err()
+            && pending_prompts().len() == never_at,
+    );
+    check(
+        "other app private data never prompts",
+        check_file_read(&prompt_app, "/APPDATA/12345678/87654321/SECRET.TXT").is_err()
+            && pending_prompts().len() == never_at,
+    );
+    check(
+        "web page local file never prompts",
+        check_file_read(&web, "/PROMPTTEST.WBM").is_err()
+            && pending_prompts().len() == never_at,
+    );
+    // Allow-once: first use spends the persisted grant; the short
+    // grace window keeps the rest of that one operation working.
+    grant_file_access(&prompt_app, "/ONCE.TXT", false, GrantMode::Once);
+    check(
+        "allow-once read allowed then spent",
+        check_file_read(&prompt_app, "/ONCE.TXT").is_ok()
+            && grant_mode(&prompt_app, "file.read:/once.txt").is_none()
+            && check_file_read(&prompt_app, "/ONCE.TXT").is_ok(),
+    );
+
+    PROMPTS
+        .lock()
+        .retain(|q| pre_existing.contains(&q.id));
     println!("[permissiontest] {} passed, {} failed", pass, fail);
     (pass, fail)
 }

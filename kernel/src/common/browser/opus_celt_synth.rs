@@ -12,11 +12,11 @@
 //! Honest limits: SILK-only and hybrid packets still
 //! error by name (no SILK LPC/LTP yet, and the hybrid
 //! CELT section shares the SILK range stream), PLC/DTX
-//! concealment is not built, and there is no A/V sync
-//! or audio-sink wiring in the player yet, so WebM
-//! playback in the browser is still silent even though
-//! CELT PCM now decodes (see `video.rs`
-//! `decode_opus_pcm`). The IMDCT is a direct
+//! concealment is not built. Slice 8 wires the PCM
+//! through the player's A/V sync to the HDA/AC97
+//! sink (see `video.rs` `take_audio`), so CELT WebM
+//! audio is audible in emulation; SILK/hybrid
+//! packets are silence-padded there, counted. The IMDCT is a direct
 //! O(N * bins) cosine sum with an f64 rotation
 //! recurrence — correct first, an FFT DCT-IV is a
 //! later optimisation, not a correctness item.

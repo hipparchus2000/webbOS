@@ -19,7 +19,8 @@
 //! mismatch> reference through the real layout.rs + render.rs
 //! into 800x600 pixel buffers (the WPT reftest viewport) and
 //! compares them. External stylesheets/@import/<img>/scripts
-//! are read from the local suite clone — the file-fetch edge a
+//! and CSS background images are read from the local suite
+//! clone — the file-fetch edge a
 //! WPT server would provide; the kernel itself does not fetch
 //! linked CSS, so that part is harness-only (see README).
 //!
@@ -944,6 +945,20 @@ fn read_subresource(root: &str, rel: &str, src: &str) -> Option<Vec<u8>> {
         }
         return Some(out);
     }
+    // A .sub template URL (http://{{hosts[alt][www]}}:
+    // {{ports[http][0]}}/path) is substituted by the WPT
+    // server before serving; the clone is that server, and
+    // the alt host serves the same tree, so resolve the
+    // path part against the clone root. The kernel shell
+    // fetches the substituted cross-domain URL for real.
+    if src.contains("{{") {
+        if let Some(path_start) = src.find("}}/") {
+            let path = &src[path_start + 3..];
+            let path = path.split(['?', '#']).next().unwrap_or(path);
+            return std::fs::read(format!("{}/{}", root, path)).ok();
+        }
+        return None;
+    }
     let target = resolve_rel(rel, src)?;
     std::fs::read(format!("{}/{}", root, target)).ok()
 }
@@ -1154,6 +1169,84 @@ fn render_page(root: &str, rel: &str)
         let (mut count, mut pixels) = (0usize, 0usize);
         load_images(root, rel, &mut doc_rc.lock().root,
                     &mut count, &mut pixels, &mut notes);
+    }
+
+    // CSS background/content images: the kernel shell fetches
+    // url(...) targets from stylesheets and style attributes
+    // and registers them under their written URL; here the
+    // clone supplies that fetch edge, resolving each written
+    // URL against its stylesheet (or the document).
+    browser::layout::clear_background_images();
+    {
+        let mut wanted: Vec<(String, String)> = Vec::new();
+        {
+            let doc = doc_rc.lock();
+            for sheet in &doc.stylesheets {
+                let sheet_rel = sheet.href.as_deref()
+                    .and_then(|href| resolve_rel(rel, href))
+                    .unwrap_or_else(|| rel.to_string());
+                for url in browser::layout::extract_css_urls(&sheet.content) {
+                    if !wanted.iter().any(|(u, _)| *u == url) {
+                        wanted.push((url, sheet_rel.clone()));
+                    }
+                }
+            }
+            fn scan(elem: &browser::html::Element, rel: &str,
+                    wanted: &mut Vec<(String, String)>) {
+                if let Some(style) = elem.get_attr("style") {
+                    for url in browser::layout::extract_css_urls(style) {
+                        if !wanted.iter().any(|(u, _)| *u == url) {
+                            wanted.push((url, rel.to_string()));
+                        }
+                    }
+                }
+                if elem.tag == "style" {
+                    for child in &elem.children {
+                        if let browser::html::Node::Text(t) = child {
+                            for url in browser::layout::extract_css_urls(t) {
+                                if !wanted.iter().any(|(u, _)| *u == url) {
+                                    wanted.push((url, rel.to_string()));
+                                }
+                            }
+                        }
+                    }
+                }
+                for child in &elem.children {
+                    if let browser::html::Node::Element(e) = child {
+                        scan(e, rel, wanted);
+                    }
+                }
+            }
+            scan(&doc.root, rel, &mut wanted);
+        }
+        let (mut count, mut pixels) = (0usize, 0usize);
+        for (written, base_rel) in wanted {
+            let lower = written.to_ascii_lowercase();
+            if [".woff", ".woff2", ".ttf", ".otf", ".eot",
+                ".mp4", ".webm", ".mp3", ".ogg", ".wav"]
+                .iter().any(|ext| lower.ends_with(ext))
+            {
+                continue;
+            }
+            let image = if count < 32 {
+                read_subresource(root, &base_rel, &written)
+                    .and_then(|b| browser::image::decode(&b).ok())
+                    .and_then(|img| {
+                        let px = (img.width as usize)
+                            * (img.height as usize);
+                        if pixels + px <= 2_097_152 {
+                            pixels += px;
+                            count += 1;
+                            Some(Arc::new(img))
+                        } else {
+                            None
+                        }
+                    })
+            } else {
+                None
+            };
+            browser::layout::register_background_image(&written, image);
+        }
     }
 
     let tree = browser::layout::layout(&doc_rc.lock(), REFTEST_W, REFTEST_H)

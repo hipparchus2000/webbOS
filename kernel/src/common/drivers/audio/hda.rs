@@ -151,6 +151,17 @@ pub struct Hda {
     /// after reset CORBWP == CORBRP == 0, so the first verb must go
     /// in entry 1 to make WP advance past RP).
     corb_idx: u8,
+    /// Non-blocking stream state (slice 8, WebM A/V
+    /// sync): cyclic page ring refilled from the
+    /// browser tick instead of `play_stream`'s blocking
+    /// poll loop. `stream_written`/`stream_played` are
+    /// logical frame counts since stream start;
+    /// buffered = written - played.
+    stream_ring: Option<PageRing>,
+    stream_written: u64,
+    stream_played: u64,
+    stream_prev_lpib: usize,
+    stream_underrun_frames: u64,
 }
 
 impl Hda {
@@ -208,6 +219,11 @@ impl Hda {
             bdl_phys: 0,
             bdl_virt: 0,
             corb_idx: 1,
+            stream_ring: None,
+            stream_written: 0,
+            stream_played: 0,
+            stream_prev_lpib: 0,
+            stream_underrun_frames: 0,
         };
 
         let gcap = hda.r16(R_GCAP);
@@ -695,6 +711,7 @@ impl Hda {
     /// pool is untouched (BDL only). Two silence pages are appended
     /// so stopping the stream cannot clip the data tail.
     pub fn play_stream(&mut self, stereo: &[i16]) -> Result<HdaPlayReport, &'static str> {
+        self.stream_stop();
         let frames = stereo.len() / 2;
         let data_bytes = frames * 4;
         let ring = PageRing::new(RING_PAGES).ok_or("HDA ring alloc failed")?;
@@ -784,6 +801,138 @@ impl Hda {
         println!("[hda] stream done: played {} / {} data bytes, lpib {}, timeout {}",
             played, data_bytes, lpib, timed_out);
         Ok(HdaPlayReport { frames, lpib, bcis, timed_out })
+    }
+
+    // ---- Non-blocking stream (slice 8) ----
+    // Same cyclic BDL page ring as play_stream, but
+    // stateful: start once, then the caller (browser
+    // tick, for WebM A/V sync) writes frames as space
+    // frees and polls buffered/played. The ring starts
+    // as silence; if the playhead laps the writer
+    // (underrun), the writer fast-forwards to the
+    // playhead — the gap is silence, counted, and
+    // latency stays bounded instead of audio arriving
+    // a whole ring late.
+
+    fn stream_poll_played(&mut self) {
+        if self.stream_ring.is_none() {
+            return;
+        }
+        let ring_bytes = RING_PAGES * PAGE_BYTES;
+        let lpib = (self.r32(self.out0 + S_LPIB) as usize) % ring_bytes;
+        let delta = (lpib + ring_bytes - self.stream_prev_lpib) % ring_bytes;
+        self.stream_prev_lpib = lpib;
+        self.stream_played += (delta / 4) as u64;
+    }
+
+    pub fn stream_active(&self) -> bool {
+        self.stream_ring.is_some()
+    }
+
+    pub fn stream_start(&mut self) -> Result<(), &'static str> {
+        self.stream_stop();
+        let ring = PageRing::new(RING_PAGES).ok_or("HDA stream ring alloc failed")?;
+        ring.zero();
+        for i in 0..RING_PAGES {
+            let addr = ring.phys(i);
+            unsafe {
+                let p = (self.bdl_virt as usize + i * 16) as *mut u32;
+                core::ptr::write_volatile(p, addr as u32);
+                core::ptr::write_volatile(p.add(1), (addr >> 32) as u32);
+                core::ptr::write_volatile(p.add(2), PAGE_BYTES as u32);
+                core::ptr::write_volatile(p.add(3), 0);
+            }
+        }
+        self.verb16(self.dac, 0x2, HDA_FORMAT as u32)?;
+        self.verb(self.dac, VERB_SET_STREAM_CHAN, (STREAM_TAG << 4) | 0)?;
+        let amp = self.verb16(self.dac, 0xB, AMP_OUTPUT | AMP_LEFT)?;
+        if amp & AMP_MUTE != 0 {
+            self.verb16(self.dac, 0x3, AMP_OUTPUT | AMP_LEFT | AMP_RIGHT | (amp & 0x7F))?;
+        }
+        self.verb(self.pin, VERB_SET_PIN_WIDGET_CTL, 0x40)?;
+        self.verb(self.pin, VERB_SET_EAPD, 0x02)?;
+        let sd = self.out0;
+        self.w32(sd + S_CTL, 1);
+        let _ = poll_ms(100, || self.r32(sd + S_CTL) & 1 != 0);
+        self.w32(sd + S_CTL, 0);
+        if !poll_ms(500, || self.r32(sd + S_CTL) & 1 == 0) {
+            println!("[hda] WARNING: stream reset bit did not clear; continuing anyway");
+        }
+        self.w8(sd + S_STS, 0x1C);
+        self.w16(sd + S_FMT, HDA_FORMAT);
+        self.w32(sd + S_CBL, (RING_PAGES * PAGE_BYTES) as u32);
+        self.w16(sd + S_LVI, (RING_PAGES - 1) as u16);
+        self.w32(sd + S_BDLPL, self.bdl_phys as u32);
+        self.w32(sd + S_BDLPU, (self.bdl_phys >> 32) as u32);
+        self.stream_ring = Some(ring);
+        self.stream_written = 0;
+        self.stream_played = 0;
+        self.stream_prev_lpib = 0;
+        self.stream_underrun_frames = 0;
+        self.w32(sd + S_CTL, (STREAM_TAG << 20) | (1 << 1)); // tag 1, RUN
+        println!("[hda] stream started ({} pages, {} ms ring)",
+            RING_PAGES, RING_PAGES * PAGE_BYTES / 4 / 48);
+        Ok(())
+    }
+
+    /// Frames the DMA has consumed since stream start.
+    pub fn stream_played_frames(&mut self) -> u64 {
+        self.stream_poll_played();
+        self.stream_played
+    }
+
+    /// Frames written but not yet consumed.
+    pub fn stream_buffered_frames(&mut self) -> usize {
+        self.stream_poll_played();
+        self.stream_written.saturating_sub(self.stream_played) as usize
+    }
+
+    pub fn stream_underrun_frames(&self) -> u64 {
+        self.stream_underrun_frames
+    }
+
+    /// Write up to `stereo.len()/2` frames; returns
+    /// frames accepted. Keeps a one-page guard ahead
+    /// of the playhead so DMA never reads a page being
+    /// written.
+    pub fn stream_write(&mut self, stereo: &[i16]) -> usize {
+        self.stream_poll_played();
+        if self.stream_played > self.stream_written {
+            // Underrun: playhead lapped us through the
+            // silence ring. Fast-forward the writer so
+            // new audio plays promptly; gap was silence.
+            self.stream_underrun_frames +=
+                self.stream_played - self.stream_written;
+            self.stream_written = self.stream_played;
+        }
+        let ring_frames = (RING_PAGES * PAGE_BYTES / 4) as u64;
+        let guard = (PAGE_BYTES / 4) as u64;
+        let buffered = self.stream_written - self.stream_played;
+        let writable = ring_frames
+            .saturating_sub(buffered)
+            .saturating_sub(guard) as usize;
+        let accept = writable.min(stereo.len() / 2);
+        if accept == 0 {
+            return 0;
+        }
+        if let Some(ring) = &self.stream_ring {
+            ring.write_frames(self.stream_written, &stereo[..accept * 2]);
+        } else {
+            return 0;
+        }
+        self.stream_written += accept as u64;
+        accept
+    }
+
+    pub fn stream_stop(&mut self) {
+        if self.stream_ring.is_some() {
+            self.stream_poll_played();
+            self.w32(self.out0 + S_CTL, STREAM_TAG << 20);
+            println!("[hda] stream stopped written={} played={} underrun={}",
+                self.stream_written, self.stream_played,
+                self.stream_underrun_frames);
+            self.stream_ring = None;
+        }
     }
 
     /// HDA capture (Stage 72 slice 3): record `ms` of 48 kHz
