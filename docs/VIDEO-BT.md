@@ -119,9 +119,64 @@ no whole-disk encryption work.
   36.5% of bands boosted; pink noise: spread
   aggressive 146/151, trim mean 0.00, 0.3% boosted;
   mono 10 ms and stereo 5 ms noise likewise.
-  Still no PCM: CELT allocation computation/fine
-  energy/PVQ/IMDCT and SILK are the next slices,
-  playback stays silent.
+  Fifth slice (17 Dec 2026, branch
+  `webm-audio5`): the CELT allocation computation
+  and fine-energy decoding (`opus_celt_rate.rs` —
+  §4.3.3/§4.3.2.2, skip/intensity/dual-stereo
+  symbols, allocation-prototype bisection and
+  interpolation, fine/PVQ bit split with cap
+  balance, raw-bit fine refinement fed back into
+  the prediction state).
+  `tests/opus_celt_rate_host_test.rs`: 66,169
+  deterministic checks (hand-computed tables,
+  starved/silence allocation, invariant sweep over
+  totals/LM/channels/trim/offsets/band ranges,
+  crafted full frames reproducing the exact
+  allocation, fine values, refined energies and
+  tell), and on real ffmpeg/libopus fixtures the
+  allocation matches the signal — 440 Hz tone:
+  19.07 coded bands/frame, 3.24 fine bits/band,
+  1,976.5 PVQ bits/frame; pink noise: 20.01 coded
+  bands, 1.88 fine bits/band, 1,108.3 PVQ
+  bits/frame; silence 151/151 with no fine/PVQ
+  bits; mono 10 ms and stereo 5 ms noise likewise;
+  every refined energy within half a coarse step
+  of coarse.
+  Sixth slice (17 Dec 2026, branch
+  `webm-audio6`): CELT PVQ band-shape decoding
+  (`opus_celt_pvq.rs` — §4.3.4, per-band balance
+  rebalancing, lowband folding with collapse-mask
+  fill, TF recombine/time-divide Haar stages,
+  recursive theta splits in all three PDF forms,
+  pulse-cache bits2pulses/pulses2bits recomputed
+  from log2_frac(V(N,K)), PVQ index unranking,
+  spreading rotation, dual/intensity/mid-side
+  stereo with merge, folding/noise LCG seed as
+  decoder state).
+  `tests/opus_celt_pvq_host_test.rs`: 218,916
+  deterministic checks (hand-computed V(N,K) /
+  pulse-cache / theta constants, exhaustive
+  unranking of small codebooks against an
+  independent index encoder, mirror-encoded mono/
+  dual/intensity/transient/split/stereo/N=2 bands
+  reproducing exact coefficients, masks and tell,
+  crafted full frames, silence), and on real
+  ffmpeg/libopus fixtures every CELT frame decodes
+  with cleared-or-unit band norms (max deviation
+  0.0001) and never over-consumes the frame —
+  pink noise: 20.01 coded bands, mean 2.48 bits
+  left after PVQ (finalisation-sized); tone:
+  20.06 coded, 2.0 bits left on non-transient
+  frames; mono 10 ms / stereo 5 ms / mono 2.5 ms /
+  low-bitrate noise likewise (0.8–2.1 bits left);
+  silence 151/151 at the floor; click trains
+  (151/151 transient) and dual-stereo sines
+  (90/151 dual frames) decode in sync, with
+  larger transient leftovers that are allocation-
+  cap/partition-capacity padding, not desync.
+  Still no PCM: CELT anti-collapse/finalisation/
+  denormalisation/IMDCT and SILK are the next
+  slices, playback stays silent.
 - **VP9, AV1 and H.264 are rejected by name** in the
   demuxer. No H.264 decoder was added (royalty-free first,
   per brief).
@@ -247,11 +302,12 @@ image range (`[kernel_addr, kernel_size)`, where
 
 ## Remaining work (in order)
 
-1. Opus SILK/CELT sample decoding (CELT allocation
-   computation/fine energy/PVQ/IMDCT, SILK LPC/LTP)
-   on the landed packet layer + range decoder +
-   coarse energy + TF/spread/dynalloc/trim, then
-   Vorbis, then A/V sync.
+1. Opus SILK/CELT sample decoding (CELT
+   anti-collapse/finalisation/denormalisation/
+   IMDCT to first PCM, SILK LPC/LTP) on the landed
+   packet layer + range decoder + coarse energy +
+   TF/spread/dynalloc/trim + allocation/fine
+   energy + PVQ shapes, then Vorbis, then A/V sync.
 2. Physical dongle + speaker test; fix pairing/negotiation
    quirks; persistent link-key store.
 3. Pi onboard BT: UART driver + firmware loading on the

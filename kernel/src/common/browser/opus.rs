@@ -30,9 +30,12 @@
 //! and CELT header + coarse-energy decoding as slice 3
 //! in `opus_celt_energy.rs` (§4.3.2.1, Laplace-coded band
 //! energies verified on real libopus frames).
-//! Next slices: CELT allocation / fine energy / PVQ /
-//! IMDCT, then SILK (LPC/LTP), in that order of usefulness
-//! for WebM, where most real-world tracks are CELT or
+//! Slices 4–6 added CELT TF/spread/dynalloc/trim,
+//! allocation + fine energy, and PVQ band shapes.
+//! Next slices: CELT anti-collapse / finalisation /
+//! denormalisation / IMDCT, then SILK (LPC/LTP), in
+//! that order of usefulness for WebM, where most
+//! real-world tracks are CELT or
 //! hybrid at 20 ms.
 //! Nothing in this module fakes samples: a caller that
 //! wants audio gets a named error from `decode_packet`

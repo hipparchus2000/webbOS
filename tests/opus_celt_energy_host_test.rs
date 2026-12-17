@@ -37,6 +37,10 @@ mod opus_range;
 mod opus_celt_energy;
 #[path = "../kernel/src/common/browser/opus_celt_alloc.rs"]
 mod opus_celt_alloc;
+#[path = "../kernel/src/common/browser/opus_celt_rate.rs"]
+mod opus_celt_rate;
+#[path = "../kernel/src/common/browser/opus_celt_pvq.rs"]
+mod opus_celt_pvq;
 #[path = "../kernel/src/common/browser/webm.rs"]
 mod webm;
 

@@ -1025,11 +1025,16 @@ fn render_box_inner<'a>(
         } else {
             py + ph.max(0)
         };
+        // The clip is the scrollport: padding box minus the
+        // classic scrollbar gutters. Content does not paint
+        // under the scrollbar track (deferred inline content
+        // paints after the bars, so the padding-box clip let
+        // text overpaint the track).
         base.intersect(Clip {
-            x0: if clip_x { px } else { base.x0 },
-            y0: if clip_y { ty0.max(py) } else { base.y0 },
-            x1: if clip_x { px + pw.max(0) } else { base.x1 },
-            y1: if clip_y { ty1.min(py + ph.max(0)) } else { base.y1 },
+            x0: if clip_x { px + (b.gutter[3] * sx) as i32 } else { base.x0 },
+            y0: if clip_y { (ty0.max(py) + (b.gutter[0] * sy) as i32).min(py + ph.max(0)) } else { base.y0 },
+            x1: if clip_x { px + pw.max(0) - (b.gutter[1] * sx) as i32 } else { base.x1 },
+            y1: if clip_y { ty1.min(py + ph.max(0) - (b.gutter[2] * sy) as i32) } else { base.y1 },
         })
     };
     let transformed = !b.styles.transform.is_identity();

@@ -37,22 +37,32 @@
 //!   in `CeltEnergyDecoder`, including the mono
 //!   max/copy rule for the second channel slot.
 //!
-//! Honest limits: this is coarse energy only (slice 4,
-//! `opus_celt_alloc.rs`, continues from here with TF /
-//! spread / dynalloc / trim via `decode_frame_with_alloc`).
-//! Fine energy (§4.3.2.2), finalisation, the allocation
-//! computation, PVQ shape, anti-collapse, denormalisation
-//! and IMDCT are not decoded, and neither is SILK, so
-//! still no PCM and WebM playback is still silent;
+//! Honest limits: this file is coarse energy only
+//! (slice 4, `opus_celt_alloc.rs`, continues with TF /
+//! spread / dynalloc / trim via `decode_frame_with_alloc`;
+//! slice 5, `opus_celt_rate.rs`, adds the allocation
+//! computation and fine energy via
+//! `decode_frame_with_fine`; slice 6,
+//! `opus_celt_pvq.rs`, adds the PVQ band shapes via
+//! `decode_frame_with_shape`). Finalisation,
+//! anti-collapse, denormalisation and IMDCT are not
+//! decoded, and neither is SILK, so still no PCM and
+//! WebM playback is still silent;
 //! `opus::decode_packet` still errors by name. Two
 //! consequences to know: (1) the inter-frame prediction
-//! state here is coarse-only, where the reference feeds
-//! back coarse+fine+finalise, so reconstructed energies
-//! can differ from the reference by the previous
-//! frame's fine offset (at most half a coarse step,
-//! scaled by `coef`) until fine energy lands — the
-//! decoded `qi` values themselves are exact either
-//! way; (2) hybrid frames are rejected by name,
+//! state depends on which entry point is used —
+//! coarse-only for `decode_frame` /
+//! `decode_frame_with_alloc`, coarse+fine for
+//! `decode_frame_with_fine`, where the reference also
+//! adds the finalisation offset — so reconstructed
+//! energies can differ from the reference by the
+//! previous frame's missing offset (at most half a
+//! coarse step, scaled by `coef`, coarse-only; at most
+//! half a fine step with fine) until finalisation
+//! lands — the decoded `qi` values themselves are
+//! exact either way, so use one entry point
+//! consistently per stream; (2) hybrid frames are
+//! rejected by name,
 //! because their CELT section shares the SILK range
 //! stream and cannot be entered standalone. Frames of
 //! 0–1 bytes (DTX / packet loss) are also rejected by
@@ -70,6 +80,10 @@
 
 use super::opus::{Bandwidth, Mode, PacketInfo};
 use super::opus_celt_alloc::{decode_alloc_header, CeltAllocHeader};
+use super::opus_celt_pvq::{decode_shape, CeltShape};
+use super::opus_celt_rate::{
+    compute_allocation, decode_fine_energy, CeltAllocation, CeltFineEnergy,
+};
 use super::opus_range::RangeDecoder;
 
 /// CELT bands in the normal (non-custom) mode.
@@ -213,13 +227,16 @@ impl CeltCoarseFrame {
     }
 }
 
-/// Stateful coarse-energy decoder: holds the previous
-/// frame's energies (relative, per channel/band) that
-/// inter prediction reads. One per Opus stream;
-/// `reset` on stream restart / configuration switch.
+/// Stateful CELT decoder front half: holds the
+/// previous frame's energies (relative, per
+/// channel/band) that inter prediction reads, plus
+/// the PVQ folding/noise LCG seed (the reference
+/// `rng`). One per Opus stream; `reset` on stream
+/// restart / configuration switch.
 #[derive(Debug, Clone)]
 pub struct CeltEnergyDecoder {
     old: [[f32; NB_EBANDS]; 2],
+    seed: u32,
 }
 
 impl Default for CeltEnergyDecoder {
@@ -232,11 +249,13 @@ impl CeltEnergyDecoder {
     pub fn new() -> Self {
         CeltEnergyDecoder {
             old: [[0.0; NB_EBANDS]; 2],
+            seed: 0,
         }
     }
 
     pub fn reset(&mut self) {
         self.old = [[0.0; NB_EBANDS]; 2];
+        self.seed = 0;
     }
 
     /// Decode header + coarse energy for one CELT-only
@@ -248,7 +267,7 @@ impl CeltEnergyDecoder {
         info: &PacketInfo,
         frame: &[u8],
     ) -> Result<CeltCoarseFrame, &'static str> {
-        Ok(self.decode_frame_inner(info, frame, false)?.0)
+        Ok(self.decode_frame_inner(info, frame, 0)?.0)
     }
 
     /// Header + coarse energy + allocation header
@@ -262,16 +281,92 @@ impl CeltEnergyDecoder {
         info: &PacketInfo,
         frame: &[u8],
     ) -> Result<(CeltCoarseFrame, CeltAllocHeader), &'static str> {
-        let (coarse, alloc) = self.decode_frame_inner(info, frame, true)?;
+        let (coarse, alloc, _, _) = self.decode_frame_inner(info, frame, 1)?;
         Ok((coarse, alloc.expect("alloc header decoded")))
+    }
+
+    /// Header + coarse energy + allocation header +
+    /// allocation computation + fine energy (slice 5)
+    /// for one CELT-only frame, sharing the one range
+    /// decoder the reference uses. The coarse+fine
+    /// energies become the inter-frame prediction
+    /// state. Tells: coarse after the coarse
+    /// energies, allocation header after the trim,
+    /// allocation after the skip/intensity/dual
+    /// symbols, fine after the fine raw bits — PVQ
+    /// continues from exactly there.
+    pub fn decode_frame_with_fine(
+        &mut self,
+        info: &PacketInfo,
+        frame: &[u8],
+    ) -> Result<
+        (
+            CeltCoarseFrame,
+            CeltAllocHeader,
+            CeltAllocation,
+            CeltFineEnergy,
+        ),
+        &'static str,
+    > {
+        let (coarse, alloc, fine, _) = self.decode_frame_inner(info, frame, 2)?;
+        let (allocation, fine) = fine.expect("allocation + fine decoded");
+        Ok((
+            coarse,
+            alloc.expect("alloc header decoded"),
+            allocation,
+            fine,
+        ))
+    }
+
+    /// Header + coarse energy + allocation header +
+    /// allocation computation + fine energy + PVQ
+    /// band shapes (slice 6) for one CELT-only
+    /// frame, sharing the one range decoder the
+    /// reference uses. The shape's tell is after
+    /// the last band's residual; the anti-collapse
+    /// flag (when reserved) and energy finalisation
+    /// continue from exactly there. The folding /
+    /// noise LCG seed is carried in this decoder
+    /// across frames, as in the reference.
+    pub fn decode_frame_with_shape(
+        &mut self,
+        info: &PacketInfo,
+        frame: &[u8],
+    ) -> Result<
+        (
+            CeltCoarseFrame,
+            CeltAllocHeader,
+            CeltAllocation,
+            CeltFineEnergy,
+            CeltShape,
+        ),
+        &'static str,
+    > {
+        let (coarse, alloc, fine, shape) = self.decode_frame_inner(info, frame, 3)?;
+        let (allocation, fine) = fine.expect("allocation + fine decoded");
+        Ok((
+            coarse,
+            alloc.expect("alloc header decoded"),
+            allocation,
+            fine,
+            shape.expect("PVQ shape decoded"),
+        ))
     }
 
     fn decode_frame_inner(
         &mut self,
         info: &PacketInfo,
         frame: &[u8],
-        with_alloc: bool,
-    ) -> Result<(CeltCoarseFrame, Option<CeltAllocHeader>), &'static str> {
+        stage: u8,
+    ) -> Result<
+        (
+            CeltCoarseFrame,
+            Option<CeltAllocHeader>,
+            Option<(CeltAllocation, CeltFineEnergy)>,
+            Option<CeltShape>,
+        ),
+        &'static str,
+    > {
         match info.mode {
             Mode::CeltOnly => {}
             Mode::Hybrid => {
@@ -302,7 +397,7 @@ impl CeltEnergyDecoder {
                 return Err("opus celt energy: medium bandwidth is SILK-only")
             }
         };
-        self.decode_celt_frame(frame, 0, end, lm, if info.stereo { 2 } else { 1 }, with_alloc)
+        self.decode_celt_frame(frame, 0, end, lm, if info.stereo { 2 } else { 1 }, stage)
     }
 
     /// Header + coarse energy with explicit band range
@@ -317,8 +412,16 @@ impl CeltEnergyDecoder {
         end: usize,
         lm: usize,
         channels: usize,
-        with_alloc: bool,
-    ) -> Result<(CeltCoarseFrame, Option<CeltAllocHeader>), &'static str> {
+        stage: u8,
+    ) -> Result<
+        (
+            CeltCoarseFrame,
+            Option<CeltAllocHeader>,
+            Option<(CeltAllocation, CeltFineEnergy)>,
+            Option<CeltShape>,
+        ),
+        &'static str,
+    > {
         if frame.len() <= 1 {
             // The reference treats this as packet loss
             // (PLC); DTX/PLC concealment is not built.
@@ -429,7 +532,7 @@ impl CeltEnergyDecoder {
         out.tell = dec.tell();
         out.tell_frac = dec.tell_frac();
         out.error = dec.error();
-        let alloc = if with_alloc {
+        let alloc = if stage >= 1 {
             Some(decode_alloc_header(
                 &mut dec,
                 total_bits,
@@ -442,7 +545,69 @@ impl CeltEnergyDecoder {
         } else {
             None
         };
-        Ok((out, alloc))
+        let fine = if stage >= 2 {
+            let header = alloc.as_ref().expect("alloc header decoded");
+            let allocation = compute_allocation(
+                &mut dec,
+                header.bits_remaining,
+                &header.offsets,
+                &header.cap,
+                header.alloc_trim,
+                start,
+                end,
+                lm,
+                channels,
+            );
+            // Fine correction applies to the coarse
+            // energies (the -28 silence floor included;
+            // a silence frame allocates no fine bits).
+            let mut refined = out.energy_rel;
+            let mut fine = decode_fine_energy(
+                &mut dec,
+                start,
+                end,
+                channels,
+                &allocation.ebits,
+                &mut refined,
+            );
+            // Coarse+fine becomes the prediction state
+            // (finalisation still missing, see the
+            // module docs).
+            if channels == 1 {
+                refined[1] = refined[0];
+                fine.energy_rel[1] = fine.energy_rel[0];
+            }
+            self.old = refined;
+            Some((allocation, fine))
+        } else {
+            None
+        };
+        let shape = if stage >= 3 {
+            let header = alloc.as_ref().expect("alloc header decoded");
+            let allocation = &fine.as_ref().expect("allocation decoded").0;
+            Some(decode_shape(
+                &mut dec,
+                start,
+                end,
+                lm,
+                channels,
+                transient,
+                header.spread,
+                &header.tf_res,
+                allocation.dual_stereo,
+                allocation.intensity,
+                allocation.coded_bands,
+                &allocation.pvq_bits,
+                allocation.balance,
+                // Whole frame in 1/8-bit units minus
+                // the anti-collapse reservation.
+                frame.len() as i32 * 64 - header.anti_collapse_rsv,
+                &mut self.seed,
+            ))
+        } else {
+            None
+        };
+        Ok((out, alloc, fine, shape))
     }
 }
 

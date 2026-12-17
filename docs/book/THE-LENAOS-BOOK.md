@@ -418,8 +418,8 @@ from 15 December, the rest re-measured after the merge:
 
 | Subset | Round 2 | Last measured (17 Dec 2026) |
 |---|---:|---:|
-| css/CSS2 reftests | 223/416 (53.6%) | 396/416 (95.2%) |
-| css/css-flexbox reftests | 572/1013 (56.5%) | 987/1013 (97.4%) |
+| css/CSS2 reftests | 223/416 (53.6%) | 397/416 (95.4%) |
+| css/css-flexbox reftests | 572/1013 (56.5%) | 993/1013 (98.0%) |
 | dom/nodes subtests | 4809/5622 (85.5%) | 5162/5638 (91.6%) |
 | dom/collections | 54/60 (90.0%) | 58/60 (96.7%) |
 | dom/lists | 145/187 (77.5%) | 187/187 (100%) |
@@ -547,9 +547,18 @@ and the book does not pretend otherwise.
   dynamic allocation boosts / allocation trim are in
   (1,849 host checks; on real fixtures a tone spreads
   normal with heavy tonal boosts while pink noise
-  spreads aggressive with almost none), but the rest
-  of SILK/CELT sample decoding (allocation
-  computation, fine energy, PVQ, IMDCT, SILK)
+  spreads aggressive with almost none), and the CELT
+  allocation computation + fine-energy decoding are
+  in (66,169 host checks; on real fixtures tone and
+  pink noise code ~19-20 bands/frame with 1.9-3.2
+  fine bits/band and the bulk of bits going to PVQ),
+  and CELT PVQ band-shape decoding is in (218,916
+  host checks; on real fixtures every frame decodes
+  unit-norm band shapes without over-consuming the
+  frame, non-transient frames ending with ~2 bits
+  left for finalisation), but the rest of
+  SILK/CELT sample decoding (anti-collapse,
+  finalisation, denormalisation, IMDCT, SILK)
   is not done yet, so no PCM;
   Vorbis is inventoried only.
   VP9, AV1 and H.264 are rejected by name; royalty-free
@@ -564,8 +573,9 @@ and the book does not pretend otherwise.
   brcmstb RC reset, Cadence GEM Ethernet, large SD cards,
   mic fidelity and LAN services outstanding.
 - **Browser CSS** on the measured WPT subsets
-  (17 Dec 2026, sprints 1-19): CSS2 396/416 (95.2%),
-  flexbox 987/1013 (97.4%); full-suite numbers are a
+  (17 Dec 2026, sprints 1-21, sprints 20-21 on their branch):
+  CSS2 397/416 (95.4%), flexbox 993/1013 (98.0%);
+  full-suite numbers are a
   14 December baseline. WebAssembly execution is deferred.
 - **The model is small.** 0.5B/1.5B local models with
   entropy-triggered retrieval and an honest don't-know are
