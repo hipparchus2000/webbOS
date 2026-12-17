@@ -18,18 +18,23 @@
 //! (`decode_opus_pcm`, slice 7: anti-collapse,
 //! finalisation, denormalisation, IMDCT/overlap-add,
 //! post-filter, de-emphasis — verified against libopus
-//! fixtures to 16-bit quantisation). SILK-only and
-//! hybrid packets are counted and named, not faked
-//! (no SILK LPC/LTP yet), and Vorbis is inventoried
-//! only. Slice 8 wires that PCM to the audio sink
+//! fixtures to 16-bit quantisation). Slice 10 adds
+//! SILK-only reconstruction (`opus_silk_synth.rs`:
+//! NLSF-to-LPC, LTP/LPC synthesis, stereo unmixing,
+//! resampling to 48 kHz), so SILK packets are audible
+//! too; hybrid packets are still counted and
+//! silence-padded (their CELT section is the next
+//! slice), and Vorbis is inventoried only. Slice 8
+//! wires that PCM to the audio sink
 //! with A/V sync (see `take_audio`): the player keeps
 //! a media-timeline PCM queue, submits stereo i16
 //! ahead of the video position to a target buffer,
 //! drops audio that falls more than 120 ms behind
 //! the picture, holds submission when the sink is
 //! already over-buffered (drift), and silence-pads
-//! timeline gaps (missing packets, SILK/hybrid
-//! packets, decode underrun) so the timeline never
+//! timeline gaps (missing packets, hybrid packets,
+//! SILK DTX/decode errors, decode underrun) so the
+//! timeline never
 //! slips. Pause/seek/loop bump `audio_generation`
 //! so the browser flushes the sink; the next chunk
 //! re-aligns to the new position, warming the CELT
@@ -45,7 +50,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::image::Image;
-use super::{opus, opus_celt_synth, vp8, webm};
+use super::{opus, opus_celt_synth, opus_silk_synth, vp8, webm};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayState {
@@ -55,12 +60,13 @@ pub enum PlayState {
 }
 
 /// Decoded Opus audio for a WebM track: interleaved
-/// f32 PCM at 48 kHz from the CELT-only packets, with
-/// the packet-mode mix counted honestly. SILK-only
-/// and hybrid packets contribute no samples yet (no
-/// SILK decoding), so a mixed-mode track's PCM has
-/// gaps where those packets sat; `silk_packets` /
-/// `hybrid_packets` say how many. Nothing is faked.
+/// f32 PCM at 48 kHz from the CELT-only and SILK-only
+/// packets, with the packet-mode mix counted
+/// honestly. Hybrid packets contribute no samples
+/// yet (their CELT section is not decoded), so a
+/// track containing them has gaps where those
+/// packets sat; `silk_packets` / `hybrid_packets`
+/// say how many of each were seen. Nothing is faked.
 #[derive(Debug, Clone)]
 pub struct OpusPcm {
     pub pcm: Vec<f32>,
@@ -98,9 +104,11 @@ const AUDIO_WARMUP_PACKETS: usize = 50;
 
 /// Honest counters for the A/V-sync path, reported
 /// in the status line / serial log. Silence frames
-/// are timeline gaps padded with zeros (missing or
-/// SILK/hybrid packets, underrun) — never invented
-/// signal.
+/// are timeline gaps padded with zeros (missing
+/// packets, hybrid packets, SILK DTX/decode errors,
+/// underrun) — never invented signal. `silk_packets`
+/// counts SILK packets fed to the decoder (audible,
+/// except DTX/errors padded as silence).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AudioSyncStats {
     pub submitted_frames: u64,
@@ -146,6 +154,8 @@ pub struct VideoPlayer {
     /// Stateful CELT decoder for the streaming path
     /// (separate from `decode_opus_pcm`'s one-shot).
     audio_dec: opus_celt_synth::CeltPcmDecoder,
+    /// Stateful SILK decoder for the streaming path.
+    audio_silk_dec: opus_silk_synth::SilkPcmDecoder,
     /// Next retained audio packet to decode into the
     /// queue.
     audio_next_packet: usize,
@@ -198,6 +208,7 @@ impl VideoPlayer {
             volume: 1.0,
             error: None,
             audio_dec: opus_celt_synth::CeltPcmDecoder::new(),
+            audio_silk_dec: opus_silk_synth::SilkPcmDecoder::new(),
             audio_next_packet: 0,
             audio_queue: Vec::new(),
             audio_queue_head: 0,
@@ -277,12 +288,15 @@ impl VideoPlayer {
 
     /// Decode the retained Opus track to PCM. CELT-only
     /// packets decode through the stateful slice-7
-    /// decoder in file order; SILK-only and hybrid
-    /// packets are counted and skipped (named in the
-    /// counts, no samples invented), which also means
-    /// CELT state does not carry across them exactly as
-    /// a full Opus decoder's would. None for non-Opus
-    /// audio; Err names the first framing/decode error.
+    /// decoder and SILK-only packets through the
+    /// slice-10 SILK decoder, both in file order;
+    /// hybrid packets are counted and skipped (named
+    /// in the counts, no samples invented), which also
+    /// means decoder state does not carry across mode
+    /// switches exactly as a full Opus decoder's would.
+    /// None for non-Opus audio; Err names the first
+    /// framing/decode error (a SILK DTX packet errors
+    /// here; the streaming path silence-pads it).
     /// This is the one-shot decode; playback uses the
     /// streaming sync path (`take_audio`).
     pub fn decode_opus_pcm(&self) -> Option<Result<OpusPcm, &'static str>> {
@@ -291,6 +305,7 @@ impl VideoPlayer {
             return None;
         }
         let mut dec = opus_celt_synth::CeltPcmDecoder::new();
+        let mut silk_dec = opus_silk_synth::SilkPcmDecoder::new();
         let mut out = OpusPcm {
             pcm: Vec::new(),
             channels: 0,
@@ -315,7 +330,14 @@ impl VideoPlayer {
                         Err(e) => return Some(Err(e)),
                     }
                 }
-                opus::Mode::SilkOnly => out.silk_packets += 1,
+                opus::Mode::SilkOnly => {
+                    out.silk_packets += 1;
+                    out.channels = if info.stereo { 2 } else { 1 };
+                    match silk_dec.decode_packet(packet, &mut out.pcm) {
+                        Ok(n) => out.samples_per_channel += n,
+                        Err(e) => return Some(Err(e)),
+                    }
+                }
                 opus::Mode::Hybrid => out.hybrid_packets += 1,
             }
         }
@@ -323,8 +345,9 @@ impl VideoPlayer {
     }
 
     /// True when this player has an Opus audio track
-    /// the sync path can play (CELT packets audible;
-    /// SILK/hybrid packets silence-padded, counted).
+    /// the sync path can play (CELT and SILK packets
+    /// audible; hybrid packets silence-padded,
+    /// counted).
     pub fn has_opus_audio(&self) -> bool {
         matches!(&self.webm.audio_track, Some(t) if t.codec == "A_OPUS")
             && !self.webm.audio_frame_refs.is_empty()
@@ -381,15 +404,22 @@ impl VideoPlayer {
             }
         }
         self.audio_dec.reset();
+        self.audio_silk_dec.reset();
         let warm_start = idx.saturating_sub(AUDIO_WARMUP_PACKETS);
         let mut scratch: Vec<f32> = Vec::new();
         for i in warm_start..idx {
             let f = self.webm.audio_frame_refs[i];
             let packet: Vec<u8> = self.webm.frame_bytes(&self.data, &f).to_vec();
             if let Ok(info) = opus::parse_packet(&packet) {
-                if info.mode == opus::Mode::CeltOnly {
-                    scratch.clear();
-                    let _ = self.audio_dec.decode_packet(&packet, &mut scratch);
+                scratch.clear();
+                match info.mode {
+                    opus::Mode::CeltOnly => {
+                        let _ = self.audio_dec.decode_packet(&packet, &mut scratch);
+                    }
+                    opus::Mode::SilkOnly => {
+                        let _ = self.audio_silk_dec.decode_packet(&packet, &mut scratch);
+                    }
+                    opus::Mode::Hybrid => {}
                 }
             }
         }
@@ -400,11 +430,11 @@ impl VideoPlayer {
 
     /// Decode packets until the queue covers
     /// `end_sample` on the media timeline (or EOF /
-    /// decode error). Timeline gaps and SILK/hybrid
-    /// packets become counted silence of exactly the
-    /// right length; overlapping packets (lacing,
-    /// duplicate timestamps) are trimmed, never
-    /// double-played.
+    /// decode error). Timeline gaps, hybrid packets
+    /// and SILK DTX/decode errors become counted
+    /// silence of exactly the right length;
+    /// overlapping packets (lacing, duplicate
+    /// timestamps) are trimmed, never double-played.
     fn audio_ensure_until(&mut self, end_sample: i64) {
         // Compact submitted frames occasionally.
         if self.audio_queue_head > 48_000 {
@@ -467,8 +497,37 @@ impl VideoPlayer {
                 }
                 opus::Mode::SilkOnly => {
                     self.audio_stats.silk_packets += 1;
-                    pcm = alloc::vec![0.0; (dur * 2) as usize];
-                    self.audio_stats.silence_frames += dur as u64;
+                    let mut raw: Vec<f32> = Vec::new();
+                    match self.audio_silk_dec.decode_packet(&packet, &mut raw) {
+                        Ok(n) => {
+                            let ch = if info.stereo { 2 } else { 1 };
+                            pcm.reserve(n * 2);
+                            for s in 0..n {
+                                let l = raw.get(s * ch).copied().unwrap_or(0.0);
+                                let r = if ch == 2 {
+                                    raw.get(s * ch + 1).copied().unwrap_or(l)
+                                } else {
+                                    l
+                                };
+                                pcm.push(l);
+                                pcm.push(r);
+                            }
+                            while (pcm.len() / 2) < dur as usize {
+                                pcm.push(0.0);
+                                pcm.push(0.0);
+                                self.audio_stats.silence_frames += 1;
+                            }
+                        }
+                        Err(e) => {
+                            // DTX / corrupt SILK: counted
+                            // silence of exactly the packet
+                            // duration, playback continues
+                            // (no comfort noise invented).
+                            self.audio_error = Some(e);
+                            pcm = alloc::vec![0.0; (dur * 2) as usize];
+                            self.audio_stats.silence_frames += dur as u64;
+                        }
+                    }
                 }
                 opus::Mode::Hybrid => {
                     self.audio_stats.hybrid_packets += 1;

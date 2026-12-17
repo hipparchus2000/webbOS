@@ -160,17 +160,54 @@ time.
   stereo zero weights with side skipped 48/50,
   stereo FEC LBRR frames parsed, SILK-layer
   tell_frac at frame end on every SILK-only packet;
-  all 170 PDF tables sum to 256). What remains:
-  SILK reconstruction to PCM (NLSF-to-LPC,
-  excitation dequantization, LTP/LPC synthesis,
-  stereo unmixing, resampling — SILK-only and
-  hybrid packets are still counted/named and
-  silence-padded by the player, no samples faked),
-  then the hybrid CELT section after the SILK
-  layer, Vorbis (inventoried only, silent), UAC
-  streaming sink, and decode speed (IMDCT FFT).
-  Next slice: SILK reconstruction. No H.264, by
-  decision.
+  all 170 PDF tables sum to 256). Slice 10 is SILK
+  reconstruction to PCM (`opus_silk_synth.rs`, RFC
+  6716 §4.2.7.5.3-9/§4.2.8): NLSF stage-1/stage-2
+  codebook reconstruction with prediction weights,
+  stabilization, LSF interpolation, fixed-point
+  NLSF-to-LPC with coefficient-range and
+  prediction-gain limiting, excitation
+  dequantization (quantization offsets + LCG
+  dither), voiced LTP rewhitening/filter and LPC
+  synthesis with clamped-output/unclamped-LPC
+  histories, stereo mid/side unmixing with 8 ms
+  weight interpolation and mid-only side clearing,
+  mono delay, and Hann-windowed-sinc resampling
+  8/12/16 kHz to 48 kHz (fixed 10-internal-sample
+  delay, constant not timeline slip). The player
+  now decodes SILK-only packets audibly in both the
+  streaming sync path (seek warmup included) and
+  one-shot `decode_opus_pcm`; hybrid packets are
+  still counted and silence-padded (no samples
+  faked), SILK DTX/decode errors silence-pad the
+  exact packet duration in streaming, LBRR is
+  parsed but not used for FEC/PLC recovery, and
+  mode-transition state handling is not exact
+  §4.5. Verified: `tests/opus_silk_synth_host_test.rs`
+  10,180 deterministic checks (every NLSF stage-1
+  index NB/WB reconstructed/stabilized, LPC vs
+  float P/Q construction, embedded libopus packets,
+  named CELT/hybrid/DTX errors, 2,000 corrupt
+  packets bounded) and 23 libopus 1.4 fixtures
+  (12,561 checks total with fixtures): harmonic/
+  stereo/quiet/loud correlation 0.99996-0.999997,
+  RMS ratio 0.9995-1.0002, at constant lag -4 WB /
+  +7 MB / +34 NB samples vs libopus (resampler
+  delay difference, Table 54); formant speech
+  0.9979 WB / 0.99994 NB; broadband noise 0.9547 at
+  48 kHz (resamplers differ near internal Nyquist;
+  0.999998 at the 16 kHz internal rate); synthetic
+  pure-harmonic-stack speech 0.918-0.983 (near-unit
+  LTP+LPC poles drift against libopus float —
+  stated bound, not hidden). Player host test on a
+  VP8+Opus voip sample: 141 SILK packets audible
+  (RMS 2702), 10 hybrid packets counted silence,
+  exact timeline, 312 checks. What remains: the
+  hybrid CELT section after the SILK layer (hybrid
+  still silent), PLC/FEC recovery from LBRR,
+  Vorbis (inventoried only, silent), UAC streaming
+  sink, and decode speed (IMDCT FFT). Next slice:
+  hybrid CELT section. No H.264, by decision.
 - [ ] **Translations** — machine-drafted, native review
   welcome; Welsh excluded, Indic shaping is later work.
 - [ ] **Visual eyeball** — mahjongg and the newer office

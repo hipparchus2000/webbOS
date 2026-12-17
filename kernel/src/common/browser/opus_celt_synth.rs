@@ -9,14 +9,16 @@
 //! post-filter and de-emphasis — producing real 48 kHz
 //! PCM for CELT-only frames.
 //!
-//! Honest limits: SILK-only and hybrid packets still
-//! error by name (no SILK LPC/LTP yet, and the hybrid
-//! CELT section shares the SILK range stream), PLC/DTX
-//! concealment is not built. Slice 8 wires the PCM
-//! through the player's A/V sync to the HDA/AC97
-//! sink (see `video.rs` `take_audio`), so CELT WebM
-//! audio is audible in emulation; SILK/hybrid
-//! packets are silence-padded there, counted. The IMDCT is a direct
+//! Honest limits: SILK-only packets error by name
+//! here (they decode in `opus_silk_synth.rs`, slice
+//! 10) and hybrid packets still error by name (the
+//! CELT section shares the SILK range stream);
+//! PLC/DTX concealment is not built. Slice 8 wires
+//! the PCM through the player's A/V sync to the
+//! HDA/AC97 sink (see `video.rs` `take_audio`), so
+//! CELT (and now SILK) WebM audio is audible in
+//! emulation; hybrid packets are silence-padded
+//! there, counted. The IMDCT is a direct
 //! O(N * bins) cosine sum with an f64 rotation
 //! recurrence — correct first, an FFT DCT-IV is a
 //! later optimisation, not a correctness item.
@@ -649,10 +651,10 @@ impl CeltPcmDecoder {
         match info.mode {
             Mode::CeltOnly => {}
             Mode::SilkOnly => {
-                return Err("opus: SILK-only packet, SILK decoding not implemented yet")
+                return Err("opus: SILK-only packet, use SilkPcmDecoder")
             }
             Mode::Hybrid => {
-                return Err("opus: hybrid packet, SILK decoding not implemented yet")
+                return Err("opus: hybrid packet, CELT section not implemented yet")
             }
         }
         let mut total = 0usize;

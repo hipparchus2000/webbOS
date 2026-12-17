@@ -46,20 +46,15 @@
 //! stream (`decode_silk_layer` takes the decoder by
 //! reference for that handoff).
 //!
-//! What is NOT here yet, honestly: no sample
-//! reconstruction. The NLSF indices are not yet turned
-//! into LPC coefficients (§4.2.7.5.3-8: codebook
-//! reconstruction, stabilization, NLSF2A, bandwidth
-//! expansion, LPC gain limiting), the excitation is
-//! not yet dequantized with its offset/LCG dither
-//! (§4.2.7.8.6), and there is no LTP/LPC synthesis
-//! (§4.2.7.9), stereo unmixing (§4.2.8), or resampling
-//! to 48 kHz (§4.2.9). So SILK-only and hybrid packets
-//! still produce no PCM and the player still
-//! silence-pads and counts them; nothing here fakes
-//! samples. Next slice: reconstruction to PCM, then
-//! the hybrid CELT section can be decoded after the
-//! SILK layer this module now parses.
+//! Sample reconstruction lives in the next slice's
+//! module, `opus_silk_synth.rs` (NLSF-to-LPC
+//! §4.2.7.5.3-8, excitation dequantization
+//! §4.2.7.8.6, LTP/LPC synthesis §4.2.7.9, stereo
+//! unmixing §4.2.8, resampling §4.2.9), which
+//! consumes the frames decoded here. Hybrid packets
+//! still produce no PCM (their CELT section is not
+//! decoded yet) and the player silence-pads and
+//! counts them; nothing here fakes samples.
 //!
 //! Verification: `tests/opus_silk_host_test.rs` —
 //! deterministic table checks (every PDF sums to 256,

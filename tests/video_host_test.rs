@@ -71,6 +71,10 @@ mod browser {
     pub mod opus_celt_rate;
     #[path = "../../kernel/src/common/browser/opus_celt_synth.rs"]
     pub mod opus_celt_synth;
+    #[path = "../../kernel/src/common/browser/opus_silk.rs"]
+    pub mod opus_silk;
+    #[path = "../../kernel/src/common/browser/opus_silk_synth.rs"]
+    pub mod opus_silk_synth;
     #[path = "../../kernel/src/common/browser/video.rs"]
     pub mod video;
 }
