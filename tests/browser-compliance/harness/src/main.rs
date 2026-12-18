@@ -379,8 +379,30 @@ pub mod browser {
     pub mod vp8;
     #[path = "../../../../../kernel/src/common/browser/webm.rs"]
     pub mod webm;
+    #[path = "../../../../../kernel/src/common/browser/imdct_fft.rs"]
+    pub mod imdct_fft;
     #[path = "../../../../../kernel/src/common/browser/opus.rs"]
     pub mod opus;
+    #[path = "../../../../../kernel/src/common/browser/opus_range.rs"]
+    pub mod opus_range;
+    #[path = "../../../../../kernel/src/common/browser/opus_celt_energy.rs"]
+    pub mod opus_celt_energy;
+    #[path = "../../../../../kernel/src/common/browser/opus_celt_alloc.rs"]
+    pub mod opus_celt_alloc;
+    #[path = "../../../../../kernel/src/common/browser/opus_celt_rate.rs"]
+    pub mod opus_celt_rate;
+    #[path = "../../../../../kernel/src/common/browser/opus_celt_pvq.rs"]
+    pub mod opus_celt_pvq;
+    #[path = "../../../../../kernel/src/common/browser/opus_celt_synth.rs"]
+    pub mod opus_celt_synth;
+    #[path = "../../../../../kernel/src/common/browser/opus_silk.rs"]
+    pub mod opus_silk;
+    #[path = "../../../../../kernel/src/common/browser/opus_silk_synth.rs"]
+    pub mod opus_silk_synth;
+    #[path = "../../../../../kernel/src/common/browser/opus_hybrid.rs"]
+    pub mod opus_hybrid;
+    #[path = "../../../../../kernel/src/common/browser/vorbis.rs"]
+    pub mod vorbis;
     #[path = "../../../../../kernel/src/common/browser/video.rs"]
     pub mod video;
     #[path = "../../../../../kernel/src/common/browser/js.rs"]

@@ -29,14 +29,18 @@ time.
   batch 2 gD/gE/gF/gG integrated on `css-int2`, grid
   batch 3 gH/gI/gJ/gK integrated on `css-int3`, then
   the final batch gL/gM/gN integrated on `css-int4`
-  (15 grid sprints done, s27 + gA–gN):
-  CSS2 398/416 (95.7%), flexbox 993/1013 (98.0%),
+  (15 grid sprints, s27 + gA–gN), then a bounded
+  extension Jeff authorised 18 Dec (gO baseline/
+  alignment, gP lanes intrinsic, gQ subgrid)
+  integrated on `css-int5`:
+  CSS2 401/416 (96.4%), flexbox 993/1013 (98.0%),
   dom/nodes 5158/5626 (91.7%),
-  css-grid 1641/1837 (89.3%, first baseline 496/1837,
-  sprint 26 1131/1837; 99% = 1819, 178 away with 196
+  css-grid 1660/1837 (90.4%, first baseline 496/1837,
+  sprint 26 1131/1837; 99% = 1819, 159 away with 177
   remaining) — 17–18 Dec 2026 measurements.
   Integration detail:
   `tests/browser-compliance/CLUSTERS-CSS-INT{1,2,3,4}.md`
+  and `CLUSTERS-CSS-G{O,P,Q}.md`
   (int4 ranks what remains and the options beyond 15:
   X-baseline/orthogonal, lanes intrinsic
   redistribution, subgrid/placement remainder,

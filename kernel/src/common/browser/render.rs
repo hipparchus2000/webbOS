@@ -988,12 +988,18 @@ fn render_box_inner<'a>(
     let table_clips = |o: Overflow| {
         !is_table || matches!(o, Overflow::Hidden | Overflow::Clip)
     };
-    let clip_x = table_clips(b.styles.overflow_x)
-        && (b.styles.overflow_x != Overflow::Visible
-            || scroll_container(b.styles.overflow_y));
-    let clip_y = table_clips(b.styles.overflow_y)
-        && (b.styles.overflow_y != Overflow::Visible
-            || scroll_container(b.styles.overflow_x));
+    // Paint containment (contain: paint / strict /
+    // content, and size containment, which turns it on)
+    // clips contents to the padding box on
+    // both axes, whatever overflow says.
+    let clip_x = b.styles.contain_paint
+        || (table_clips(b.styles.overflow_x)
+            && (b.styles.overflow_x != Overflow::Visible
+                || scroll_container(b.styles.overflow_y)));
+    let clip_y = b.styles.contain_paint
+        || (table_clips(b.styles.overflow_y)
+            && (b.styles.overflow_y != Overflow::Visible
+                || scroll_container(b.styles.overflow_x)));
     // Caption extents inside the padding box (relative to the
     // border-box origin), for the table-box clip rect.
     let (mut cap_top, mut cap_bottom) = (0.0f32, f32::INFINITY);

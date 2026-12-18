@@ -12950,8 +12950,8 @@ impl JsContext {
         // ("subgrid [] [] [] []" for a span-3 subgrid), as
         // browsers report the used value.
         if css == "grid-template-columns" || css == "grid-template-rows" {
-            if let Some(decls) = chain.last() {
-                if let Some(v) = grid_template_computed(decls, &css) {
+            if chain.last().is_some() {
+                if let Some(v) = grid_template_computed(&chain, &css) {
                     // A repeat() track list serializes as
                     // the resolved explicit tracks (used
                     // sizes, auto-repeat expanded, collapsed
@@ -13733,7 +13733,11 @@ fn parent_path(path: &str) -> Option<String> {
 /// repeat(auto-fill, [names]) filling the middle), matching
 /// the used value browsers report. Returns None to fall
 /// back to the generic lookup.
-fn grid_template_computed(decls: &[(String, String)], css: &str) -> Option<String> {
+fn grid_template_computed(
+    chain: &[Vec<(String, String)>],
+    css: &str,
+) -> Option<String> {
+    let decls: &[(String, String)] = chain.last()?;
     let cols = css == "grid-template-columns";
     let find = |name: &str| -> Option<String> {
         decls.iter().rev().find(|(k, _)| k == name)
@@ -13777,18 +13781,88 @@ fn grid_template_computed(decls: &[(String, String)], css: &str) -> Option<Strin
     let side_line = |raw: &str| -> Option<i32> {
         raw.split_whitespace().find_map(|t| t.parse::<i32>().ok())
     };
-    let (start_raw, end_raw) = {
-        // An orthogonal subgrid inherits through the other
-        // placement axis: a vertical element's template
-        // rows are its inline axis, spanning the parent's
-        // columns (and vice versa for template columns).
-        let vertical = find("writing-mode")
-            .map(|v| {
+    // Parent grid/lanes context (skipping display:contents
+    // wrappers): a subgrid value only computes to a
+    // subgrid when the parent is a grid container, and a
+    // grid-lanes parent only has tracks in its lane axis
+    // to inherit -- subgridding the flow axis computes to
+    // none. The placement axis is the parent's logical
+    // axis running along the same physical axis as this
+    // template axis, which depends on both writing modes
+    // (a vertical subgrid in a vertical lanes parent
+    // inherits through grid-row, not grid-column).
+    let find_in = |decls: &[(String, String)], name: &str| -> Option<String> {
+        decls.iter().rev().find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+            .filter(|v| !v.trim().is_empty())
+    };
+    let vertical_of = |upto: usize| -> bool {
+        // writing-mode inherits: nearest declaration at or
+        // above chain[upto].
+        for decls in chain[..=upto].iter().rev() {
+            if let Some(v) = find_in(decls, "writing-mode") {
                 let v = v.trim().to_ascii_lowercase();
-                v.starts_with("vertical") || v.starts_with("sideways")
-            })
+                return v.starts_with("vertical")
+                    || v.starts_with("sideways");
+            }
+        }
+        false
+    };
+    let child_vertical = vertical_of(chain.len() - 1);
+    // Physical axis of this template: columns are the
+    // inline axis (X horizontally, Y vertically), rows
+    // the block axis.
+    let template_x = cols != child_vertical;
+    let parent_idx = (0..chain.len().saturating_sub(1)).rev().find(|&i| {
+        find_in(&chain[i], "display")
+            .map(|d| d.trim().to_ascii_lowercase() != "contents")
+            .unwrap_or(true)
+    });
+    if let Some(pi) = parent_idx {
+        let parent = &chain[pi];
+        let display = find_in(parent, "display")
+            .unwrap_or_default().to_ascii_lowercase();
+        let toks: Vec<&str> = display.split_whitespace().collect();
+        let is_lanes = toks.iter().any(|t| t.contains("grid-lanes"));
+        let is_grid = is_lanes
+            || toks.iter().any(|t| *t == "grid" || *t == "inline-grid");
+        if !is_grid {
+            return Some(String::from("none"));
+        }
+        if is_lanes {
+            let parent_vertical = vertical_of(pi);
+            let row_lanes = match find_in(parent, "grid-lanes-direction") {
+                Some(d) => {
+                    let d = d.to_ascii_lowercase();
+                    d.contains("row")
+                }
+                None => {
+                    let rows = find_in(parent, "grid-template-rows")
+                        .filter(|v| v.trim().to_ascii_lowercase() != "none");
+                    let cols_t = find_in(parent, "grid-template-columns")
+                        .filter(|v| v.trim().to_ascii_lowercase() != "none");
+                    rows.is_some() && cols_t.is_none()
+                }
+            };
+            // Lane axis physical direction: row lanes run
+            // along the parent's block axis, column lanes
+            // along its inline axis.
+            let lane_x = row_lanes == parent_vertical;
+            if template_x != lane_x {
+                return Some(String::from("none"));
+            }
+        }
+    }
+    let (start_raw, end_raw) = {
+        let parent_vertical = parent_idx
+            .map(|pi| vertical_of(pi))
             .unwrap_or(false);
-        let axis = if cols != vertical { "grid-column" } else { "grid-row" };
+        let parent_inline_x = !parent_vertical;
+        let axis = if template_x == parent_inline_x {
+            "grid-column"
+        } else {
+            "grid-row"
+        };
         if let Some(v) = find(axis) {
             let parts: Vec<&str> = v.splitn(2, '/').collect();
             (Some(String::from(parts[0].trim())),
