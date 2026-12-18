@@ -21,10 +21,11 @@
 //! handling (truncations, deterministic byte-flip fuzz of
 //! load+instantiate, oversized locals/memory/table, deep
 //! nesting, LEB overflow, section-order/count violations).
-//! Not covered here: the JS bridge in js.rs/prelude.js (that
-//! needs the kernel/QEMU probe), SIMD/threads/GC/etc. (not
-//! implemented), and full type validation (not implemented —
-//! see the wasm.rs header).
+//! Type validation (slice 2) is covered by validation()
+//! below: invalid modules fail load(), unreachable
+//! polymorphism and friends load. Not covered here: the JS
+//! bridge in js.rs/prelude.js (that needs the kernel/QEMU
+//! probe) and SIMD/threads/GC/etc. (not implemented).
 
 extern crate alloc;
 
@@ -315,9 +316,8 @@ fn tiny_module() -> Vec<u8> {
     m
 }
 
-/// Modules a validating engine rejects at compile time. Ours
-/// loads them (no type validator yet) but must trap at run
-/// time, never silently misbehave. `kind`: 0 = branch out of a
+/// Modules a validating engine rejects at compile time;
+/// since slice 2 ours rejects them at load too. `kind`: 0 = branch out of a
 /// param/result block leaving junk below the result, then a
 /// stack underflow; 1 = global.set on an immutable global;
 /// 2 = local.set out of range.
@@ -443,16 +443,13 @@ fn behaviour() {
     call_trap(&mut rt, "trunc", vec![Value::F64(3.0e9)],
               "trunc overflow traps");
     // Invalid modules (Node/V8 reject these at compile time;
-    // we load but must trap — see invalid_module).
-    let mut bad = instantiate(&invalid_module(0));
-    call_trap(&mut bad, "f", vec![Value::I32(5)],
-              "branch junk dropped (underflow after block)");
-    let mut bad = instantiate(&invalid_module(1));
-    call_trap(&mut bad, "f", vec![],
-              "global.set on immutable traps");
-    let mut bad = instantiate(&invalid_module(2));
-    call_trap(&mut bad, "f", vec![],
-              "local.set out of range traps");
+    // since slice 2, so do we — see invalid_module).
+    check(wasm::load(&invalid_module(0)).is_err(),
+          "branch junk module rejected at load");
+    check(wasm::load(&invalid_module(1)).is_err(),
+          "global.set on immutable rejected at load");
+    check(wasm::load(&invalid_module(2)).is_err(),
+          "local.set out of range rejected at load");
     call_trap(&mut rt, "recurse", vec![], "call depth traps");
     // Fuel: small budget traps the infinite loop quickly, and
     // the instance still works afterwards (budget resets per
@@ -593,6 +590,189 @@ fn corrupt() {
     check(wasm::load(&m).is_err(), "multi-memory rejected");
 }
 
+
+// ---- type validation (slice 2) --------------------------------
+// Invalid modules must fail load() (WebAssembly.validate
+// false), valid-but-tricky ones (unreachable polymorphism,
+// block params, br_table, typed select) must load. Cases
+// cross-checked against Node/V8 during development.
+
+/// One type, one defined function of that type, exported "f",
+/// plus optional extra sections (already in spec order,
+/// inserted between function and export sections — callers
+/// pass table/memory/global sections only).
+fn mod1(ty: Vec<u8>, extra: Vec<Vec<u8>>, body: &[u8]) -> Vec<u8> {
+    let mut m = vec![0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
+    m.extend(section(1, vec_of(vec![ty])));
+    m.extend(section(3, vec_of(vec![uleb(0)])));
+    for s in extra {
+        m.extend(s);
+    }
+    m.extend(section(7, vec_of(vec![export("f", 0, 0)])));
+    m.extend(section(10, vec_of(vec![func(&[], body)])));
+    m
+}
+fn mem1() -> Vec<u8> {
+    section(5, vec_of(vec![vec![0, 1]])) // memory 1 page
+}
+fn table1() -> Vec<u8> {
+    section(4, vec_of(vec![vec![0x70, 0, 1]])) // table funcref 1
+}
+fn rejects(bytes: &[u8], what: &str) {
+    check(wasm::load(bytes).is_err(), what);
+}
+fn accepts(bytes: &[u8], what: &str) {
+    check(wasm::load(bytes).is_ok(), what);
+}
+
+fn validation() {
+    let ii = || functype(&[I32], &[I32]);
+    let vi = || functype(&[], &[I32]);
+    // Result / operand type mismatches and stack shape.
+    rejects(&mod1(vi(), vec![], &[0x44, 0, 0, 0, 0, 0, 0, 0xf0, 0x3f]),
+            "f64 result for i32 function rejected");
+    rejects(&mod1(vi(), vec![], &cat(&[&i32c(1), &[0x6a]])),
+            "stack underflow rejected");
+    rejects(&mod1(vi(), vec![], &cat(&[&i32c(1), &i32c(2)])),
+            "extra value left on stack rejected");
+    rejects(&mod1(vi(), vec![], &[]), "missing result rejected");
+    rejects(&mod1(ii(), vec![], &[0x20, 3]),
+            "local.get out of range rejected");
+    rejects(&mod1(functype(&[I64], &[I32]), vec![],
+                  &cat(&[&i32c(1), &[0x21, 0, 0x20, 0, 0xa7]])),
+            "local.set type mismatch rejected");
+    rejects(&mod1(vi(), vec![], &[0x10, 7]),
+            "call unknown function rejected");
+    rejects(&mod1(vi(), vec![], &cat(&[&i32c(1), &[0x10, 0]])),
+            "call argument count rejected");
+    rejects(&mod1(vi(), vec![], &[0x42, 1, 0x42, 2, 0x6a, 0xa7]),
+            "i32.add on i64 operands rejected");
+    // Control flow.
+    rejects(&mod1(vi(), vec![], &cat(&[&i32c(1), &[0x0c, 3]])),
+            "br depth out of range rejected");
+    rejects(&mod1(vi(), vec![],
+                  &[0x02, I32, 0x42, 1, 0x0c, 0, 0x0b]),
+            "br value type mismatch rejected");
+    rejects(&mod1(vi(), vec![], &cat(&[
+        &[0x02, I32, 0x02, 0x40], &i32c(0),
+        &[0x0e, 1, 0, 1], &i32c(1), &[0x0b, 0x0b],
+    ])), "br_table arity mismatch rejected");
+    rejects(&mod1(vi(), vec![],
+                  &[0x42, 1, 0x04, I32, 0x41, 1, 0x05, 0x41, 2, 0x0b]),
+            "if condition must be i32");
+    rejects(&mod1(vi(), vec![],
+                  &[0x41, 1, 0x04, I32, 0x41, 1, 0x0b]),
+            "if with result needs else");
+    rejects(&mod1(vi(), vec![],
+                  &[0x41, 1, 0x04, I32, 0x41, 1, 0x05, 0x42, 2, 0x0b]),
+            "else branch type mismatch rejected");
+    rejects(&mod1(vi(), vec![],
+                  &[0x42, 1, 0x02, 0, 0x1a, 0x41, 1, 0x0b]),
+            "block param type mismatch rejected");
+    // select.
+    rejects(&mod1(vi(), vec![],
+                  &[0xd0, 0x70, 0xd0, 0x70, 0x41, 1, 0x1b, 0xd1]),
+            "untyped select on funcref rejected");
+    rejects(&mod1(vi(), vec![],
+                  &[0x41, 1, 0x42, 2, 0x41, 1, 0x1b]),
+            "select operand mismatch rejected");
+    rejects(&mod1(vi(), vec![],
+                  &[0x41, 1, 0x41, 2, 0x41, 1, 0x1c, 1, I64, 0xa7]),
+            "typed select type mismatch rejected");
+    accepts(&mod1(vi(), vec![],
+                  &[0x41, 1, 0x41, 2, 0x41, 1, 0x1c, 1, I32]),
+            "typed select accepted");
+    // Memory / table / globals.
+    rejects(&mod1(vi(), vec![], &[0x41, 0, 0x28, 0, 0]),
+            "load without memory rejected");
+    rejects(&mod1(vi(), vec![mem1()], &[0x41, 0, 0x28, 3, 0]),
+            "over-aligned load rejected");
+    accepts(&mod1(vi(), vec![mem1()], &[0x41, 0, 0x28, 2, 0]),
+            "naturally aligned load accepted");
+    rejects(&mod1(functype(&[], &[]), vec![mem1()],
+                  &[0x41, 0, 0x42, 1, 0x36, 0, 0]),
+            "store value type mismatch rejected");
+    rejects(&mod1(vi(), vec![mem1()], &[0x44, 0, 0, 0, 0, 0, 0, 0, 0, 0x40, 0]),
+            "memory.grow arg must be i32");
+    rejects(&mod1(vi(), vec![], &[0x41, 0, 0x11, 0, 0]),
+            "call_indirect without table rejected");
+    rejects(&mod1(vi(), vec![table1()], &[0x41, 0, 0x11, 9, 0]),
+            "call_indirect type index rejected");
+    rejects(&mod1(vi(), vec![], &[0x41, 0, 0x25, 0, 0xd1]),
+            "table.get without table rejected");
+    rejects(&mod1(vi(), vec![], &[0x23, 0]),
+            "global.get out of range rejected");
+    // References.
+    accepts(&mod1(vi(), vec![], &[0xd2, 0, 0xd1]),
+            "ref.func of exported function accepted");
+    {
+        // Second function neither exported nor in an elem
+        // segment: ref.func of it is invalid.
+        let mut m = vec![0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
+        m.extend(section(1, vec_of(vec![vi()])));
+        m.extend(section(3, vec_of(vec![uleb(0), uleb(0)])));
+        m.extend(section(7, vec_of(vec![export("f", 0, 0)])));
+        m.extend(section(10, vec_of(vec![
+            func(&[], &[0xd2, 1, 0xd1]),
+            func(&[], &i32c(1)),
+        ])));
+        rejects(&m, "ref.func of undeclared function rejected");
+    }
+    rejects(&mod1(vi(), vec![], &[0x41, 0, 0xd1]),
+            "ref.is_null on i32 rejected");
+    accepts(&mod1(vi(), vec![table1()],
+                  &[0x41, 0, 0x25, 0, 0xd1]),
+            "table.get + ref.is_null accepted");
+    // Duplicate exports.
+    {
+        let mut m = vec![0x00, 0x61, 0x73, 0x6d, 1, 0, 0, 0];
+        m.extend(section(1, vec_of(vec![vi()])));
+        m.extend(section(3, vec_of(vec![uleb(0)])));
+        m.extend(section(7, vec_of(vec![
+            export("f", 0, 0), export("f", 0, 0)])));
+        m.extend(section(10, vec_of(vec![func(&[], &i32c(1))])));
+        rejects(&m, "duplicate export rejected");
+    }
+    // Global initialiser must be a matching constant expr.
+    {
+        let mut g = vec![I32, 0];
+        g.extend([0x42, 7, 0x0b]); // i64.const for i32 global
+        rejects(&mod1(vi(), vec![section(6, vec_of(vec![g]))],
+                      &[0x23, 0]),
+                "global init type mismatch rejected");
+        let mut g = vec![I32, 0];
+        g.extend(cat(&[&i32c(1), &i32c(2), &[0x6a, 0x0b]]));
+        rejects(&mod1(vi(), vec![section(6, vec_of(vec![g]))],
+                      &[0x23, 0]),
+                "non-constant global init rejected");
+    }
+    // memory.init needs a data-count section.
+    rejects(&mod1(functype(&[], &[]), vec![mem1()],
+                  &[0x41, 0, 0x41, 0, 0x41, 0, 0xfc, 8, 0, 0]),
+            "memory.init without data count rejected");
+    // Valid but tricky: unreachable polymorphism.
+    accepts(&mod1(vi(), vec![], &[0x00, 0x6a]),
+            "unreachable then i32.add accepted");
+    accepts(&mod1(vi(), vec![], &[0x02, I32, 0x00, 0x0b]),
+            "block result from unreachable accepted");
+    accepts(&mod1(vi(), vec![],
+                  &[0x02, I32, 0x00, 0x0c, 0, 0x0b]),
+            "br after unreachable accepted");
+    // Loop with param: br_if back to loop carries the param.
+    accepts(&mod1(ii(), vec![], &cat(&[
+        &[0x20, 0, 0x03, 0],          // loop (type 0: i32->i32)
+        &[0x41, 1, 0x6b],             // i32.sub 1
+        &[0x22, 0],                   // local.tee 0
+        &[0x20, 0, 0x0d, 0],          // br_if 0 (carries i32)
+        &[0x0b],
+    ])), "loop param br_if accepted");
+    // if with params and else.
+    accepts(&mod1(ii(), vec![], &cat(&[
+        &[0x20, 0, 0x20, 0, 0x04, 0], // if (type 0)
+        &[0x41, 1, 0x6a, 0x05, 0x41, 2, 0x6a, 0x0b],
+    ])), "if with param and else accepted");
+}
+
 fn main() {
     if std::env::args().nth(1).as_deref() == Some("dump") {
         for b in main_module() {
@@ -602,6 +782,7 @@ fn main() {
         return;
     }
     behaviour();
+    validation();
     corrupt();
     println!("wasm host test: {} checks passed", unsafe { CHECKS });
 }

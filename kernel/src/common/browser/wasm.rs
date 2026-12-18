@@ -10,15 +10,17 @@
 //! Imported functions are supplied by the host (the JS bridge
 //! in js.rs) through a callback.
 //!
-//! Honest limits (slice verified 18 Dec 2026,
-//! tests/wasm_host_test.rs): there is no full type validation
-//! pass yet — structural checks (section order/counts, index
-//! ranges for exports/start/elems, LEB and nesting bounds) run
-//! at load, and execution traps on out-of-range indices, bad
-//! memory access, division by zero, unreachable, fuel and call
-//! depth, but a type-incorrect module that a validating engine
-//! would reject may instead execute with values coerced between
-//! numeric types. Memory is capped at MAX_PAGES and tables at
+//! Validation (slice 2, 18 Dec 2026): load() runs a full
+//! type-validation pass for the supported instruction set —
+//! operand-stack typing with unreachable polymorphism, control
+//! frames, locals/globals/functions/tables/memories/data/elem
+//! index spaces, constant expressions, alignment bounds,
+//! duplicate exports and declared-function checks — so a
+//! type-incorrect module fails compilation (WebAssembly.
+//! validate returns false) instead of trapping or coercing at
+//! run time. Execution still traps on bad memory access,
+//! division by zero, unreachable, fuel and call depth.
+//! Memory is capped at MAX_PAGES and tables at
 //! MAX_TABLE_ELEMS for the appliance heap; growth past either
 //! fails as the spec's -1. Imported memories/tables are not
 //! supported (the JS layer raises LinkError), and neither are
@@ -137,6 +139,8 @@ pub struct Import {
     /// Type index for functions; value type for globals.
     pub type_idx: u32,
     pub global_type: Option<(ValueType, bool)>,
+    /// Limits for imported tables/memories.
+    pub limits: Option<(u32, Option<u32>)>,
 }
 
 #[derive(Debug, Clone)]
@@ -152,15 +156,18 @@ pub enum Instr {
     Nop,
     Block(BlockType, Vec<Instr>),
     Loop(BlockType, Vec<Instr>),
-    If(BlockType, Vec<Instr>, Vec<Instr>),
+    /// (type, then, else, else-present)
+    If(BlockType, Vec<Instr>, Vec<Instr>, bool),
     Br(u32),
     BrIf(u32),
     BrTable(Vec<u32>, u32),
     Return,
     Call(u32),
-    CallIndirect(u32),
+    /// (type index, table index)
+    CallIndirect(u32, u32),
     Drop,
-    Select,
+    /// Typed select carries its one result type.
+    Select(Option<ValueType>),
     LocalGet(u32),
     LocalSet(u32),
     LocalTee(u32),
@@ -168,9 +175,11 @@ pub enum Instr {
     GlobalSet(u32),
     TableGet(u32),
     TableSet(u32),
-    /// (opcode, offset) — opcode selects width/sign/type.
-    Load(u8, u32),
-    Store(u8, u32),
+    /// (opcode, align-log2, offset) — opcode selects
+    /// width/sign/type; align is validated against the
+    /// natural alignment at load.
+    Load(u8, u32, u32),
+    Store(u8, u32, u32),
     MemorySize,
     MemoryGrow,
     Const(Value),
@@ -253,6 +262,9 @@ pub struct ElemSegment {
     pub table_idx: u32,
     pub offset: Option<Vec<Instr>>,
     pub funcs: Vec<u32>,
+    /// Declarative segments (flag 3/7) exist only to declare
+    /// functions for ref.func; table.init on one is invalid.
+    pub declarative: bool,
 }
 
 #[derive(Clone)]
@@ -271,6 +283,9 @@ pub struct Module {
     pub start: Option<u32>,
     pub elems: Vec<ElemSegment>,
     pub data: Vec<DataSegment>,
+    /// Data-count section value, if present. memory.init /
+    /// data.drop are only valid when it is.
+    pub data_count: Option<u32>,
 }
 
 impl Module {
@@ -453,6 +468,7 @@ impl<'a> Parser<'a> {
             start: None,
             elems: Vec::new(),
             data: Vec::new(),
+            data_count: None,
         };
         let mut last_rank = 0u32;
         let mut data_count: Option<u32> = None;
@@ -507,26 +523,37 @@ impl<'a> Parser<'a> {
                         let module = self.read_string()?;
                         let name = self.read_string()?;
                         let kind_byte = self.next()?;
-                        let (kind, type_idx, global_type) = match kind_byte {
-                            0 => (ExportKind::Func, self.read_u32()?, None),
+                        let (kind, type_idx, global_type, limits) =
+                            match kind_byte {
+                            0 => (ExportKind::Func, self.read_u32()?,
+                                  None, None),
                             1 => {
-                                let _elem_type = self.next()?;
-                                let _limits = self.read_limits()?;
-                                (ExportKind::Table, 0, None)
+                                if self.next()? != 0x70 {
+                                    // Only funcref tables.
+                                    return Err(BrowserError::WasmError);
+                                }
+                                let limits = self.read_limits()?;
+                                (ExportKind::Table, 0, None, Some(limits))
                             }
                             2 => {
-                                let _limits = self.read_limits()?;
-                                (ExportKind::Mem, 0, None)
+                                let limits = self.read_limits()?;
+                                (ExportKind::Mem, 0, None, Some(limits))
                             }
                             3 => {
                                 let vt = self.read_value_type()?;
-                                let mutable = self.next()? == 1;
-                                (ExportKind::Global, 0, Some((vt, mutable)))
+                                let mutable = match self.next()? {
+                                    0 => false,
+                                    1 => true,
+                                    _ => return Err(BrowserError::WasmError),
+                                };
+                                (ExportKind::Global, 0,
+                                 Some((vt, mutable)), None)
                             }
                             _ => return Err(BrowserError::WasmError),
                         };
                         m.imports.push(Import {
                             module, name, kind, type_idx, global_type,
+                            limits,
                         });
                     }
                 }
@@ -539,7 +566,9 @@ impl<'a> Parser<'a> {
                 4 => {
                     let count = self.read_count()?;
                     for _ in 0..count {
-                        let _elem_type = self.next()?;
+                        if self.next()? != 0x70 {
+                            return Err(BrowserError::WasmError);
+                        }
                         m.tables.push(self.read_limits()?);
                     }
                 }
@@ -553,7 +582,11 @@ impl<'a> Parser<'a> {
                     let count = self.read_count()?;
                     for _ in 0..count {
                         let value_type = self.read_value_type()?;
-                        let mutable = self.next()? == 1;
+                        let mutable = match self.next()? {
+                            0 => false,
+                            1 => true,
+                            _ => return Err(BrowserError::WasmError),
+                        };
                         let init = self.parse_expr()?;
                         m.globals.push(Global { value_type, mutable, init });
                     }
@@ -593,10 +626,11 @@ impl<'a> Parser<'a> {
                                     table_idx: 0,
                                     offset: Some(offset),
                                     funcs,
+                                    declarative: false,
                                 }
                             }
                             1 | 3 => {
-                                let _kind = self.next()?;
+                                if self.next()? != 0 { return Err(BrowserError::WasmError); }
                                 let n = self.read_u32()?;
                                 let mut funcs = Vec::new();
                                 for _ in 0..n {
@@ -604,13 +638,14 @@ impl<'a> Parser<'a> {
                                 }
                                 ElemSegment {
                                     table_idx: 0, offset: None, funcs,
+                                    declarative: flags == 3,
                                 }
                             }
                             2 | 6 => {
                                 let table_idx = self.read_u32()?;
                                 let offset = self.parse_expr()?;
                                 if flags == 2 {
-                                    let _kind = self.next()?;
+                                    if self.next()? != 0 { return Err(BrowserError::WasmError); }
                                     let n = self.read_u32()?;
                                     let mut funcs = Vec::new();
                                     for _ in 0..n {
@@ -620,9 +655,10 @@ impl<'a> Parser<'a> {
                                         table_idx,
                                         offset: Some(offset),
                                         funcs,
+                                        declarative: false,
                                     }
                                 } else {
-                                    let _reftype = self.next()?;
+                                    if self.next()? != 0x70 { return Err(BrowserError::WasmError); }
                                     let n = self.read_u32()?;
                                     let mut funcs = Vec::new();
                                     for _ in 0..n {
@@ -632,6 +668,7 @@ impl<'a> Parser<'a> {
                                         table_idx,
                                         offset: Some(offset),
                                         funcs,
+                                        declarative: false,
                                     }
                                 }
                             }
@@ -642,7 +679,7 @@ impl<'a> Parser<'a> {
                                     None
                                 };
                                 if flags != 4 {
-                                    let _reftype = self.next()?;
+                                    if self.next()? != 0x70 { return Err(BrowserError::WasmError); }
                                 }
                                 let n = self.read_u32()?;
                                 let mut funcs = Vec::new();
@@ -651,6 +688,7 @@ impl<'a> Parser<'a> {
                                 }
                                 ElemSegment {
                                     table_idx: 0, offset, funcs,
+                                    declarative: flags == 7,
                                 }
                             }
                             _ => return Err(BrowserError::WasmError),
@@ -734,6 +772,7 @@ impl<'a> Parser<'a> {
                 }
                 12 => {
                     data_count = Some(self.read_count()?);
+                    m.data_count = data_count;
                 }
                 _ => return Err(BrowserError::WasmError),
             }
@@ -747,7 +786,7 @@ impl<'a> Parser<'a> {
                 return Err(BrowserError::WasmError);
             }
         }
-        validate_structure(&m)?;
+        validate_module(&m)?;
         Ok(m)
     }
 
@@ -756,7 +795,9 @@ impl<'a> Parser<'a> {
         let op = self.next()?;
         let v = match op {
             0xD0 => {
-                let _heap = self.read_i64()?;
+                if self.read_i64()? != -16 {
+                    return Err(BrowserError::WasmError);
+                }
                 u32::MAX
             }
             0xD2 => self.read_u32()?,
@@ -809,6 +850,7 @@ impl<'a> Parser<'a> {
                 // then-branch until else (0x05) or end (0x0B).
                 let mut then = Vec::new();
                 let mut els = Vec::new();
+                let mut has_else = false;
                 loop {
                     match self.peek() {
                         Some(0x0B) => {
@@ -817,6 +859,7 @@ impl<'a> Parser<'a> {
                         }
                         Some(0x05) => {
                             self.pos += 1;
+                            has_else = true;
                             els = self.parse_instrs_until_end()?;
                             break;
                         }
@@ -825,7 +868,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 self.depth -= 1;
-                Instr::If(bt, then, els)
+                Instr::If(bt, then, els, has_else)
             }
             0x0C => Instr::Br(self.read_u32()?),
             0x0D => Instr::BrIf(self.read_u32()?),
@@ -841,17 +884,17 @@ impl<'a> Parser<'a> {
             0x10 => Instr::Call(self.read_u32()?),
             0x11 => {
                 let type_idx = self.read_u32()?;
-                let _table = self.read_u32()?;
-                Instr::CallIndirect(type_idx)
+                let table = self.read_u32()?;
+                Instr::CallIndirect(type_idx, table)
             }
             0x1A => Instr::Drop,
-            0x1B => Instr::Select,
+            0x1B => Instr::Select(None),
             0x1C => {
-                let n = self.read_u32()?;
-                for _ in 0..n {
-                    let _vt = self.read_value_type()?;
+                // Typed select: exactly one result type.
+                if self.read_u32()? != 1 {
+                    return Err(BrowserError::WasmError);
                 }
-                Instr::Select
+                Instr::Select(Some(self.read_value_type()?))
             }
             0x20 => Instr::LocalGet(self.read_u32()?),
             0x21 => Instr::LocalSet(self.read_u32()?),
@@ -861,21 +904,25 @@ impl<'a> Parser<'a> {
             0x25 => Instr::TableGet(self.read_u32()?),
             0x26 => Instr::TableSet(self.read_u32()?),
             0x28..=0x35 => {
-                let _align = self.read_u32()?;
+                let align = self.read_u32()?;
                 let offset = self.read_u32()?;
-                Instr::Load(op, offset)
+                Instr::Load(op, align, offset)
             }
             0x36..=0x3E => {
-                let _align = self.read_u32()?;
+                let align = self.read_u32()?;
                 let offset = self.read_u32()?;
-                Instr::Store(op, offset)
+                Instr::Store(op, align, offset)
             }
             0x3F => {
-                let _mem = self.next()?;
+                if self.next()? != 0 {
+                    return Err(BrowserError::WasmError);
+                }
                 Instr::MemorySize
             }
             0x40 => {
-                let _mem = self.next()?;
+                if self.next()? != 0 {
+                    return Err(BrowserError::WasmError);
+                }
                 Instr::MemoryGrow
             }
             0x41 => Instr::Const(Value::I32(self.read_i64()? as i32)),
@@ -884,7 +931,11 @@ impl<'a> Parser<'a> {
             0x44 => Instr::Const(Value::F64(self.read_f64()?)),
             0x45..=0xC4 => Instr::Numeric(op),
             0xD0 => {
-                let _heap = self.read_i64()?;
+                if self.read_i64()? != -16 {
+                    // Only (ref.null func); externref etc.
+                    // are not supported.
+                    return Err(BrowserError::WasmError);
+                }
                 Instr::RefNull
             }
             0xD1 => Instr::RefIsNull,
@@ -895,17 +946,22 @@ impl<'a> Parser<'a> {
                     0..=7 => Instr::Misc(sub, 0, 0),
                     8 => {
                         let data_idx = self.read_u32()?;
-                        let _mem = self.next()?;
+                        if self.next()? != 0 {
+                            return Err(BrowserError::WasmError);
+                        }
                         Instr::Misc(sub, data_idx, 0)
                     }
                     9 => Instr::Misc(sub, self.read_u32()?, 0),
                     10 => {
-                        let _dst = self.next()?;
-                        let _src = self.next()?;
+                        if self.next()? != 0 || self.next()? != 0 {
+                            return Err(BrowserError::WasmError);
+                        }
                         Instr::Misc(sub, 0, 0)
                     }
                     11 => {
-                        let _mem = self.next()?;
+                        if self.next()? != 0 {
+                            return Err(BrowserError::WasmError);
+                        }
                         Instr::Misc(sub, 0, 0)
                     }
                     12 => {
@@ -942,10 +998,9 @@ impl<'a> Parser<'a> {
     }
 }
 
-/// Structural checks that do not need a type checker: index
-/// ranges the interpreter would otherwise trip over, the
-/// single-memory / single-table limit, and start-function
-/// shape. Full type validation is a later slice (see header).
+/// Structural checks: index ranges, the single-memory /
+/// single-table limit, and start-function shape. Called by
+/// validate_module (type validation, below) at load.
 fn validate_structure(m: &Module) -> PResult<()> {
     let err = || BrowserError::WasmError;
     let n_funcs = m.import_count(ExportKind::Func) + m.functions.len();
@@ -1001,6 +1056,718 @@ fn validate_structure(m: &Module) -> PResult<()> {
         if seg.offset.is_some() && seg.memory_idx as usize >= n_mems {
             return Err(err());
         }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------------------------
+// Type validation (slice 2)
+//
+// Spec-style operand-stack typing for the supported
+// instruction set, following the validation algorithm in the
+// spec appendix: an operand stack of known/unknown types and
+// a control-frame stack, so unreachable code is stack-
+// polymorphic exactly as the spec requires. Runs inside
+// load(), so WebAssembly.validate / compile / instantiate all
+// reject type-incorrect modules before any execution.
+// ------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VT {
+    I32,
+    I64,
+    F32,
+    F64,
+    FuncRef,
+}
+
+impl From<ValueType> for VT {
+    fn from(t: ValueType) -> VT {
+        match t {
+            ValueType::I32 => VT::I32,
+            ValueType::I64 => VT::I64,
+            ValueType::F32 => VT::F32,
+            ValueType::F64 => VT::F64,
+        }
+    }
+}
+
+fn vts(types: &[ValueType]) -> Vec<VT> {
+    types.iter().map(|t| VT::from(*t)).collect()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtrlKind {
+    Block,
+    Loop,
+    If,
+    Else,
+    Func,
+}
+
+struct Ctrl {
+    kind: CtrlKind,
+    start: Vec<VT>,
+    end: Vec<VT>,
+    height: usize,
+    unreachable: bool,
+}
+
+impl Ctrl {
+    fn label_types(&self) -> &[VT] {
+        if self.kind == CtrlKind::Loop {
+            &self.start
+        } else {
+            &self.end
+        }
+    }
+}
+
+struct Checker<'m> {
+    m: &'m Module,
+    locals: Vec<VT>,
+    /// All globals (imported then defined): type, mutable.
+    globals: Vec<(VT, bool)>,
+    n_funcs: usize,
+    n_tables: usize,
+    n_mems: usize,
+    declared: &'m [bool],
+    return_types: Vec<VT>,
+    stack: Vec<Option<VT>>,
+    ctrls: Vec<Ctrl>,
+}
+
+type VResult = Result<(), BrowserError>;
+
+fn verr<T>() -> Result<T, BrowserError> {
+    Err(BrowserError::WasmError)
+}
+
+impl<'m> Checker<'m> {
+    fn push(&mut self, t: VT) {
+        self.stack.push(Some(t));
+    }
+    fn push_unknown(&mut self) {
+        self.stack.push(None);
+    }
+    fn pop_any(&mut self) -> Result<Option<VT>, BrowserError> {
+        let ctrl = self.ctrls.last().ok_or(BrowserError::WasmError)?;
+        if self.stack.len() == ctrl.height {
+            if ctrl.unreachable {
+                return Ok(None);
+            }
+            return verr();
+        }
+        Ok(self.stack.pop().unwrap())
+    }
+    fn pop_expect(&mut self, want: Option<VT>)
+        -> Result<Option<VT>, BrowserError>
+    {
+        let got = self.pop_any()?;
+        match (got, want) {
+            (Some(g), Some(w)) if g != w => verr(),
+            (None, w) => Ok(w),
+            (g, _) => Ok(g),
+        }
+    }
+    fn pop_vals(&mut self, types: &[VT]) -> VResult {
+        for t in types.iter().rev() {
+            self.pop_expect(Some(*t))?;
+        }
+        Ok(())
+    }
+    fn push_vals(&mut self, types: &[VT]) {
+        for t in types {
+            self.push(*t);
+        }
+    }
+    fn set_unreachable(&mut self) {
+        if let Some(ctrl) = self.ctrls.last_mut() {
+            self.stack.truncate(ctrl.height);
+            ctrl.unreachable = true;
+        }
+    }
+    fn ctrl_at(&self, n: u32) -> Result<&Ctrl, BrowserError> {
+        let len = self.ctrls.len();
+        if (n as usize) >= len {
+            return verr();
+        }
+        Ok(&self.ctrls[len - 1 - n as usize])
+    }
+    fn block_sig(&self, bt: &BlockType)
+        -> Result<(Vec<VT>, Vec<VT>), BrowserError>
+    {
+        Ok(match bt {
+            BlockType::Empty => (Vec::new(), Vec::new()),
+            BlockType::Val(t) => (Vec::new(), vec![VT::from(*t)]),
+            BlockType::Func(ti) => {
+                let t = self.m.types.get(*ti as usize)
+                    .ok_or(BrowserError::WasmError)?;
+                (vts(&t.params), vts(&t.results))
+            }
+        })
+    }
+    fn push_ctrl(&mut self, kind: CtrlKind, start: Vec<VT>,
+                 end: Vec<VT>) -> VResult {
+        self.pop_vals(&start)?;
+        let height = self.stack.len();
+        self.ctrls.push(Ctrl {
+            kind, start: start.clone(), end, height,
+            unreachable: false,
+        });
+        self.push_vals(&start);
+        Ok(())
+    }
+    fn end_ctrl(&mut self) -> Result<Ctrl, BrowserError> {
+        let ctrl = self.ctrls.last().ok_or(BrowserError::WasmError)?;
+        let end = ctrl.end.clone();
+        let height = ctrl.height;
+        self.pop_vals(&end)?;
+        if self.stack.len() != height {
+            return verr();
+        }
+        Ok(self.ctrls.pop().unwrap())
+    }
+    fn func_sig(&self, idx: u32)
+        -> Result<(Vec<VT>, Vec<VT>), BrowserError>
+    {
+        let t = self.m.func_type_of(idx)
+            .ok_or(BrowserError::WasmError)?;
+        Ok((vts(&t.params), vts(&t.results)))
+    }
+
+    fn instrs(&mut self, instrs: &[Instr]) -> VResult {
+        for instr in instrs {
+            self.instr(instr)?;
+        }
+        Ok(())
+    }
+
+    fn instr(&mut self, instr: &Instr) -> VResult {
+        use VT::*;
+        match instr {
+            Instr::Unreachable => self.set_unreachable(),
+            Instr::Nop => {}
+            Instr::Block(bt, body) => {
+                let (params, results) = self.block_sig(bt)?;
+                self.push_ctrl(CtrlKind::Block, params, results.clone())?;
+                self.instrs(body)?;
+                self.end_ctrl()?;
+                self.push_vals(&results);
+            }
+            Instr::Loop(bt, body) => {
+                let (params, results) = self.block_sig(bt)?;
+                self.push_ctrl(CtrlKind::Loop, params, results.clone())?;
+                self.instrs(body)?;
+                self.end_ctrl()?;
+                self.push_vals(&results);
+            }
+            Instr::If(bt, then, els, has_else) => {
+                self.pop_expect(Some(I32))?;
+                let (params, results) = self.block_sig(bt)?;
+                if !has_else && params != results {
+                    // if without else must be type-preserving.
+                    return verr();
+                }
+                self.push_ctrl(CtrlKind::If, params.clone(),
+                               results.clone())?;
+                self.instrs(then)?;
+                let ctrl = self.end_ctrl()?;
+                // Else branch starts from the same height and
+                // params as the then branch.
+                self.ctrls.push(Ctrl {
+                    kind: CtrlKind::Else,
+                    start: params.clone(),
+                    end: results.clone(),
+                    height: ctrl.height,
+                    unreachable: false,
+                });
+                self.push_vals(&params);
+                self.instrs(els)?;
+                self.end_ctrl()?;
+                self.push_vals(&results);
+            }
+            Instr::Br(n) => {
+                let types = self.ctrl_at(*n)?.label_types().to_vec();
+                self.pop_vals(&types)?;
+                self.set_unreachable();
+            }
+            Instr::BrIf(n) => {
+                self.pop_expect(Some(I32))?;
+                let types = self.ctrl_at(*n)?.label_types().to_vec();
+                self.pop_vals(&types)?;
+                self.push_vals(&types);
+            }
+            Instr::BrTable(targets, default) => {
+                self.pop_expect(Some(I32))?;
+                let dtypes =
+                    self.ctrl_at(*default)?.label_types().to_vec();
+                for t in targets {
+                    let types =
+                        self.ctrl_at(*t)?.label_types().to_vec();
+                    if types.len() != dtypes.len() {
+                        return verr();
+                    }
+                    self.pop_vals(&types)?;
+                    self.push_vals(&types);
+                }
+                self.pop_vals(&dtypes)?;
+                self.set_unreachable();
+            }
+            Instr::Return => {
+                let types = self.return_types.clone();
+                self.pop_vals(&types)?;
+                self.set_unreachable();
+            }
+            Instr::Call(idx) => {
+                if *idx as usize >= self.n_funcs {
+                    return verr();
+                }
+                let (params, results) = self.func_sig(*idx)?;
+                self.pop_vals(&params)?;
+                self.push_vals(&results);
+            }
+            Instr::CallIndirect(type_idx, table_idx) => {
+                if *table_idx as usize >= self.n_tables {
+                    return verr();
+                }
+                let t = self.m.types.get(*type_idx as usize)
+                    .ok_or(BrowserError::WasmError)?;
+                let (params, results) =
+                    (vts(&t.params), vts(&t.results));
+                self.pop_expect(Some(I32))?;
+                self.pop_vals(&params)?;
+                self.push_vals(&results);
+            }
+            Instr::Drop => {
+                self.pop_any()?;
+            }
+            Instr::Select(Some(t)) => {
+                let t = VT::from(*t);
+                self.pop_expect(Some(I32))?;
+                self.pop_expect(Some(t))?;
+                self.pop_expect(Some(t))?;
+                self.push(t);
+            }
+            Instr::Select(None) => {
+                self.pop_expect(Some(I32))?;
+                let t1 = self.pop_any()?;
+                let t2 = self.pop_expect(t1)?;
+                // Untyped select is numeric-only.
+                if t1 == Some(FuncRef) || t2 == Some(FuncRef) {
+                    return verr();
+                }
+                match t1.or(t2) {
+                    Some(t) => self.push(t),
+                    None => self.push_unknown(),
+                }
+            }
+            Instr::LocalGet(i) => {
+                let t = *self.locals.get(*i as usize)
+                    .ok_or(BrowserError::WasmError)?;
+                self.push(t);
+            }
+            Instr::LocalSet(i) => {
+                let t = *self.locals.get(*i as usize)
+                    .ok_or(BrowserError::WasmError)?;
+                self.pop_expect(Some(t))?;
+            }
+            Instr::LocalTee(i) => {
+                let t = *self.locals.get(*i as usize)
+                    .ok_or(BrowserError::WasmError)?;
+                self.pop_expect(Some(t))?;
+                self.push(t);
+            }
+            Instr::GlobalGet(i) => {
+                let (t, _) = *self.globals.get(*i as usize)
+                    .ok_or(BrowserError::WasmError)?;
+                self.push(t);
+            }
+            Instr::GlobalSet(i) => {
+                let (t, mutable) = *self.globals.get(*i as usize)
+                    .ok_or(BrowserError::WasmError)?;
+                if !mutable {
+                    return verr();
+                }
+                self.pop_expect(Some(t))?;
+            }
+            Instr::TableGet(i) => {
+                if *i as usize >= self.n_tables {
+                    return verr();
+                }
+                self.pop_expect(Some(I32))?;
+                self.push(FuncRef);
+            }
+            Instr::TableSet(i) => {
+                if *i as usize >= self.n_tables {
+                    return verr();
+                }
+                self.pop_expect(Some(FuncRef))?;
+                self.pop_expect(Some(I32))?;
+            }
+            Instr::Load(op, align, _) => {
+                if self.n_mems == 0 {
+                    return verr();
+                }
+                let (result, natural) = load_sig(*op)?;
+                if *align > natural {
+                    return verr();
+                }
+                self.pop_expect(Some(I32))?;
+                self.push(result);
+            }
+            Instr::Store(op, align, _) => {
+                if self.n_mems == 0 {
+                    return verr();
+                }
+                let (value, natural) = store_sig(*op)?;
+                if *align > natural {
+                    return verr();
+                }
+                self.pop_expect(Some(value))?;
+                self.pop_expect(Some(I32))?;
+            }
+            Instr::MemorySize => {
+                if self.n_mems == 0 {
+                    return verr();
+                }
+                self.push(I32);
+            }
+            Instr::MemoryGrow => {
+                if self.n_mems == 0 {
+                    return verr();
+                }
+                self.pop_expect(Some(I32))?;
+                self.push(I32);
+            }
+            Instr::Const(v) => self.push(VT::from(v.value_type())),
+            Instr::Numeric(op) => {
+                let (params, results) = numeric_sig(*op)?;
+                self.pop_vals(&params)?;
+                self.push_vals(&results);
+            }
+            Instr::Misc(sub, a, b) => self.misc(*sub, *a, *b)?,
+            Instr::RefNull => self.push(FuncRef),
+            Instr::RefFunc(f) => {
+                if *f as usize >= self.n_funcs
+                    || !self.declared.get(*f as usize).copied()
+                        .unwrap_or(false)
+                {
+                    return verr();
+                }
+                self.push(FuncRef);
+            }
+            Instr::RefIsNull => {
+                self.pop_expect(Some(FuncRef))?;
+                self.push(I32);
+            }
+        }
+        Ok(())
+    }
+
+    fn misc(&mut self, sub: u32, a: u32, b: u32) -> VResult {
+        use VT::*;
+        match sub {
+            // trunc_sat: f32/f64 -> i32 (0..=3), i64 (4..=7)
+            0..=7 => {
+                let from = if sub % 4 < 2 { F32 } else { F64 };
+                let to = if sub < 4 { I32 } else { I64 };
+                self.pop_expect(Some(from))?;
+                self.push(to);
+            }
+            8 => {
+                // memory.init: needs memory, data segment and
+                // a data-count section.
+                if self.n_mems == 0
+                    || a as usize >= self.m.data.len()
+                    || self.m.data_count.is_none()
+                {
+                    return verr();
+                }
+                self.pop_vals(&[I32, I32, I32])?;
+            }
+            9 => {
+                if a as usize >= self.m.data.len()
+                    || self.m.data_count.is_none()
+                {
+                    return verr();
+                }
+            }
+            10 | 11 => {
+                // memory.copy / memory.fill
+                if self.n_mems == 0 {
+                    return verr();
+                }
+                self.pop_vals(&[I32, I32, I32])?;
+            }
+            12 => {
+                // table.init elem, table
+                let seg = self.m.elems.get(a as usize)
+                    .ok_or(BrowserError::WasmError)?;
+                if seg.declarative || b as usize >= self.n_tables {
+                    return verr();
+                }
+                self.pop_vals(&[I32, I32, I32])?;
+            }
+            13 => {
+                if a as usize >= self.m.elems.len() {
+                    return verr();
+                }
+            }
+            14 => {
+                // table.copy dst, src
+                if a as usize >= self.n_tables
+                    || b as usize >= self.n_tables
+                {
+                    return verr();
+                }
+                self.pop_vals(&[I32, I32, I32])?;
+            }
+            15 => {
+                if a as usize >= self.n_tables {
+                    return verr();
+                }
+                self.push(I32);
+            }
+            16 => {
+                // table.grow: [funcref i32] -> [i32]
+                if a as usize >= self.n_tables {
+                    return verr();
+                }
+                self.pop_expect(Some(I32))?;
+                self.pop_expect(Some(FuncRef))?;
+                self.push(I32);
+            }
+            17 => {
+                // table.fill: [i32 funcref i32] -> []
+                if a as usize >= self.n_tables {
+                    return verr();
+                }
+                self.pop_expect(Some(I32))?;
+                self.pop_expect(Some(FuncRef))?;
+                self.pop_expect(Some(I32))?;
+            }
+            _ => return verr(),
+        }
+        Ok(())
+    }
+}
+
+/// (result type, natural alignment log2) for a load opcode.
+fn load_sig(op: u8) -> Result<(VT, u32), BrowserError> {
+    use VT::*;
+    Ok(match op {
+        0x28 => (I32, 2),
+        0x29 => (I64, 3),
+        0x2A => (F32, 2),
+        0x2B => (F64, 3),
+        0x2C | 0x2D => (I32, 0),
+        0x2E | 0x2F => (I32, 1),
+        0x30 | 0x31 => (I64, 0),
+        0x32 | 0x33 => (I64, 1),
+        0x34 | 0x35 => (I64, 2),
+        _ => return verr(),
+    })
+}
+
+/// (value type, natural alignment log2) for a store opcode.
+fn store_sig(op: u8) -> Result<(VT, u32), BrowserError> {
+    use VT::*;
+    Ok(match op {
+        0x36 => (I32, 2),
+        0x37 => (I64, 3),
+        0x38 => (F32, 2),
+        0x39 => (F64, 3),
+        0x3A => (I32, 0),
+        0x3B => (I32, 1),
+        0x3C => (I64, 0),
+        0x3D => (I64, 1),
+        0x3E => (I64, 2),
+        _ => return verr(),
+    })
+}
+
+/// Signature of a numeric opcode 0x45..=0xC4.
+fn numeric_sig(op: u8) -> Result<(Vec<VT>, Vec<VT>), BrowserError> {
+    use VT::*;
+    let un = |t: VT| (vec![t], vec![t]);
+    let bin = |t: VT| (vec![t, t], vec![t]);
+    let cmp = |t: VT| (vec![t, t], vec![I32]);
+    let cvt = |a: VT, b: VT| (vec![a], vec![b]);
+    Ok(match op {
+        0x45 => cvt(I32, I32),          // i32.eqz
+        0x46..=0x4F => cmp(I32),
+        0x50 => cvt(I64, I32),          // i64.eqz
+        0x51..=0x5A => cmp(I64),
+        0x5B..=0x60 => cmp(F32),
+        0x61..=0x66 => cmp(F64),
+        0x67..=0x69 => un(I32),         // clz/ctz/popcnt
+        0x6A..=0x78 => bin(I32),
+        0x79..=0x7B => un(I64),
+        0x7C..=0x8A => bin(I64),
+        0x8B..=0x91 => un(F32),
+        0x92..=0x98 => bin(F32),
+        0x99..=0x9F => un(F64),
+        0xA0..=0xA6 => bin(F64),
+        0xA7 => cvt(I64, I32),          // i32.wrap_i64
+        0xA8 | 0xA9 => cvt(F32, I32),   // i32.trunc_f32
+        0xAA | 0xAB => cvt(F64, I32),
+        0xAC | 0xAD => cvt(I32, I64),   // i64.extend_i32
+        0xAE | 0xAF => cvt(F32, I64),
+        0xB0 | 0xB1 => cvt(F64, I64),
+        0xB2 | 0xB3 => cvt(I32, F32),   // f32.convert_i32
+        0xB4 | 0xB5 => cvt(I64, F32),
+        0xB6 => cvt(F64, F32),          // f32.demote_f64
+        0xB7 | 0xB8 => cvt(I32, F64),
+        0xB9 | 0xBA => cvt(I64, F64),
+        0xBB => cvt(F32, F64),          // f64.promote_f32
+        0xBC => cvt(F32, I32),          // reinterpret
+        0xBD => cvt(F64, I64),
+        0xBE => cvt(I32, F32),
+        0xBF => cvt(I64, F64),
+        0xC0 | 0xC1 => un(I32),         // i32.extend8/16_s
+        0xC2..=0xC4 => un(I64),         // i64.extend8/16/32_s
+        _ => return verr(),
+    })
+}
+
+/// Constant expression: a single const / global.get of an
+/// imported immutable global / ref.null / ref.func of a
+/// declared function, producing `want`. (Extended-const is
+/// not supported and fails here, honestly.)
+fn validate_const_expr(m: &Module, expr: &[Instr], want: VT,
+                       declared: &[bool]) -> VResult {
+    if expr.len() != 1 {
+        return verr();
+    }
+    let got = match &expr[0] {
+        Instr::Const(v) => VT::from(v.value_type()),
+        Instr::GlobalGet(i) => {
+            // Only imported globals, and immutable.
+            let imported: Vec<&Import> = m.imports.iter()
+                .filter(|x| x.kind == ExportKind::Global).collect();
+            let imp = imported.get(*i as usize)
+                .ok_or(BrowserError::WasmError)?;
+            let (t, mutable) = imp.global_type
+                .ok_or(BrowserError::WasmError)?;
+            if mutable {
+                return verr();
+            }
+            VT::from(t)
+        }
+        Instr::RefNull => VT::FuncRef,
+        Instr::RefFunc(f) => {
+            if !declared.get(*f as usize).copied().unwrap_or(false) {
+                return verr();
+            }
+            VT::FuncRef
+        }
+        _ => return verr(),
+    };
+    if got != want {
+        return verr();
+    }
+    Ok(())
+}
+
+fn validate_module(m: &Module) -> VResult {
+    validate_structure(m)?;
+    let n_funcs = m.import_count(ExportKind::Func) + m.functions.len();
+    let n_tables = m.import_count(ExportKind::Table) + m.tables.len();
+    let n_mems = m.import_count(ExportKind::Mem) + m.memories.len();
+
+    // Duplicate export names are invalid.
+    {
+        let mut seen: Vec<&String> = Vec::new();
+        for name in &m.export_order {
+            if seen.contains(&name) {
+                return verr();
+            }
+            seen.push(name);
+        }
+    }
+    // Memory limits: at most 65536 pages (4 GiB) by spec.
+    let mem_limits = m.imports.iter()
+        .filter(|i| i.kind == ExportKind::Mem)
+        .filter_map(|i| i.limits)
+        .chain(m.memories.iter().copied());
+    for (min, max) in mem_limits {
+        if min > 65536 || max.map(|x| x > 65536).unwrap_or(false) {
+            return verr();
+        }
+    }
+    // Declared functions: referenced by exports, elem
+    // segments or global initialisers.
+    let mut declared = vec![false; n_funcs];
+    for e in m.exports.values() {
+        if e.kind == ExportKind::Func {
+            declared[e.idx as usize] = true;
+        }
+    }
+    for seg in &m.elems {
+        for f in &seg.funcs {
+            if *f != u32::MAX {
+                declared[*f as usize] = true;
+            }
+        }
+    }
+    for g in &m.globals {
+        for instr in &g.init {
+            if let Instr::RefFunc(f) = instr {
+                if (*f as usize) < n_funcs {
+                    declared[*f as usize] = true;
+                }
+            }
+        }
+    }
+    // Global initialisers and segment offsets are constant
+    // expressions of the right type.
+    for g in &m.globals {
+        validate_const_expr(m, &g.init, VT::from(g.value_type),
+                            &declared)?;
+    }
+    for seg in &m.elems {
+        if let Some(offset) = &seg.offset {
+            validate_const_expr(m, offset, VT::I32, &declared)?;
+        }
+    }
+    for seg in &m.data {
+        if let Some(offset) = &seg.offset {
+            validate_const_expr(m, offset, VT::I32, &declared)?;
+        }
+    }
+    // Function bodies.
+    let globals: Vec<(VT, bool)> = m.imports.iter()
+        .filter(|i| i.kind == ExportKind::Global)
+        .map(|i| {
+            let (t, mutable) = i.global_type
+                .unwrap_or((ValueType::I32, false));
+            (VT::from(t), mutable)
+        })
+        .chain(m.globals.iter()
+            .map(|g| (VT::from(g.value_type), g.mutable)))
+        .collect();
+    for func in &m.functions {
+        let ftype = m.types.get(func.type_idx as usize)
+            .ok_or(BrowserError::WasmError)?;
+        let mut locals = vts(&ftype.params);
+        locals.extend(vts(&func.locals));
+        let results = vts(&ftype.results);
+        let mut checker = Checker {
+            m,
+            locals,
+            globals: globals.clone(),
+            n_funcs,
+            n_tables,
+            n_mems,
+            declared: &declared,
+            return_types: results.clone(),
+            stack: Vec::new(),
+            ctrls: Vec::new(),
+        };
+        checker.push_ctrl(CtrlKind::Func, Vec::new(), results)?;
+        checker.instrs(&func.body)?;
+        checker.end_ctrl()?;
     }
     Ok(())
 }
@@ -1243,7 +2010,7 @@ impl Runtime {
                 Instr::Drop => {
                     stack.pop();
                 }
-                Instr::Select => {
+                Instr::Select(_) => {
                     let c = pop_i32(stack)?;
                     let b = stack.pop().ok_or(BrowserError::WasmError)?;
                     let a = stack.pop().ok_or(BrowserError::WasmError)?;
@@ -1346,7 +2113,7 @@ impl Runtime {
                         }
                     }
                 }
-                Instr::If(bt, then, els) => {
+                Instr::If(bt, then, els, _) => {
                     let (params, results) = self.block_arity(bt);
                     let cond = pop_i32(stack)?;
                     let base = stack.len().saturating_sub(params);
@@ -1369,7 +2136,7 @@ impl Runtime {
                     let results = self.call_func(*idx, args, host)?;
                     stack.extend(results);
                 }
-                Instr::CallIndirect(type_idx) => {
+                Instr::CallIndirect(type_idx, _) => {
                     let ftype = self.module.types
                         .get(*type_idx as usize)
                         .ok_or(BrowserError::WasmError)?.clone();
@@ -1390,13 +2157,13 @@ impl Runtime {
                     let results = self.call_func(func_idx, args, host)?;
                     stack.extend(results);
                 }
-                Instr::Load(op, offset) => {
+                Instr::Load(op, _, offset) => {
                     let addr = pop_i32(stack)? as u32 as u64
                         + *offset as u64;
                     let v = self.load(*op, addr as usize)?;
                     stack.push(v);
                 }
-                Instr::Store(op, offset) => {
+                Instr::Store(op, _, offset) => {
                     let v = stack.pop().ok_or(BrowserError::WasmError)?;
                     let addr = pop_i32(stack)? as u32 as u64
                         + *offset as u64;

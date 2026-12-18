@@ -87,9 +87,10 @@ time.
   WebAssembly core interpreter exists (numeric, control
   flow, memory/table/globals, imports/exports, JS API;
   host-verified 18 Dec 2026, tests/wasm_host_test.rs).
-  Remaining Wasm work: full type validation (invalid modules
-  currently load and trap at run time rather than failing
-  compile), then SIMD/threads/GC if ever wanted.
+  Type validation landed 18 Dec 2026 (slice 2): invalid
+  modules now fail compile/validate instead of trapping or
+  coercing at run time. Remaining Wasm work: SIMD/threads/
+  GC if ever wanted.
 - [ ] **Model calibration on hardware** — entropy/retrieval
   thresholds are set from emulation; recalibrate on the
   real model on real hardware.
