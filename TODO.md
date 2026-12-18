@@ -24,14 +24,15 @@ time.
 - LBA48 + exFAT (to 2 TiB) and ext4 second drive at `/linux`.
 - Browser CSS sprints 1-26 merged (s25b because `css-s25`
   was occupied by a parallel s23-based line, still to
-  reconcile) plus the CSS2-toward-Chrome slice: CSS2
-  401/416 (96.4%) on that slice, flexbox 993/1013
-  (98.0%), dom/nodes 5158/5626 (91.7%), css-grid
-  1131/1837 (61.6%, first baseline 496/1837) at sprint
-  26 — 17 Dec 2026 measurements; combined tree to be
-  re-measured. Detail:
-  `tests/browser-compliance/CLUSTERS-CSS-S26.md` and
-  `tests/browser-compliance/CLUSTERS-CSS2-CHROME.md`.
+  reconcile), the CSS2-toward-Chrome slice, and grid
+  batches s27/gA-gG integrated via `css-int1`/`css-int2`:
+  CSS2 401/416 (96.4%) on the Chrome slice (397/416 on
+  int2 before that merge), flexbox 993/1013 (98.0%),
+  dom/nodes 5158/5626 (91.7%), css-grid 1526/1837
+  (83.1%, first baseline 496/1837) at int2 — 17-18 Dec
+  2026 measurements; combined tree to be re-measured.
+  Detail: `tests/browser-compliance/CLUSTERS-CSS-INT2.md`
+  and `tests/browser-compliance/CLUSTERS-CSS2-CHROME.md`.
 - Office suite vs LibreOffice (16 Dec estimates): Writer
   ~92%, Calc ~90%, Impress ~85%, Draw ~85%, Math ~75%,
   Base ~75%.
