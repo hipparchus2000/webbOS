@@ -51,10 +51,11 @@
 //! §4.2.7.5.3-8, excitation dequantization
 //! §4.2.7.8.6, LTP/LPC synthesis §4.2.7.9, stereo
 //! unmixing §4.2.8, resampling §4.2.9), which
-//! consumes the frames decoded here. Hybrid packets
-//! still produce no PCM (their CELT section is not
-//! decoded yet) and the player silence-pads and
-//! counts them; nothing here fakes samples.
+//! consumes the frames decoded here. Hybrid
+//! packets decode in `opus_hybrid.rs` (slice 11),
+//! which continues on the same range decoder into
+//! the redundancy flag and CELT section and sums
+//! the two bands; nothing here fakes samples.
 //!
 //! Verification: `tests/opus_silk_host_test.rs` —
 //! deterministic table checks (every PDF sums to 256,
@@ -256,6 +257,22 @@ impl SilkPacket {
             .filter_map(|f| f.as_ref())
             .find(|f| !f.lbrr && f.channel == channel && f.interval == interval)
     }
+    /// LBRR (in-band FEC redundancy) frame for a
+    /// channel/interval, if coded. These describe
+    /// the *previous* packet's intervals, not this
+    /// packet's regular audio (slice 12 FEC).
+    pub fn lbrr(&self, channel: usize, interval: usize) -> Option<&SilkFrame> {
+        self.frames[..self.frame_count]
+            .iter()
+            .filter_map(|f| f.as_ref())
+            .find(|f| f.lbrr && f.channel == channel && f.interval == interval)
+    }
+    /// True when any mid-channel LBRR interval is
+    /// coded, i.e. FEC recovery has something to
+    /// reconstruct from.
+    pub fn has_lbrr(&self) -> bool {
+        (0..self.intervals).any(|i| self.lbrr(0, i).is_some())
+    }
 }
 
 /// Stateful SILK bitstream decoder (see module docs
@@ -278,6 +295,38 @@ impl SilkDecoder {
     }
     pub fn prev_stereo_weights_q13(&self) -> Option<[i32; 2]> {
         self.prev_stereo_weights_q13
+    }
+
+    /// Fold LBRR recovery into the bitstream state
+    /// after an FEC decode (slice 12). The caller
+    /// parses the next packet on a cloned/restored
+    /// decoder so its regular frames are not
+    /// consumed twice; this then records the
+    /// recovered (lost) frame as the predecessor
+    /// the next regular frame's gain clamp, LSF
+    /// interpolation forcing and stereo weights
+    /// should see, approximating the lost regular
+    /// frame with its LBRR copy as the reference
+    /// decoder's lostFlag=2 path does.
+    pub fn note_fec_recovery(&mut self, pkt: &SilkPacket) {
+        for ch in 0..2 {
+            let mut last: Option<&SilkFrame> = None;
+            for i in 0..pkt.intervals {
+                if let Some(f) = pkt.lbrr(ch, i) {
+                    last = Some(f);
+                }
+            }
+            if let Some(f) = last {
+                self.prev_log_gain[ch] = Some(f.log_gains[f.subframes - 1]);
+                self.have_prev_lsf[ch] = true;
+                if ch == 0 {
+                    if let Some(w) = f.stereo_weights_q13 {
+                        self.prev_stereo_weights_q13 = Some(w);
+                    }
+                }
+            }
+        }
+        self.prev_stereo = pkt.stereo;
     }
 
     /// Decode the SILK layer of one Opus frame (the

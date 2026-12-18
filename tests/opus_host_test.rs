@@ -340,7 +340,7 @@ fn vectors() {
     // framing errors still surface first.
     check_err(
         opus::decode_packet(&[toc(31, true, 0), 1, 2]),
-        "opus: PCM decode is stateful, use CeltPcmDecoder (CELT-only) or SilkPcmDecoder (SILK-only); hybrid not implemented yet",
+        "opus: PCM decode is stateful, use OpusPcmDecoder (CELT, SILK and hybrid)",
     );
     check_err(opus::decode_packet(&[]), "opus: empty packet");
 }

@@ -66,9 +66,11 @@
 //! fine step of the previous frame until
 //! finalisation lands — the decoded `qi` and fine
 //! values themselves are exact either way;
-//! (2) hybrid frames are still rejected by name
-//! upstream, because their CELT section shares the
-//! SILK range stream.
+//! (2) hybrid frames are rejected by name by the
+//! standalone CELT-only entry points upstream,
+//! because their CELT section shares the SILK
+//! range stream; slice 11 (`opus_hybrid.rs`)
+//! enters that section on the live decoder.
 //!
 //! Verification: `tests/opus_celt_rate_host_test.rs`
 //! checks hand-computed table values, the

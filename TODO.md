@@ -177,9 +177,10 @@ time.
   delay, constant not timeline slip). The player
   now decodes SILK-only packets audibly in both the
   streaming sync path (seek warmup included) and
-  one-shot `decode_opus_pcm`; hybrid packets are
-  still counted and silence-padded (no samples
-  faked), SILK DTX/decode errors silence-pad the
+  one-shot `decode_opus_pcm`; hybrid packets were
+  then still counted and silence-padded (no
+  samples faked; audible since slice 11), SILK
+  DTX/decode errors silence-pad the
   exact packet duration in streaming, LBRR is
   parsed but not used for FEC/PLC recovery, and
   mode-transition state handling is not exact
@@ -202,12 +203,128 @@ time.
   stated bound, not hidden). Player host test on a
   VP8+Opus voip sample: 141 SILK packets audible
   (RMS 2702), 10 hybrid packets counted silence,
-  exact timeline, 312 checks. What remains: the
-  hybrid CELT section after the SILK layer (hybrid
-  still silent), PLC/FEC recovery from LBRR,
-  Vorbis (inventoried only, silent), UAC streaming
-  sink, and decode speed (IMDCT FFT). Next slice:
-  hybrid CELT section. No H.264, by decision.
+  exact timeline, 312 checks. Slice 11 is hybrid
+  SILK+CELT decoding (`opus_hybrid.rs`, RFC 6716
+  §4.3/§4.5.1): one unified `OpusPcmDecoder` for
+  all three modes; a hybrid frame decodes its
+  SILK wideband low band, then the redundancy
+  flag (`bit_logp(12)`, gated on tell+37 <= frame
+  bits; direction + `uint(256)+2` length when
+  set, bytes excluded from the CELT budget,
+  parsed and counted but the redundant 5 ms CELT
+  frame not yet decoded/cross-faded), then the
+  CELT section at bands 17-19 (SWB) / 17-21 (FB)
+  on the same range decoder, summed sample by
+  sample at 48 kHz with a measured 4-sample
+  SILK-half delay so the halves sum in libopus's
+  phase relationship (swept 0-12 against fixtures;
+  delay 0 lands at lag -5). The player uses the
+  unified decoder in both the streaming sync path
+  (seek warmup included; DTX/decode errors of any
+  mode silence-pad the exact packet duration) and
+  one-shot `decode_opus_pcm`, so every Opus mode
+  is audible; mode-transition state handling is
+  not exact §4.5 (SILK/CELT state persist across
+  mode switches). Verified:
+  `tests/opus_hybrid_host_test.rs` 4,137
+  deterministic checks (embedded libopus SWB/FB
+  hybrid packets loud/finite/exact-length,
+  mixed-mode sequence, named DTX error, 2,000
+  corrupt hybrid packets bounded) and 14 libopus
+  1.4 fixtures (5,834 checks total with fixtures,
+  all at lag 0 vs the reference decode): stereo
+  SWB/FB correlation 0.999964, RMS ratio
+  0.9995-0.9996; formant speech 0.9956-0.9987
+  (10/20 ms, SWB/FB, FEC/LBRR present, low
+  bitrate); mixed hybrid-to-CELT transition
+  0.9946 with 1 redundancy frame counted (peak
+  error at the transition, cross-fade not
+  applied); harmonic stack 0.9859-0.9861 (CELT
+  half exact — 10 kHz component amplitude ratio
+  1.000, phase 0; the deficit is the slice-10
+  SILK pure-tone drift, same signal SILK-only
+  0.9828); broadband noise 0.9386 (resamplers
+  differ near the SILK internal Nyquist);
+  pure-tone music 0.78-0.89 and gliding sweep
+  0.61, RMS ratio ~1.22 (same SILK drift;
+  SILK-only sweep is worse, 0.563/1.34 — stated
+  bounds, not hidden); silence silent. Slices
+  1-10 host tests still pass (308 / 11,491 /
+  7,018 / 1,849 / 66,169 / 218,916 / 266 / 2,102
+  / 10,180 deterministic checks). Player host
+  test on a VP8+Opus voip sample (18 hybrid +
+  133 CELT packets in steady play): hybrid
+  audible, 48 silence-pad frames, exact timeline
+  (144,528 submitted), RMS 10274, 312 checks;
+  CELT sample unchanged. Kernel `cargo check`
+  clean for touched files. Slice 12 is the
+  redundancy cross-fade plus LBRR FEC recovery
+  (RFC 6716 §4.5.1/§4.2.5, `opus_hybrid.rs` /
+  `opus_silk_synth.rs`): the redundant 5 ms
+  full-band CELT frame at a hybrid frame's end
+  is decoded and cross-faded over 2.5 ms with
+  the squared low-overlap window (CELT->SILK:
+  decoded with the previous CELT state, restored
+  for the main section, fading redundant ->
+  hybrid at the head; SILK->CELT: CELT state
+  reset first so the next CELT-only frame
+  continues from the redundant frame, fading
+  hybrid -> redundant second half at the tail);
+  §4.5 transition resets (SILK reset entering
+  from CELT-only, CELT reset entering from
+  SILK-only); and `decode_fec_packet` recovers
+  a lost SILK/hybrid packet from the next
+  packet's LBRR frames (synthesis state advances
+  through the recovered frame, bitstream state
+  restored then folded with the LBRR frame as
+  predecessor; hybrid recovery is SILK low band
+  only, counted — LBRR carries no CELT high
+  band). The player streaming path uses it: a
+  timeline gap at least one packet long, or a
+  corrupt (non-DTX) packet, is recovered from
+  the next packet's LBRR into the exact timeline
+  slot instead of counted silence, with
+  fec/redundancy counters in `audio_stats` and
+  the status line. No PLC extrapolation: loss
+  with no LBRR (CELT-only, FEC off, partly
+  covered LBRR intervals, DTX, multi-frame
+  packets) errors by name / silence-pads exactly,
+  counted — no comfort noise invented.
+  Verified: `tests/opus_fec_host_test.rs` 3,108
+  deterministic checks (embedded libopus
+  SILK/hybrid FEC sequences recovered loud/
+  finite/exact-length then next packet normal,
+  both redundancy directions cross-faded and
+  counted, named no-LBRR errors appending
+  nothing, 2,000 corrupt FEC attempts bounded)
+  and 8 libopus 1.4 FEC fixtures (3,888 checks
+  total; SILK/hybrid, mono/stereo, SWB/FB,
+  10/20/40/60 ms, one packet dropped and
+  recovered against the libopus decode_fec=1
+  reference): overall correlation
+  0.9962-0.9974 (lag 0 hybrid, -4 SILK
+  resampler offset), RMS ratio 1.014-1.022;
+  recovered segment 0.993-0.994 hybrid /
+  0.887-0.917 SILK at lag 0, next packet
+  0.892-0.995. Mixed-mode redundancy fixtures
+  (4 streams, 200 packets each, 7 redundancy
+  frames each): correlation 0.9971-0.9982 at
+  lag 0, RMS ratio 1.005-1.006 (slice 11
+  without cross-fade: 0.973 on the first such
+  fixture). Notable: with both regular and FEC
+  SILK synth paths inlined, the pinned nightly
+  miscompiled optimised builds (nondeterministic
+  SILK output run to run; debug/overflow-checks/
+  codegen-units=1 correct) — `synth_packet_kind`
+  and its entry points are `#[inline(never)]`,
+  documented in code. What remains: PLC
+  extrapolation for no-LBRR loss (SILK/CELT
+  concealment, DTX comfort noise), exact §4.5
+  transition state beyond the resets above,
+  Vorbis (inventoried only, silent), UAC
+  streaming sink, and decode speed (IMDCT FFT).
+  Next slice: Vorbis or PLC. No H.264, by
+  decision.
 - [ ] **Translations** — machine-drafted, native review
   welcome; Welsh excluded, Indic shaping is later work.
 - [ ] **Visual eyeball** — mahjongg and the newer office
@@ -225,6 +342,24 @@ time.
   raspi4b/raspi5). Sequence: dev finishes → screenshots
   retaken → book regenerated → release. Full plan:
   [docs/RELEASE-1.0-BETA.md](docs/RELEASE-1.0-BETA.md).
+- [ ] **Server LenaOS (future roadmap)** — Jeff, 18 Dec
+  2026: consider a headless server version. His lead idea:
+  host Node-style programs on the existing JS engine (event
+  loop, timers, fs/net/http/crypto, ESM/CommonJS; pure-JS
+  services target, native addons impossible in the appliance
+  model; WASM/WASI hosting is the alternative sandbox).
+  Other candidates: inference server (OpenAI-compatible API
+  on the LAN, thin clients), home hub (BuildingManager +
+  sensors), personal cloud / encrypted backup target,
+  mail/calendar/contacts server, media server (MP3/podcasts/
+  VP8, no H.264), DNS tracker-blocking, WireGuard gateway,
+  reverse proxy on in-tree TLS 1.3, PWA app hosting, git
+  server, voice hub for ESP32 satellites (Whisper/Piper/
+  wake-word as LAN services), fleet OTA/backup server for
+  white-label. Discipline: LAN-only by default, explicit
+  opt-in per internet-facing service, capability permissions
+  per service. Idea only — no build authorised yet; after
+  1.0 beta sequencing unless Jeff reorders.
 
 ## Decided / out of scope (do not re-offer)
 

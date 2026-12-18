@@ -29,6 +29,7 @@ pub mod opus_celt_pvq;
 pub mod opus_celt_synth;
 pub mod opus_silk;
 pub mod opus_silk_synth;
+pub mod opus_hybrid;
 pub mod video;
 
 use crate::println;

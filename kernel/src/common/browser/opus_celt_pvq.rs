@@ -70,8 +70,11 @@
 //! sync yet, so WebM playback is still silent even
 //! though CELT PCM decodes; the stateless
 //! `opus::decode_packet` names the stateful entry
-//! point. Hybrid frames are rejected by name in
-//! `opus_celt_energy.rs` (shared SILK range stream).
+//! point. Hybrid frames are rejected by name by
+//! the standalone entry points in
+//! `opus_celt_energy.rs` (shared SILK range
+//! stream); slice 11 enters the hybrid CELT
+//! section on the live decoder (`opus_hybrid.rs`).
 //! Coefficient values follow the float reference to
 //! float rounding (own sqrt/cos, no libm in the
 //! kernel); the symbol stream consumption — which

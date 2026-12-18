@@ -39,13 +39,17 @@
 //!   every packet still yields exactly its TOC
 //!   duration in samples).
 //!
-//! What is NOT here yet, honestly: hybrid packets
-//! still error by name (the CELT section after the
-//! SILK layer is the next slice) and the player
-//! silence-pads and counts them; LBRR frames are
-//! parsed (slice 9) but not used, so there is no
-//! FEC/PLC recovery and a DTX (empty) frame errors
-//! by name instead of generating comfort noise.
+//! Hybrid packets error by name in this
+//! single-mode decoder: they decode in
+//! `opus_hybrid.rs` (slice 11), which drives this
+//! module's `decode_frame_with_decoder` on the
+//! shared range decoder and sums the CELT high
+//! band on top. LBRR frames are reconstructed
+//! for FEC recovery of a lost previous packet
+//! (`decode_fec_frame`, slice 12); a DTX (empty)
+//! frame still errors by name instead of
+//! generating comfort noise, and PLC
+//! extrapolation for no-LBRR loss is not built.
 //! Synthesis state resets on a bandwidth or
 //! mono/stereo change and on `reset()`; it persists
 //! across CELT packets in a mixed stream, which is
@@ -68,7 +72,8 @@
 use alloc::vec::Vec;
 
 use super::opus::{Mode, PacketInfo};
-use super::opus_silk::{SignalType, SilkBandwidth, SilkDecoder, SilkFrame};
+use super::opus_range::RangeDecoder;
+use super::opus_silk::{SignalType, SilkBandwidth, SilkDecoder, SilkFrame, SilkPacket};
 
 /// Longest SILK frame in internal-rate samples
 /// (20 ms WB).
@@ -838,10 +843,14 @@ impl Resampler {
 
 // ---------- Packet decoder ----------
 
-/// Stateful SILK-only PCM decoder: slice-9 bitstream
+/// Stateful SILK PCM decoder: slice-9 bitstream
 /// parser plus reconstruction, unmixing and
-/// resampling state. See module docs for honest
-/// limits (hybrid/DTX error by name, no LBRR/PLC).
+/// resampling state. `decode_packet` is SILK-only
+/// (hybrid errors by name, use
+/// `opus_hybrid::OpusPcmDecoder`);
+/// `decode_frame_with_decoder` is the hybrid entry
+/// point. See module docs for honest limits (DTX
+/// errors by name, no LBRR/PLC).
 pub struct SilkPcmDecoder {
     bitstream: SilkDecoder,
     chan: [ChanState; 2],
@@ -856,6 +865,11 @@ pub struct SilkPcmDecoder {
     prev_side: f32,
     prev_bandwidth: Option<SilkBandwidth>,
     prev_stereo: Option<bool>,
+    /// LBRR FEC intervals reconstructed / missing
+    /// (silence-padded) / side-missing (slice 12).
+    pub fec_intervals: u64,
+    pub fec_missing_intervals: u64,
+    pub fec_side_missing: u64,
 }
 
 impl Default for SilkPcmDecoder {
@@ -875,6 +889,9 @@ impl SilkPcmDecoder {
             prev_side: 0.0,
             prev_bandwidth: None,
             prev_stereo: None,
+            fec_intervals: 0,
+            fec_missing_intervals: 0,
+            fec_side_missing: 0,
         }
     }
 
@@ -911,7 +928,7 @@ impl SilkPcmDecoder {
             }
             Mode::Hybrid => {
                 return Err(
-                    "opus silk synth: hybrid packet, CELT section not implemented yet",
+                    "opus silk synth: hybrid packet, use OpusPcmDecoder",
                 )
             }
         }
@@ -939,7 +956,118 @@ impl SilkPcmDecoder {
         if frame.is_empty() {
             return Err("opus silk synth: empty frame (DTX), no comfort noise generated");
         }
-        let pkt = self.bitstream.decode_packet(info, frame)?;
+        let mut dec = RangeDecoder::new(frame);
+        self.decode_frame_with_decoder(info, &mut dec, out)
+    }
+
+    /// Decode the SILK layer of one frame from a live
+    /// range decoder and reconstruct it to 48 kHz
+    /// PCM, appending interleaved samples to `out`.
+    /// This is the hybrid entry point (slice 11): the
+    /// caller owns the decoder, so after this returns
+    /// it is positioned exactly at the redundancy
+    /// flag / CELT section that shares the stream.
+    /// SILK-only frames work through here too (the
+    /// decoder is then at frame end). The caller is
+    /// responsible for rejecting empty (DTX) frames
+    /// before constructing the decoder.
+    #[inline(never)]
+    pub fn decode_frame_with_decoder(
+        &mut self,
+        info: &PacketInfo,
+        dec: &mut RangeDecoder,
+        out: &mut Vec<f32>,
+    ) -> Result<usize, &'static str> {
+        if info.mode == Mode::CeltOnly {
+            return Err("opus silk synth: CELT-only frame has no SILK layer");
+        }
+        let pkt = self.bitstream.decode_silk_layer(info, dec)?;
+        self.synth_packet(&pkt, out)
+    }
+
+    /// FEC recovery (slice 12): reconstruct the
+    /// *previous* (lost) packet from this packet's
+    /// LBRR frames, appending interleaved 48 kHz
+    /// PCM for exactly this packet's duration
+    /// (the lost packet is assumed the same
+    /// duration/configuration family, as in the
+    /// reference `decode_fec` call). Synthesis
+    /// state advances through the recovered frame
+    /// so the next regular decode continues from
+    /// it; the bitstream state is restored after
+    /// parsing (this packet's regular frames must
+    /// still be parsed when it is decoded for
+    /// real) and then folded with the LBRR frame
+    /// as predecessor (see
+    /// `SilkDecoder::note_fec_recovery`). Errors
+    /// by name, appending nothing and advancing no
+    /// synthesis state, when no LBRR is present.
+    /// Intervals without LBRR inside a partly
+    /// covered 40/60 ms packet are silence-padded
+    /// and counted — PLC extrapolation for those
+    /// is not built.
+    #[inline(never)]
+    pub fn decode_fec_frame(
+        &mut self,
+        info: &PacketInfo,
+        frame: &[u8],
+        out: &mut Vec<f32>,
+    ) -> Result<usize, &'static str> {
+        if info.mode == Mode::CeltOnly {
+            return Err("opus fec: CELT-only packet carries no LBRR");
+        }
+        if frame.is_empty() {
+            return Err("opus fec: empty frame (DTX) carries no LBRR");
+        }
+        let saved_bitstream = self.bitstream.clone();
+        let mut dec = RangeDecoder::new(frame);
+        let pkt = match self.bitstream.decode_silk_layer(info, &mut dec) {
+            Ok(pkt) => pkt,
+            Err(e) => {
+                self.bitstream = saved_bitstream;
+                return Err(e);
+            }
+        };
+        if !pkt.has_lbrr() {
+            self.bitstream = saved_bitstream;
+            return Err("opus fec: no LBRR in next packet");
+        }
+        let n = self.synth_packet_kind(&pkt, out, true)?;
+        self.bitstream = saved_bitstream;
+        self.bitstream.note_fec_recovery(&pkt);
+        Ok(n)
+    }
+
+    /// Reconstruct one parsed SILK layer's regular
+    /// frames to interleaved 48 kHz PCM appended
+    /// to `out`. Returns samples per channel.
+    #[inline(never)]
+    pub fn synth_packet(
+        &mut self,
+        pkt: &SilkPacket,
+        out: &mut Vec<f32>,
+    ) -> Result<usize, &'static str> {
+        self.synth_packet_kind(pkt, out, false)
+    }
+
+    // inline(never) on this and the two entry
+    // points above is load-bearing, not style:
+    // with both the regular and LBRR/FEC paths
+    // inlined into callers, the pinned nightly
+    // (2025-01-15) miscompiles this module in
+    // optimised builds — SILK decode output was
+    // nondeterministic run to run in the slice-12
+    // host test (debug, overflow-checks and
+    // codegen-units=1 builds were correct;
+    // removing the FEC call also masked it).
+    // Per-packet call overhead is negligible.
+    #[inline(never)]
+    fn synth_packet_kind(
+        &mut self,
+        pkt: &SilkPacket,
+        out: &mut Vec<f32>,
+        use_lbrr: bool,
+    ) -> Result<usize, &'static str> {
         let ratio = (48_000 / pkt.bandwidth.internal_rate_hz()) as usize;
         // Bandwidth / channel-count change: synthesis
         // state from the old configuration is not
@@ -959,9 +1087,45 @@ impl SilkPcmDecoder {
 
         let mut total = 0usize;
         for interval in 0..pkt.intervals {
-            let mid_frame = pkt
-                .regular(0, interval)
-                .ok_or("opus silk synth: missing mid frame")?;
+            let mid_frame = if use_lbrr {
+                pkt.lbrr(0, interval)
+            } else {
+                pkt.regular(0, interval)
+            };
+            let Some(mid_frame) = mid_frame else {
+                if !use_lbrr {
+                    return Err("opus silk synth: missing mid frame");
+                }
+                // Partly covered LBRR (40/60 ms):
+                // silence this interval exactly,
+                // advancing the resampler so the
+                // timeline and delay stay aligned.
+                self.fec_missing_intervals += 1;
+                let len = pkt.subframes
+                    * (pkt.bandwidth.internal_rate_hz() as usize / 200);
+                let zeros = [0.0f32; MAX_FRAME_SAMPLES];
+                self.prev_mid = [0.0, 0.0];
+                self.prev_side = 0.0;
+                if pkt.stereo {
+                    let mut l48: Vec<f32> = Vec::new();
+                    let mut r48: Vec<f32> = Vec::new();
+                    self.resampler[0].process(&zeros[..len], &mut l48);
+                    self.resampler[1].process(&zeros[..len], &mut r48);
+                    for i in 0..l48.len() {
+                        out.push(l48[i]);
+                        out.push(r48[i]);
+                    }
+                    total += l48.len();
+                } else {
+                    let before = out.len();
+                    self.resampler[0].process(&zeros[..len], out);
+                    total += out.len() - before;
+                }
+                continue;
+            };
+            if use_lbrr {
+                self.fec_intervals += 1;
+            }
             let mut mid = [0.0f32; MAX_FRAME_SAMPLES];
             let len = synth_frame(&mut self.chan[0], pkt.bandwidth, mid_frame, &mut mid);
             let weights = mid_frame.stereo_weights_q13;
@@ -969,7 +1133,12 @@ impl SilkPcmDecoder {
             let mut right = [0.0f32; MAX_FRAME_SAMPLES];
             if pkt.stereo {
                 let mut side = [0.0f32; MAX_FRAME_SAMPLES];
-                match pkt.regular(1, interval) {
+                let side_frame = if use_lbrr {
+                    pkt.lbrr(1, interval)
+                } else {
+                    pkt.regular(1, interval)
+                };
+                match side_frame {
                     Some(side_frame) => {
                         synth_frame(
                             &mut self.chan[1],
@@ -979,10 +1148,15 @@ impl SilkPcmDecoder {
                         );
                     }
                     None => {
-                        // Mid-only interval: side is zero
-                        // and its synthesis state clears,
-                        // so the next coded side frame
-                        // starts from silence (§4.2.7.9).
+                        // Mid-only interval (or LBRR
+                        // side-missing, counted): side
+                        // is zero and its synthesis
+                        // state clears, so the next
+                        // coded side frame starts from
+                        // silence (§4.2.7.9).
+                        if use_lbrr {
+                            self.fec_side_missing += 1;
+                        }
                         self.chan[1] = ChanState::default();
                     }
                 }

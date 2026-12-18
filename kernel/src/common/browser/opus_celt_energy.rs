@@ -68,9 +68,13 @@
 //! lands — the decoded `qi` values themselves are
 //! exact either way, so use one entry point
 //! consistently per stream; (2) hybrid frames are
-//! rejected by name,
-//! because their CELT section shares the SILK range
-//! stream and cannot be entered standalone. Frames of
+//! rejected by name by the standalone CELT-only
+//! entry points, because their CELT section shares
+//! the SILK range stream and cannot be entered
+//! standalone — slice 11 enters it through
+//! `decode_hybrid_frame_pcm` on the live decoder
+//! the SILK layer just consumed (`opus_hybrid.rs`
+//! owns that handoff). Frames of
 //! 0–1 bytes (DTX / packet loss) are also rejected by
 //! name: PLC is not implemented.
 //!
@@ -398,7 +402,7 @@ impl CeltEnergyDecoder {
             Mode::CeltOnly => {}
             Mode::Hybrid => {
                 return Err(
-                    "opus celt energy: hybrid CELT section shares the SILK range stream, not decoded yet",
+                    "opus celt energy: hybrid CELT section shares the SILK range stream, use decode_hybrid_frame_pcm",
                 )
             }
             Mode::SilkOnly => {
@@ -424,17 +428,107 @@ impl CeltEnergyDecoder {
                 return Err("opus celt energy: medium bandwidth is SILK-only")
             }
         };
-        self.decode_celt_frame(frame, 0, end, lm, if info.stereo { 2 } else { 1 }, stage, synth)
+        if frame.len() <= 1 {
+            // The reference treats this as packet loss
+            // (PLC); DTX/PLC concealment is not built.
+            return Err("opus celt energy: frame too short, PLC/DTX not implemented");
+        }
+        let total_bits = frame.len() as i32 * 8;
+        let mut dec = RangeDecoder::new(frame);
+        self.decode_celt_frame(
+            &mut dec,
+            total_bits,
+            0,
+            end,
+            lm,
+            if info.stereo { 2 } else { 1 },
+            stage,
+            synth,
+        )
     }
 
-    /// Header + coarse energy with explicit band range
-    /// — the form a future hybrid path (start = 17,
-    /// range decoder already advanced by SILK) will
-    /// share, except that hybrid must pass its live
-    /// decoder rather than a fresh one.
+    /// Full CELT-section decode to PCM on a live range
+    /// decoder (slice 11, hybrid): the decoder has
+    /// already consumed the SILK layer (and the
+    /// redundancy flag, when present) of a hybrid
+    /// frame, and `total_bits` is the frame budget in
+    /// bits *excluding* any redundancy bytes at the
+    /// end, so raw bits are read from the right end
+    /// and every budget gate sees the same numbers
+    /// the reference decoder sees. The CELT section
+    /// of a hybrid frame starts at band 17 (8 kHz,
+    /// RFC 6716 §4.3); SILK carries everything below.
+    /// `end` is 19 (super-wide) or 21 (full). The
+    /// silence and post-filter header symbols are
+    /// gated exactly as in the reference: silence is
+    /// only coded on a fresh decoder (`tell == 1`,
+    /// never true here) and the post-filter only
+    /// when the section starts at band 0.
+    pub fn decode_hybrid_frame_pcm(
+        &mut self,
+        info: &PacketInfo,
+        dec: &mut RangeDecoder,
+        total_bits: i32,
+        synth: &mut CeltSynth,
+    ) -> Result<CeltPcmFrame, &'static str> {
+        if info.mode != Mode::Hybrid {
+            return Err("opus celt energy: not a hybrid frame");
+        }
+        let lm = match info.samples_per_frame {
+            480 => 2,
+            960 => 3,
+            _ => return Err("opus celt energy: hybrid frame is 10 or 20 ms"),
+        };
+        let end = match info.bandwidth {
+            Bandwidth::SuperWide => 19,
+            Bandwidth::Full => 21,
+            _ => return Err("opus celt energy: hybrid bandwidth is SWB or FB"),
+        };
+        self.decode_section_pcm(
+            dec,
+            total_bits,
+            17,
+            end,
+            lm,
+            if info.stereo { 2 } else { 1 },
+            synth,
+        )
+    }
+
+    /// Full CELT decode to PCM for an explicit band
+    /// range on a live range decoder. This is the
+    /// shared core of the CELT-only, hybrid and
+    /// (future) redundancy-frame paths; the caller
+    /// owns the decoder position and the bit budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_section_pcm(
+        &mut self,
+        dec: &mut RangeDecoder,
+        total_bits: i32,
+        start: usize,
+        end: usize,
+        lm: usize,
+        channels: usize,
+        synth: &mut CeltSynth,
+    ) -> Result<CeltPcmFrame, &'static str> {
+        let (_, _, _, _, pcm) =
+            self.decode_celt_frame(dec, total_bits, start, end, lm, channels, 4, Some(synth))?;
+        Ok(pcm.expect("PCM decoded"))
+    }
+
+    /// Header + coarse energy (and, by `stage`, the
+    /// allocation / fine / shape / PCM stages) for an
+    /// explicit band range on a live range decoder.
+    /// `total_bits` is the whole frame budget the
+    /// budget gates and raw-bit reads are measured
+    /// against; for CELT-only frames that is the
+    /// frame length in bits, for hybrid frames the
+    /// length excluding redundancy bytes.
+    #[allow(clippy::too_many_arguments)]
     fn decode_celt_frame(
         &mut self,
-        frame: &[u8],
+        dec: &mut RangeDecoder,
+        total_bits: i32,
         start: usize,
         end: usize,
         lm: usize,
@@ -451,14 +545,6 @@ impl CeltEnergyDecoder {
         ),
         &'static str,
     > {
-        if frame.len() <= 1 {
-            // The reference treats this as packet loss
-            // (PLC); DTX/PLC concealment is not built.
-            return Err("opus celt energy: frame too short, PLC/DTX not implemented");
-        }
-        let total_bits = frame.len() as i32 * 8;
-        let mut dec = RangeDecoder::new(frame);
-
         // Mono stream: the single channel predicts from
         // the max of the two stored slots (a previous
         // stereo frame may have left them different).
@@ -535,7 +621,7 @@ impl CeltEnergyDecoder {
             error: false,
         };
         decode_coarse_energy(
-            &mut dec,
+            dec,
             total_bits,
             start,
             end,
@@ -563,7 +649,7 @@ impl CeltEnergyDecoder {
         out.error = dec.error();
         let alloc = if stage >= 1 {
             Some(decode_alloc_header(
-                &mut dec,
+                dec,
                 total_bits,
                 start,
                 end,
@@ -577,7 +663,7 @@ impl CeltEnergyDecoder {
         let fine = if stage >= 2 {
             let header = alloc.as_ref().expect("alloc header decoded");
             let allocation = compute_allocation(
-                &mut dec,
+                dec,
                 header.bits_remaining,
                 &header.offsets,
                 &header.cap,
@@ -592,7 +678,7 @@ impl CeltEnergyDecoder {
             // a silence frame allocates no fine bits).
             let mut refined = out.energy_rel;
             let mut fine = decode_fine_energy(
-                &mut dec,
+                dec,
                 start,
                 end,
                 channels,
@@ -615,7 +701,7 @@ impl CeltEnergyDecoder {
             let header = alloc.as_ref().expect("alloc header decoded");
             let allocation = &fine.as_ref().expect("allocation decoded").0;
             Some(decode_shape(
-                &mut dec,
+                dec,
                 start,
                 end,
                 lm,
@@ -630,7 +716,7 @@ impl CeltEnergyDecoder {
                 allocation.balance,
                 // Whole frame in 1/8-bit units minus
                 // the anti-collapse reservation.
-                frame.len() as i32 * 64 - header.anti_collapse_rsv,
+                total_bits * 8 - header.anti_collapse_rsv,
                 &mut self.seed,
             ))
         } else {
@@ -648,7 +734,7 @@ impl CeltEnergyDecoder {
             let mut energy_rel = fine_energy.energy_rel;
             let bits_left = total_bits - dec.tell();
             let finalise_bits = finalise_energy(
-                &mut dec,
+                dec,
                 start,
                 end,
                 channels,

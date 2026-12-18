@@ -21,17 +21,20 @@
 //!   it validates each one and totals packets, frames,
 //!   samples and per-mode packet counts.
 //!
-//! What is NOT here yet, honestly: hybrid packets
-//! produce no PCM (their CELT section after the SILK
-//! layer is not decoded yet) and are silence-padded
-//! and counted by the player. CELT-only packets
-//! decode via the stateful decoder in
-//! `opus_celt_synth.rs` (slice 7) and SILK-only
-//! packets via `opus_silk_synth.rs` (slice 10);
-//! slice 8 wires that PCM through the player's A/V
+//! Every Opus mode produces PCM now: CELT-only
+//! packets decode via the stateful decoder in
+//! `opus_celt_synth.rs` (slice 7), SILK-only
+//! packets via `opus_silk_synth.rs` (slice 10),
+//! and hybrid packets via `opus_hybrid.rs`
+//! (slice 11: SILK low band + CELT bands 17+ on
+//! one shared range decoder, summed at 48 kHz;
+//! slice 12: redundancy cross-fade, LBRR FEC
+//! recovery, §4.5 transition resets). Slice 8
+//! wires that PCM
+//! through the player's A/V
 //! sync (`video.rs` `take_audio`) to the non-blocking
-//! HDA/AC97 sink, so CELT and SILK WebM audio are
-//! audible. The entropy layer both
+//! HDA/AC97 sink, so CELT, SILK and hybrid WebM
+//! audio are audible. The entropy layer both
 //! sub-codecs share landed as slice 2 in `opus_range.rs`
 //! (RFC 6716 §4.1 range decoder + raw bits + tell/tell_frac,
 //! CELT header symbols verified on real libopus frames),
@@ -46,9 +49,11 @@
 //! sink; slice 9 added the SILK bitstream parser
 //! (`opus_silk.rs`: header/LBRR, side information
 //! and excitation pulses, hybrid stopping at the
-//! CELT section). Next: SILK reconstruction to PCM
-//! (NLSF-to-LPC, LTP/LPC synthesis, unmixing,
-//! resampling), then the hybrid CELT section.
+//! CELT section); slice 10 added SILK
+//! reconstruction to PCM and slice 11 the hybrid
+//! CELT section; slice 12 added the redundancy
+//! cross-fade and LBRR FEC recovery. Next:
+//! PLC extrapolation (no-LBRR loss), Vorbis.
 //! Nothing in this module fakes samples: the
 //! stateless `decode_packet` below only validates
 //! framing and names the stateful entry point.
@@ -492,10 +497,10 @@ impl OpusInventory {
 /// Stateless packet check, named honestly: PCM decode
 /// is stateful (energy prediction, overlap-add,
 /// post-filter), so it lives in
-/// `opus_celt_synth::CeltPcmDecoder::decode_packet`.
+/// `opus_hybrid::OpusPcmDecoder::decode_packet`.
 /// This validates framing, then names that entry
 /// point. It never returns invented samples.
 pub fn decode_packet(packet: &[u8]) -> Result<PacketInfo, &'static str> {
     parse_packet(packet)?;
-    Err("opus: PCM decode is stateful, use CeltPcmDecoder (CELT-only) or SilkPcmDecoder (SILK-only); hybrid not implemented yet")
+    Err("opus: PCM decode is stateful, use OpusPcmDecoder (CELT, SILK and hybrid)")
 }
