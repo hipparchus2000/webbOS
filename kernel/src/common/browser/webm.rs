@@ -27,8 +27,8 @@
 //! are retained as frame refs (with its CodecPrivate, e.g.
 //! the OpusHead header, CodecDelay and SeekPreRoll) so an
 //! audio decoder can be fed without re-demuxing; opus.rs
-//! parses/validates Opus packets today, PCM decode is the
-//! next slice.
+//! and vorbis.rs decode those packets to PCM (slices
+//! 1-14), wired to the sink by video.rs.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -97,7 +97,7 @@ pub struct Webm {
     pub tracks: Vec<Track>,
     /// Video-track frames only, in file order.
     pub frames: Vec<FrameRef>,
-    /// Audio-track frame count (inventoried, not decoded).
+    /// Audio-track frame count (all audio tracks).
     pub audio_frames: usize,
     /// First audio track's packets, in file order, as byte
     /// ranges into the input (same cap as video frames).

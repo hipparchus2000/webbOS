@@ -60,10 +60,11 @@ no whole-disk encryption work.
   display frames. The status line counts decoded key /
   inter / invisible frames (`decoded=`, `inter_decoded=`,
   `invisible=`).
-- **WebM CELT audio is audible; SILK/Vorbis are not.**
-  Opus tracks are inventoried and named in the
-  status/controls label ("Opus audio"; Vorbis reads
-  "silent: audio codec not decoded yet"). Slices 1-7
+- **WebM Opus and Vorbis audio are audible.**
+  Tracks are inventoried and named in the
+  status/controls label ("Opus audio" / "Vorbis
+  audio"; other codecs read "silent: audio codec
+  not decoded yet"). Slices 1-7
   built packet parsing through CELT PCM; slice 8
   (below) adds A/V sync + the audio sink. First slice
   landed 16 Dec 2026
@@ -79,7 +80,8 @@ no whole-disk encryption work.
   101 SILK mono packets), and packet samples minus
   pre-skip minus discard padding land exactly on the
   true duration (144000 samples = 3.000 s; 96000 =
-  2.000 s). Vorbis packets are retained/inventoried only.
+  2.000 s). Vorbis packets were retained/inventoried
+  only until slice 14 (below).
   Second slice (17 Dec 2026, branch `webm-audio2`): the
   RFC 6716 §4.1 range decoder (`opus_range.rs` — symbol,
   icdf/icdf16, bit_logp, raw-bits-from-frame-end, uint,
@@ -217,6 +219,31 @@ no whole-disk encryption work.
   same-directory file asset under app-permissions, so
   local file-src video is blocked there (data:/http
   src work; pre-existing, found by the QEMU test).
+- **Vorbis (slice 14, 18 Dec 2026)** is decoded in
+  `vorbis.rs` (hand-rolled, no crates): headers from
+  the WebM CodecPrivate Xiph-laced pack, codebooks
+  (ordered/sparse, lookup types 0/1/2), floor 1,
+  residues 0/1/2, mapping-0 submaps and channel
+  coupling, IMDCT/window/overlap-add at the native
+  rate, linear resampling to the 48 kHz sink with
+  `vorbis=` counters in the status line. Verified
+  against locally generated libvorbis fixtures
+  (mono/stereo/5.1, 22.05/44.1/48 kHz, q0-q10,
+  tone/chirp/multi-sine/noise, WebM VP8+Vorbis):
+  correlation 1.000000 at lag 0, RMS ratio
+  1.0001-1.0002, max sample difference <= 8e-5
+  (`tests/vorbis_host_test.rs`); player host test
+  312 checks on Vorbis WebM at 48 and 44.1 kHz.
+  Honest limits: floor-0 streams parse but error
+  by name at decode (libvorbis emits floor 1 at
+  normal rates), >8 channels is rejected at setup,
+  multichannel streaming takes L/R only (no proper
+  downmix), and the IMDCT is the direct O(n^2/2)
+  form (slice 15 interleaves it and tabulates the
+  windows/floor ramp bit-exactly: Vorbis q5 stereo
+  619 -> 135 CPU ms per audio second, CELT stereo
+  517 -> 188, PCM hashes unchanged; an FFT IMDCT
+  remains possible but would change rounding).
 - **VP9, AV1 and H.264 are rejected by name** in the
   demuxer. No H.264 decoder was added (royalty-free first,
   per brief).
@@ -357,11 +384,12 @@ image range (`[kernel_addr, kernel_size)`, where
 
 ## Remaining work (in order)
 
-1. Opus SILK sample decoding (LPC/LTP) for
-   SILK-only and hybrid packets (currently
-   silence-padded and counted in playback), then
-   Vorbis; UAC non-blocking sink for Pi audio;
-   CELT IMDCT FFT optimisation for decode speed.
+1. Floor-0 Vorbis and >8-channel Vorbis (both
+   named errors today), proper multichannel
+   downmix (streaming takes L/R only); UAC
+   non-blocking sink for Pi audio; further decode
+   speed only via FFT IMDCT (changes rounding)
+   after slice 15's bit-exact interleave.
 2. Physical dongle + speaker test; fix pairing/negotiation
    quirks; persistent link-key store.
 3. Pi onboard BT: UART driver + firmware loading on the

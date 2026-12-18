@@ -41,6 +41,10 @@ pub struct Image {
     pub intrinsic_width: Option<f32>,
     pub intrinsic_height: Option<f32>,
     pub intrinsic_ratio: Option<f32>,
+    /// SVG image with a viewBox and preserveAspectRatio
+    /// meet (the default): painting into a box of a
+    /// different ratio letterboxes instead of stretching.
+    pub svg_meet: bool,
 }
 
 impl core::fmt::Debug for Image {
@@ -101,7 +105,7 @@ pub fn decode_animation(data: &[u8]) -> Option<Animation> {
             frames: frames
                 .into_iter()
                 .map(|(pixels, duration_ms)| AnimFrame {
-                    image: Image { width: w, height: h, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None },
+                    image: Image { width: w, height: h, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None, svg_meet: false },
                     duration_ms,
                 })
                 .collect(),
@@ -725,6 +729,7 @@ pub fn decode_png(data: &[u8]) -> Result<Image, &'static str> {
                         intrinsic_width: None,
                         intrinsic_height: None,
                         intrinsic_ratio: None,
+                        svg_meet: false,
     })
 }
 
@@ -1570,6 +1575,7 @@ fn render_planes(
                         intrinsic_width: None,
                         intrinsic_height: None,
                         intrinsic_ratio: None,
+                        svg_meet: false,
     })
 }
 
@@ -2157,7 +2163,7 @@ fn parse_gif(
 pub fn decode_gif(data: &[u8]) -> Result<Image, &'static str> {
     let (w, h, mut frames, _) = parse_gif(data)?;
     let (pixels, _) = frames.remove(0);
-    Ok(Image { width: w, height: h, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None })
+    Ok(Image { width: w, height: h, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None, svg_meet: false })
 }
 
 /// GIF LZW decompression to exactly `expected` palette
@@ -2812,7 +2818,7 @@ fn decode_vp8l_body(br: &mut Vp8lBits, width: usize, height: usize) -> Result<Im
     if img_w != width {
         return Err("webp: transform width mismatch");
     }
-    Ok(Image { width: width as u32, height: height as u32, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None })
+    Ok(Image { width: width as u32, height: height as u32, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None, svg_meet: false })
 }
 
 /// Per-channel wrapping add of two ARGB pixels.
@@ -3120,6 +3126,7 @@ fn parse_webp(data: &[u8]) -> Result<(Image, Option<Animation>), &'static str> {
                         intrinsic_width: None,
                         intrinsic_height: None,
                         intrinsic_ratio: None,
+                        svg_meet: false,
                     },
                     duration_ms: if duration_ms == 0 { 100 } else { duration_ms },
                 });
@@ -3149,6 +3156,7 @@ fn parse_webp(data: &[u8]) -> Result<(Image, Option<Animation>), &'static str> {
                         intrinsic_width: None,
                         intrinsic_height: None,
                         intrinsic_ratio: None,
+                        svg_meet: false,
         };
         let animation = if frames.len() >= 2 {
             Some(Animation { width: cw, height: ch, frames, loop_count })
@@ -3223,7 +3231,10 @@ fn svg_length(v: Option<&str>) -> Option<f32> {
         "em" | "rem" => 16.0,
         _ => return None,
     };
-    if n > 0.0 { Some(n * scale) } else { None }
+    // Zero is a real length: an SVG with width="0px"
+    // has intrinsic width 0, not no intrinsic width
+    // (which would give it the 300px default).
+    if n >= 0.0 { Some(n * scale) } else { None }
 }
 
 fn svg_color(v: &str) -> Option<u32> {
@@ -3294,6 +3305,17 @@ fn floor_i32(v: f32) -> i32 {
     let f = if v < 0.0 && (t as f32) != v { t - 1 } else { t };
     f.clamp(-8192, 8192)
 }
+fn sqrt_f32(v: f32) -> f32 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    let mut y = v;
+    for _ in 0..24 {
+        y = 0.5 * (y + v / y);
+    }
+    y
+}
+
 fn ceil_i32(v: f32) -> i32 {
     let t = v as i32;
     let c = if v > 0.0 && (t as f32) != v { t + 1 } else { t };
@@ -3320,8 +3342,11 @@ pub fn decode_svg(data: &[u8]) -> Result<Image, &'static str> {
                 None
             }
         });
+    // A zero intrinsic dimension gives no ratio from the
+    // dimensions (0/20 is not a ratio); the viewBox ratio
+    // still applies.
     let ratio = match (iw, ih) {
-        (Some(w), Some(h)) => Some(w / h),
+        (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
         _ => view_box.map(|(_, _, w, h)| w / h),
     };
     // Raster size: intrinsic dims, else ratio fitted into the
@@ -3337,6 +3362,27 @@ pub fn decode_svg(data: &[u8]) -> Result<Image, &'static str> {
             else { (150.0 * r, 150.0) }
         }
         (None, None, None) => (300.0, 150.0),
+    };
+    // A zero intrinsic dimension still needs a raster
+    // to paint scaled into the used box (percentage
+    // shapes resolve against the viewport, so rasterize
+    // at the default object size; layout keeps the
+    // zero intrinsic dimension).
+    let (rw, rh) = if rw <= 0.0 || rh <= 0.0 {
+        (300.0, 150.0)
+    } else {
+        (rw, rh)
+    };
+    // A viewBox SVG is vector content: rasterize small
+    // intrinsic sizes up to the default object size so
+    // shapes clipped by the viewport edge do not depend
+    // on the intrinsic size (the same SVG at 10x20 and
+    // at ratio-only 75x150 must paint the same circle).
+    let (rw, rh) = if view_box.is_some() && rw < 300.0 && rh < 150.0 {
+        let scale = (300.0 / rw).min(150.0 / rh);
+        (rw * scale, rh * scale)
+    } else {
+        (rw, rh)
     };
     let width = ((rw + 0.5) as u32).clamp(1, MAX_DIM); // no f32::round in core
     let height = ((rh + 0.5) as u32).clamp(1, MAX_DIM);
@@ -3431,7 +3477,11 @@ pub fn decode_svg(data: &[u8]) -> Result<Image, &'static str> {
                 let cx = dim(svg_attr(tag, "cx"), vw);
                 let cy = dim(svg_attr(tag, "cy"), vh);
                 let (rx, ry) = if name == "circle" {
-                    let r = dim(svg_attr(tag, "r"), vw);
+                    // A percentage radius resolves against
+                    // the normalized diagonal of the
+                    // viewport, not its width.
+                    let diag = sqrt_f32((vw * vw + vh * vh) / 2.0);
+                    let r = dim(svg_attr(tag, "r"), diag);
                     (r, r)
                 } else {
                     (dim(svg_attr(tag, "rx"), vw),
@@ -3537,5 +3587,6 @@ pub fn decode_svg(data: &[u8]) -> Result<Image, &'static str> {
         intrinsic_width: iw,
         intrinsic_height: ih,
         intrinsic_ratio: ratio,
+        svg_meet: view_box.is_some() && !par_none,
     })
 }

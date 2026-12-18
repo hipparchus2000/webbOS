@@ -22,17 +22,26 @@ time.
 - In-tree TLS 1.3 with the Mozilla root store, wired into
   the browser; no silent HTTP fallback.
 - LBA48 + exFAT (to 2 TiB) and ext4 second drive at `/linux`.
-- Browser CSS sprints 1-26 merged (s25b because `css-s25`
-  was occupied by a parallel s23-based line, still to
-  reconcile), the CSS2-toward-Chrome slice, and grid
-  batches s27/gA-gG integrated via `css-int1`/`css-int2`:
-  CSS2 401/416 (96.4%) on the Chrome slice (397/416 on
-  int2 before that merge), flexbox 993/1013 (98.0%),
-  dom/nodes 5158/5626 (91.7%), css-grid 1526/1837
-  (83.1%, first baseline 496/1837) at int2 — 17-18 Dec
-  2026 measurements; combined tree to be re-measured.
-  Detail: `tests/browser-compliance/CLUSTERS-CSS-INT2.md`
-  and `tests/browser-compliance/CLUSTERS-CSS2-CHROME.md`.
+- Browser CSS sprints 1–21 merged, sprints 22–26 plus
+  the parallel grid sprints s27/gA/gB/gC integrated on
+  `css-int1` (s25b because `css-s25` was already
+  occupied by a parallel s23-based line), then grid
+  batch 2 gD/gE/gF/gG integrated on `css-int2`, grid
+  batch 3 gH/gI/gJ/gK integrated on `css-int3`, then
+  the final batch gL/gM/gN integrated on `css-int4`
+  (15 grid sprints done, s27 + gA–gN):
+  CSS2 398/416 (95.7%), flexbox 993/1013 (98.0%),
+  dom/nodes 5158/5626 (91.7%),
+  css-grid 1641/1837 (89.3%, first baseline 496/1837,
+  sprint 26 1131/1837; 99% = 1819, 178 away with 196
+  remaining) — 17–18 Dec 2026 measurements.
+  Integration detail:
+  `tests/browser-compliance/CLUSTERS-CSS-INT{1,2,3,4}.md`
+  (int4 ranks what remains and the options beyond 15:
+  X-baseline/orthogonal, lanes intrinsic
+  redistribution, subgrid/placement remainder,
+  keyframes/container-query features, tentative
+  ceiling; continuing past 15 is Jeff's call).
 - Office suite vs LibreOffice (16 Dec estimates): Writer
   ~92%, Calc ~90%, Impress ~85%, Draw ~85%, Math ~75%,
   Base ~75%.
@@ -318,13 +327,189 @@ time.
   SILK output run to run; debug/overflow-checks/
   codegen-units=1 correct) — `synth_packet_kind`
   and its entry points are `#[inline(never)]`,
-  documented in code. What remains: PLC
-  extrapolation for no-LBRR loss (SILK/CELT
-  concealment, DTX comfort noise), exact §4.5
-  transition state beyond the resets above,
-  Vorbis (inventoried only, silent), UAC
-  streaming sink, and decode speed (IMDCT FFT).
-  Next slice: Vorbis or PLC. No H.264, by
+  documented in code. Slice 13 is PLC
+  extrapolation for no-LBRR loss plus DTX
+  comfort noise (`opus_hybrid.rs`
+  `decode_plc`/`decode_plc_dtx`, clean-room —
+  RFC 6716 leaves PLC non-normative): the
+  unified decoder keeps the last 100 ms of
+  decoded output; a lost/corrupt packet is
+  concealed in its exact timeline slot by
+  pitch-period repeat with decay/damping for
+  periodic material (autocorrelation pitch
+  50-1500 Hz — the SILK/hybrid voiced case) or
+  shuffled 5 ms grains of the last 20 ms with
+  crossfades for non-periodic material (the
+  CELT case, band energy approximately kept,
+  shape decorrelated). Decay ~0.85 per 20 ms,
+  consecutive concealment capped at 60 ms,
+  beyond that (or no history) counted silence.
+  DTX comfort noise is low-passed noise at the
+  measured recent tail level, capped -46 dBFS
+  RMS; a silent tail stays silent. State
+  advance where it measurably helps: SILK-only
+  histories take the downsampled concealed
+  signal, CELT band-energy prediction decays;
+  injecting concealed PCM into the CELT overlap
+  tail/post-filter or hybrid SILK history
+  degraded the next packet (post-PLC
+  correlation 0.47-0.68 vs 0.999 leaving it),
+  so those stay at pre-loss state — stated
+  approximation. The player streaming path
+  conceals timeline gaps LBRR cannot cover
+  (head of multi-packet gaps, CELT-only,
+  FEC-off), corrupt packets with no LBRR
+  (including multi-frame), and DTX packets,
+  with plc counters in `audio_stats`/status
+  line; partly-covered LBRR intervals still
+  silence-pad those intervals. Verified:
+  `tests/opus_plc_host_test.rs` 4,219
+  deterministic checks (embedded libopus
+  SILK/hybrid/CELT packets, twin-decoder truth:
+  concealed RMS ratio 0.85-0.93, correlation
+  0.95-0.99 — warmup repeats one packet, so
+  periodicity is flattered, stated; grain path
+  on noise history RMS ratio 0.74;
+  next packet after concealment correlation
+  0.999-1.000 vs twin; consecutive-loss decay
+  0.123 -> 0.098 -> 0.066 -> cap silence; DTX
+  comfort RMS 0.0033; 2,000 corrupt packets
+  with PLC fallback bounded/exact). Slices
+  11-12 host tests still pass (4,137 / 3,108);
+  player host test 312 checks, exact timeline,
+  plc counters live. Slice 14 is Vorbis
+  (`vorbis.rs`, hand-rolled, no crates): ID/
+  comment/setup headers from WebM CodecPrivate
+  (Xiph-laced) or Ogg packets; codebooks
+  (ordered/sparse, lookup 0/1/2), floor 1
+  (partition classes, neighbour prediction,
+  curve rendering), residues 0/1/2, mapping-0
+  submaps + channel coupling, IMDCT/window/
+  overlap-add at the native rate, resampled
+  (linear, phase-carried) to the 48 kHz sink in
+  the player streaming path with `vorbis=`
+  counters and a "Vorbis audio" label. Verified
+  against libvorbis (ffmpeg) fixtures generated
+  locally: mono/stereo/5.1, 22.05/44.1/48 kHz,
+  q0-q10, tone/chirp/multi-sine/pink+white
+  noise, WebM VP8+Vorbis — correlation 1.000000
+  at lag 0 on every fixture, RMS ratio
+  1.0001-1.0002, max sample difference <= 8e-5
+  (`tests/vorbis_host_test.rs`, 16 deterministic
+  vector checks + 22 per fixture file; player
+  host test 312 checks on Vorbis WebM at 48 and
+  44.1 kHz, Opus WebM unchanged). Slice 15 is
+  decode speed, bit-exact (`opus_celt_synth.rs` /
+  `vorbis.rs`): profiling on locally generated
+  10 s fixtures (process CPU time per audio
+  second, rustc -O host build) showed the direct
+  IMDCTs dominating — CELT stereo 128 kbit/s
+  517 ms/s (1.9x realtime), Vorbis stereo q5
+  619 ms/s (1.6x), SILK mono 46 ms/s (21.6x,
+  untouched). The CELT IMDCT now interleaves
+  sixteen output samples per coefficient loop
+  (the single-sample f64 rotation recurrence is a
+  serial dependency chain), trims trailing zero
+  bins (800 of 960 full-band, 480 of 960 SWB
+  hybrid) and tabulates the window rise per
+  block; the Vorbis IMDCT interleaves four output
+  samples with a mask table index (block sizes
+  are powers of two), and the five windows plus
+  the 256-entry floor inverse-dB ramp are
+  tabulated once at setup instead of recomputed
+  (two Taylor sin/cos per sample, one exp per
+  bin) on every packet. Every output sample
+  accumulates in the same order with the same
+  values: PCM hashes over all five bench streams
+  are identical before/after, and
+  `tests/opus_celt_synth_host_test.rs` now checks
+  the interleaved IMDCT bit-for-bit against the
+  direct form at every frame size/stride/sparsity
+  (27,626 checks). After: CELT 188 ms/s (5.3x,
+  2.8x faster), hybrid-mix 176 ms/s (5.7x),
+  Vorbis q5 135 ms/s (7.4x, 4.6x faster), q10
+  137 ms/s (7.3x); SILK control 43 ms/s. Slices
+  11-14 host tests still pass (4,137 / 3,108 /
+  4,219 / vorbis fixture correlation 1.000000;
+  player 312 checks on VP8+Opus and VP8+Vorbis).
+  Slice 16 is exactness — §4.5 transition state,
+  DTX, and the SILK lag/drift bounds above,
+  measured first on locally generated libopus
+  1.4 fixtures (real mode-switching, DTX and
+  steady streams, correlation/RMS/lag at lag 0).
+  The SILK resampler's group delay is now aligned
+  per bandwidth by a fractional kernel centre
+  shift (WB output was 4 samples early at 48 kHz,
+  MB 6 late, NB 32-33 late; after alignment lag 0
+  everywhere and lag-0 correlation equals the old
+  best-lag correlation: WB speech 0.890 -> 0.998,
+  harmonic 0.900 -> 0.999, MB speech 0.720 ->
+  0.996, NB speech -0.331 -> 0.989; 10 s harmonic
+  correlation stable at 0.9996, so the slice-10
+  "pure-tone drift" was mostly this constant lag,
+  not pole drift). The hybrid SILK-half delay
+  line is gone (the resampler alignment replaces
+  it, and it was only primed by hybrid frames).
+  Transition fixtures: speech SILK/hybrid/CELT
+  switching every second 0.957 -> 0.998 overall,
+  music 0.912 -> 0.970, stereo 0.948 -> 0.999;
+  hybrid -> SILK first packet 0.899 -> 0.999,
+  SILK -> hybrid and CELT -> hybrid ~0.99,
+  hybrid -> CELT exact (redundancy priming).
+  Direct CELT -> SILK has no redundancy frame;
+  priming the SILK resampler from the decoded
+  CELT tail (measured constants, stated in code)
+  improves its first packet on speech/music/
+  stereo fixtures (0.847 -> 0.854, 0.689 ->
+  0.958, 0.885 -> 0.982) but remains an
+  approximation of the reference carry-over.
+  Transition resets are applied before a frame
+  decodes but the mode is committed only by a
+  frame that actually decodes (or is
+  FEC-recovered): DTX/corrupt packets no longer
+  flip transition state on their way to erroring.
+  DTX packets now decode in `decode_packet` to
+  sustained comfort noise of exactly their
+  duration (counted; one-shot decode no longer
+  fails a whole DTX track, streaming counts the
+  same comfort frames), with no synthesis-state
+  advance and no 60 ms cap: measured reference
+  DTX output is ~0.00012 RMS sustained in all
+  modes and its post-DTX packet is exact with
+  pre-DTX state, where slice-13 DTX handling
+  decayed CELT energy prediction per DTX packet
+  (CELT fixture post-DTX max error 0.34 -> 0.0016,
+  overall correlation 0.9997 -> 1.0000; twin-
+  decoder post-DTX packets bit-identical in all
+  modes in the host test). CELT energy decay on
+  loss PLC now scales with concealed duration.
+  Verified: `tests/opus_exact16_host_test.rs`
+  4,066 deterministic checks (DTX twin-exactness
+  per mode, cross-mode DTX, corrupt-packet mode
+  commit, multi-frame DTX, 100-packet DTX run,
+  mixed-mode transitions, 2,000 corrupt packets
+  with DTX interleaved) and 15 libopus fixtures
+  (6,786 checks total); slices 1-15 host tests
+  still pass (308 / 11,491 / 7,018 / 1,849 /
+  66,169 / 218,916 / 27,626 / 2,102 / 10,180 /
+  4,139 / 3,108 / 4,202 / vorbis 16; player 312
+  checks on VP8+Opus and VP8+Vorbis), optimised
+  host tests deterministic on repeat runs (the
+  slice-12 `#[inline(never)]` guards untouched).
+  What remains: direct CELT -> SILK carry-over
+  is approximated (above), SILK formant-speech
+  RMS ratio ~1.03 and broadband-noise correlation
+  0.71 at lag 0 / 0.84 at best lag (resamplers
+  differ near the internal Nyquist; 6-7 kHz WB
+  tones likewise), floor-0 Vorbis (parsed, named
+  error at decode — libvorbis emits floor 1 at
+  normal rates), >8-channel Vorbis (rejected at
+  setup), proper multichannel downmix (streaming
+  takes L/R only, stated), UAC streaming sink,
+  and further decode speed only via an FFT IMDCT
+  (which would change sample rounding, so it is
+  a deliberate accuracy decision, not a free win)
+  or PVQ/range-decoder work. No H.264, by
   decision.
 - [ ] **Translations** — machine-drafted, native review
   welcome; Welsh excluded, Indic shaping is later work.

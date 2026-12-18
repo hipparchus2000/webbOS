@@ -52,8 +52,15 @@
 //! CELT section); slice 10 added SILK
 //! reconstruction to PCM and slice 11 the hybrid
 //! CELT section; slice 12 added the redundancy
-//! cross-fade and LBRR FEC recovery. Next:
-//! PLC extrapolation (no-LBRR loss), Vorbis.
+//! cross-fade and LBRR FEC recovery; slice 13
+//! added PLC extrapolation for no-LBRR loss and
+//! DTX comfort noise. Slice 14 adds Vorbis
+//! (vorbis.rs), slice 15 decode speed (bit-exact),
+//! and slice 16 exactness: SILK resampler delay
+//! alignment per bandwidth, DTX packets decoding
+//! in `decode_packet` without touching synthesis
+//! state, and transition state committed only by
+//! frames that actually decode.
 //! Nothing in this module fakes samples: the
 //! stateless `decode_packet` below only validates
 //! framing and names the stateful entry point.

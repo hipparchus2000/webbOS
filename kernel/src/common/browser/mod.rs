@@ -30,6 +30,7 @@ pub mod opus_celt_synth;
 pub mod opus_silk;
 pub mod opus_silk_synth;
 pub mod opus_hybrid;
+pub mod vorbis;
 pub mod video;
 
 use crate::println;
@@ -147,6 +148,9 @@ pub struct Browser {
     /// grow the page past the caps one img at a time.
     img_count: usize,
     img_pixels: usize,
+    /// content: url(...) texts already attempted on this
+    /// page (successes live in Document::fetched_images).
+    content_img_attempted: Vec<String>,
     /// Stage 76 screen-reader focus index into a11y_items().
     pub a11y_focus: Option<usize>,
     /// Slice C (input/events): DOM path of the focused element
@@ -223,6 +227,7 @@ impl Browser {
             video_repaint_tick: 0,
             img_count: 0,
             img_pixels: 0,
+            content_img_attempted: Vec::new(),
             a11y_focus: None,
             focus_path: None,
             caret: 0,
@@ -311,6 +316,7 @@ impl Browser {
                 self.img_count = 0;
                 self.img_pixels = 0;
                 layout::clear_background_images();
+                self.content_img_attempted.clear();
                 let document = html::parse(&content)?;
                 println!("[browser] navigate: parsed OK");
                 let document = Arc::new(Mutex::new(document));
@@ -1005,6 +1011,80 @@ impl Browser {
                 }
             }
         }
+        // content: url(...) images: scan the document's
+        // stylesheets and inline styles for declarations,
+        // fetch each new URL (resolved against the page
+        // URL; an external sheet's own base is not tracked),
+        // and store it on the document for layout's replaced
+        // boxes. Same count/pixel budget as <img>.
+        let mut content_urls: Vec<String> = Vec::new();
+        {
+            let doc = doc_rc.lock();
+            for sheet in &doc.stylesheets {
+                for url in css::image_urls(&sheet.content) {
+                    if !content_urls.contains(&url) {
+                        content_urls.push(url);
+                    }
+                }
+            }
+            fn collect_inline(elem: &html::Element, out: &mut Vec<String>) {
+                if let Some(style) = elem.get_attr("style") {
+                    for url in css::image_urls(style) {
+                        if !out.contains(&url) {
+                            out.push(url);
+                        }
+                    }
+                }
+                for child in &elem.children {
+                    if let html::Node::Element(e) = child {
+                        collect_inline(e, out);
+                    }
+                }
+            }
+            collect_inline(&doc.root, &mut content_urls);
+        }
+        for url in content_urls {
+            if self.content_img_attempted.contains(&url)
+                || self.img_count >= 32
+            {
+                continue;
+            }
+            self.content_img_attempted.push(url.clone());
+            let resolved = resolve_url(&self.current_url, &url);
+            let bytes = match Url::parse(&resolved)
+                .and_then(|u| self.fetch(&u))
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    println!(
+                        "[browser] content img fetch failed: {} ({:?})",
+                        resolved, e);
+                    continue;
+                }
+            };
+            match image::decode(&bytes) {
+                Ok(img) => {
+                    let pixels =
+                        (img.width as usize) * (img.height as usize);
+                    if self.img_pixels + pixels > 2_097_152 {
+                        println!(
+                            "[browser] content img skipped (page pixel cap): {}",
+                            url);
+                        continue;
+                    }
+                    self.img_pixels += pixels;
+                    self.img_count += 1;
+                    doc_rc.lock().fetched_images
+                        .push((url, Arc::new(img)));
+                    changed = true;
+                }
+                Err(e) => {
+                    println!(
+                        "[browser] content img decode failed: {} ({})",
+                        url, e);
+                }
+            }
+        }
         changed || bg_changed
     }
 
@@ -1207,7 +1287,7 @@ impl Browser {
                     p.state() == video::PlayState::Ended,
                     p.muted,
                     p.volume,
-                    p.audio_codec().map(|c| c == "A_OPUS"),
+                    p.audio_codec().map(String::from),
                 )
             })
             .collect();
@@ -1229,9 +1309,10 @@ impl Browser {
                 (pos_ms / 1000) % 60,
                 dur_ms / 60000,
                 (dur_ms / 1000) % 60,
-                match has_audio {
-                    Some(true) => "  (Opus audio)",
-                    Some(false) => "  (silent: audio codec not decoded yet)",
+                match has_audio.as_deref() {
+                    Some("A_OPUS") => "  (Opus audio)",
+                    Some("A_VORBIS") => "  (Vorbis audio)",
+                    Some(_) => "  (silent: audio codec not decoded yet)",
                     None => "",
                 }
             );
@@ -1249,7 +1330,7 @@ impl Browser {
     }
 
     /// Slice 8: feed the non-blocking audio sink from
-    /// the first playing, unmuted Opus video. The
+    /// the first playing, unmuted Opus/Vorbis video. The
     /// player's `take_audio` makes the A/V-sync
     /// decision (target buffer / hold / drop / pad);
     /// this only owns the sink lifecycle: start on
@@ -1265,7 +1346,7 @@ impl Browser {
             .iter()
             .find(|v| {
                 !v.player.is_paused()
-                    && v.player.has_opus_audio()
+                    && v.player.has_audio()
                     && !v.player.muted
             })
             .map(|v| (v.path.clone(), v.player.audio_generation));

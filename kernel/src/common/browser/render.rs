@@ -1906,7 +1906,7 @@ fn paint_bg_layer(
     }
     // Intrinsic size (url images only; gradients have none).
     let intrinsic: Option<(f32, f32)> = match &layer.image {
-        BgImage::Url(Some(img)) => Some((
+        BgImage::Url(Some(img), _) => Some((
             img.intrinsic_width.unwrap_or(img.width as f32),
             img.intrinsic_height.unwrap_or(img.height as f32),
         )),
@@ -2072,7 +2072,7 @@ fn paint_bg_layer(
             cy: bg_centre(&g.pos.1, img_h, font_size, fb),
             from: g.from_angle,
         },
-        BgImage::Url(Some(img)) => Paint::Image(img.clone()),
+        BgImage::Url(Some(img), _) => Paint::Image(img.clone()),
         _ => Paint::Nothing,
     };
     if matches!(paint, Paint::Nothing) {
@@ -2390,6 +2390,13 @@ fn paint_scrollbars(
             let thumb_y = track_y + (frac * (track_h - thumb_h) as f32) as i32;
             fill_rect_clip(fb, clip, bx + 1, thumb_y, bar - 2, thumb_h, thumb, alpha);
         }
+    }
+    if show_x && show_y && pw > bar && ph > bar {
+        // The corner where the bars meet is scrollbar
+        // track, not whatever paints behind the box.
+        let cx = if vbar_left { px } else { px + pw - bar };
+        let cy = if hbar_top { py } else { py + ph - bar };
+        fill_rect_clip(fb, clip, cx, cy, bar, bar, track, alpha);
     }
     if show_x && pw > bar {
         let by = if hbar_top { py } else { py + ph - bar };
@@ -3195,6 +3202,29 @@ fn blit_image(
     cover: bool,
 ) {
     if w <= 0 || h <= 0 || img.width == 0 || img.height == 0 {
+        return;
+    }
+    // An SVG image with a viewBox keeps its ratio inside
+    // the box (preserveAspectRatio meet): the viewport is
+    // the content box, the viewBox letterboxes within it.
+    let (x, y, w, h) = if img.svg_meet && !cover {
+        match img.intrinsic_ratio {
+            Some(r) if r > 0.0 => {
+                let (mut dw, mut dh) = (w as f32, w as f32 / r);
+                if dh > h as f32 {
+                    dh = h as f32;
+                    dw = dh * r;
+                }
+                (x + ((w as f32 - dw) / 2.0) as i32,
+                 y + ((h as f32 - dh) / 2.0) as i32,
+                 dw as i32, dh as i32)
+            }
+            _ => (x, y, w, h),
+        }
+    } else {
+        (x, y, w, h)
+    };
+    if w <= 0 || h <= 0 {
         return;
     }
     // Source window (object-fit: cover crops; fill stretches).

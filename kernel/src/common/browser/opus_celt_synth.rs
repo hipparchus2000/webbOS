@@ -16,15 +16,19 @@
 //! section shares the SILK range stream, so it is
 //! entered through `CeltEnergyDecoder::
 //! decode_hybrid_frame_pcm` on a live decoder, not
-//! standalone); PLC/DTX concealment is not built.
+//! standalone); PLC/DTX concealment lives in
+//! `opus_hybrid.rs` (slice 13).
 //! Slice 8 wires the PCM through the player's A/V
 //! sync to the HDA/AC97 sink (see `video.rs`
 //! `take_audio`), so CELT, SILK and hybrid WebM
 //! audio are audible in emulation. The IMDCT is a
-//! direct
-//! O(N * bins) cosine sum with an f64 rotation
-//! recurrence — correct first, an FFT DCT-IV is a
-//! later optimisation, not a correctness item.
+//! direct O(N * bins) cosine sum with an f64
+//! rotation recurrence, interleaved sixteen output
+//! samples at a time with trailing zero bins
+//! trimmed since slice 15 (bit-exact against the
+//! direct form). An FFT DCT-IV would be faster
+//! still but changes sample rounding, so it is a
+//! deliberate accuracy decision, not a free win.
 
 use super::opus::{Mode, PacketInfo};
 use super::opus_celt_alloc::EBANDS;
@@ -58,7 +62,7 @@ const PF_TAPS: [[f32; 3]; 3] = [
 
 // ---------- small math helpers (no libm in kernel) ----------
 
-fn sqrt_f32(x: f32) -> f32 {
+pub fn sqrt_f32(x: f32) -> f32 {
     if x <= 0.0 {
         return 0.0;
     }
@@ -324,32 +328,99 @@ pub fn imdct_block(
 ) {
     debug_assert!(out.len() >= n + OVERLAP);
     let scale = IMDCT_SCALE;
-    for (idx, slot) in out.iter_mut().take(n + OVERLAP).enumerate() {
-        // Angle for k=0 and per-k step, then rotate.
+    // Slice 15 (decode speed, bit-exact): the sum for
+    // each output sample is unchanged -- same k order,
+    // same f64 rotation recurrence, same window values
+    // -- but sixteen output samples share one k loop.
+    // A single sample's rotation is a serial dependency
+    // chain (c, s feed the next k), so the direct form
+    // is latency-bound; sixteen independent chains let
+    // the CPU overlap them. Two further exact savings:
+    // trailing zero coefficients are trimmed (bins at
+    // or above EBANDS[end] << lm are always zero --
+    // 800 of 960 at full band, 480 of 960 for SWB
+    // hybrid -- and rotating past the last nonzero
+    // coefficient contributes nothing), and the
+    // 120-sample window rise is tabulated once per
+    // block instead of recomputed per output sample.
+    let mut bins = n;
+    while bins > 0
+        && freq
+            .get(offset + (bins - 1) * stride)
+            .copied()
+            .unwrap_or(0.0)
+            == 0.0
+    {
+        bins -= 1;
+    }
+    let mut win = [0.0f64; OVERLAP];
+    for (i, w) in win.iter_mut().enumerate() {
+        *w = window_rise(i) as f64;
+    }
+    let window_at = |idx: usize| -> f64 {
+        if idx < OVERLAP {
+            win[idx]
+        } else if idx < n {
+            1.0
+        } else {
+            win[n + OVERLAP - 1 - idx]
+        }
+    };
+    let total = n + OVERLAP;
+    let mut idx = 0usize;
+    while idx + 16 <= total {
+        let mut c = [0.0f64; 16];
+        let mut s = [0.0f64; 16];
+        let mut cs = [0.0f64; 16];
+        let mut ss = [0.0f64; 16];
+        let mut acc = [0.0f64; 16];
+        for j in 0..16 {
+            // Angle for k=0 and per-k step, then rotate.
+            let base = core::f64::consts::PI / n as f64
+                * ((idx + j) as f64 + n as f64 - 59.5);
+            let (sv, cv) = sin_cos_f64(base * 0.5);
+            s[j] = sv;
+            c[j] = cv;
+            let (ssv, csv) = sin_cos_f64(base);
+            ss[j] = ssv;
+            cs[j] = csv;
+        }
+        for k in 0..bins {
+            let x = freq.get(offset + k * stride).copied().unwrap_or(0.0) as f64;
+            if x != 0.0 {
+                for j in 0..16 {
+                    acc[j] += x * c[j];
+                }
+            }
+            // Rotate each (c, s) by its step for k+1.
+            for j in 0..16 {
+                let nc = c[j] * cs[j] - s[j] * ss[j];
+                s[j] = s[j] * cs[j] + c[j] * ss[j];
+                c[j] = nc;
+            }
+        }
+        for j in 0..16 {
+            out[idx + j] = (acc[j] * scale * window_at(idx + j)) as f32;
+        }
+        idx += 16;
+    }
+    while idx < total {
         let base =
             core::f64::consts::PI / n as f64 * (idx as f64 + n as f64 - 59.5);
-        let step = base;
         let (mut s, mut c) = sin_cos_f64(base * 0.5);
-        let (ss, cs) = sin_cos_f64(step);
+        let (ss, cs) = sin_cos_f64(base);
         let mut acc = 0.0f64;
-        for k in 0..n {
+        for k in 0..bins {
             let x = freq.get(offset + k * stride).copied().unwrap_or(0.0) as f64;
             if x != 0.0 {
                 acc += x * c;
             }
-            // Rotate (c, s) by step for k+1.
             let nc = c * cs - s * ss;
             s = s * cs + c * ss;
             c = nc;
         }
-        let w = if idx < OVERLAP {
-            window_rise(idx) as f64
-        } else if idx < n {
-            1.0
-        } else {
-            window_rise(n + OVERLAP - 1 - idx) as f64
-        };
-        *slot = (acc * scale * w) as f32;
+        out[idx] = (acc * scale * window_at(idx)) as f32;
+        idx += 1;
     }
 }
 
@@ -415,6 +486,34 @@ impl CeltSynth {
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// PLC (slice 13): decay the anti-collapse
+    /// band energies by 0.5 (log2 energy) per
+    /// concealed call toward the -28 silence
+    /// floor, so the next real frame's
+    /// anti-collapse fill starts from a faded
+    /// envelope. The overlap tail / post-filter /
+    /// de-emphasis state is deliberately left
+    /// alone: measured on the host test, injecting
+    /// concealed PCM there double-counts energy
+    /// into the next frame's head (post-PLC
+    /// correlation 0.47-0.68) where leaving it
+    /// gives 0.999; the reference decoder's PLC
+    /// regenerates a true IMDCT tail, which a PCM
+    /// approximation does not reproduce.
+    pub fn note_concealed(&mut self, pcm: &[f32], channels: usize) {
+        // Decay scales with concealed duration
+        // (slice 16): 0.5 per 20 ms, as before for
+        // the usual 960-sample concealment.
+        let frames = pcm.len() / channels.max(1);
+        let decay = 0.5 * (frames as f32 / 960.0);
+        self.prev2_log_e = self.prev_log_e;
+        for c in 0..2 {
+            for i in 0..NB_EBANDS {
+                self.prev_log_e[c][i] = (self.prev_log_e[c][i] - decay).max(-28.0);
+            }
+        }
     }
 
     /// One comb-filter segment over `work[PF_HISTORY..]`

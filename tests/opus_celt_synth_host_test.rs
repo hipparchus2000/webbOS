@@ -151,6 +151,94 @@ fn deterministic() {
         check(max_err < 1e-4, "IMDCT/OLA TDAC reconstruction");
     }
 
+    // Slice 15: the interleaved IMDCT (sixteen
+    // output samples per k loop, trailing zero bins
+    // trimmed, window tabulated) must stay
+    // bit-identical to the direct per-sample form.
+    // The reference below is that direct form,
+    // including its f64 rotation recurrence and
+    // Taylor sin/cos, so any reordering of the
+    // accumulation would show up as a bit difference.
+    {
+        fn sin_cos_ref(x: f64) -> (f64, f64) {
+            const PI: f64 = core::f64::consts::PI;
+            let mut r = x;
+            let turns = (r / (2.0 * PI)) as i64;
+            r -= turns as f64 * 2.0 * PI;
+            if r > PI {
+                r -= 2.0 * PI;
+            } else if r < -PI {
+                r += 2.0 * PI;
+            }
+            let r2 = r * r;
+            let mut s = r;
+            let mut term = r;
+            for n in 1..10 {
+                term *= -r2 / ((2 * n) * (2 * n + 1)) as f64;
+                s += term;
+            }
+            let mut c = 1.0f64;
+            let mut term = 1.0f64;
+            for n in 1..10 {
+                term *= -r2 / ((2 * n - 1) * (2 * n)) as f64;
+                c += term;
+            }
+            (s, c)
+        }
+        for &n in &[120usize, 240, 480, 960] {
+            for &(offset, stride) in &[(0usize, 1usize), (3, 8), (1, 2)] {
+                for pattern in 0..4 {
+                    let len = offset + n * stride;
+                    let mut freq = vec![0.0f32; len];
+                    let mut seed = 987_654_321u32;
+                    for k in 0..n {
+                        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                        let v = ((seed >> 9) as f32 / 8_388_608.0 - 1.0) * 1000.0;
+                        freq[offset + k * stride] = match pattern {
+                            0 => v,                          // dense
+                            1 => if k < n * 5 / 6 { v } else { 0.0 }, // trailing zeros
+                            2 => if k >= n / 3 { v } else { 0.0 },    // leading zeros
+                            _ => 0.0,                        // silence
+                        };
+                    }
+                    let mut got = vec![0.0f32; n + OVERLAP];
+                    imdct_block(&freq, offset, stride, n, &mut got);
+                    for idx in 0..n + OVERLAP {
+                        let base = core::f64::consts::PI / n as f64
+                            * (idx as f64 + n as f64 - 59.5);
+                        let (mut s, mut c) = sin_cos_ref(base * 0.5);
+                        let (ss, cs) = sin_cos_ref(base);
+                        let mut acc = 0.0f64;
+                        for k in 0..n {
+                            let x = freq
+                                .get(offset + k * stride)
+                                .copied()
+                                .unwrap_or(0.0) as f64;
+                            if x != 0.0 {
+                                acc += x * c;
+                            }
+                            let nc = c * cs - s * ss;
+                            s = s * cs + c * ss;
+                            c = nc;
+                        }
+                        let w = if idx < OVERLAP {
+                            window_rise(idx) as f64
+                        } else if idx < n {
+                            1.0
+                        } else {
+                            window_rise(n + OVERLAP - 1 - idx) as f64
+                        };
+                        let want = (acc * (1.0 / 32768.0) * w) as f32;
+                        check(
+                            got[idx].to_bits() == want.to_bits(),
+                            "slice 15 IMDCT bit-identical to direct form",
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     // Finalisation: raw bits from the frame end,
     // priority order, quarter-step offsets.
     {

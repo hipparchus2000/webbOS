@@ -1249,6 +1249,54 @@ fn render_page(root: &str, rel: &str)
         }
     }
 
+    // content: url(...) images, as the shipped browser's
+    // fetch step loads them: scan stylesheets and inline
+    // styles, read each URL from the clone (relative to
+    // the document), and store it on the document for
+    // layout's replaced boxes.
+    {
+        let mut urls: Vec<String> = Vec::new();
+        {
+            let doc = doc_rc.lock();
+            for sheet in &doc.stylesheets {
+                for url in browser::css::image_urls(&sheet.content) {
+                    if !urls.contains(&url) {
+                        urls.push(url);
+                    }
+                }
+            }
+            fn collect_inline(
+                elem: &browser::html::Element,
+                out: &mut Vec<String>,
+            ) {
+                if let Some(style) = elem.get_attr("style") {
+                    for url in browser::css::image_urls(style) {
+                        if !out.contains(&url) {
+                            out.push(url);
+                        }
+                    }
+                }
+                for child in &elem.children {
+                    if let browser::html::Node::Element(e) = child {
+                        collect_inline(e, out);
+                    }
+                }
+            }
+            collect_inline(&doc.root, &mut urls);
+        }
+        for url in urls {
+            match read_subresource(root, rel, &url)
+                .and_then(|b| browser::image::decode(&b).ok())
+            {
+                Some(img) => {
+                    doc_rc.lock().fetched_images
+                        .push((url, std::sync::Arc::new(img)));
+                }
+                None => notes.push(format!("content img not loaded {}", url)),
+            }
+        }
+    }
+
     let tree = browser::layout::layout(&doc_rc.lock(), REFTEST_W, REFTEST_H)
         .map_err(|e| format!("layout {:?}", e))?;
     let mut fb = browser::render::Framebuffer::new(REFTEST_W, REFTEST_H);

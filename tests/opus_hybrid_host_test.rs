@@ -163,16 +163,23 @@ fn deterministic() {
     check(pcm.iter().all(|x| x.is_finite()), "mixed PCM finite");
     check(dec.silk_frames == 10 && dec.hybrid_frames == 10, "mixed frames counted");
 
-    // DTX hybrid (TOC only) errors by name, appends
-    // nothing.
+    // DTX hybrid (TOC only) decodes to exact-length
+    // silence/comfort (slice 16; before that it
+    // errored by name and appended nothing, which
+    // failed one-shot decode of DTX tracks).
     let mut dec = OpusPcmDecoder::new();
     let mut out: Vec<f32> = Vec::new();
     let dtx = hex("68"); // config 13, TOC only
     check(
-        dec.decode_packet(&dtx, &mut out).unwrap_err().contains("DTX"),
-        "hybrid DTX named error",
+        dec.decode_packet(&dtx, &mut out).unwrap() == 960,
+        "hybrid DTX exact length",
     );
-    check(out.is_empty(), "DTX appends no samples");
+    check(out.len() == 960, "DTX appends its duration");
+    check(
+        out.iter().all(|&x| x == 0.0),
+        "DTX with no history is silence",
+    );
+    check(dec.dtx_frames == 1 && dec.dtx_samples == 960, "DTX counted");
 
     // Corrupt/truncated hybrid packets must not
     // panic or produce non-finite samples. A decode
@@ -231,9 +238,6 @@ fn run_fixture(label: &str, packets_path: &str, ref_path: &str) -> FixtureStats 
         .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .collect();
     let mut dec = OpusPcmDecoder::new();
-    if let Ok(d) = std::env::var("OPUS_HYBRID_SILK_DELAY") {
-        dec.silk_delay_samples = d.parse().unwrap_or(0);
-    }
     let mut pcm: Vec<f32> = Vec::new();
     let mut packets = 0usize;
     let mut hybrid_packets = 0usize;
@@ -353,8 +357,8 @@ fn run_fixture(label: &str, packets_path: &str, ref_path: &str) -> FixtureStats 
         } else {
             0.99
         };
-        if std::env::var("OPUS_HYBRID_SILK_DELAY").is_err() { check(st.corr > min_corr, "fixture correlation vs libopus"); }
-        if std::env::var("OPUS_HYBRID_SILK_DELAY").is_err() {
+        check(st.corr > min_corr, "fixture correlation vs libopus");
+        {
             // Music/sweep carry the slice-10 SILK
             // pure-tone drift (see header): RMS ratio
             // ~1.22 observed, bound stated, not hidden.

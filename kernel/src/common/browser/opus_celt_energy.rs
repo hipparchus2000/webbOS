@@ -269,6 +269,26 @@ impl CeltEnergyDecoder {
         self.seed = 0;
     }
 
+    /// PLC (slice 13): a concealed frame's band
+    /// energies are the previous frame's decayed.
+    /// The inter-frame energy prediction state
+    /// decays by 0.25 (log2 energy) per 20 ms
+    /// concealed toward the silence floor, so the
+    /// next real frame's coarse-energy prediction
+    /// starts from a faded envelope rather than the
+    /// pre-loss one at full level. (Slice 16: the
+    /// decay scales with concealed duration — it
+    /// was per call, so a 2.5 ms concealment faded
+    /// the envelope as much as a 60 ms one.)
+    pub fn note_concealed(&mut self, samples: usize) {
+        let decay = 0.25 * (samples as f32 / 960.0);
+        for c in 0..2 {
+            for i in 0..NB_EBANDS {
+                self.old[c][i] = (self.old[c][i] - decay).max(-28.0);
+            }
+        }
+    }
+
     /// Decode header + coarse energy for one CELT-only
     /// frame. `info` is the packet the frame came from
     /// (mode/bandwidth/duration/stereo); `frame` is
@@ -430,7 +450,8 @@ impl CeltEnergyDecoder {
         };
         if frame.len() <= 1 {
             // The reference treats this as packet loss
-            // (PLC); DTX/PLC concealment is not built.
+            // (PLC); concealment lives in opus_hybrid.rs
+            // (slice 13), this layer just names it.
             return Err("opus celt energy: frame too short, PLC/DTX not implemented");
         }
         let total_bits = frame.len() as i32 * 8;

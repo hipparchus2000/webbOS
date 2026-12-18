@@ -2266,7 +2266,7 @@ fn yuv_to_rgb(
             pixels[y * w + x] = 0xFF00_0000 | (r << 16) | (g << 8) | b;
         }
     }
-    Image { width, height, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None }
+    Image { width, height, pixels, intrinsic_width: None, intrinsic_height: None, intrinsic_ratio: None, svg_meet: false }
 }
 
 /// Decode an ALPH chunk to width*height alpha bytes.

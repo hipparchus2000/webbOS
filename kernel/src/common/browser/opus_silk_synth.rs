@@ -31,13 +31,18 @@
 //!   switching stays aligned.
 //! - Resampling 8/12/16 kHz to 48 kHz (§4.2.9 is
 //!   non-normative): a Hann-windowed sinc polyphase
-//!   interpolator, 20 taps, delay-compensated by a
-//!   fixed 10-internal-sample delay (1.25 ms NB,
-//!   0.83 ms MB, 0.625 ms WB — a little more than the
-//!   Table 54 allocation at NB, stated honestly; it
-//!   is a constant delay, not a timeline slip, and
-//!   every packet still yields exactly its TOC
-//!   duration in samples).
+//!   interpolator, 20 taps, whose fractional centre
+//!   shift per bandwidth aligns its group delay to
+//!   the reference decoder's (slice 16, measured on
+//!   libopus fixtures: before alignment WB output
+//!   was 4 samples early at 48 kHz, MB 6 late, NB
+//!   32-33 late; after, speech/harmonic correlation
+//!   at lag 0 equals the old best-lag correlation —
+//!   WB speech 0.890 -> 0.998, MB 0.720 -> 0.996,
+//!   NB -0.331 -> 0.986). Every packet still yields
+//!   exactly its TOC duration in samples, and all
+//!   three modes now share one timeline, which is
+//!   what makes mode transitions continuous.
 //!
 //! Hybrid packets error by name in this
 //! single-mode decoder: they decode in
@@ -47,14 +52,16 @@
 //! band on top. LBRR frames are reconstructed
 //! for FEC recovery of a lost previous packet
 //! (`decode_fec_frame`, slice 12); a DTX (empty)
-//! frame still errors by name instead of
-//! generating comfort noise, and PLC
-//! extrapolation for no-LBRR loss is not built.
+//! frame still errors by name here; DTX comfort
+//! noise and PLC extrapolation for no-LBRR loss
+//! live in `opus_hybrid.rs` (slices 13/16), which
+//! also advances this module's synthesis state
+//! through concealed audio (`note_concealed`).
 //! Synthesis state resets on a bandwidth or
-//! mono/stereo change and on `reset()`; it persists
-//! across CELT packets in a mixed stream, which is
-//! not exactly the reference decoder's transition
-//! handling (§4.5). Nothing here fakes samples.
+//! mono/stereo change and on `reset()`; in a mixed
+//! stream the unified decoder resets it on
+//! entering SILK/hybrid from CELT-only (§4.5,
+//! slice 12). Nothing here fakes samples.
 //!
 //! Verification: `tests/opus_silk_synth_host_test.rs`
 //! — deterministic NLSF/LPC checks (codebook
@@ -63,11 +70,11 @@
 //! dither) plus real libopus packets with the
 //! libopus reference decode alongside, asserting
 //! exact sample counts and correlation / RMS ratio
-//! at the best small lag (the resampler delay above
-//! makes sample-exact 48 kHz comparison the wrong
-//! test; the internal-rate reconstruction is what
-//! must match, and correlation at a constant lag is
-//! how that shows up after resampling).
+//! at the best small lag (since slice 16 the best
+//! lag is 0 at every bandwidth on speech/harmonic
+//! fixtures; broadband noise still differs near
+//! the internal Nyquist, where the two resamplers'
+//! responses part company — stated bound).
 
 use alloc::vec::Vec;
 
@@ -757,6 +764,18 @@ struct Resampler {
 
 impl Resampler {
     fn new(ratio: usize) -> Self {
+        // Fractional centre shift (internal samples,
+        // positive = more delay) aligning this
+        // resampler's group delay to the reference
+        // decoder's per-bandwidth delay (slice 16,
+        // measured on libopus fixtures: WB output
+        // was 4 samples early at 48 kHz, MB 6 late,
+        // NB 32-33 late).
+        let shift = match ratio {
+            3 => 4.0 / 3.0,
+            4 => -6.0 / 4.0,
+            _ => -32.8 / 6.0,
+        };
         let mut kernel = [[0.0f32; RESAMPLE_TAPS]; 6];
         for phase in 0..ratio {
             let frac = phase as f64 / ratio as f64;
@@ -766,16 +785,20 @@ impl Resampler {
                 // the fixed delay) minus this tap's
                 // input index: taps run from
                 // floor(t)-HALF+1 to floor(t)+HALF.
-                let d = frac + (RESAMPLE_HALF as f64 - 1.0) - tap as f64;
+                let d = frac + (RESAMPLE_HALF as f64 - 1.0) - tap as f64 - shift;
                 let sinc = if d.abs() < 1e-9 {
                     1.0
                 } else {
                     let (s, _) = sin_cos_f64(core::f64::consts::PI * d);
                     s / (core::f64::consts::PI * d)
                 };
-                let (_, cw) =
-                    sin_cos_f64(core::f64::consts::PI * d / RESAMPLE_HALF as f64);
-                let w = 0.5 + 0.5 * cw;
+                let w = if d.abs() >= RESAMPLE_HALF as f64 {
+                    0.0
+                } else {
+                    let (_, cw) =
+                        sin_cos_f64(core::f64::consts::PI * d / RESAMPLE_HALF as f64);
+                    0.5 + 0.5 * cw
+                };
                 kernel[phase][tap] = (sinc * w) as f32;
                 sum += sinc * w;
             }
@@ -897,6 +920,146 @@ impl SilkPcmDecoder {
 
     pub fn reset(&mut self) {
         *self = Self::new();
+    }
+
+    /// Advance synthesis state through concealed
+    /// (PLC, slice 13) interleaved 48 kHz PCM: the
+    /// concealed signal is box-downsampled to the
+    /// SILK internal rate and shifted into the
+    /// clamped-output / unclamped-LPC histories
+    /// rewhitening reads. No-op before any
+    /// SILK frame has set the bandwidth. This is
+    /// an approximation of the reference PLC state
+    /// advance (which repeats excitation through
+    /// the LPC filter); the histories end up
+    /// holding the concealed waveform either way.
+    pub fn note_concealed(&mut self, pcm: &[f32], channels: usize) {
+        let channels = channels.clamp(1, 2);
+        let frames = pcm.len() / channels;
+        let ratio = match self.prev_bandwidth {
+            Some(SilkBandwidth::Narrow) => 6,
+            Some(SilkBandwidth::Medium) => 4,
+            Some(SilkBandwidth::Wide) => 3,
+            None => return,
+        };
+        if frames < ratio {
+            return;
+        }
+        let internal = frames / ratio;
+        for c in 0..channels {
+            let mut down: Vec<f32> = Vec::with_capacity(internal);
+            for i in 0..internal {
+                let mut acc = 0.0f32;
+                for k in 0..ratio {
+                    let v = pcm[(i * ratio + k) * channels + c];
+                    acc += if v.is_finite() { v.clamp(-1.5, 1.5) } else { 0.0 };
+                }
+                down.push(acc / ratio as f32);
+            }
+            let take = internal.min(HISTORY);
+            let state = &mut self.chan[c];
+            if take < HISTORY {
+                state.out_hist.copy_within(take.., 0);
+                state.lpc_hist.copy_within(take.., 0);
+            }
+            for i in 0..take {
+                let v = down[internal - take + i].clamp(-1.0, 1.0);
+                state.out_hist[HISTORY - take + i] = v;
+                state.lpc_hist[HISTORY - take + i] = v;
+            }
+        }
+        if channels == 1 {
+            self.chan[1] = self.chan[0].clone();
+        }
+    }
+
+    /// Prime the resampler from previous decoded
+    /// 48 kHz output on a CELT -> SILK/hybrid
+    /// transition (slice 16): the bitstream and
+    /// synthesis state have just been reset by the
+    /// caller, but the resampler buffer is run
+    /// through the downsampled tail of what
+    /// actually played before the switch, instead
+    /// of silence, so the first frame's head is
+    /// interpolated from the real preceding
+    /// waveform. The reference evidently carries
+    /// waveform across this transition (direct
+    /// CELT -> SILK has no redundancy frame);
+    /// starting the resampler from silence was the
+    /// weakest transition measured. Priming the
+    /// LPC/output histories as well measurably
+    /// degraded it, so those stay silent.
+    ///
+    /// Two measured constants, stated plainly: the
+    /// priming tail ends 21 samples (48 kHz) before
+    /// the switch, and is scaled by 0.5. The
+    /// priming signal is full-band output box-
+    /// downsampled into the SILK band, so it is
+    /// neither the internal signal the resampler
+    /// would have seen nor phase-aligned with it;
+    /// swept against libopus transition fixtures
+    /// (speech/music/stereo), these values improved
+    /// the first packet after CELT -> SILK on all
+    /// three (0.847 -> 0.854, 0.689 -> 0.958,
+    /// 0.885 -> 0.982 correlation) with CELT ->
+    /// hybrid unchanged at 0.994. It is an
+    /// approximation of the reference carry-over,
+    /// not an exact reconstruction. `pcm` is
+    /// interleaved 48 kHz, oldest first.
+    pub fn prime_from_48k(
+        &mut self,
+        bw: SilkBandwidth,
+        stereo: bool,
+        pcm: &[f32],
+        channels: usize,
+    ) {
+        let channels = channels.clamp(1, 2);
+        let ratio = (48_000 / bw.internal_rate_hz()) as usize;
+        self.reset_synth(ratio);
+        self.prev_bandwidth = Some(bw);
+        self.prev_stereo = Some(stereo);
+        // End the priming tail 21 samples before the
+        // switch (measured, see above).
+        let pcm = if pcm.len() > 21 * channels {
+            &pcm[..pcm.len() - 21 * channels]
+        } else {
+            pcm
+        };
+        let frames = pcm.len() / channels;
+        if frames < ratio {
+            return;
+        }
+        let internal = frames / ratio;
+        let mut down_ch: [Vec<f32>; 2] = [Vec::new(), Vec::new()];
+        for c in 0..2 {
+            let src = c.min(channels - 1);
+            let mut down: Vec<f32> = Vec::with_capacity(internal);
+            for i in 0..internal {
+                let mut acc = 0.0f32;
+                for k in 0..ratio {
+                    let v = pcm[(i * ratio + k) * channels + src];
+                    acc += if v.is_finite() { v.clamp(-1.5, 1.5) } else { 0.0 };
+                }
+                down.push(acc / ratio as f32 * 0.5);
+            }
+            // histories left silent (measured: priming
+            // them degraded the transition)
+            // Advance the resampler through the priming
+            // signal (output discarded) so its buffer
+            // and phase continue into the first frame.
+            let mut scratch: Vec<f32> = Vec::new();
+            self.resampler[c].process(&down, &mut scratch);
+            down_ch[c] = down;
+        }
+        if internal >= 2 {
+            // Mid/side unmix memory from the priming
+            // tail (mid = mean, side = half-difference
+            // of the downsampled channels).
+            let mid = |i: usize| (down_ch[0][i] + down_ch[1][i]) * 0.5;
+            self.prev_mid = [mid(internal - 2), mid(internal - 1)];
+            self.prev_side =
+                (down_ch[0][internal - 1] - down_ch[1][internal - 1]) * 0.5;
+        }
     }
 
     fn reset_synth(&mut self, ratio: usize) {

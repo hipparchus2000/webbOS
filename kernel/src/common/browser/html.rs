@@ -19,6 +19,11 @@ pub struct Document {
     pub scripts: Vec<Script>,
     /// Document stylesheets
     pub stylesheets: Vec<StylesheetRef>,
+    /// Images fetched for `content: url(...)` declarations,
+    /// keyed by the url() text as written in the stylesheet
+    /// or inline style. Layout makes the element/pseudo a
+    /// replaced box with this image.
+    pub fetched_images: Vec<(String, alloc::sync::Arc<crate::browser::image::Image>)>,
 }
 
 impl Document {
@@ -963,6 +968,7 @@ impl DomBuilder {
             root,
             scripts: self.scripts,
             stylesheets: self.stylesheets,
+            fetched_images: Vec::new(),
         })
     }
 }
@@ -1115,6 +1121,7 @@ pub fn create_test_document() -> Document {
         root: html,
         scripts: Vec::new(),
         stylesheets: Vec::new(),
+        fetched_images: Vec::new(),
     }
 }
 

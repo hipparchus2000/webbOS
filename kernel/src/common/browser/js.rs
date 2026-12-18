@@ -11193,6 +11193,8 @@ impl JsContext {
             "getBoundingClientRect" => native_fn("getBoundingClientRect", 40, native_dom_method),
             "getClientRects" => native_fn("getClientRects", 41, native_dom_method),
             "scrollIntoView" => native_fn("scrollIntoView", 42, native_dom_method),
+            "scrollTo" => native_fn("scrollTo", 115, native_dom_method),
+            "scrollBy" => native_fn("scrollBy", 116, native_dom_method),
             "focus" => native_fn("focus", 43, native_dom_method),
             "blur" => native_fn("blur", 44, native_dom_method),
             "click" => native_fn("click", 45, native_dom_method),
@@ -11657,6 +11659,38 @@ impl JsContext {
     /// None when the auto margin does not absorb space
     /// (vertical margins in block layout compute to 0, which
     /// the caller reports via the fallback below).
+    /// Resolved explicit track list for a grid/lanes
+    /// container, from a fresh layout (see
+    /// LayoutBox::grid_resolved_cols/rows).
+    fn element_resolved_tracks(&self, path: &str, cols: bool) -> Option<String> {
+        if path.starts_with('d') {
+            return None;
+        }
+        let dom = self.dom.as_ref()?;
+        let doc = dom.lock();
+        let tree = crate::browser::layout::layout(
+            &doc,
+            self.viewport_width as u32,
+            self.viewport_height as u32,
+        )
+        .ok()?;
+        fn find(
+            b: &crate::browser::layout::LayoutBox,
+            path: &str,
+            cols: bool,
+        ) -> Option<String> {
+            if b.dom_path.as_deref() == Some(path) {
+                return if cols {
+                    b.grid_resolved_cols.clone()
+                } else {
+                    b.grid_resolved_rows.clone()
+                };
+            }
+            b.children.iter().find_map(|c| find(c, path, cols))
+        }
+        find(&tree.root, path, cols)
+    }
+
     fn element_used_margin(&self, path: &str, css: &str) -> Option<f64> {
         if path.starts_with('d') {
             return None;
@@ -12918,6 +12952,18 @@ impl JsContext {
         if css == "grid-template-columns" || css == "grid-template-rows" {
             if let Some(decls) = chain.last() {
                 if let Some(v) = grid_template_computed(decls, &css) {
+                    // A repeat() track list serializes as
+                    // the resolved explicit tracks (used
+                    // sizes, auto-repeat expanded, collapsed
+                    // auto-fit tracks at 0px), which only
+                    // layout knows.
+                    if v.to_ascii_lowercase().contains("repeat(") {
+                        if let Some(resolved) = self.element_resolved_tracks(
+                            path, css == "grid-template-columns")
+                        {
+                            return Value::String(resolved);
+                        }
+                    }
                     return Value::String(v);
                 }
             }
@@ -13732,14 +13778,24 @@ fn grid_template_computed(decls: &[(String, String)], css: &str) -> Option<Strin
         raw.split_whitespace().find_map(|t| t.parse::<i32>().ok())
     };
     let (start_raw, end_raw) = {
-        let axis = if cols { "grid-column" } else { "grid-row" };
+        // An orthogonal subgrid inherits through the other
+        // placement axis: a vertical element's template
+        // rows are its inline axis, spanning the parent's
+        // columns (and vice versa for template columns).
+        let vertical = find("writing-mode")
+            .map(|v| {
+                let v = v.trim().to_ascii_lowercase();
+                v.starts_with("vertical") || v.starts_with("sideways")
+            })
+            .unwrap_or(false);
+        let axis = if cols != vertical { "grid-column" } else { "grid-row" };
         if let Some(v) = find(axis) {
             let parts: Vec<&str> = v.splitn(2, '/').collect();
             (Some(String::from(parts[0].trim())),
              parts.get(1).map(|s| String::from(s.trim())))
         } else if let Some(area) = find("grid-area") {
             let parts: Vec<&str> = area.split('/').collect();
-            let (si, ei) = if cols { (1, 3) } else { (0, 2) };
+            let (si, ei) = if axis == "grid-column" { (1, 3) } else { (0, 2) };
             (parts.get(si).map(|s| String::from(s.trim())),
              parts.get(ei).map(|s| String::from(s.trim())))
         } else {
@@ -13814,14 +13870,17 @@ fn grid_template_computed(decls: &[(String, String)], css: &str) -> Option<Strin
         sets.extend(after);
         sets.truncate(want);
     } else {
+        // The auto-fill pattern repeats a whole number of
+        // times in the lines left by the fixed sets; the
+        // trailing fixed sets follow the repetitions and
+        // any remainder lines are unnamed at the end (the
+        // pattern is not truncated mid-repetition).
         let fill_count = want - before.len() - after.len();
         sets.extend(before);
-        for i in 0..fill_count {
-            sets.push(if fill.is_empty() {
-                Vec::new()
-            } else {
-                fill[i % fill.len()].clone()
-            });
+        if !fill.is_empty() {
+            for _ in 0..fill_count / fill.len() {
+                sets.extend(fill.iter().cloned());
+            }
         }
         sets.extend(after);
     }
@@ -20948,6 +21007,54 @@ fn native_dom_method(ctx: &mut JsContext, kind: u32, this: Value, args: Vec<Valu
             ctx.needs_rerender = true;
             Ok(Value::Undefined)
         }
+        115 | 116 => {
+            // Element scrollTo / scrollBy: (x, y) or an
+            // options object {left, top}. Stored like the
+            // scrollLeft/scrollTop setters; layout/render
+            // clamp to the scrollable range.
+            if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
+                let (mut x, mut y) = match args.first() {
+                    Some(Value::Object(o)) => {
+                        let o = o.lock();
+                        (
+                            o.get("left").to_number(),
+                            o.get("top").to_number(),
+                        )
+                    }
+                    _ => (arg_num(&args, 0, 0.0), arg_num(&args, 1, 0.0)),
+                };
+                if kind == 116 {
+                    let cur = |key: &str| {
+                        ctx.with_element(&p, |e| {
+                            e.computed_styles.iter()
+                                .find(|(k, _)| k == key)
+                                .and_then(|(_, v)| v.parse::<f64>().ok())
+                        }).flatten().unwrap_or(0.0)
+                    };
+                    x += cur("__scroll_left");
+                    y += cur("__scroll_top");
+                }
+                ctx.with_element_mut(&p, |e| {
+                    for (key, v) in
+                        [("__scroll_left", x.max(0.0)),
+                         ("__scroll_top", y.max(0.0))]
+                    {
+                        if let Some(slot) = e.computed_styles
+                            .iter_mut().find(|(k, _)| k == key)
+                        {
+                            slot.1 = alloc::format!("{}", v);
+                        } else {
+                            e.computed_styles.push((
+                                String::from(key),
+                                alloc::format!("{}", v),
+                            ));
+                        }
+                    }
+                });
+                ctx.needs_rerender = true;
+            }
+            Ok(Value::Undefined)
+        }
         43 => {
             // focus()
             if let Some(DomScope::Elem(p)) = dom_scope_of(&this) {
@@ -27053,7 +27160,7 @@ fn element_matches_detached(ctx: &mut JsContext, path: &str, selector: &str) -> 
     let mut root = html::Element::new("html");
     root.children.push(html::Node::Element(body));
     let doc = html::Document {
-        doctype: None, root, scripts: Vec::new(), stylesheets: Vec::new(),
+        doctype: None, root, scripts: Vec::new(), stylesheets: Vec::new(), fetched_images: Vec::new(),
     };
     html::matches_path(&doc, "0/0", selector)
 }

@@ -2553,6 +2553,7 @@ pub struct Cascade {
     has_after: bool,
     has_marker: bool,
     has_first_letter: bool,
+    has_first_line: bool,
 }
 
 impl Cascade {
@@ -2620,6 +2621,7 @@ impl Cascade {
             has_after: false,
             has_marker: false,
             has_first_letter: false,
+            has_first_line: false,
         };
         cascade.build_index();
         cascade
@@ -2631,6 +2633,7 @@ impl Cascade {
             "after" => self.has_after,
             "marker" => self.has_marker,
             "first-letter" => self.has_first_letter,
+            "first-line" => self.has_first_line,
             _ => false,
         }
     }
@@ -2646,6 +2649,7 @@ impl Cascade {
                                 "after" => self.has_after = true,
                                 "marker" => self.has_marker = true,
                                 "first-letter" => self.has_first_letter = true,
+                                "first-line" => self.has_first_line = true,
                                 _ => {}
                             }
                         }
@@ -3422,27 +3426,22 @@ pub fn expand_declaration(prop: &str, value: &str, out: &mut Vec<(String, String
                 "border-block" => &["block-start", "block-end"],
                 _ => &[],
             };
+            // A shorthand resets omitted sub-properties to
+            // their initial values: `border: 2px solid` on a
+            // button takes currentcolor, not the UA border
+            // colour; `border: red` alone is style none.
+            let width = width.unwrap_or_else(|| String::from("medium"));
+            let style = style.unwrap_or_else(|| String::from("none"));
+            let color = color.unwrap_or_else(|| String::from("currentcolor"));
             if prop == "outline" {
-                if let Some(w) = &width {
-                    push(out, "outline-width", w);
-                }
-                if let Some(s) = &style {
-                    push(out, "outline-style", s);
-                }
-                if let Some(c) = &color {
-                    push(out, "outline-color", c);
-                }
+                push(out, "outline-width", &width);
+                push(out, "outline-style", &style);
+                push(out, "outline-color", &color);
             } else {
                 for side in sides {
-                    if let Some(w) = &width {
-                        push(out, &alloc::format!("border-{}-width", side), w);
-                    }
-                    if let Some(s) = &style {
-                        push(out, &alloc::format!("border-{}-style", side), s);
-                    }
-                    if let Some(c) = &color {
-                        push(out, &alloc::format!("border-{}-color", side), c);
-                    }
+                    push(out, &alloc::format!("border-{}-width", side), &width);
+                    push(out, &alloc::format!("border-{}-style", side), &style);
+                    push(out, &alloc::format!("border-{}-color", side), &color);
                 }
             }
         }
@@ -4048,3 +4047,67 @@ pub fn init() {
 // Keep Box referenced for the public Selector/Pseudo API surface.
 #[allow(dead_code)]
 fn _box_marker(_: Box<Selector>) {}
+
+/// URL texts of image declarations (`content: url(...)`,
+/// `background: url(...)`, `background-image: url(...)`)
+/// in a stylesheet or inline style, as written. The
+/// browser's fetch step loads these into the document's
+/// fetched images; layout keys replaced boxes and
+/// background layers by this text.
+pub fn image_urls(text: &str) -> Vec<String> {
+    let low = text.to_ascii_lowercase();
+    let mut out: Vec<String> = Vec::new();
+    for prop in ["content", "background-image", "background"] {
+        let mut from = 0usize;
+        while let Some(rel) = low[from..].find(prop) {
+            let at = from + rel;
+            let start = at + prop.len();
+            // The property name itself, not justify-content /
+            // background-color / a longer identifier.
+            let before_ok = at == 0
+                || !matches!(low.as_bytes()[at - 1],
+                    b'-' | b'_' | b'a'..=b'z' | b'0'..=b'9');
+            let after = text[start..].trim_start();
+            if !before_ok || !after.starts_with(':') {
+                from = start;
+                continue;
+            }
+            // Declaration value runs to the next ';' or '}'.
+            let rest = &text[start..];
+            let end = rest.find(|c| c == ';' || c == '}')
+                .unwrap_or(rest.len());
+            let value = &rest[..end];
+            let vlow = value.to_ascii_lowercase();
+            let mut vfrom = 0usize;
+            while let Some(pos) = vlow[vfrom..].find("url(") {
+                let inner = value[vfrom + pos + 4..]
+                    .trim_start()
+                    .trim_start_matches(|c| c == '"' || c == '\'');
+                let e = inner
+                    .find(|c| c == ')' || c == '"' || c == '\'')
+                    .unwrap_or(inner.len());
+                let url = inner[..e].trim();
+                if !url.is_empty()
+                    && !url.to_ascii_lowercase().starts_with("data:")
+                    && !out.iter().any(|u| u == url)
+                {
+                    out.push(String::from(url));
+                }
+                vfrom += pos + 4 + e;
+                if vfrom >= value.len() {
+                    break;
+                }
+            }
+            from = start + end;
+            if from >= text.len() {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// URL texts of `content: url(...)` declarations.
+pub fn content_urls(text: &str) -> Vec<String> {
+    image_urls(text)
+}

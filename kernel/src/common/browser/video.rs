@@ -57,7 +57,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use super::image::Image;
-use super::{opus, opus_celt_synth, opus_hybrid, vp8, webm};
+use super::{opus, opus_celt_synth, opus_hybrid, vorbis, vp8, webm};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PlayState {
@@ -88,6 +88,24 @@ pub struct OpusPcm {
     /// (slice 12; equals `redundancy_frames` when
     /// every redundant frame decoded cleanly).
     pub redundancy_crossfaded: u64,
+    /// DTX (empty) frames decoded as comfort noise
+    /// / silence (slice 16; before that a DTX
+    /// packet failed the whole one-shot decode).
+    pub dtx_frames: u64,
+}
+
+/// Decoded Vorbis audio for a WebM track:
+/// interleaved f32 PCM at the stream's native rate
+/// (slice 14, `vorbis.rs`), with block counts.
+#[derive(Debug, Clone)]
+pub struct VorbisPcm {
+    pub pcm: Vec<f32>,
+    pub channels: usize,
+    pub sample_rate: u32,
+    pub samples_per_channel: usize,
+    pub packets: u64,
+    pub short_blocks: u64,
+    pub long_blocks: u64,
 }
 
 /// Audio sample rate: Opus always decodes at 48 kHz
@@ -116,11 +134,13 @@ const AUDIO_WARMUP_PACKETS: usize = 50;
 
 /// Honest counters for the A/V-sync path, reported
 /// in the status line / serial log. Silence frames
-/// are timeline gaps padded with zeros (missing
-/// packets, DTX/decode errors, underrun) — never
-/// invented signal. The per-mode packet counters
-/// count packets fed to the decoder (audible,
-/// except DTX/errors padded as silence).
+/// are timeline slots padded with zeros (seek
+/// offset, underrun, PLC beyond its cap) — PLC
+/// extrapolated frames are counted separately,
+/// never passed off as decoded signal. The per-mode packet counters
+/// count packets fed to the decoder (DTX packets
+/// decode to counted comfort noise, slice 16;
+/// corrupt packets are PLC-concealed).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AudioSyncStats {
     pub submitted_frames: u64,
@@ -141,6 +161,18 @@ pub struct AudioSyncStats {
     pub fec_packets: u64,
     pub fec_recovered_frames: u64,
     pub redundancy_crossfaded: u64,
+    /// PLC concealment in the streaming path
+    /// (slice 13): calls, samples per channel
+    /// concealed by extrapolation, DTX comfort
+    /// samples, and samples that stayed silence
+    /// (beyond the 60 ms cap / no history).
+    pub plc_calls: u64,
+    pub plc_frames: u64,
+    pub plc_comfort_frames: u64,
+    pub plc_silence_frames: u64,
+    /// Vorbis packets decoded in the streaming path
+    /// (slice 14).
+    pub vorbis_packets: u64,
 }
 
 /// One <video> element's player.
@@ -176,6 +208,21 @@ pub struct VideoPlayer {
     /// hybrid) for the streaming path (separate from
     /// `decode_opus_pcm`'s one-shot).
     audio_dec: opus_hybrid::OpusPcmDecoder,
+    /// Stateful Vorbis decoder for an A_VORBIS track
+    /// (slice 14), created on audio reset from the
+    /// track CodecPrivate; None for Opus tracks.
+    vorbis_dec: Option<vorbis::VorbisDecoder>,
+    /// Resampler state (native rate -> 48 kHz sink):
+    /// native-sample position of the next output
+    /// frame relative to the next decoded chunk, and
+    /// the last stereo frame of the previous chunk
+    /// for interpolation across chunk boundaries.
+    vorbis_rs_pos: f64,
+    vorbis_rs_carry: [f32; 2],
+    /// 48 kHz timeline sample where the next Vorbis
+    /// segment starts (cumulative produced samples,
+    /// anchored at the first packet timestamp).
+    vorbis_next_sample: i64,
     /// Next retained audio packet to decode into the
     /// queue.
     audio_next_packet: usize,
@@ -234,6 +281,10 @@ impl VideoPlayer {
             volume: 1.0,
             error: None,
             audio_dec: opus_hybrid::OpusPcmDecoder::new(),
+            vorbis_dec: None,
+            vorbis_rs_pos: 0.0,
+            vorbis_rs_carry: [0.0, 0.0],
+            vorbis_next_sample: 0,
             audio_next_packet: 0,
             audio_queue: Vec::new(),
             audio_queue_head: 0,
@@ -317,13 +368,14 @@ impl VideoPlayer {
     /// decodes in file order through the one
     /// stateful `OpusPcmDecoder` (slice 11), so
     /// decoder state carries across mode switches
-    /// (not exactly the reference §4.5 transition
-    /// handling; see `opus_hybrid.rs`). None for
-    /// non-Opus audio; Err names the first
-    /// framing/decode error (a DTX packet errors
-    /// here; the streaming path silence-pads it).
-    /// This is the one-shot decode; playback uses the
-    /// streaming sync path (`take_audio`).
+    /// with the §4.5 transition handling in
+    /// `opus_hybrid.rs`. DTX packets decode to
+    /// comfort noise of exactly their duration
+    /// (slice 16, counted in `dtx_frames`), as in
+    /// the streaming path. None for non-Opus audio;
+    /// Err names the first framing/decode error.
+    /// This is the one-shot decode; playback uses
+    /// the streaming sync path (`take_audio`).
     pub fn decode_opus_pcm(&self) -> Option<Result<OpusPcm, &'static str>> {
         let track = self.webm.audio_track.as_ref()?;
         if track.codec != "A_OPUS" {
@@ -340,6 +392,7 @@ impl VideoPlayer {
             hybrid_packets: 0,
             redundancy_frames: 0,
             redundancy_crossfaded: 0,
+            dtx_frames: 0,
         };
         for f in &self.webm.audio_frame_refs {
             let packet = self.webm.frame_bytes(&self.data, f);
@@ -360,6 +413,7 @@ impl VideoPlayer {
         }
         out.redundancy_frames = dec.redundancy_frames;
         out.redundancy_crossfaded = dec.redundancy_crossfaded;
+        out.dtx_frames = dec.dtx_frames;
         Some(Ok(out))
     }
 
@@ -369,6 +423,57 @@ impl VideoPlayer {
     pub fn has_opus_audio(&self) -> bool {
         matches!(&self.webm.audio_track, Some(t) if t.codec == "A_OPUS")
             && !self.webm.audio_frame_refs.is_empty()
+    }
+
+    /// True when this player has a Vorbis audio track
+    /// the sync path can play (slice 14; floor-1
+    /// streams, which is what libvorbis emits).
+    pub fn has_vorbis_audio(&self) -> bool {
+        matches!(&self.webm.audio_track, Some(t) if t.codec == "A_VORBIS")
+            && !self.webm.audio_frame_refs.is_empty()
+    }
+
+    /// True when the sync path can play this player's
+    /// audio track (Opus or Vorbis).
+    pub fn has_audio(&self) -> bool {
+        self.has_opus_audio() || self.has_vorbis_audio()
+    }
+
+    /// Decode the retained Vorbis track to PCM at its
+    /// native rate (one-shot; playback uses the
+    /// streaming sync path, which resamples to the
+    /// 48 kHz sink). None for non-Vorbis audio; Err
+    /// names the first header/decode error.
+    pub fn decode_vorbis_pcm(&self) -> Option<Result<VorbisPcm, &'static str>> {
+        let track = self.webm.audio_track.as_ref()?;
+        if track.codec != "A_VORBIS" {
+            return None;
+        }
+        let mut dec = match vorbis::VorbisDecoder::from_codec_private(
+            &track.codec_private,
+        ) {
+            Ok(d) => d,
+            Err(e) => return Some(Err(e)),
+        };
+        let mut pcm: Vec<f32> = Vec::new();
+        let mut samples = 0usize;
+        for f in &self.webm.audio_frame_refs {
+            let packet = self.webm.frame_bytes(&self.data, f);
+            match dec.decode_packet(packet, &mut pcm) {
+                Ok(n) => samples += n,
+                Err(e) => return Some(Err(e)),
+            }
+        }
+        samples += dec.flush(&mut pcm);
+        Some(Ok(VorbisPcm {
+            pcm,
+            channels: dec.info().channels,
+            sample_rate: dec.info().sample_rate,
+            samples_per_channel: samples,
+            packets: dec.packets,
+            short_blocks: dec.short_blocks,
+            long_blocks: dec.long_blocks,
+        }))
     }
 
     /// Force the next `take_audio` to re-align to the
@@ -404,6 +509,55 @@ impl VideoPlayer {
         self.audio_error = None;
         self.audio_skip = 0;
         self.audio_gain = 1.0;
+        self.vorbis_dec = None;
+        if self.has_vorbis_audio() {
+            // Vorbis (slice 14): build the decoder from
+            // CodecPrivate, warm it on the two packets
+            // before the target (overlap-add needs the
+            // previous block), and anchor the produced
+            // timeline at the previous packet's
+            // timestamp. A header error is named and
+            // the track stays silent, never faked.
+            let track = self.webm.audio_track.clone().unwrap();
+            match vorbis::VorbisDecoder::from_codec_private(&track.codec_private) {
+                Ok(mut dec) => {
+                    let mut idx = self.webm.audio_frame_refs.len();
+                    for (i, f) in self.webm.audio_frame_refs.iter().enumerate() {
+                        if f.timestamp_ms > position_ms {
+                            idx = i;
+                            break;
+                        }
+                    }
+                    let warm_start = idx.saturating_sub(2);
+                    let mut scratch: Vec<f32> = Vec::new();
+                    for i in warm_start..idx {
+                        let f = self.webm.audio_frame_refs[i];
+                        let packet: Vec<u8> =
+                            self.webm.frame_bytes(&self.data, &f).to_vec();
+                        scratch.clear();
+                        let _ = dec.decode_packet(&packet, &mut scratch);
+                    }
+                    self.vorbis_next_sample = if idx > 0 {
+                        self.webm.audio_frame_refs[idx - 1].timestamp_ms
+                            * SAMPLES_PER_MS
+                    } else {
+                        0
+                    };
+                    self.vorbis_rs_pos = 0.0;
+                    self.vorbis_rs_carry = [0.0, 0.0];
+                    self.vorbis_dec = Some(dec);
+                    self.audio_next_packet = idx;
+                    self.audio_eof = idx >= self.webm.audio_frame_refs.len();
+                }
+                Err(e) => {
+                    self.audio_error = Some(e);
+                    self.audio_eof = true;
+                    self.audio_next_packet = self.webm.audio_frame_refs.len();
+                }
+            }
+            self.audio_started = true;
+            return;
+        }
         if let Some(head) = self.opus_head() {
             // Output gain: Q8 dB -> linear 2^(dB/6.0206).
             let db = head.output_gain_q8 as f32 / 256.0;
@@ -439,6 +593,177 @@ impl VideoPlayer {
         self.audio_started = true;
     }
 
+    /// Convert one decoded Vorbis chunk (interleaved,
+    /// native rate/channels) to stereo 48 kHz for the
+    /// sink. Linear interpolation with phase/carry
+    /// across chunks; mono duplicates, 3/5/6/7/8-channel
+    /// Vorbis order (L, C, R, ...) takes L/R, other
+    /// layouts take the first two channels. That is a
+    /// stated downmix simplification, not a mixdown.
+    fn vorbis_to_stereo48(
+        &mut self,
+        raw: &[f32],
+        channels: usize,
+        rate: u32,
+        last: bool,
+    ) -> Vec<f32> {
+        if channels == 0 || rate == 0 {
+            return Vec::new();
+        }
+        let frames = raw.len() / channels;
+        if frames == 0 {
+            return Vec::new();
+        }
+        let right = if channels == 1 {
+            0
+        } else if channels == 3 || channels >= 5 {
+            2
+        } else {
+            1
+        };
+        let frame = |i: usize| -> [f32; 2] {
+            [
+                raw.get(i * channels).copied().unwrap_or(0.0),
+                raw.get(i * channels + right).copied().unwrap_or(0.0),
+            ]
+        };
+        let mut out: Vec<f32> = Vec::new();
+        if rate == AUDIO_RATE {
+            for i in 0..frames {
+                let f = frame(i);
+                out.push(f[0]);
+                out.push(f[1]);
+            }
+            self.vorbis_rs_carry = frame(frames - 1);
+            self.vorbis_rs_pos = 0.0;
+            return out;
+        }
+        let step = rate as f64 / AUDIO_RATE as f64;
+        let mut pos = self.vorbis_rs_pos;
+        let limit = if last {
+            frames as f64 - 1.0
+        } else {
+            frames as f64 - 1.0 - 1e-9
+        };
+        while pos <= limit {
+            let i = pos as i64 - if pos < 0.0 && pos != pos as i64 as f64 {
+                1
+            } else {
+                0
+            };
+            let frac = (pos - i as f64) as f32;
+            let a = if i < 0 {
+                self.vorbis_rs_carry
+            } else {
+                frame(i as usize)
+            };
+            let b = frame(((i + 1).max(0) as usize).min(frames - 1));
+            out.push(a[0] + (b[0] - a[0]) * frac);
+            out.push(a[1] + (b[1] - a[1]) * frac);
+            pos += step;
+        }
+        self.vorbis_rs_carry = frame(frames - 1);
+        self.vorbis_rs_pos = pos - frames as f64;
+        out
+    }
+
+    /// Vorbis streaming decode (slice 14): decode
+    /// packets into the 48 kHz timeline queue until
+    /// it covers `end_sample` or the track ends.
+    /// Produced segments are placed by cumulative
+    /// produced samples anchored at packet timestamps
+    /// (see audio_reset); gaps silence-pad and
+    /// overlaps trim, exactly as the Opus path. A
+    /// decode error (e.g. floor 0) is named in
+    /// `audio_error` and ends the track honestly.
+    fn vorbis_ensure_until(&mut self, end_sample: i64) {
+        while self.audio_queue_end() < end_sample
+            && self.audio_next_packet < self.webm.audio_frame_refs.len()
+        {
+            let f = self.webm.audio_frame_refs[self.audio_next_packet];
+            let packet: Vec<u8> = self.webm.frame_bytes(&self.data, &f).to_vec();
+            self.audio_next_packet += 1;
+            let last = self.audio_next_packet >= self.webm.audio_frame_refs.len();
+            let mut raw: Vec<f32> = Vec::new();
+            let (channels, rate) = {
+                let dec = self.vorbis_dec.as_ref().unwrap();
+                (dec.info().channels, dec.info().sample_rate)
+            };
+            let produced = {
+                let dec = self.vorbis_dec.as_mut().unwrap();
+                match dec.decode_packet(&packet, &mut raw) {
+                    Ok(n) => n,
+                    Err(e) => {
+                        self.audio_error = Some(e);
+                        self.audio_eof = true;
+                        return;
+                    }
+                }
+            };
+            self.audio_stats.vorbis_packets += 1;
+            self.audio_decoded_any = true;
+            if produced == 0 {
+                continue;
+            }
+            let pcm = self.vorbis_to_stereo48(&raw, channels, rate, last);
+            let seg_start = self.vorbis_next_sample;
+            let seg_frames = (pcm.len() / 2) as i64;
+            self.vorbis_next_sample += seg_frames;
+            let queue_end = self.audio_queue_end();
+            if seg_start + seg_frames <= queue_end {
+                continue;
+            }
+            if seg_start > queue_end {
+                let gap = seg_start - queue_end;
+                self.audio_queue
+                    .resize(self.audio_queue.len() + (gap as usize) * 2, 0.0);
+                self.audio_stats.silence_frames += gap as u64;
+            }
+            let trim = (self.audio_queue_end() - seg_start).max(0) as usize;
+            self.audio_queue.extend_from_slice(&pcm[trim * 2..]);
+        }
+        if self.audio_next_packet >= self.webm.audio_frame_refs.len() {
+            self.audio_eof = true;
+        }
+    }
+
+    /// Conceal `samples` per channel with PLC
+    /// (slice 13) and return stereo PCM, updating
+    /// the PLC counters. `dtx` selects comfort
+    /// noise at the measured tail level.
+    fn audio_plc_stereo(&mut self, samples: usize, ch: usize, dtx: bool) -> Vec<f32> {
+        let (s0, c0, z0) = (
+            self.audio_dec.plc_samples,
+            self.audio_dec.plc_comfort_samples,
+            self.audio_dec.plc_silence_samples,
+        );
+        let mut raw: Vec<f32> = Vec::new();
+        if dtx {
+            self.audio_dec.decode_plc_dtx(samples, ch, &mut raw);
+        } else {
+            self.audio_dec.decode_plc(samples, ch, &mut raw);
+        }
+        self.audio_stats.plc_calls += 1;
+        self.audio_stats.plc_frames += self.audio_dec.plc_samples - s0;
+        self.audio_stats.plc_comfort_frames +=
+            self.audio_dec.plc_comfort_samples - c0;
+        self.audio_stats.plc_silence_frames +=
+            self.audio_dec.plc_silence_samples - z0;
+        self.audio_stats.silence_frames += self.audio_dec.plc_silence_samples - z0;
+        let mut pcm: Vec<f32> = Vec::with_capacity(samples * 2);
+        for sidx in 0..samples {
+            let l = raw.get(sidx * ch).copied().unwrap_or(0.0);
+            let r = if ch == 2 {
+                raw.get(sidx * ch + 1).copied().unwrap_or(l)
+            } else {
+                l
+            };
+            pcm.push(l);
+            pcm.push(r);
+        }
+        pcm
+    }
+
     /// Decode packets until the queue covers
     /// `end_sample` on the media timeline (or EOF /
     /// decode error). Timeline gaps and corrupt
@@ -455,6 +780,10 @@ impl VideoPlayer {
             let head = self.audio_queue_head;
             self.audio_queue.drain(..head * 2);
             self.audio_queue_head = 0;
+        }
+        if self.vorbis_dec.is_some() {
+            self.vorbis_ensure_until(end_sample);
+            return;
         }
         while self.audio_queue_end() < end_sample
             && self.audio_next_packet < self.webm.audio_frame_refs.len()
@@ -473,63 +802,106 @@ impl VideoPlayer {
             let dur = info.total_samples() as i64;
             let mut seg_start = f.timestamp_ms * SAMPLES_PER_MS;
             let ch = if info.stereo { 2 } else { 1 };
-            // LBRR FEC recovery for a timeline gap
-            // (slice 12): a gap at least one packet
-            // long after streaming has started means
-            // packet(s) missing from the file; this
-            // packet's LBRR describes the immediately
-            // preceding (lost) packet, so recover it
-            // into the tail of the gap before
-            // decoding this packet normally. No
-            // LBRR / CELT-only / multi-frame: counted
-            // silence as before, no PLC invented.
+            // Timeline gap after streaming has
+            // started means packet(s) missing from
+            // the file. Slice 12: this packet's LBRR
+            // describes the immediately preceding
+            // (lost) packet, recovered into the tail
+            // of the gap. Slice 13: everything LBRR
+            // cannot cover — the head of a multi-
+            // packet gap, CELT-only gaps, FEC-off
+            // streams — is PLC-concealed in exact
+            // timeline slots (decaying, capped at
+            // 60 ms consecutive, then counted
+            // silence). PLC for the head is generated
+            // before the FEC recovery so decoder
+            // state advances chronologically; if FEC
+            // then fails, the reserved tail is
+            // concealed as the continuation.
             let effective_start = seg_start + self.audio_skip.min(dur);
             let gap_before = effective_start - self.audio_queue_end();
             let mut fec_pcm: Vec<f32> = Vec::new();
-            if self.audio_decoded_any
-                && gap_before >= dur
-                && info.mode != opus::Mode::CeltOnly
-            {
-                let mut raw_fec: Vec<f32> = Vec::new();
-                if let Ok(n) = self.audio_dec.decode_fec_packet(&packet, &mut raw_fec) {
-                    if n as i64 <= gap_before {
-                        for sidx in 0..n {
-                            let l = raw_fec.get(sidx * ch).copied().unwrap_or(0.0);
-                            let r = if ch == 2 {
-                                raw_fec.get(sidx * ch + 1).copied().unwrap_or(l)
-                            } else {
-                                l
-                            };
-                            fec_pcm.push(l);
-                            fec_pcm.push(r);
+            if self.audio_decoded_any && gap_before > 0 {
+                let reserve = if gap_before >= dur
+                    && info.mode != opus::Mode::CeltOnly
+                {
+                    dur
+                } else {
+                    0
+                };
+                let head = gap_before - reserve;
+                if head > 0 {
+                    fec_pcm = self.audio_plc_stereo(head as usize, ch, false);
+                }
+                let mut fec_done = false;
+                if reserve > 0 {
+                    let mut raw_fec: Vec<f32> = Vec::new();
+                    if let Ok(n) =
+                        self.audio_dec.decode_fec_packet(&packet, &mut raw_fec)
+                    {
+                        if n as i64 == reserve {
+                            for sidx in 0..n {
+                                let l =
+                                    raw_fec.get(sidx * ch).copied().unwrap_or(0.0);
+                                let r = if ch == 2 {
+                                    raw_fec.get(sidx * ch + 1).copied().unwrap_or(l)
+                                } else {
+                                    l
+                                };
+                                fec_pcm.push(l);
+                                fec_pcm.push(r);
+                            }
+                            self.audio_stats.fec_packets += 1;
+                            self.audio_stats.fec_recovered_frames += n as u64;
+                            fec_done = true;
                         }
-                        self.audio_stats.fec_packets += 1;
-                        self.audio_stats.fec_recovered_frames += n as u64;
                     }
+                }
+                if reserve > 0 && !fec_done {
+                    let tail = self.audio_plc_stereo(reserve as usize, ch, false);
+                    fec_pcm.extend_from_slice(&tail);
                 }
             }
             // Decode to stereo f32 (mono duplicated).
             // All three modes go through the one
             // decoder; hybrid packets are audible
             // (slice 11) with redundancy cross-fade
-            // (slice 12). A decode error (DTX,
-            // corrupt frame) becomes counted silence
-            // of exactly the packet duration — or,
-            // for a corrupt (non-DTX) packet, an
-            // LBRR FEC recovery from the next packet
-            // when it carries one — and playback
-            // continues; no comfort noise invented,
-            // and the timeline never slips.
+            // (slice 12). A corrupt packet is first
+            // offered LBRR FEC recovery from the
+            // next packet (slice 12); failing that
+            // it is PLC-concealed for exactly its
+            // duration (slice 13), and a DTX packet
+            // gets comfort noise at the measured
+            // tail level. Playback continues and the
+            // timeline never slips.
             match info.mode {
                 opus::Mode::CeltOnly => self.audio_stats.celt_packets += 1,
                 opus::Mode::SilkOnly => self.audio_stats.silk_packets += 1,
                 opus::Mode::Hybrid => self.audio_stats.hybrid_packets += 1,
             }
             let cross_before = self.audio_dec.redundancy_crossfaded;
+            let plc_before = (
+                self.audio_dec.plc_calls,
+                self.audio_dec.plc_comfort_samples,
+                self.audio_dec.plc_silence_samples,
+            );
             let mut pcm: Vec<f32> = Vec::new();
             let mut raw: Vec<f32> = Vec::new();
             match self.audio_dec.decode_packet(&packet, &mut raw) {
                 Ok(n) => {
+                    // DTX frames inside the packet
+                    // generated comfort noise in the
+                    // decoder (slice 16); count it in
+                    // the same PLC counters the
+                    // concealment path uses.
+                    self.audio_stats.plc_calls +=
+                        self.audio_dec.plc_calls - plc_before.0;
+                    self.audio_stats.plc_comfort_frames +=
+                        self.audio_dec.plc_comfort_samples - plc_before.1;
+                    let dtx_silence =
+                        self.audio_dec.plc_silence_samples - plc_before.2;
+                    self.audio_stats.plc_silence_frames += dtx_silence;
+                    self.audio_stats.silence_frames += dtx_silence;
                     pcm.reserve(n * 2);
                     for sidx in 0..n {
                         let l = raw.get(sidx * ch).copied().unwrap_or(0.0);
@@ -592,8 +964,12 @@ impl VideoPlayer {
                         }
                     }
                     if !recovered {
-                        pcm = alloc::vec![0.0; (dur * 2) as usize];
-                        self.audio_stats.silence_frames += dur as u64;
+                        // DTX: comfort noise at the
+                        // measured level. Corrupt with
+                        // no LBRR: PLC extrapolation.
+                        // Both exact-duration, counted.
+                        let dtx = e.contains("DTX");
+                        pcm = self.audio_plc_stereo(dur as usize, ch, dtx);
                     }
                 }
             }
@@ -617,9 +993,10 @@ impl VideoPlayer {
                 let gap = seg_start - queue_end;
                 let fec_frames = (fec_pcm.len() / 2) as i64;
                 if fec_frames > 0 && fec_frames <= gap {
-                    // Silence for the unrecovered head
-                    // of the gap, recovered audio in
-                    // its tail, exactly on timeline.
+                    // Concealed/recovered audio for
+                    // the gap, exactly on timeline;
+                    // any remainder (pre-skip edge)
+                    // is counted silence.
                     let silence = gap - fec_frames;
                     if silence > 0 {
                         self.audio_queue.resize(
@@ -661,7 +1038,7 @@ impl VideoPlayer {
     /// rather than stall the timeline. At track EOF
     /// returns what remains, then empty.
     pub fn take_audio(&mut self, sink_buffered_frames: usize) -> Vec<i16> {
-        if self.state != PlayState::Playing || !self.has_opus_audio() {
+        if self.state != PlayState::Playing || !self.has_audio() {
             return Vec::new();
         }
         if !self.audio_started {
@@ -749,15 +1126,19 @@ impl VideoPlayer {
     pub fn audio_status_line(&self) -> alloc::string::String {
         let s = &self.audio_stats;
         alloc::format!(
-            "audio sub={} drop={} pad={} celt={} silk={} hybrid={} fec={}/{} redx={} under={} holds={} flush={} cursor_ms={} eof={}{}",
+            "audio sub={} drop={} pad={} celt={} silk={} hybrid={} vorbis={} fec={}/{} plc={}/{}+{} redx={} under={} holds={} flush={} cursor_ms={} eof={}{}",
             s.submitted_frames,
             s.dropped_frames,
             s.silence_frames,
             s.celt_packets,
             s.silk_packets,
             s.hybrid_packets,
+            s.vorbis_packets,
             s.fec_packets,
             s.fec_recovered_frames,
+            s.plc_calls,
+            s.plc_frames,
+            s.plc_comfort_frames,
             s.redundancy_crossfaded,
             s.underruns,
             s.holds,

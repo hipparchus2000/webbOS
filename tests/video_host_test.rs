@@ -77,6 +77,8 @@ mod browser {
     pub mod opus_silk_synth;
     #[path = "../../kernel/src/common/browser/opus_hybrid.rs"]
     pub mod opus_hybrid;
+    #[path = "../../kernel/src/common/browser/vorbis.rs"]
+    pub mod vorbis;
     #[path = "../../kernel/src/common/browser/video.rs"]
     pub mod video;
 }
@@ -199,8 +201,8 @@ fn main() {
     println!("pause PASS pos={}", pos);
 
     // ---- A/V sync (slice 8): fake sink simulation ----
-    // Only when the fixture carries an Opus track.
-    if player.has_opus_audio() {
+    // Only when the fixture carries an Opus/Vorbis track.
+    if player.has_audio() {
         let mut checks = 0u32;
         // Restart from 0 and simulate a sink draining at
         // exactly 48 frames/ms, ticked every 10 ms.
@@ -246,7 +248,7 @@ fn main() {
         checks += 1;
         let rms = (energy / (submitted.max(1) * 2) as f64).sqrt();
         println!("avsync rms={:.1}", rms);
-        assert!(rms > 100.0, "CELT audio is not silence, rms {}", rms);
+        assert!(rms > 100.0, "audio is not silence, rms {}", rms);
         checks += 1;
         assert_eq!(player.audio_stats.dropped_frames, 0, "no drops in steady play");
         checks += 1;
@@ -310,7 +312,7 @@ fn main() {
 
         println!("avsync PASS checks={} {}", checks, player.audio_status_line());
     } else {
-        println!("avsync SKIP (no opus track in fixture)");
+        println!("avsync SKIP (no opus/vorbis track in fixture)");
     }
     println!("ALL PASS");
 }
