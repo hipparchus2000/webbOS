@@ -619,9 +619,18 @@ and the book does not pretend otherwise.
   the 28th). What remains, measured the
   same way: retained growth of ~60 KB per character typed and
   11,116 KB per writer navigation (JS object cycles with no
-  collector — teardown on navigate is still open), full
-  relayout/re-render per keystroke, and allocation failure
-  still panics and halts with unsaved work lost. Over-quota
+  collector — teardown on navigate is still open), and
+  allocation failure still panics and halts with unsaved
+  work lost. Per-keystroke churn was cut on 18 Dec (cached
+  cascade and computed declarations, hook/image sweeps
+  skipped while the DOM structure is unchanged, direct
+  event dispatch, one layout+render per key press): churn
+  measured by new heap counters fell from 44.3 MB allocated
+  and 210,564 allocations per typed character to 8.6 MB and
+  71,384, and QEMU typing speed from 1,236 to 742 ms per
+  character. That is still a full relayout and re-render
+  per key press — there is no incremental layout — and it
+  does not touch the retained growth. Over-quota
   `localStorage.setItem` now throws `QuotaExceededError`
   instead of silently dropping the value, so an autosave
   that did not land is at least visible to the app.

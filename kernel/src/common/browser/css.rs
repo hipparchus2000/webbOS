@@ -2554,6 +2554,22 @@ pub struct Cascade {
     has_marker: bool,
     has_first_letter: bool,
     has_first_line: bool,
+    /// OOM slice 2: computed-declarations cache, keyed by a
+    /// double hash of every input selector matching reads
+    /// (see `decl_cache_key`). Layout re-cascades the whole
+    /// document per keystroke; most elements' declarations
+    /// do not change when text elsewhere does.
+    decl_cache: spin::Mutex<
+        alloc::collections::BTreeMap<(u64, u64), Vec<(String, String)>>,
+    >,
+    /// False when any selector uses :has() — matching then
+    /// reads descendants, which the cache key does not hash,
+    /// so declarations are computed fresh (correctness
+    /// first; such sheets are rare in the apps).
+    decl_cacheable: bool,
+    /// Any adjacent/general sibling combinator in the sheet:
+    /// previous siblings then join the cache key.
+    has_sibling_combinators: bool,
 }
 
 impl Cascade {
@@ -2622,8 +2638,104 @@ impl Cascade {
             has_marker: false,
             has_first_letter: false,
             has_first_line: false,
+            decl_cache: spin::Mutex::new(alloc::collections::BTreeMap::new()),
+            decl_cacheable: true,
+            has_sibling_combinators: false,
         };
         cascade.build_index();
+        // Scan once for the two shapes the declarations cache
+        // key cannot cover cheaply / must include.
+        fn scan_sel(sel: &Selector, has: &mut bool, sib: &mut bool) {
+            for comb in &sel.combinators {
+                if matches!(comb, Combinator::AdjacentSibling | Combinator::GeneralSibling) {
+                    *sib = true;
+                }
+            }
+            for comp in &sel.compounds {
+                for pseudo in &comp.pseudos {
+                    match pseudo {
+                        Pseudo::Has(_) => *has = true,
+                        Pseudo::Not(sels) | Pseudo::Is(sels) | Pseudo::Where(sels) => {
+                            for inner in sels {
+                                scan_sel(inner, has, sib);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        let (mut has_has, mut has_sib) = (false, false);
+        for rule in &cascade.sheet.rules {
+            for sel in &rule.selectors {
+                scan_sel(sel, &mut has_has, &mut has_sib);
+            }
+        }
+        cascade.decl_cacheable = !has_has;
+        cascade.has_sibling_combinators = has_sib;
+        cascade
+    }
+
+
+    /// Cached cascade (OOM slice 2): layout used to re-parse
+    /// every stylesheet on every call — while typing, that is
+    /// the whole app CSS parsed several times per character.
+    /// The cache key is a hash of exactly the inputs
+    /// `from_document` reads (stylesheet contents in order,
+    /// `<style>` element texts in document order, viewport),
+    /// so a JS-added/modified style element or a viewport
+    /// change misses and rebuilds; element class/style
+    /// changes do not affect the parsed sheet and correctly
+    /// hit. One entry: pages are laid out one at a time, and
+    /// alternating documents simply rebuild.
+    pub fn cached_from_document(
+        doc: &Document,
+        vw: f32,
+        vh: f32,
+    ) -> alloc::sync::Arc<Cascade> {
+        fn mix(h: &mut u64, bytes: &[u8]) {
+            // FNV-1a.
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+            *h ^= 0xff;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+        fn walk(elem: &Element, h: &mut u64) {
+            if elem.tag == "style" {
+                for child in &elem.children {
+                    if let Node::Text(t) = child {
+                        mix(h, t.as_bytes());
+                    }
+                }
+                mix(h, b"</style>");
+            }
+            for child in &elem.children {
+                if let Node::Element(e) = child {
+                    walk(e, h);
+                }
+            }
+        }
+        let mut h: u64 = 0xcbf29ce484222325;
+        for sheet_ref in &doc.stylesheets {
+            mix(&mut h, sheet_ref.content.as_bytes());
+        }
+        mix(&mut h, b"<dom-styles>");
+        walk(&doc.root, &mut h);
+        static CACHE: spin::Mutex<
+            Option<(u64, u32, u32, alloc::sync::Arc<Cascade>)>,
+        > = spin::Mutex::new(None);
+        {
+            let cache = CACHE.lock();
+            if let Some((ch, cw, chh, cascade)) = &*cache {
+                if *ch == h && *cw == vw.to_bits() && *chh == vh.to_bits() {
+                    return cascade.clone();
+                }
+            }
+        }
+        let cascade = alloc::sync::Arc::new(Self::from_document(doc, vw, vh));
+        *CACHE.lock() = Some((h, vw.to_bits(), vh.to_bits(), cascade.clone()));
         cascade
     }
 
@@ -2736,6 +2848,128 @@ impl Cascade {
     }
 
     fn declarations_inner(
+        &self,
+        ancestors: &[ElemCtx],
+        ctx: &ElemCtx,
+        inherited_vars: &[(String, String)],
+        pseudo: Option<&str>,
+    ) -> Vec<(String, String)> {
+        if self.decl_cacheable {
+            let key = self.decl_cache_key(ancestors, ctx, inherited_vars, pseudo);
+            if let Some(hit) = self.decl_cache.lock().get(&key) {
+                return hit.clone();
+            }
+            let out = self.declarations_compute(ancestors, ctx, inherited_vars, pseudo);
+            let mut cache = self.decl_cache.lock();
+            if cache.len() >= 8192 {
+                cache.clear();
+            }
+            cache.insert(key, out.clone());
+            return out;
+        }
+        self.declarations_compute(ancestors, ctx, inherited_vars, pseudo)
+    }
+
+    /// Double FNV-1a hash of everything `declarations_compute`
+    /// can read: the element and each ancestor (tag, all
+    /// attributes, sibling/type position, path, child summary
+    /// for :empty, JS inline overrides), previous siblings
+    /// when the sheet uses sibling combinators, inherited
+    /// custom properties, interaction state and the pseudo
+    /// name. The parsed sheet itself is fixed for a Cascade.
+    fn decl_cache_key(
+        &self,
+        ancestors: &[ElemCtx],
+        ctx: &ElemCtx,
+        inherited_vars: &[(String, String)],
+        pseudo: Option<&str>,
+    ) -> (u64, u64) {
+        fn mix(h: &mut (u64, u64), bytes: &[u8]) {
+            for &b in bytes {
+                h.0 ^= b as u64;
+                h.0 = h.0.wrapping_mul(0x100000001b3);
+                h.1 = h.1.wrapping_mul(0x100000001b3) ^ (b as u64).rotate_left(23);
+            }
+            h.0 ^= 0xff;
+            h.0 = h.0.wrapping_mul(0x100000001b3);
+            h.1 ^= 0xff00;
+            h.1 = h.1.wrapping_mul(0x100000001b3);
+        }
+        fn mix_usize(h: &mut (u64, u64), n: usize) {
+            mix(h, &(n as u64).to_le_bytes());
+        }
+        fn mix_elem(h: &mut (u64, u64), e: &Element) {
+            mix(h, e.tag.as_bytes());
+            for (k, v) in &e.attributes {
+                mix(h, k.as_bytes());
+                mix(h, v.as_bytes());
+            }
+            mix(h, b"<computed>");
+            for (k, v) in &e.computed_styles {
+                mix(h, k.as_bytes());
+                mix(h, v.as_bytes());
+            }
+            // :empty summary.
+            let mut summary = [0u8; 3];
+            for c in &e.children {
+                match c {
+                    Node::Element(_) => summary[0] = 1,
+                    Node::Text(t) => {
+                        if !t.is_empty() {
+                            summary[1] = 1;
+                        }
+                    }
+                    Node::Comment(_) => summary[2] = 1,
+                }
+            }
+            mix(h, &summary);
+            mix_usize(h, e.children.len());
+        }
+        fn mix_ctx(h: &mut (u64, u64), c: &ElemCtx) {
+            mix_elem(h, c.element);
+            mix_usize(h, c.index);
+            mix_usize(h, c.sibling_count);
+            mix_usize(h, c.type_index);
+            mix_usize(h, c.type_count);
+            mix(h, c.path.as_bytes());
+        }
+        let mut h = (0xcbf29ce484222325u64, 0x84222325cbf29ce4u64);
+        mix(&mut h, pseudo.unwrap_or("").as_bytes());
+        for state_path in [
+            &self.state.hover_path,
+            &self.state.focus_path,
+            &self.state.active_path,
+        ] {
+            mix(&mut h, state_path.as_deref().unwrap_or("").as_bytes());
+        }
+        for (k, v) in inherited_vars {
+            mix(&mut h, k.as_bytes());
+            mix(&mut h, v.as_bytes());
+        }
+        mix(&mut h, b"<ancestors>");
+        for (i, anc) in ancestors.iter().enumerate() {
+            mix_ctx(&mut h, anc);
+            if self.has_sibling_combinators && i > 0 {
+                let parent = ancestors[i - 1].element;
+                for sib in element_siblings(parent).iter().take(anc.index) {
+                    mix_ctx(&mut h, sib);
+                }
+                mix(&mut h, b"</sibs>");
+            }
+        }
+        mix(&mut h, b"<ctx>");
+        mix_ctx(&mut h, ctx);
+        if self.has_sibling_combinators {
+            if let Some(parent) = ancestors.last() {
+                for sib in element_siblings(parent.element).iter().take(ctx.index) {
+                    mix_ctx(&mut h, sib);
+                }
+            }
+        }
+        h
+    }
+
+    fn declarations_compute(
         &self,
         ancestors: &[ElemCtx],
         ctx: &ElemCtx,

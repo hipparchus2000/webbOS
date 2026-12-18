@@ -2982,6 +2982,37 @@ impl JsContext {
         self.current_scope().vars.lock().insert(String::from(name), value);
     }
 
+    /// Call a JS function value directly, without parsing a
+    /// snippet (OOM slice 2: event dispatch used to `ctx.run`
+    /// a call expression per event, re-tokenising and
+    /// re-parsing the same text thousands of times while
+    /// typing). Same actor/write-policy/step-budget wrapping
+    /// as `run`, and microtasks drain afterwards, so handler
+    /// semantics match the old parse-and-run path.
+    pub fn call_function_value(&mut self, func: &Value, this_val: Value, args: Vec<Value>) -> Result<Value, BrowserError> {
+        let f = match func {
+            Value::Function(f) => f.clone(),
+            _ => return Err(BrowserError::JsError),
+        };
+        crate::platform::permissions::enter_actor(&self.principal.clone());
+        let _app = crate::fs::boot_disk::as_caller(
+            crate::fs::boot_disk::WriteCaller::App,
+        );
+        self.steps = 0;
+        let result = self.call_function(&f, this_val, args);
+        self.drain_microtasks();
+        crate::platform::permissions::exit_actor();
+        match result {
+            Ok(v) => Ok(v),
+            Err(JsErr::Throw(v)) => {
+                self.log(&alloc::format!("Uncaught {}", v.to_string()));
+                Err(BrowserError::JsError)
+            }
+            Err(JsErr::Browser(e)) => Err(e),
+            Err(_) => Err(BrowserError::JsError),
+        }
+    }
+
     pub fn get(&self, name: &str) -> Value {
         self.current_scope().get(name).unwrap_or(Value::Undefined)
     }

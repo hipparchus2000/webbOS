@@ -64,7 +64,10 @@ def heap_stats(vm):
                    r"(?:, largest free block (\d+) KB)?\)", text)
     if not mm:
         return None
-    return tuple(int(g) if g else -1 for g in mm.groups())
+    churn = re.search(r"Heap churn: (\d+) allocs, (\d+) KB allocated"
+                      r" cumulative, (\d+) frees", text)
+    extra = tuple(int(g) for g in churn.groups()) if churn else (-1, -1, -1)
+    return tuple(int(g) if g else -1 for g in mm.groups()) + extra
 
 
 def panicked(vm, since):
@@ -159,7 +162,9 @@ def main():
             print(vm.buf[m:].decode(errors="replace")[-2000:])
             return 1
         vm.cmd("browser click 300 400", wait="click", timeout=90)
-        print("heap after writer load:", heap_stats(vm), flush=True)
+        base = heap_stats(vm)
+        print("heap after writer load:", base, flush=True)
+        t_type0 = time.time()
 
         typed = 0
         batch = "abcdefghij"
@@ -182,6 +187,11 @@ def main():
         print(f"PASS: typed {typed} chars, no panic; heap used {stats[0]} KB "
               f"/ {stats[1]} KB, largest free {stats[3]} KB, "
               f"{time.time()-t0:.0f}s total")
+        if base and stats and len(stats) > 6 and stats[5] >= 0 and base[5] >= 0:
+            print(f"per char: retained {(stats[0]-base[0])*1024/typed:.0f} B, "
+                  f"churn {(stats[5]-base[5])*1024/typed:.0f} B allocated, "
+                  f"{(stats[4]-base[4])/typed:.0f} allocs, "
+                  f"{(time.time()-t_type0)/typed*1000:.0f} ms/char", flush=True)
         return 0
     finally:
         vm.kill()

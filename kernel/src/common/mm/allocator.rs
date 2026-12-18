@@ -121,6 +121,11 @@ pub fn largest_free_block() -> u64 {
     ALLOCATOR.0.lock().largest_free() as u64
 }
 
+/// Cumulative churn: (allocations, bytes allocated, frees).
+pub fn churn() -> (u64, u64, u64) {
+    ALLOCATOR.0.lock().churn()
+}
+
 /// Allocation error handler
 #[alloc_error_handler]
 fn alloc_error_handler(layout: alloc::alloc::Layout) -> ! {

@@ -180,6 +180,25 @@ pub struct Browser {
     dragging: bool,
     in_scroll_event: bool,
     request_depth: usize,
+    /// OOM slice 2: DOM-structure signature at the last full
+    /// hook install / image sweep. Typing mutates text, not
+    /// structure, so the per-keystroke sweeps over every
+    /// element (and every stylesheet's url()s) are skipped
+    /// while the signature is unchanged. 0 = never installed.
+    hooks_sig: u64,
+    images_sig: u64,
+    /// OOM slice 2: layout/render coalescing. While depth > 0
+    /// (one key press: keydown/keypress/beforeinput/input,
+    /// each of which used to lay out and render the whole
+    /// page), requests only set the pending flag; the
+    /// outermost scope flushes once.
+    layout_defer_depth: usize,
+    layout_pending: bool,
+    /// Layout generation + scroll at the last sync_rects, so
+    /// caret-only renders do not rewrite every element's
+    /// rect properties.
+    layout_gen: u64,
+    rects_synced: (u64, u32),
 }
 
 /// One screen-reader stop on the page (Stage 76): role + spoken
@@ -248,6 +267,12 @@ impl Browser {
             dragging: false,
             in_scroll_event: false,
             request_depth: 0,
+            hooks_sig: 0,
+            images_sig: 0,
+            layout_defer_depth: 0,
+            layout_pending: false,
+            layout_gen: 0,
+            rects_synced: (0, 0),
         }
     }
 
@@ -270,6 +295,8 @@ impl Browser {
         self.fullscreen_path = None;
         self.undo_stack.clear();
         self.redo_stack.clear();
+        self.hooks_sig = 0;
+        self.images_sig = 0;
         self.drag_path = None;
         self.dragging = false;
         
@@ -860,6 +887,15 @@ impl Browser {
         if !self.config.images_enabled {
             return false;
         }
+        // Skip both sweeps when nothing image-shaped changed
+        // (img srcs, inline styles, style texts, sheets).
+        // Attempts are recorded by the sweeps themselves, so
+        // an unchanged signature means nothing new to fetch.
+        let sig = self.dom_signature(true);
+        if sig == self.images_sig {
+            return false;
+        }
+        self.images_sig = sig;
         let bg_changed = self.load_background_images();
         let Some(doc_rc) = self.document.clone() else {
             return false;
@@ -1604,8 +1640,33 @@ impl Browser {
         if let Some(ref doc) = self.document {
             let tree = layout::layout(&doc.lock(), self.config.viewport_width, self.config.viewport_height)?;
             self.render_context.layout_tree = Some(tree);
+            self.layout_gen += 1;
         }
         Ok(())
+    }
+
+    /// Layout + render, coalesced while a defer scope is open
+    /// (OOM slice 2). Callers that must paint immediately
+    /// (navigate, scroll, resize) still call layout/render
+    /// directly.
+    fn request_layout_render(&mut self) {
+        if self.layout_defer_depth > 0 {
+            self.layout_pending = true;
+            return;
+        }
+        let _ = self.layout();
+        let _ = self.render();
+    }
+    fn begin_layout_defer(&mut self) {
+        self.layout_defer_depth += 1;
+    }
+    fn end_layout_defer(&mut self) {
+        self.layout_defer_depth = self.layout_defer_depth.saturating_sub(1);
+        if self.layout_defer_depth == 0 && self.layout_pending {
+            self.layout_pending = false;
+            let _ = self.layout();
+            let _ = self.render();
+        }
     }
 
 
@@ -1879,7 +1940,10 @@ impl Browser {
             }
         }
         self.draw_caret();
-        self.sync_rects();
+        if self.rects_synced != (self.layout_gen, self.scroll_y.to_bits()) {
+            self.sync_rects();
+            self.rects_synced = (self.layout_gen, self.scroll_y.to_bits());
+        }
         self.page_dirty = true;
         Ok(())
     }
@@ -2580,11 +2644,19 @@ impl Browser {
         Some((e.tag.clone(), e.attributes.clone(), html::text_content(e)))
     }
     fn tag_of(&self, path: &str) -> Option<String> {
-        self.elem_snapshot(path).map(|(t, _, _)| t)
+        // Direct lookup, not elem_snapshot: that clones the
+        // attribute list and the whole subtree text, and
+        // tag_of is called per element in sweeps and per
+        // ancestor in editing checks (OOM slice 2).
+        let doc_rc = self.document.as_ref()?;
+        let doc = doc_rc.lock();
+        html::element_at(&doc, path).map(|e| e.tag.clone())
     }
     fn attr_of(&self, path: &str, name: &str) -> Option<String> {
-        let (_, attrs, _) = self.elem_snapshot(path)?;
-        attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone())
+        let doc_rc = self.document.as_ref()?;
+        let doc = doc_rc.lock();
+        html::element_at(&doc, path)
+            .and_then(|e| e.get_attr(name).map(String::from))
     }
     fn has_attr(&self, path: &str, name: &str) -> bool {
         self.attr_of(path, name).is_some()
@@ -2800,10 +2872,80 @@ impl Browser {
     /// innerWidth/scrollY, form submit/reset, initial form-control
     /// properties). Idempotent; called on navigate, after scripts,
     /// after timer/dispatch DOM changes.
+    /// Hash of the DOM structure the hook install and image
+    /// sweep depend on: element tags in document order (with
+    /// nesting), form-control `type`s, img `src`s, inline
+    /// `style` attributes and `<style>` texts. Text content
+    /// is deliberately excluded — typing changes text every
+    /// keystroke and neither sweep cares.
+    fn dom_signature(&self, images: bool) -> u64 {
+        fn mix(h: &mut u64, bytes: &[u8]) {
+            for &b in bytes {
+                *h ^= b as u64;
+                *h = h.wrapping_mul(0x100000001b3);
+            }
+            *h ^= 0xff;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+        fn walk(elem: &html::Element, images: bool, h: &mut u64) {
+            mix(h, elem.tag.as_bytes());
+            if let Some(t) = elem.get_attr("type") {
+                mix(h, t.as_bytes());
+            }
+            if images {
+                if elem.tag == "img" {
+                    if let Some(src) = elem.get_attr("src") {
+                        mix(h, src.as_bytes());
+                    }
+                }
+                if let Some(style) = elem.get_attr("style") {
+                    mix(h, style.as_bytes());
+                }
+                if elem.tag == "style" {
+                    for child in &elem.children {
+                        if let html::Node::Text(t) = child {
+                            mix(h, t.as_bytes());
+                        }
+                    }
+                }
+            }
+            for child in &elem.children {
+                if let html::Node::Element(e) = child {
+                    walk(e, images, h);
+                }
+            }
+            mix(h, b"</>");
+        }
+        let mut h: u64 = 0xcbf29ce484222325;
+        if let Some(doc_rc) = &self.document {
+            let doc = doc_rc.lock();
+            if images {
+                for sheet in &doc.stylesheets {
+                    mix(&mut h, sheet.content.as_bytes());
+                }
+            }
+            walk(&doc.root, images, &mut h);
+        }
+        h
+    }
+
     pub fn install_hooks(&mut self) {
         if self.js.is_none() {
             return;
         }
+        // Skip the per-element sweep when the DOM structure
+        // is unchanged since the last install (the typing
+        // case). Honest limit: a script that deletes a hook
+        // property (el.focus) does not get it restored until
+        // the structure next changes.
+        let sig = self.dom_signature(false);
+        if sig == self.hooks_sig
+            && matches!(self.global_value("__lena_dispatch"), js::Value::Function(_))
+        {
+            self.sync_window_props();
+            return;
+        }
+        self.hooks_sig = sig;
         if !matches!(self.global_value("__lena_dispatch"), js::Value::Function(_)) {
             if let Some(ctx) = self.js.as_mut() {
                 let _ = ctx.run(INSTALL_JS.as_bytes());
@@ -2986,20 +3128,39 @@ impl Browser {
         // Deepest/last box for a path wins (text boxes share the
         // parent path and come after it).
         for (path, x, y, w, h) in rects {
-            let rect = js::Value::Object(Arc::new(Mutex::new(js::JsObject::new())));
+            // Reuse the existing __lena_rect object and skip
+            // property writes whose value is unchanged: most
+            // elements do not move when one character is typed,
+            // and each write was a BTreeMap insert with a fresh
+            // key string (OOM slice 2).
+            let existing = self.wrapper_prop(&path, "__lena_rect");
+            let rect = match &existing {
+                js::Value::Object(_) => existing.clone(),
+                _ => js::Value::Object(Arc::new(Mutex::new(js::JsObject::new()))),
+            };
+            let mut changed = !matches!(existing, js::Value::Object(_));
             for (k, v) in [
                 ("x", x), ("y", y), ("width", w), ("height", h),
                 ("left", x), ("top", y), ("right", x + w), ("bottom", y + h),
             ] {
-                Self::set_obj_prop(&rect, k, js::Value::Number(v as f64));
+                let cur = match &rect {
+                    js::Value::Object(o) => o.lock().get(k),
+                    _ => js::Value::Undefined,
+                };
+                if !matches!(cur, js::Value::Number(n) if n == v as f64) {
+                    Self::set_obj_prop(&rect, k, js::Value::Number(v as f64));
+                    changed = true;
+                }
             }
-            self.set_wrapper_prop(&path, "__lena_rect", rect);
-            self.set_wrapper_prop(&path, "offsetWidth", js::Value::Number(w as f64));
-            self.set_wrapper_prop(&path, "offsetHeight", js::Value::Number(h as f64));
-            self.set_wrapper_prop(&path, "clientWidth", js::Value::Number(w as f64));
-            self.set_wrapper_prop(&path, "clientHeight", js::Value::Number(h as f64));
-            self.set_wrapper_prop(&path, "offsetLeft", js::Value::Number(x as f64));
-            self.set_wrapper_prop(&path, "offsetTop", js::Value::Number((y + self.scroll_y) as f64));
+            if changed {
+                self.set_wrapper_prop(&path, "__lena_rect", rect);
+                self.set_wrapper_prop(&path, "offsetWidth", js::Value::Number(w as f64));
+                self.set_wrapper_prop(&path, "offsetHeight", js::Value::Number(h as f64));
+                self.set_wrapper_prop(&path, "clientWidth", js::Value::Number(w as f64));
+                self.set_wrapper_prop(&path, "clientHeight", js::Value::Number(h as f64));
+                self.set_wrapper_prop(&path, "offsetLeft", js::Value::Number(x as f64));
+                self.set_wrapper_prop(&path, "offsetTop", js::Value::Number((y + self.scroll_y) as f64));
+            }
         }
     }
 
@@ -3189,15 +3350,19 @@ impl Browser {
             Self::set_obj_prop(&event, k, v);
         }
         let path_arr = js::Value::Array(Arc::new(Mutex::new(nodes)));
+        // Direct call of the installed dispatcher (OOM slice
+        // 2): no per-event tokenise/parse of a call snippet,
+        // and no __lena_path/__lena_ev globals for the event
+        // to be retained through.
+        let dispatcher = self.global_value("__lena_dispatch");
+        let window = self.window_value();
         if let Some(ctx) = self.js.as_mut() {
             ctx.needs_rerender = false;
-            ctx.define("__lena_path", path_arr);
-            ctx.define("__lena_ev", event.clone());
-            ctx.define("__lena_bubbles", js::Value::Boolean(bubbles));
-            let _ = ctx.run(b"window.__lena_dispatch(__lena_path, __lena_ev, __lena_bubbles);");
-            ctx.define("__lena_path", js::Value::Undefined);
-            ctx.define("__lena_ev", js::Value::Undefined);
-            ctx.define("__lena_bubbles", js::Value::Undefined);
+            let _ = ctx.call_function_value(
+                &dispatcher,
+                window,
+                vec![path_arr, event.clone(), js::Value::Boolean(bubbles)],
+            );
         }
         let (handled, prevented) = match &event {
             js::Value::Object(o) => {
@@ -3216,28 +3381,32 @@ impl Browser {
         if dirty {
             self.load_new_images();
             self.install_hooks();
-            let _ = self.layout();
-            let _ = self.render();
+            self.request_layout_render();
         }
         self.process_js_requests();
         EventResult { handled, default_prevented: prevented, target: target_path }
     }
 
     fn path_of_wrapper(&mut self, v: &js::Value) -> Option<String> {
-        let target = match v {
-            js::Value::Object(o) => o.clone(),
+        // The wrapper carries its DOM path (DomRef::Element);
+        // the old implementation walked every path in the
+        // document building wrapper values to compare
+        // identity — per keystroke, via sync_focus_from_js.
+        // Detached keys ("d3") are not document paths and
+        // still return None, as before.
+        let o = match v {
+            js::Value::Object(o) => o,
             _ => return None,
         };
-        for p in self.all_paths() {
-            if let Some(ctx) = self.js.as_mut() {
-                if let js::Value::Object(o) = ctx.element_wrapper(&p) {
-                    if Arc::ptr_eq(&o, &target) {
-                        return Some(p);
-                    }
-                }
-            }
+        let path = match &o.lock().dom {
+            Some(js::DomRef::Element(p)) => p.clone(),
+            _ => return None,
+        };
+        if path.is_empty() || path.as_bytes()[0].is_ascii_digit() {
+            Some(path)
+        } else {
+            None
         }
-        None
     }
 
     /// Honour queued JS-side requests (focus/blur/click/
@@ -3548,8 +3717,7 @@ impl Browser {
             ],
             true,
         );
-        let _ = self.layout();
-        let _ = self.render();
+        self.request_layout_render();
         true
     }
     fn delete_range(&mut self, a: usize, b: usize, input_type: &str) -> bool {
@@ -3587,8 +3755,7 @@ impl Browser {
             ],
             true,
         );
-        let _ = self.layout();
-        let _ = self.render();
+        self.request_layout_render();
         true
     }
     fn undo(&mut self, redo: bool) -> bool {
@@ -3614,8 +3781,7 @@ impl Browser {
             vec![("inputType", js::Value::String(String::from(if redo { "historyRedo" } else { "historyUndo" })))],
             true,
         );
-        let _ = self.layout();
-        let _ = self.render();
+        self.request_layout_render();
         true
     }
     fn selected_text(&self) -> String {
@@ -4392,6 +4558,22 @@ impl Browser {
         down: bool,
         repeat: bool,
     ) -> bool {
+        // One layout+render for the whole key press, not one
+        // per dispatched event within it (OOM slice 2).
+        self.begin_layout_defer();
+        let r = self.dispatch_key_event_inner(key, code, text, mods, down, repeat);
+        self.end_layout_defer();
+        r
+    }
+    fn dispatch_key_event_inner(
+        &mut self,
+        key: &str,
+        code: &str,
+        text: Option<char>,
+        mods: u8,
+        down: bool,
+        repeat: bool,
+    ) -> bool {
         self.sync_focus_from_js();
         if !down {
             let r = self.dispatch_key_type("keyup", key, code, text, mods, repeat);
@@ -4770,8 +4952,10 @@ impl Browser {
     pub fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             let (key, code) = key_name_for_char(c);
+            self.begin_layout_defer();
             self.dispatch_key_event(&key, &code, Some(c), 0, true, false);
             self.dispatch_key_event(&key, &code, Some(c), 0, false, false);
+            self.end_layout_defer();
         }
     }
     /// Press a named key (serial `browser key`): "Enter", "Tab",

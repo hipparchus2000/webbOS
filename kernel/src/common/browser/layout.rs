@@ -1388,7 +1388,7 @@ pub fn layout(
 ) -> Result<LayoutTree, BrowserError> {
     let vw = viewport_width as f32;
     let vh = viewport_height as f32;
-    let cascade = Cascade::from_document(document, vw, vh);
+    let cascade = Cascade::cached_from_document(document, vw, vh);
     let mut root_styles = LayoutStyles::default();
     root_styles.font_size *= crate::platform::text_scale() as f32;
     let quirks = match &document.doctype {

@@ -68,6 +68,13 @@ pub struct Heap {
     used: usize,
     /// Bit fl set when any second-level list in that class is
     /// non-empty.
+    /// Cumulative churn counters (OOM slice 2): allocations,
+    /// bytes handed out (block sizes), frees. The difference
+    /// between bytes allocated and `used` growth over an
+    /// interval is the churn the allocator recycled.
+    alloc_count: u64,
+    alloc_bytes: u64,
+    free_count: u64,
     fl_bitmap: u32,
     /// Bit sl set when that free list is non-empty.
     sl_bitmap: [u32; FL_COUNT],
@@ -82,6 +89,9 @@ impl Heap {
             end: 0,
             total: 0,
             used: 0,
+            alloc_count: 0,
+            alloc_bytes: 0,
+            free_count: 0,
             fl_bitmap: 0,
             sl_bitmap: [0; FL_COUNT],
             heads: [[0; SL_COUNT]; FL_COUNT],
@@ -106,6 +116,9 @@ impl Heap {
         self.sl_bitmap = [0; FL_COUNT];
         self.heads = [[0; SL_COUNT]; FL_COUNT];
         self.used = 0;
+        self.alloc_count = 0;
+        self.alloc_bytes = 0;
+        self.free_count = 0;
         if end < start + MIN_BLOCK {
             self.start = start;
             self.end = start;
@@ -124,6 +137,11 @@ impl Heap {
 
     pub fn total(&self) -> usize {
         self.total
+    }
+
+    /// (allocations, cumulative bytes allocated, frees).
+    pub fn churn(&self) -> (u64, u64, u64) {
+        (self.alloc_count, self.alloc_bytes, self.free_count)
     }
 
     /// Size of the largest contiguous free block — the honest
@@ -301,6 +319,8 @@ impl Heap {
         *(base as *mut usize) = alloc_size | ALLOCATED;
         *((base + alloc_size - 8) as *mut usize) = alloc_size | ALLOCATED;
         self.used += alloc_size;
+        self.alloc_count += 1;
+        self.alloc_bytes += alloc_size as u64;
         let user = (base + 16 + align - 1) & !(align - 1);
         *((user - 8) as *mut usize) = base;
         user as *mut u8
@@ -333,6 +353,7 @@ impl Heap {
             return;
         }
         self.used -= size;
+        self.free_count += 1;
         let mut base = base;
         // Coalesce with the next physical block.
         if base + size < self.end {

@@ -71,8 +71,16 @@ time.
   QEMU typing measurement in the book, ch. 10). Slice 4 done
   18 Dec: fallible storage persist, over-quota `setItem`
   throws `QuotaExceededError` instead of silently dropping.
-  Still open: slice 2 (cut per-keystroke churn — full
-  relayout/render + hooks sweep per key), slice 3 (JS cycle
+  Slice 2 done 18 Dec: per-keystroke churn cut (cached
+  cascade + computed declarations, hooks/image sweeps skipped
+  on unchanged DOM structure, direct event dispatch instead
+  of parsing a call snippet per event, one layout+render per
+  key press instead of one per dispatched event, heap churn
+  counters in `memory`): measured churn 44.3 MB allocated
+  and 210,564 allocs per typed character down to 8.6 MB and
+  71,384 allocs, typing 1,236 -> 742 ms/char in QEMU at
+  1 GiB; full relayout/re-render per key press remains (no
+  incremental layout). Still open: slice 3 (JS cycle
   teardown on navigate; the ~60 KB/char retained growth and
   ~11 MB/navigation leak are still there), slice 5 (heap
   watermark / graceful OOM), slice 6 (panic log persistence).

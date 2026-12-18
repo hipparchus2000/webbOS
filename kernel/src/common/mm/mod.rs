@@ -248,6 +248,9 @@ pub fn print_stats() {
         free / 1024,
         allocator::largest_free_block() / 1024
     );
+    let (allocs, alloc_bytes, frees) = allocator::churn();
+    println!("  Heap churn: {} allocs, {} KB allocated cumulative, {} frees",
+        allocs, alloc_bytes / 1024, frees);
 }
 
 /// Convert physical address to virtual address
