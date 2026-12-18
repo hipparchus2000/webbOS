@@ -37,6 +37,7 @@
 //! a packet either decodes through the full chain or
 //! returns a named error.
 
+use super::imdct_fft::{dct4_via_fft, C32, FftPlan};
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -1221,9 +1222,21 @@ pub struct VorbisDecoder {
     pub packets: u64,
     pub short_blocks: u64,
     pub long_blocks: u64,
-    /// cos(pi*j/(2n)) tables for the two block sizes.
+    /// cos(pi*j/(2n)) tables for the two block sizes
+    /// (direct IMDCT fallback, slice 15).
     cos_short: Vec<f32>,
     cos_long: Vec<f32>,
+    /// Slice 17: FFT plans for the two block sizes
+    /// (DFT size = block size), present only where
+    /// the FFT path is taken (power of two, >= 128),
+    /// plus reusable work buffers sized for the long
+    /// block so decoding allocates nothing per packet
+    /// for the transform.
+    plan_short: Option<FftPlan>,
+    plan_long: Option<FftPlan>,
+    fft_data: Vec<C32>,
+    fft_scratch: Vec<C32>,
+    dct_out: Vec<f32>,
     /// Slice 15: windows tabulated once at setup --
     /// index 0 is the short block, 1..=4 the long
     /// block for (prev, next) neighbour flags
@@ -1323,9 +1336,21 @@ impl VorbisDecoder {
         for (v, slot) in inverse_db.iter_mut().enumerate() {
             *slot = floor1_inverse_db(v as i32);
         }
+        let plan_for = |n: usize| {
+            if n >= 128 && n.is_power_of_two() {
+                Some(FftPlan::new(n))
+            } else {
+                None
+            }
+        };
         Ok(VorbisDecoder {
             cos_short: cos_table(bs),
             cos_long: cos_table(bl),
+            plan_short: plan_for(bs),
+            plan_long: plan_for(bl),
+            fft_data: vec![(0.0, 0.0); bl],
+            fft_scratch: vec![(0.0, 0.0); bl],
+            dct_out: vec![0.0; bl / 2],
             windows: [
                 window(bs, bs, bl, false, false),
                 window(bl, bs, bl, false, false),
@@ -1436,7 +1461,50 @@ impl VorbisDecoder {
         self.prev = None;
     }
 
-    fn imdct(&self, spectrum: &[f32], n: usize, out: &mut [f32]) {
+    /// IMDCT dispatch (slice 17): FFT form where a
+    /// plan exists (power-of-two block >= 128, set
+    /// up in `from_headers`), direct form otherwise.
+    fn imdct(&mut self, spectrum: &[f32], n: usize, out: &mut [f32]) {
+        let plan = if n == self.info.blocksize_long {
+            &self.plan_long
+        } else {
+            &self.plan_short
+        };
+        if let Some(plan) = plan {
+            // DCT-IV of size N = n/2, then fold out to
+            // the full block: out[i] needs
+            // cos(pi/(4N) * (2i+N+1) * (2k+1)) summed
+            // over k, and with a = 2i+N+1 (odd, in
+            // N+1..5N) the cosine's symmetries in a
+            // (period 8N, even about 4N, negated about
+            // 2N for odd 2k+1) reduce it to
+            // +/- Y[(a'-1)/2] of the DCT-IV Y.
+            let half = n / 2;
+            dct4_via_fft(
+                plan,
+                &spectrum[..half],
+                &mut self.fft_data,
+                &mut self.fft_scratch,
+                &mut self.dct_out,
+            );
+            for i in 0..n {
+                let mut a = 2 * i + half + 1;
+                let mut sign = 1.0f32;
+                if a > 4 * half {
+                    a = 8 * half - a;
+                }
+                if a > 2 * half {
+                    a = 4 * half - a;
+                    sign = -1.0;
+                }
+                out[i] = sign * self.dct_out[(a - 1) / 2];
+            }
+        } else {
+            self.imdct_direct(spectrum, n, out);
+        }
+    }
+
+    fn imdct_direct(&self, spectrum: &[f32], n: usize, out: &mut [f32]) {
         let table = if n == self.info.blocksize_long {
             &self.cos_long
         } else {
@@ -1618,10 +1686,12 @@ impl VorbisDecoder {
         }
         // Dot product, IMDCT, window (tabulated at
         // setup, slice 15).
-        let w: &[f32] = if mode.blockflag {
-            &self.windows[1 + (prev_flag as usize) * 2 + (next_flag as usize)]
+        // Window index, not a slice: imdct takes
+        // &mut self for its FFT work buffers (slice 17).
+        let wi = if mode.blockflag {
+            1 + (prev_flag as usize) * 2 + (next_flag as usize)
         } else {
-            &self.windows[0]
+            0
         };
         let mut block: Vec<Vec<f32>> = Vec::with_capacity(channels);
         for ch in 0..channels {
@@ -1632,7 +1702,7 @@ impl VorbisDecoder {
             let mut pcm = vec![0.0f32; n];
             self.imdct(&spectrum, n, &mut pcm);
             for i in 0..n {
-                pcm[i] *= w[i];
+                pcm[i] *= self.windows[wi][i];
             }
             block.push(pcm);
         }

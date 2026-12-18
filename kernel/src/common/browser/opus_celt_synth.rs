@@ -21,15 +21,19 @@
 //! Slice 8 wires the PCM through the player's A/V
 //! sync to the HDA/AC97 sink (see `video.rs`
 //! `take_audio`), so CELT, SILK and hybrid WebM
-//! audio are audible in emulation. The IMDCT is a
-//! direct O(N * bins) cosine sum with an f64
-//! rotation recurrence, interleaved sixteen output
-//! samples at a time with trailing zero bins
-//! trimmed since slice 15 (bit-exact against the
-//! direct form). An FFT DCT-IV would be faster
-//! still but changes sample rounding, so it is a
-//! deliberate accuracy decision, not a free win.
+//! audio are audible in emulation. The IMDCT is
+//! FFT-based since slice 17 (`imdct_fft.rs`,
+//! mixed-radix 2/3/5, f32, plans cached in
+//! `CeltSynth`): slice 15's direct O(N * bins)
+//! cosine sum was bit-exact but still dominated
+//! decode CPU, and the FFT's reordered summation
+//! moves samples only by ~1e-6 relative rounding
+//! (host test checks tolerance against the direct
+//! form, kept as `imdct_block_direct` for
+//! non-standard sizes, and correlation against
+//! libopus fixtures).
 
+use super::imdct_fft::{fft_plus, C32, FftPlan};
 use super::opus::{Mode, PacketInfo};
 use super::opus_celt_alloc::EBANDS;
 use super::opus_celt_energy::{CeltCoarseFrame, CeltEnergyDecoder, Postfilter, NB_EBANDS, E_MEANS_Q4};
@@ -304,7 +308,10 @@ pub fn denormalise(
     }
 }
 
-/// Inverse MDCT of one block: `freq` holds `n`
+/// Direct-form inverse MDCT of one block (the
+/// pre-slice-17 transform, kept as the reference
+/// the FFT form is checked against and for
+/// non-standard block sizes): `freq` holds `n`
 /// coefficients at stride `stride` starting at
 /// `offset` (short blocks interleave), output is the
 /// windowed segment of length n + OVERLAP that
@@ -319,7 +326,7 @@ pub fn denormalise(
 /// forward MDCT in the host test reconstructs a
 /// known signal to <1e-4, and libopus fixture PCM
 /// matches to 16-bit quantisation.
-pub fn imdct_block(
+pub fn imdct_block_direct(
     freq: &[f32],
     offset: usize,
     stride: usize,
@@ -424,6 +431,101 @@ pub fn imdct_block(
     }
 }
 
+/// FFT form of `imdct_block_direct` (slice 17),
+/// same input/output contract. Derivation: with
+/// M = 2n, the kernel angle splits as
+/// pi/n*(m+n-59.5)*(k+0.5)
+///   = 2 pi m k/M + pi k (M-119)/M
+///     + pi (2m+M-119)/(2M),
+/// so pre-twiddling coefficient k by
+/// exp(i pi k (M-119)/M), zero-padding to M,
+/// running the +sign DFT of size M (240/480/960/
+/// 1920 for the four CELT block sizes, all
+/// 2^a*3*5) and taking the real part after the
+/// post-twiddle exp(i pi (2m+M-119)/(2M)) gives
+/// exactly the direct sum, up to f32 FFT rounding.
+/// Every output index m < n+OVERLAP <= M, so one
+/// DFT covers the whole windowed segment. `plan`
+/// must be for size 2n; `data`/`scratch` are
+/// caller-owned buffers of at least 2n samples so
+/// the hot path allocates nothing per block.
+#[allow(clippy::too_many_arguments)]
+fn imdct_block_fft(
+    freq: &[f32],
+    offset: usize,
+    stride: usize,
+    n: usize,
+    out: &mut [f32],
+    plan: &FftPlan,
+    data: &mut [C32],
+    scratch: &mut [C32],
+    win: &[f32; OVERLAP],
+) {
+    debug_assert_eq!(plan.size(), 2 * n);
+    debug_assert!(out.len() >= n + OVERLAP);
+    let m = 2 * n;
+    // Pre-twiddle index step 2*(M-119) modulo 4M.
+    let step = 2 * (m - 119);
+    let mut idx = 0usize;
+    for k in 0..n {
+        let x = freq.get(offset + k * stride).copied().unwrap_or(0.0);
+        let w = plan.twiddle(idx);
+        data[k] = (x * w.0, x * w.1);
+        idx += step;
+        if idx >= 4 * m {
+            idx %= 4 * m;
+        }
+    }
+    for d in data[n..m].iter_mut() {
+        *d = (0.0, 0.0);
+    }
+    fft_plus(plan, &mut data[..m], scratch);
+    let scale = IMDCT_SCALE as f32;
+    for i in 0..n + OVERLAP {
+        let w = plan.twiddle(2 * i + m - 119);
+        let re = data[i].0 * w.0 - data[i].1 * w.1;
+        let window = if i < OVERLAP {
+            win[i]
+        } else if i < n {
+            1.0
+        } else {
+            win[n + OVERLAP - 1 - i]
+        };
+        out[i] = re * scale * window;
+    }
+}
+
+/// Inverse MDCT of one block, FFT form for the
+/// four CELT block sizes (120/240/480/960 — the
+/// FFT wins at every one of them with a cached
+/// plan; see the slice-17 numbers in TODO.md) and
+/// the direct form for anything else. This entry
+/// point builds a plan per call, so it is for
+/// tests and one-off use; `CeltSynth` calls
+/// `imdct_block_fft` with cached plans instead.
+pub fn imdct_block(
+    freq: &[f32],
+    offset: usize,
+    stride: usize,
+    n: usize,
+    out: &mut [f32],
+) {
+    if matches!(n, 120 | 240 | 480 | 960) {
+        let plan = FftPlan::new(2 * n);
+        let mut data = alloc::vec![(0.0f32, 0.0f32); 2 * n];
+        let mut scratch = alloc::vec![(0.0f32, 0.0f32); 2 * n];
+        let mut win = [0.0f32; OVERLAP];
+        for (i, w) in win.iter_mut().enumerate() {
+            *w = window_rise(i);
+        }
+        imdct_block_fft(
+            freq, offset, stride, n, out, &plan, &mut data, &mut scratch, &win,
+        );
+    } else {
+        imdct_block_direct(freq, offset, stride, n, out);
+    }
+}
+
 // ---------- stateful synthesis ----------
 
 #[derive(Debug, Clone, Copy)]
@@ -463,6 +565,16 @@ pub struct CeltSynth {
     deemph_mem: [f32; 2],
     pub prev_log_e: [[f32; NB_EBANDS]; 2],
     pub prev2_log_e: [[f32; NB_EBANDS]; 2],
+    /// Slice 17: cached FFT plans for block sizes
+    /// 120/240/480/960 (DFT 240/480/960/1920),
+    /// built lazily so a stream only pays for the
+    /// sizes it uses, plus reusable FFT buffers
+    /// (sized for the largest DFT) and the tabulated
+    /// window rise (previously recomputed per block).
+    plans: [Option<FftPlan>; 4],
+    fft_data: alloc::vec::Vec<C32>,
+    fft_scratch: alloc::vec::Vec<C32>,
+    win: [f32; OVERLAP],
 }
 
 impl Default for CeltSynth {
@@ -473,6 +585,10 @@ impl Default for CeltSynth {
 
 impl CeltSynth {
     pub fn new() -> Self {
+        let mut win = [0.0f32; OVERLAP];
+        for (i, w) in win.iter_mut().enumerate() {
+            *w = window_rise(i);
+        }
         CeltSynth {
             tail: [[0.0; OVERLAP]; 2],
             pf_hist: [[0.0; PF_HISTORY]; 2],
@@ -481,6 +597,10 @@ impl CeltSynth {
             deemph_mem: [0.0; 2],
             prev_log_e: [[-28.0; NB_EBANDS]; 2],
             prev2_log_e: [[-28.0; NB_EBANDS]; 2],
+            plans: [None, None, None, None],
+            fft_data: alloc::vec![(0.0, 0.0); 2 * MAX_FRAME_SAMPLES],
+            fft_scratch: alloc::vec![(0.0, 0.0); 2 * MAX_FRAME_SAMPLES],
+            win,
         }
     }
 
@@ -592,12 +712,37 @@ impl CeltSynth {
             let mut pcm = [0.0f32; MAX_FRAME_SAMPLES];
             for b in 0..blocks {
                 let mut seg = [0.0f32; MAX_FRAME_SAMPLES + OVERLAP];
-                if blocks == 1 {
-                    imdct_block(&freq[..samples], 0, 1, block_n, &mut seg);
-                } else {
-                    // Short-block coefficients interleave:
-                    // block b owns bins b, b+blocks, ...
-                    imdct_block(&freq[..samples], b, blocks, block_n, &mut seg);
+                // Short-block coefficients interleave:
+                // block b owns bins b, b+blocks, ...
+                // (blocks == 1 is the b=0, stride=1 case).
+                let plan_idx = match block_n {
+                    120 => Some(0),
+                    240 => Some(1),
+                    480 => Some(2),
+                    960 => Some(3),
+                    _ => None,
+                };
+                match plan_idx {
+                    Some(pi) => {
+                        if self.plans[pi].is_none() {
+                            self.plans[pi] = Some(FftPlan::new(2 * block_n));
+                        }
+                        let plan = self.plans[pi].as_ref().unwrap();
+                        imdct_block_fft(
+                            &freq[..samples],
+                            b,
+                            blocks,
+                            block_n,
+                            &mut seg,
+                            plan,
+                            &mut self.fft_data,
+                            &mut self.fft_scratch,
+                            &self.win,
+                        );
+                    }
+                    None => {
+                        imdct_block_direct(&freq[..samples], b, blocks, block_n, &mut seg)
+                    }
                 }
                 for i in 0..OVERLAP {
                     pcm[b * block_n + i] = self.tail[c][i] + seg[i];

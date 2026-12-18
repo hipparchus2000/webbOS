@@ -238,12 +238,20 @@ no whole-disk encryption work.
   by name at decode (libvorbis emits floor 1 at
   normal rates), >8 channels is rejected at setup,
   multichannel streaming takes L/R only (no proper
-  downmix), and the IMDCT is the direct O(n^2/2)
-  form (slice 15 interleaves it and tabulates the
-  windows/floor ramp bit-exactly: Vorbis q5 stereo
-  619 -> 135 CPU ms per audio second, CELT stereo
-  517 -> 188, PCM hashes unchanged; an FFT IMDCT
-  remains possible but would change rounding).
+  downmix). The IMDCTs are FFT-based since slice
+  17 (`imdct_fft.rs`, hand-rolled mixed-radix
+  2/3/5, f32, cached plans; direct form kept for
+  Vorbis blocks < 128 and non-standard sizes):
+  slice 15's bit-exact interleave took Vorbis q5
+  stereo 619 -> 135 CPU ms per audio second and
+  CELT stereo 517 -> 188 with PCM hashes
+  unchanged; slice 17 (same fixtures, same
+  session) took CELT 197 -> 92, hybrid-mix
+  185 -> 73 and Vorbis q5 147 -> 12, with PCM
+  hashes changing by FFT rounding only (FFT vs
+  direct correlation 1.000000000, max relative
+  error < 7e-7; fixture correlation vs
+  libopus/libvorbis 1.000000).
 - **VP9, AV1 and H.264 are rejected by name** in the
   demuxer. No H.264 decoder was added (royalty-free first,
   per brief).
@@ -387,9 +395,9 @@ image range (`[kernel_addr, kernel_size)`, where
 1. Floor-0 Vorbis and >8-channel Vorbis (both
    named errors today), proper multichannel
    downmix (streaming takes L/R only); UAC
-   non-blocking sink for Pi audio; further decode
-   speed only via FFT IMDCT (changes rounding)
-   after slice 15's bit-exact interleave.
+   non-blocking sink for Pi audio; further CELT
+   decode speed only via PVQ/range-decoder work
+   (FFT IMDCT landed in slice 17).
 2. Physical dongle + speaker test; fix pairing/negotiation
    quirks; persistent link-key store.
 3. Pi onboard BT: UART driver + firmware loading on the

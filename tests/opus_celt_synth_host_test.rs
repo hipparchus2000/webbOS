@@ -36,6 +36,8 @@ mod opus_celt_energy;
 mod opus_celt_pvq;
 #[path = "../kernel/src/common/browser/opus_celt_rate.rs"]
 mod opus_celt_rate;
+#[path = "../kernel/src/common/browser/imdct_fft.rs"]
+mod imdct_fft;
 #[path = "../kernel/src/common/browser/opus_celt_synth.rs"]
 mod opus_celt_synth;
 #[path = "../kernel/src/common/browser/opus_range.rs"]
@@ -151,14 +153,20 @@ fn deterministic() {
         check(max_err < 1e-4, "IMDCT/OLA TDAC reconstruction");
     }
 
-    // Slice 15: the interleaved IMDCT (sixteen
-    // output samples per k loop, trailing zero bins
-    // trimmed, window tabulated) must stay
-    // bit-identical to the direct per-sample form.
-    // The reference below is that direct form,
-    // including its f64 rotation recurrence and
-    // Taylor sin/cos, so any reordering of the
-    // accumulation would show up as a bit difference.
+    // Slice 15 made the interleaved IMDCT
+    // bit-identical to the direct per-sample form;
+    // slice 17 replaces it with an FFT IMDCT
+    // (speed over bit-exactness, Jeff's call), which
+    // reorders the summation in f32, so the check is
+    // now a tolerance against that same direct
+    // reference (f64 rotation recurrence, Taylor
+    // sin/cos). Coefficients here are ~1000 in
+    // magnitude and outputs peak at a few units;
+    // measured FFT-vs-direct max error is < 1e-6,
+    // so 1e-5 absolute (a third of a 16-bit LSB)
+    // leaves an order of magnitude of headroom
+    // while still catching any real transform bug,
+    // which would err at signal scale.
     {
         fn sin_cos_ref(x: f64) -> (f64, f64) {
             const PI: f64 = core::f64::consts::PI;
@@ -230,8 +238,8 @@ fn deterministic() {
                         };
                         let want = (acc * (1.0 / 32768.0) * w) as f32;
                         check(
-                            got[idx].to_bits() == want.to_bits(),
-                            "slice 15 IMDCT bit-identical to direct form",
+                            (got[idx] - want).abs() < 1e-5,
+                            "slice 17 FFT IMDCT within 1e-5 of direct form",
                         );
                     }
                 }

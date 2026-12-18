@@ -69,6 +69,8 @@ mod browser {
     pub mod opus_celt_pvq;
     #[path = "../../kernel/src/common/browser/opus_celt_rate.rs"]
     pub mod opus_celt_rate;
+    #[path = "../../kernel/src/common/browser/imdct_fft.rs"]
+    pub mod imdct_fft;
     #[path = "../../kernel/src/common/browser/opus_celt_synth.rs"]
     pub mod opus_celt_synth;
     #[path = "../../kernel/src/common/browser/opus_silk.rs"]

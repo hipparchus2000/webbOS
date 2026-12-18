@@ -496,6 +496,39 @@ time.
   checks on VP8+Opus and VP8+Vorbis), optimised
   host tests deterministic on repeat runs (the
   slice-12 `#[inline(never)]` guards untouched).
+  Slice 17 is the FFT IMDCT (Jeff's call: speed
+  over bit-exactness): hand-rolled mixed-radix
+  2/3/5 FFT in `imdct_fft.rs` (no crates), CELT
+  via a size-2n DFT with pre/post twiddles (block
+  120/240/480/960, plans cached in `CeltSynth`,
+  window tabulated once), Vorbis via DCT-IV of
+  size n/2 folded to the full block for
+  power-of-two blocks >= 128 (micro-bench: direct
+  still wins at Vorbis n=64, FFT wins from 128;
+  CELT FFT wins at every block size). Direct
+  forms kept for small/non-standard sizes and as
+  the test reference. Same slice-15 fixtures,
+  same session, process CPU ms per audio second:
+  CELT stereo 197 -> 92 (2.1x, ~11x realtime),
+  hybrid-mix 185 -> 73, Vorbis q5 stereo 147 ->
+  12 (12x, ~85x realtime), q10 154 -> 13; SILK
+  control 44 unchanged. (Slice 15's stated
+  188/135 were on a quieter machine; the ratios
+  are the same-session ones.) PCM hashes change,
+  as expected from f32 FFT rounding: FFT vs
+  direct correlation 1.000000000, max relative
+  error < 7e-7 at every size; CELT fixtures vs
+  libopus correlation 1.000000 at lag 0, Vorbis
+  q5 vs libvorbis correlation 1.000000, RMS ratio
+  1.00014, max diff 1.1e-4. The slice-15
+  bit-identical IMDCT host check is now a 1e-5
+  tolerance against the direct form (measured
+  < 1e-6; a third of a 16-bit LSB). Host tests:
+  opus_celt_synth 27,626 / opus_hybrid 4,139 /
+  opus_fec 3,108 / opus_plc 4,202 /
+  opus_exact16 4,066 / vorbis 16 checks pass.
+  CELT's remaining 92 ms/s is now mostly
+  entropy/PVQ, not the transform.
   What remains: direct CELT -> SILK carry-over
   is approximated (above), SILK formant-speech
   RMS ratio ~1.03 and broadband-noise correlation
@@ -506,10 +539,9 @@ time.
   normal rates), >8-channel Vorbis (rejected at
   setup), proper multichannel downmix (streaming
   takes L/R only, stated), UAC streaming sink,
-  and further decode speed only via an FFT IMDCT
-  (which would change sample rounding, so it is
-  a deliberate accuracy decision, not a free win)
-  or PVQ/range-decoder work. No H.264, by
+  and further CELT decode speed only via
+  PVQ/range-decoder/entropy work (the FFT IMDCT
+  landed in slice 17). No H.264, by
   decision.
 - [ ] **Translations** — machine-drafted, native review
   welcome; Welsh excluded, Indic shaping is later work.

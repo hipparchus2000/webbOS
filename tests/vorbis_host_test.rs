@@ -20,6 +20,8 @@
 
 extern crate alloc;
 
+#[path = "../kernel/src/common/browser/imdct_fft.rs"]
+mod imdct_fft;
 #[path = "../kernel/src/common/browser/vorbis.rs"]
 mod vorbis;
 #[path = "../kernel/src/common/browser/webm.rs"]

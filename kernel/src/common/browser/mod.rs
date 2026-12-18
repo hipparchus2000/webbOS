@@ -20,6 +20,7 @@ pub mod render;
 pub mod image;
 pub mod vp8;
 pub mod webm;
+pub mod imdct_fft;
 pub mod opus;
 pub mod opus_range;
 pub mod opus_celt_energy;
