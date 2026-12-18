@@ -3021,6 +3021,63 @@ fn process_command(cmd: &[u8]) {
                 tries, cleared, kept
             );
         }
+        // OOM slice 5 self-test: hog the heap with retained
+        // 4 MiB blocks until the refuse watermark, check a
+        // navigation is refused (not a panic), free the hog,
+        // check navigation works again and the emergency
+        // reserve is re-acquired.
+        "oom-test" => {
+            mm::ensure_emergency_reserve();
+            println!(
+                "[oom-test] start pressure={:?} reserve_held={}",
+                mm::heap_pressure(),
+                mm::emergency_reserve_held()
+            );
+            let mut hog: alloc::vec::Vec<alloc::vec::Vec<u8>> =
+                alloc::vec::Vec::new();
+            while mm::heap_pressure() != mm::HeapPressure::Refuse {
+                let mut block = alloc::vec::Vec::new();
+                if block.try_reserve_exact(4 << 20).is_err() {
+                    break;
+                }
+                block.resize(4 << 20, 1);
+                hog.push(block);
+                if hog.len() > 512 {
+                    break;
+                }
+            }
+            println!(
+                "[oom-test] hogged {} blocks pressure={:?} free={} KB largest={} KB",
+                hog.len(),
+                mm::heap_pressure(),
+                mm::allocator::free_heap() / 1024,
+                mm::allocator::largest_free_block() / 1024
+            );
+            match browser::navigate("file:///WRITE.HTM") {
+                Ok(()) => println!("[oom-test] navigate under pressure: LOADED"),
+                Err(e) => println!(
+                    "[oom-test] navigate under pressure: refused {:?}",
+                    e
+                ),
+            }
+            drop(hog);
+            println!(
+                "[oom-test] hog freed pressure={:?}",
+                mm::heap_pressure()
+            );
+            match browser::navigate("file:///WRITE.HTM") {
+                Ok(()) => println!("[oom-test] navigate after free: LOADED"),
+                Err(e) => println!(
+                    "[oom-test] navigate after free: refused {:?}",
+                    e
+                ),
+            }
+            mm::ensure_emergency_reserve();
+            println!(
+                "[oom-test] done reserve_held={}",
+                mm::emergency_reserve_held()
+            );
+        }
         "processes" | "ps" => {
             process::print_process_list();
         }

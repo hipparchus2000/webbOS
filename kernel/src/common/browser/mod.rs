@@ -212,6 +212,26 @@ pub struct A11yItem {
     pub activatable: bool,
 }
 
+static HEAP_WARNED: core::sync::atomic::AtomicBool =
+    core::sync::atomic::AtomicBool::new(false);
+
+/// Toast once per warn-level crossing (reset when the heap
+/// recovers to Ok, checked on navigate and in poll_timers).
+fn warn_heap_pressure_once() {
+    if !HEAP_WARNED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        println!(
+            "[browser] heap at warn watermark (free {} KB, largest free {} KB)",
+            crate::mm::allocator::free_heap() / 1024,
+            crate::mm::allocator::largest_free_block() / 1024
+        );
+        crate::bundle2::notify::post(
+            "Browser",
+            "Memory running low",
+            "Save your work soon. Closing apps will free memory.",
+        );
+    }
+}
+
 impl Browser {
     /// Create new browser instance
     pub fn new() -> Self {
@@ -279,6 +299,48 @@ impl Browser {
     /// Navigate to URL
     pub fn navigate(&mut self, url: &str) -> Result<(), BrowserError> {
         println!("[browser] Navigating to: {}", url);
+        // OOM slice 5 watermark gate. At refuse level, first
+        // tear down the current page's JS and re-check:
+        // navigating away is the recovery path and the old
+        // page is usually the hog. Only if the heap is still
+        // below the watermark do we refuse the load, leaving
+        // the current document on screen (its JS is gone, so
+        // it is a static shell — better than a panic that
+        // loses everything). At warn level, toast once per
+        // crossing and carry on.
+        match crate::mm::heap_pressure() {
+            crate::mm::HeapPressure::Refuse => {
+                if let Some(js) = self.js.as_mut() {
+                    let cleared = js.teardown();
+                    println!(
+                        "[browser] navigate: heap at refuse watermark, JS teardown cleared {} nodes, heap used {} KB",
+                        cleared,
+                        crate::mm::allocator::used_heap() / 1024
+                    );
+                    self.js = None;
+                }
+                if crate::mm::heap_pressure() == crate::mm::HeapPressure::Refuse {
+                    println!(
+                        "[browser] navigate refused: heap below watermark (free {} KB, largest free {} KB)",
+                        crate::mm::allocator::free_heap() / 1024,
+                        crate::mm::allocator::largest_free_block() / 1024
+                    );
+                    crate::bundle2::notify::post(
+                        "Browser",
+                        "Memory nearly full",
+                        "New page not loaded. Save your work and close apps to free memory.",
+                    );
+                    return Err(BrowserError::OutOfMemory);
+                }
+            }
+            crate::mm::HeapPressure::Warn => {
+                warn_heap_pressure_once();
+            }
+            crate::mm::HeapPressure::Ok => {
+                HEAP_WARNED.store(false, core::sync::atomic::Ordering::Relaxed);
+                crate::mm::ensure_emergency_reserve();
+            }
+        }
         // TK2-06: a new page starts at the top.
         self.scroll_y = 0.0;
         self.render_context.scroll_y = 0.0;
@@ -2177,6 +2239,9 @@ pub enum BrowserError {
     // an infinite loop). A hard failure, not a catchable JS throw,
     // so the script block aborts and the desktop stays alive.
     JsTimeout = 10,
+    // OOM slice 5: heap below the refuse watermark even
+    // after tearing down the current page's JS.
+    OutOfMemory = 11,
     Unknown = 255,
 }
 
@@ -2227,6 +2292,16 @@ pub fn navigate(url: &str) -> Result<(), BrowserError> {
 /// whether the page changed (desktop should repaint). No-op when
 /// there is no page or no timer is due.
 pub fn poll_timers() -> bool {
+    // OOM slice 5: warn once per crossing even when the
+    // user is not navigating, and re-acquire the emergency
+    // reserve once the heap has recovered.
+    match crate::mm::heap_pressure() {
+        crate::mm::HeapPressure::Ok => {
+            HEAP_WARNED.store(false, core::sync::atomic::Ordering::Relaxed);
+            crate::mm::ensure_emergency_reserve();
+        }
+        _ => warn_heap_pressure_once(),
+    }
     if let Some(ref mut browser) = *BROWSER.lock() {
         let mut dirty = false;
         if let Some(ctx) = browser.js.as_mut() {

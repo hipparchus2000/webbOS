@@ -267,6 +267,11 @@ pub fn print_stats() {
         }
     }
     println!("{}", line);
+    println!(
+        "  Heap pressure: {:?}, emergency reserve {}",
+        heap_pressure(),
+        if emergency_reserve_held() { "held (8 MiB)" } else { "not held" }
+    );
 }
 
 /// Convert physical address to virtual address
@@ -418,4 +423,90 @@ pub fn virt_to_phys_u64(addr: u64) -> u64 {
     } else {
         addr // Already physical
     }
+}
+
+// ---------------------------------------------------------------------
+// OOM slice 5: graceful heap watermark + emergency reserve.
+//
+// The allocator still panics on a failed allocation (there is
+// no fallible path through most of the kernel), so the
+// defence is to stop feeding it before it gets there:
+//
+// - Warn level: free heap below clamp(total/8, 8 MiB,
+//   64 MiB). The browser toasts once per crossing so the
+//   user can save and close things while there is still
+//   room to do it.
+// - Refuse level: free below clamp(total/16, 4 MiB, 32 MiB)
+//   AND largest free block below clamp(total/32, 2 MiB,
+//   16 MiB). A new page load is refused at this level —
+//   but only after tearing down the current page's JS and
+//   re-checking, because navigating away is itself the
+//   recovery path and the old page is usually the hog.
+// - Emergency reserve: 8 MiB held from early boot, released
+//   only so a storage persist (the autosave path) can
+//   retry when its serialisation buffer cannot be
+//   reserved. Never released for page loads. Re-acquired
+//   when the heap recovers above the warn level.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HeapPressure {
+    Ok,
+    Warn,
+    Refuse,
+}
+
+pub fn heap_pressure() -> HeapPressure {
+    let used = allocator::used_heap();
+    let free = allocator::free_heap();
+    let total = used + free;
+    if total == 0 {
+        return HeapPressure::Ok;
+    }
+    let refuse_free = (total / 16).clamp(4 << 20, 32 << 20);
+    let refuse_largest = (total / 32).clamp(2 << 20, 16 << 20);
+    if free < refuse_free && allocator::largest_free_block() < refuse_largest {
+        return HeapPressure::Refuse;
+    }
+    let warn_free = (total / 8).clamp(8 << 20, 64 << 20);
+    if free < warn_free {
+        return HeapPressure::Warn;
+    }
+    HeapPressure::Ok
+}
+
+const EMERGENCY_RESERVE_BYTES: usize = 8 << 20;
+static EMERGENCY_RESERVE: spin::Mutex<Option<alloc::vec::Vec<u8>>> =
+    spin::Mutex::new(None);
+
+/// Take the emergency reserve if it is not held and the heap
+/// can spare it (above the warn level, so taking it cannot
+/// itself push the heap into trouble). Returns true when
+/// the reserve is held afterwards.
+pub fn ensure_emergency_reserve() -> bool {
+    let mut slot = EMERGENCY_RESERVE.lock();
+    if slot.is_some() {
+        return true;
+    }
+    if heap_pressure() != HeapPressure::Ok {
+        return false;
+    }
+    let mut v = alloc::vec::Vec::new();
+    if v.try_reserve_exact(EMERGENCY_RESERVE_BYTES).is_err() {
+        return false;
+    }
+    // Touch one byte per page so the frames are really
+    // committed to this block, not just promised.
+    v.resize(EMERGENCY_RESERVE_BYTES, 0);
+    *slot = Some(v);
+    true
+}
+
+/// Release the emergency reserve back to the heap. Only for
+/// the storage-persist retry; returns true if a reserve was
+/// actually held (and therefore freed).
+pub fn release_emergency_reserve() -> bool {
+    EMERGENCY_RESERVE.lock().take().is_some()
+}
+
+pub fn emergency_reserve_held() -> bool {
+    EMERGENCY_RESERVE.lock().is_some()
 }

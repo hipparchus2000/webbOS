@@ -628,8 +628,17 @@ and the book does not pretend otherwise.
   walks and clears the whole reachable JS graph before
   dropping the context. Re-measured the same way, retained
   growth fell to 4.5 KB per typed character and the
-  navigation leak to ~35 KB per writer load. Allocation
-  failure still panics and halts with unsaved work lost. Per-keystroke churn was cut on 18 Dec (cached
+  navigation leak to ~35 KB per writer load. A heap
+  watermark now guards the remaining cliff: a toast warns
+  once when free heap falls below an eighth of the heap
+  (clamped 8-64 MiB), new page loads are refused below a
+  sixteenth free with no large block left — after first
+  tearing down the current page's JS and re-checking,
+  because navigating away is itself the recovery path —
+  and an 8 MiB emergency reserve is held back purely so
+  the storage autosave can retry when its buffer cannot
+  be reserved. Allocation failure outside those paths
+  still panics and halts. Per-keystroke churn was cut on 18 Dec (cached
   cascade and computed declarations, hook/image sweeps
   skipped while the DOM structure is unchanged, direct
   event dispatch, one layout+render per key press): churn

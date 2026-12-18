@@ -89,8 +89,17 @@ time.
   JS graph before dropping the context. Measured QEMU
   1 GiB: retained growth 61.6 KB -> 4.5 KB per typed
   character, writer navigation leak 11,116 KB -> ~35 KB
-  per load. Still open: slice 5 (heap watermark / graceful
-  OOM), slice 6 (panic log persistence).
+  per load. Slice 5 done 18 Dec: heap watermark. Warn
+  below clamp(total/8, 8-64 MiB) free (toast once per
+  crossing); refuse new page loads below clamp(total/16,
+  4-32 MiB) free with largest block below clamp(total/32,
+  2-16 MiB), after tearing down the current page's JS and
+  re-checking (navigating away is the recovery path);
+  8 MiB emergency reserve held from early use, released
+  only for a storage-persist (autosave) retry, re-acquired
+  on recovery. Serial `oom-test` hogs the heap and checks
+  refusal-not-panic plus recovery. Still open: slice 6
+  (panic log persistence).
   Allocation failure still panics and halts; slices 1+4
   remove the fragmentation amplifier and the silent autosave
   loss, not the leak or the halt.

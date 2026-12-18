@@ -23229,8 +23229,20 @@ fn storage_persist() -> bool {
     }
     let mut text = String::new();
     if text.try_reserve_exact(total).is_err() {
-        println!("[js] storage persist: cannot reserve {} bytes", total);
-        return false;
+        // OOM slice 5: this is the autosave path — release
+        // the emergency reserve and retry once before
+        // reporting failure to the app.
+        if crate::mm::release_emergency_reserve()
+            && text.try_reserve_exact(total).is_ok()
+        {
+            println!(
+                "[js] storage persist: emergency reserve released to save {} bytes",
+                total
+            );
+        } else {
+            println!("[js] storage persist: cannot reserve {} bytes", total);
+            return false;
+        }
     }
     for (origin, map) in store.iter() {
         if origin.starts_with("session:") { continue; }

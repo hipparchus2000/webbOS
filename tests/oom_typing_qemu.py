@@ -91,6 +91,10 @@ def main():
                     help="if >0, navigation-leak mode instead of typing")
     ap.add_argument("--quota", action="store_true",
                     help="slice 4: over-quota setItem must throw QuotaExceededError")
+    ap.add_argument("--watermark", action="store_true",
+                    help="slice 5: hog heap to refuse watermark, "
+                         "navigation must be refused not panic, "
+                         "then recover after freeing")
     ap.add_argument("--mem", default="1024M")
     args = ap.parse_args()
 
@@ -146,6 +150,23 @@ def main():
                       flush=True)
             print("PASS: quota" if not failed else f"FAIL: {failed} quota cases")
             return 1 if failed else 0
+        if args.watermark:
+            m = vm.mark()
+            ok, _ = vm.cmd("oom-test", wait="[oom-test] done", timeout=300)
+            vm.pump(1)
+            text = vm.buf[m:].decode(errors="replace")
+            for line in text.splitlines():
+                if "[oom-test]" in line or "watermark" in line:
+                    print(line.strip(), flush=True)
+            checks = [
+                "navigate under pressure: refused OutOfMemory" in text,
+                "navigate after free: LOADED" in text,
+                "done reserve_held=true" in text,
+                not panicked(vm, m),
+            ]
+            print("PASS: watermark" if ok and all(checks)
+                  else f"FAIL: watermark checks={checks}")
+            return 0 if ok and all(checks) else 1
         if args.navs:
             prev = None
             for i in range(1, args.navs + 1):
