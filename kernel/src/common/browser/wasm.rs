@@ -9,6 +9,20 @@
 //! hostile or buggy module cannot wedge the appliance.
 //! Imported functions are supplied by the host (the JS bridge
 //! in js.rs) through a callback.
+//!
+//! Honest limits (slice verified 18 Dec 2026,
+//! tests/wasm_host_test.rs): there is no full type validation
+//! pass yet — structural checks (section order/counts, index
+//! ranges for exports/start/elems, LEB and nesting bounds) run
+//! at load, and execution traps on out-of-range indices, bad
+//! memory access, division by zero, unreachable, fuel and call
+//! depth, but a type-incorrect module that a validating engine
+//! would reject may instead execute with values coerced between
+//! numeric types. Memory is capped at MAX_PAGES and tables at
+//! MAX_TABLE_ELEMS for the appliance heap; growth past either
+//! fails as the spec's -1. Imported memories/tables are not
+//! supported (the JS layer raises LinkError), and neither are
+//! multiple memories or tables (rejected at load).
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -185,8 +199,25 @@ pub struct Memory {
     pub data: Vec<u8>,
 }
 
+/// Appliance caps: 4096 pages = 256 MiB of linear memory and
+/// 10M table entries. The spec allows 65536 pages (4 GiB),
+/// which would not fit the heap beside everything else;
+/// declaring more than the cap fails instantiation, growing
+/// past it returns -1.
+pub const MAX_PAGES: u32 = 4096;
+pub const MAX_TABLE_ELEMS: u32 = 10_000_000;
+/// Parser bounds so a corrupt/hostile module cannot drive
+/// unbounded allocation or native-stack recursion.
+const MAX_COUNT: u32 = 1_000_000;
+const MAX_LOCALS: u32 = 100_000;
+const MAX_NESTING: usize = 256;
+
 impl Memory {
     pub fn new(min: u32, max: Option<u32>) -> Self {
+        // Callers that accept untrusted modules must check
+        // min <= MAX_PAGES first (Runtime::new does); clamp
+        // here too so no path can attempt a multi-GiB alloc.
+        let min = min.min(MAX_PAGES);
         Self { min, max, data: vec![0u8; (min as usize) * 65536] }
     }
     pub fn pages(&self) -> u32 {
@@ -195,7 +226,7 @@ impl Memory {
     pub fn grow(&mut self, delta: u32) -> i32 {
         let old = self.pages();
         let new = old.saturating_add(delta);
-        if new > 65536 || self.max.map(|m| new > m).unwrap_or(false) {
+        if new > MAX_PAGES || self.max.map(|m| new > m).unwrap_or(false) {
             return -1;
         }
         self.data.resize((new as usize) * 65536, 0);
@@ -266,13 +297,14 @@ impl Module {
 struct Parser<'a> {
     data: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 type PResult<T> = Result<T, BrowserError>;
 
 impl<'a> Parser<'a> {
     fn new(data: &'a [u8]) -> Self {
-        Self { data, pos: 0 }
+        Self { data, pos: 0, depth: 0 }
     }
     fn peek(&self) -> Option<u8> {
         self.data.get(self.pos).copied()
@@ -283,39 +315,50 @@ impl<'a> Parser<'a> {
         Ok(b)
     }
     fn read_u32(&mut self) -> PResult<u32> {
+        // At most 5 bytes; bits above bit 31 must be zero.
         let mut result = 0u64;
-        let mut shift = 0;
-        loop {
+        for i in 0..5 {
             let byte = self.next()?;
-            result |= ((byte & 0x7F) as u64) << shift;
-            if byte & 0x80 == 0 {
-                break;
-            }
-            shift += 7;
-            if shift > 35 {
+            if i == 4 && byte & 0x70 != 0 {
                 return Err(BrowserError::WasmError);
             }
+            result |= ((byte & 0x7F) as u64) << (7 * i);
+            if byte & 0x80 == 0 {
+                return Ok(result as u32);
+            }
         }
-        Ok(result as u32)
+        Err(BrowserError::WasmError)
+    }
+    fn read_count(&mut self) -> PResult<u32> {
+        let n = self.read_u32()?;
+        if n > MAX_COUNT {
+            return Err(BrowserError::WasmError);
+        }
+        Ok(n)
     }
     fn read_i64(&mut self) -> PResult<i64> {
+        // At most 10 bytes; the last may carry only bit 63
+        // (plus sign-extension bits, which must agree).
         let mut result = 0i64;
-        let mut shift = 0;
-        loop {
+        let mut shift = 0u32;
+        for i in 0..10 {
             let byte = self.next()?;
-            result |= ((byte & 0x7F) as i64) << shift;
+            let low = (byte & 0x7F) as i64;
+            if i == 9 && low != 0 && low != 0x7F {
+                return Err(BrowserError::WasmError);
+            }
+            if shift < 64 {
+                result |= low << shift;
+            }
             shift += 7;
             if byte & 0x80 == 0 {
                 if byte & 0x40 != 0 && shift < 64 {
                     result |= !0i64 << shift;
                 }
-                break;
-            }
-            if shift > 70 {
-                return Err(BrowserError::WasmError);
+                return Ok(result);
             }
         }
-        Ok(result)
+        Err(BrowserError::WasmError)
     }
     fn read_f32(&mut self) -> PResult<f32> {
         let mut b = [0u8; 4];
@@ -355,12 +398,19 @@ impl<'a> Parser<'a> {
     }
     fn read_limits(&mut self) -> PResult<(u32, Option<u32>)> {
         let flags = self.read_u32()?;
+        if flags > 1 {
+            // Shared memory / memory64: not supported.
+            return Err(BrowserError::WasmError);
+        }
         let min = self.read_u32()?;
         let max = if flags & 1 != 0 {
             Some(self.read_u32()?)
         } else {
             None
         };
+        if max.map(|m| min > m).unwrap_or(false) {
+            return Err(BrowserError::WasmError);
+        }
         Ok((min, max))
     }
     fn read_block_type(&mut self) -> PResult<BlockType> {
@@ -404,27 +454,46 @@ impl<'a> Parser<'a> {
             elems: Vec::new(),
             data: Vec::new(),
         };
+        let mut last_rank = 0u32;
+        let mut data_count: Option<u32> = None;
         while self.pos < self.data.len() {
             let section_id = self.next()?;
             let section_size = self.read_u32()? as usize;
-            let section_end = self.pos + section_size;
+            let section_end = self.pos.checked_add(section_size)
+                .ok_or(BrowserError::WasmError)?;
             if section_end > self.data.len() {
                 return Err(BrowserError::WasmError);
+            }
+            if section_id != 0 {
+                // Sections in spec order, each at most once;
+                // data-count (12) sits between elem (9) and
+                // code (10).
+                let rank: u32 = match section_id {
+                    1..=9 => section_id as u32 * 2,
+                    12 => 19,
+                    10 => 20,
+                    11 => 22,
+                    _ => return Err(BrowserError::WasmError),
+                };
+                if rank <= last_rank {
+                    return Err(BrowserError::WasmError);
+                }
+                last_rank = rank;
             }
             match section_id {
                 0 => {} // custom
                 1 => {
-                    let count = self.read_u32()?;
+                    let count = self.read_count()?;
                     for _ in 0..count {
                         if self.next()? != 0x60 {
                             return Err(BrowserError::WasmError);
                         }
-                        let pc = self.read_u32()?;
+                        let pc = self.read_count()?;
                         let mut params = Vec::new();
                         for _ in 0..pc {
                             params.push(self.read_value_type()?);
                         }
-                        let rc = self.read_u32()?;
+                        let rc = self.read_count()?;
                         let mut results = Vec::new();
                         for _ in 0..rc {
                             results.push(self.read_value_type()?);
@@ -433,7 +502,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 2 => {
-                    let count = self.read_u32()?;
+                    let count = self.read_count()?;
                     for _ in 0..count {
                         let module = self.read_string()?;
                         let name = self.read_string()?;
@@ -462,26 +531,26 @@ impl<'a> Parser<'a> {
                     }
                 }
                 3 => {
-                    let count = self.read_u32()?;
+                    let count = self.read_count()?;
                     for _ in 0..count {
                         m.func_types.push(self.read_u32()?);
                     }
                 }
                 4 => {
-                    let count = self.read_u32()?;
+                    let count = self.read_count()?;
                     for _ in 0..count {
                         let _elem_type = self.next()?;
                         m.tables.push(self.read_limits()?);
                     }
                 }
                 5 => {
-                    let count = self.read_u32()?;
+                    let count = self.read_count()?;
                     for _ in 0..count {
                         m.memories.push(self.read_limits()?);
                     }
                 }
                 6 => {
-                    let count = self.read_u32()?;
+                    let count = self.read_count()?;
                     for _ in 0..count {
                         let value_type = self.read_value_type()?;
                         let mutable = self.next()? == 1;
@@ -490,7 +559,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 7 => {
-                    let count = self.read_u32()?;
+                    let count = self.read_count()?;
                     for _ in 0..count {
                         let name = self.read_string()?;
                         let kind = match self.next()? {
@@ -509,7 +578,7 @@ impl<'a> Parser<'a> {
                     m.start = Some(self.read_u32()?);
                 }
                 9 => {
-                    let count = self.read_u32()?;
+                    let count = self.read_count()?;
                     for _ in 0..count {
                         let flags = self.read_u32()?;
                         let seg = match flags {
@@ -590,14 +659,26 @@ impl<'a> Parser<'a> {
                     }
                 }
                 10 => {
-                    let count = self.read_u32()?;
+                    let count = self.read_count()?;
+                    if count as usize != m.func_types.len() {
+                        return Err(BrowserError::WasmError);
+                    }
                     for i in 0..count {
                         let body_size = self.read_u32()? as usize;
-                        let body_end = self.pos + body_size;
-                        let local_groups = self.read_u32()?;
+                        let body_end = self.pos.checked_add(body_size)
+                            .ok_or(BrowserError::WasmError)?;
+                        if body_end > section_end {
+                            return Err(BrowserError::WasmError);
+                        }
+                        let local_groups = self.read_count()?;
                         let mut locals = Vec::new();
                         for _ in 0..local_groups {
                             let n = self.read_u32()?;
+                            if locals.len() as u64 + n as u64
+                                > MAX_LOCALS as u64
+                            {
+                                return Err(BrowserError::WasmError);
+                            }
                             let vt = self.read_value_type()?;
                             for _ in 0..n {
                                 locals.push(vt);
@@ -605,7 +686,7 @@ impl<'a> Parser<'a> {
                         }
                         let body = self.parse_instrs_until_end()?;
                         if self.pos != body_end {
-                            self.pos = body_end;
+                            return Err(BrowserError::WasmError);
                         }
                         let type_idx = m.func_types
                             .get(i as usize).copied().unwrap_or(0);
@@ -615,7 +696,7 @@ impl<'a> Parser<'a> {
                     }
                 }
                 11 => {
-                    let count = self.read_u32()?;
+                    let count = self.read_count()?;
                     for _ in 0..count {
                         let flags = self.read_u32()?;
                         let seg = match flags {
@@ -652,12 +733,21 @@ impl<'a> Parser<'a> {
                     }
                 }
                 12 => {
-                    let _data_count = self.read_u32()?;
+                    data_count = Some(self.read_count()?);
                 }
                 _ => return Err(BrowserError::WasmError),
             }
+            if self.pos > section_end {
+                return Err(BrowserError::WasmError);
+            }
             self.pos = section_end;
         }
+        if let Some(dc) = data_count {
+            if dc as usize != m.data.len() {
+                return Err(BrowserError::WasmError);
+            }
+        }
+        validate_structure(&m)?;
         Ok(m)
     }
 
@@ -704,13 +794,17 @@ impl<'a> Parser<'a> {
             0x01 => Instr::Nop,
             0x02 => {
                 let bt = self.read_block_type()?;
-                Instr::Block(bt, self.parse_instrs_until_end()?)
+                Instr::Block(bt, self.parse_nested()?)
             }
             0x03 => {
                 let bt = self.read_block_type()?;
-                Instr::Loop(bt, self.parse_instrs_until_end()?)
+                Instr::Loop(bt, self.parse_nested()?)
             }
             0x04 => {
+                self.depth += 1;
+                if self.depth > MAX_NESTING {
+                    return Err(BrowserError::WasmError);
+                }
                 let bt = self.read_block_type()?;
                 // then-branch until else (0x05) or end (0x0B).
                 let mut then = Vec::new();
@@ -730,6 +824,7 @@ impl<'a> Parser<'a> {
                         None => return Err(BrowserError::WasmError),
                     }
                 }
+                self.depth -= 1;
                 Instr::If(bt, then, els)
             }
             0x0C => Instr::Br(self.read_u32()?),
@@ -835,6 +930,81 @@ impl<'a> Parser<'a> {
     }
 }
 
+impl<'a> Parser<'a> {
+    fn parse_nested(&mut self) -> PResult<Vec<Instr>> {
+        self.depth += 1;
+        if self.depth > MAX_NESTING {
+            return Err(BrowserError::WasmError);
+        }
+        let out = self.parse_instrs_until_end();
+        self.depth -= 1;
+        out
+    }
+}
+
+/// Structural checks that do not need a type checker: index
+/// ranges the interpreter would otherwise trip over, the
+/// single-memory / single-table limit, and start-function
+/// shape. Full type validation is a later slice (see header).
+fn validate_structure(m: &Module) -> PResult<()> {
+    let err = || BrowserError::WasmError;
+    let n_funcs = m.import_count(ExportKind::Func) + m.functions.len();
+    let n_tables = m.import_count(ExportKind::Table) + m.tables.len();
+    let n_mems = m.import_count(ExportKind::Mem) + m.memories.len();
+    let n_globals = m.import_count(ExportKind::Global) + m.globals.len();
+    if n_tables > 1 || n_mems > 1 {
+        return Err(err());
+    }
+    if m.functions.len() != m.func_types.len() {
+        return Err(err());
+    }
+    for imp in &m.imports {
+        if imp.kind == ExportKind::Func
+            && imp.type_idx as usize >= m.types.len()
+        {
+            return Err(err());
+        }
+    }
+    for ti in &m.func_types {
+        if *ti as usize >= m.types.len() {
+            return Err(err());
+        }
+    }
+    for e in m.exports.values() {
+        let n = match e.kind {
+            ExportKind::Func => n_funcs,
+            ExportKind::Table => n_tables,
+            ExportKind::Mem => n_mems,
+            ExportKind::Global => n_globals,
+        };
+        if e.idx as usize >= n {
+            return Err(err());
+        }
+    }
+    if let Some(start) = m.start {
+        let t = m.func_type_of(start).ok_or_else(err)?;
+        if !t.params.is_empty() || !t.results.is_empty() {
+            return Err(err());
+        }
+    }
+    for seg in &m.elems {
+        if seg.offset.is_some() && seg.table_idx as usize >= n_tables {
+            return Err(err());
+        }
+        for f in &seg.funcs {
+            if *f != u32::MAX && *f as usize >= n_funcs {
+                return Err(err());
+            }
+        }
+    }
+    for seg in &m.data {
+        if seg.offset.is_some() && seg.memory_idx as usize >= n_mems {
+            return Err(err());
+        }
+    }
+    Ok(())
+}
+
 pub fn load(data: &[u8]) -> Result<Module, BrowserError> {
     Parser::new(data).parse()
 }
@@ -863,29 +1033,52 @@ pub struct Runtime {
     pub module: Module,
     pub memories: Vec<Memory>,
     pub globals: Vec<Value>,
+    global_mutable: Vec<bool>,
     pub table: Vec<Option<u32>>,
     data_dropped: Vec<bool>,
     elem_dropped: Vec<bool>,
     fuel: u64,
+    fuel_budget: u64,
     depth: usize,
 }
 
 impl Runtime {
-    /// Instantiate: imported globals supplied in import order;
+    /// Instantiate: imported globals supplied in import order.
+    /// The start function is NOT run here; callers must call
+    /// run_start (the JS bridge does, matching spec
+    /// instantiation semantics at the JS layer).
     /// imported memories/tables are not supported (LinkError
     /// at the JS layer checks before this).
     pub fn new(module: Module, imported_globals: Vec<Value>)
         -> Result<Self, BrowserError>
     {
+        if imported_globals.len()
+            != module.import_count(ExportKind::Global)
+        {
+            return Err(BrowserError::WasmError);
+        }
+        if module.memories.iter().any(|(min, _)| *min > MAX_PAGES)
+            || module.tables.iter()
+                .any(|(min, _)| *min > MAX_TABLE_ELEMS)
+        {
+            return Err(BrowserError::WasmError);
+        }
+        let global_mutable: Vec<bool> = module.imports.iter()
+            .filter(|i| i.kind == ExportKind::Global)
+            .map(|i| i.global_type.map(|(_, m)| m).unwrap_or(false))
+            .chain(module.globals.iter().map(|g| g.mutable))
+            .collect();
         let mut globals = imported_globals;
         let mut rt = Runtime {
             memories: module.memories.iter()
                 .map(|(min, max)| Memory::new(*min, *max)).collect(),
             globals: Vec::new(),
+            global_mutable,
             table: Vec::new(),
             data_dropped: vec![false; module.data.len()],
             elem_dropped: vec![false; module.elems.len()],
             fuel: FUEL,
+            fuel_budget: FUEL,
             depth: 0,
             module,
         };
@@ -906,8 +1099,7 @@ impl Runtime {
                 .unwrap_or_else(|| Value::default_for(vt)));
         }
         rt.globals = globals;
-        // Table(s): single-table modules are the norm; extra
-        // tables share the one backing vec (documented limit).
+        // Single table only (enforced in validate_structure).
         if let Some((min, _)) = rt.module.tables.first() {
             rt.table = vec![None; *min as usize];
         }
@@ -954,6 +1146,13 @@ impl Runtime {
         Ok(stack.pop().map(|v| v.as_i32()).unwrap_or(0))
     }
 
+    /// Override the per-top-level-call instruction budget
+    /// (default 200M). Host tests use a small budget to prove
+    /// the fuel trap without burning the full allowance.
+    pub fn set_fuel_budget(&mut self, fuel: u64) {
+        self.fuel_budget = fuel;
+    }
+
     pub fn run_start(&mut self, host: HostFn) -> Result<(), BrowserError> {
         if let Some(start) = self.module.start {
             self.call_func(start, Vec::new(), host)?;
@@ -970,7 +1169,6 @@ impl Runtime {
         if export.kind != ExportKind::Func {
             return Err(BrowserError::WasmError);
         }
-        self.fuel = FUEL;
         self.call_func(export.idx, args, host)
     }
 
@@ -978,6 +1176,11 @@ impl Runtime {
                      host: HostFn)
         -> Result<Vec<Value>, BrowserError>
     {
+        if self.depth == 0 {
+            // Each top-level call (export, table entry, start)
+            // gets a fresh fuel budget; nested calls share it.
+            self.fuel = self.fuel_budget;
+        }
         let import_funcs = self.module.import_count(ExportKind::Func);
         if (idx as usize) < import_funcs {
             return host(idx as usize, args);
@@ -1052,15 +1255,13 @@ impl Runtime {
                 }
                 Instr::LocalSet(i) => {
                     let v = stack.pop().ok_or(BrowserError::WasmError)?;
-                    if let Some(slot) = locals.get_mut(*i as usize) {
-                        *slot = v;
-                    }
+                    *locals.get_mut(*i as usize)
+                        .ok_or(BrowserError::WasmError)? = v;
                 }
                 Instr::LocalTee(i) => {
                     let v = *stack.last().ok_or(BrowserError::WasmError)?;
-                    if let Some(slot) = locals.get_mut(*i as usize) {
-                        *slot = v;
-                    }
+                    *locals.get_mut(*i as usize)
+                        .ok_or(BrowserError::WasmError)? = v;
                 }
                 Instr::GlobalGet(i) => {
                     stack.push(*self.globals.get(*i as usize)
@@ -1068,9 +1269,13 @@ impl Runtime {
                 }
                 Instr::GlobalSet(i) => {
                     let v = stack.pop().ok_or(BrowserError::WasmError)?;
-                    if let Some(slot) = self.globals.get_mut(*i as usize) {
-                        *slot = v;
+                    if !self.global_mutable.get(*i as usize)
+                        .copied().unwrap_or(false)
+                    {
+                        return Err(BrowserError::WasmError);
                     }
+                    *self.globals.get_mut(*i as usize)
+                        .ok_or(BrowserError::WasmError)? = v;
                 }
                 Instr::TableGet(_) => {
                     let i = pop_i32(stack)? as u32 as usize;
@@ -1108,12 +1313,12 @@ impl Runtime {
                     return Ok(Flow::Branch(n));
                 }
                 Instr::Block(bt, body) => {
-                    let (_, results) = self.block_arity(bt);
-                    let base = stack.len();
+                    let (params, results) = self.block_arity(bt);
+                    let base = stack.len().saturating_sub(params);
                     match self.exec(body, locals, stack, host)? {
                         Flow::Normal => {}
                         Flow::Branch(0) => {
-                            keep_top(stack, base, results);
+                            keep_top(stack, base, results)?;
                         }
                         Flow::Branch(n) => {
                             return Ok(Flow::Branch(n - 1));
@@ -1131,7 +1336,7 @@ impl Runtime {
                         match self.exec(body, locals, stack, host)? {
                             Flow::Normal => break,
                             Flow::Branch(0) => {
-                                keep_top(stack, base, params);
+                                keep_top(stack, base, params)?;
                                 continue;
                             }
                             Flow::Branch(n) => {
@@ -1142,14 +1347,14 @@ impl Runtime {
                     }
                 }
                 Instr::If(bt, then, els) => {
-                    let (_, results) = self.block_arity(bt);
-                    let base = stack.len();
+                    let (params, results) = self.block_arity(bt);
                     let cond = pop_i32(stack)?;
+                    let base = stack.len().saturating_sub(params);
                     let body = if cond != 0 { then } else { els };
                     match self.exec(body, locals, stack, host)? {
                         Flow::Normal => {}
                         Flow::Branch(0) => {
-                            keep_top(stack, base, results);
+                            keep_top(stack, base, results)?;
                         }
                         Flow::Branch(n) => {
                             return Ok(Flow::Branch(n - 1));
@@ -1228,15 +1433,17 @@ impl Runtime {
             0..=7 => {
                 // trunc_sat
                 let v = stack.pop().ok_or(BrowserError::WasmError)?;
+                // 0..=3: i32 from f32_s, f32_u, f64_s, f64_u;
+                // 4..=7: i64 likewise.
                 let out = match sub {
-                    0 => Value::I32(sat_i32(v.as_f64(), false)),
-                    1 => Value::I32(sat_i32(v.as_f64(), true)),
-                    2 => Value::I32(sat_i32(v.as_f32() as f64, false)),
-                    3 => Value::I32(sat_i32(v.as_f32() as f64, true)),
-                    4 => Value::I64(sat_i64(v.as_f64(), false)),
-                    5 => Value::I64(sat_i64(v.as_f64(), true)),
-                    6 => Value::I64(sat_i64(v.as_f32() as f64, false)),
-                    _ => Value::I64(sat_i64(v.as_f32() as f64, true)),
+                    0 => Value::I32(sat_i32(v.as_f32() as f64, false)),
+                    1 => Value::I32(sat_i32(v.as_f32() as f64, true)),
+                    2 => Value::I32(sat_i32(v.as_f64(), false)),
+                    3 => Value::I32(sat_i32(v.as_f64(), true)),
+                    4 => Value::I64(sat_i64(v.as_f32() as f64, false)),
+                    5 => Value::I64(sat_i64(v.as_f32() as f64, true)),
+                    6 => Value::I64(sat_i64(v.as_f64(), false)),
+                    _ => Value::I64(sat_i64(v.as_f64(), true)),
                 };
                 stack.push(out);
             }
@@ -1332,7 +1539,7 @@ impl Runtime {
                 let init = pop_i32(stack)?;
                 let delta = pop_i32(stack)? as u32 as usize;
                 let old = self.table.len();
-                if old + delta > 10_000_000 {
+                if old + delta > MAX_TABLE_ELEMS as usize {
                     stack.push(Value::I32(-1));
                 } else {
                     self.table.resize(old + delta,
@@ -1415,13 +1622,22 @@ impl Runtime {
     }
 }
 
-fn keep_top(stack: &mut Vec<Value>, base: usize, n: usize) {
+fn keep_top(stack: &mut Vec<Value>, base: usize, n: usize)
+    -> Result<(), BrowserError>
+{
+    if stack.len() < base + n {
+        // Branching out with fewer values than the block
+        // declares: invalid module (no validator yet), trap
+        // rather than silently keeping the wrong stack.
+        return Err(BrowserError::WasmError);
+    }
     if stack.len() > base + n {
         let top: Vec<Value> =
             stack.split_off(stack.len() - n);
         stack.truncate(base);
         stack.extend(top);
     }
+    Ok(())
 }
 
 fn pop_i32(stack: &mut Vec<Value>) -> Result<i32, BrowserError> {
@@ -1836,9 +2052,10 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
                     // round half to even
                     let f = floor_f32(a);
                     let d = a - f;
-                    if d < 0.5 { f }
+                    let r = if d < 0.5 { f }
                     else if d > 0.5 { f + 1.0 }
-                    else if (f % 2.0) == 0.0 { f } else { f + 1.0 }
+                    else if (f % 2.0) == 0.0 { f } else { f + 1.0 };
+                    if r == 0.0 { r.copysign(a) } else { r }
                 }
                 0x91 => sqrt_f32(pop!().as_f32()),
                 _ => {
@@ -1869,9 +2086,10 @@ fn numeric(op: u8, stack: &mut Vec<Value>) -> Result<(), BrowserError> {
                     let a = pop!().as_f64();
                     let f = floor_f64(a);
                     let d = a - f;
-                    if d < 0.5 { f }
+                    let r = if d < 0.5 { f }
                     else if d > 0.5 { f + 1.0 }
-                    else if (f % 2.0) == 0.0 { f } else { f + 1.0 }
+                    else if (f % 2.0) == 0.0 { f } else { f + 1.0 };
+                    if r == 0.0 { r.copysign(a) } else { r }
                 }
                 0x9F => sqrt_f64(pop!().as_f64()),
                 _ => {

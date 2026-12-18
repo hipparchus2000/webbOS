@@ -67,7 +67,7 @@ Appendix C. Screenshot gallery — office apps and games
 │  Browser engine (own HTML/CSS/JS, no V8)                     │
 │  DOM · CSS cascade/layout · flex/grid · generated content    │
 │  bidi/RTL text · CFF+glyf vector fonts · WebM/VP8 video      │
-│  localStorage · cookies (SameSite) · Wasm parser (deferred)  │
+│  localStorage · cookies (SameSite) · WebAssembly core    │
 ├──────────────────────────────────────────────────────────────┤
 │  Services (all off until explicitly enabled)                 │
 │  TLS 1.3 · HTTP/HTTPS · DHCP/DNS · SMB2/3 · WireGuard in     │
@@ -153,8 +153,10 @@ de-emphasis; verified against libopus to 16-bit
 quantisation), while SILK/hybrid packets are
 silence-padded and counted until SILK lands
 (Chapter 10). No
-H.264 anywhere. WebAssembly execution is deferred; a parser
-exists.
+H.264 anywhere. WebAssembly core execution exists (numeric
+interpreter, memory/table/globals, imports/exports, JS API;
+host-verified, tests/wasm_host_test.rs) but there is no full
+type-validation pass yet, and no SIMD, threads or GC.
 
 **Local AI.** Qwen2.5 0.5B and 1.5B (Q4_K_M GGUF) run on the
 bare metal, verified answering in QEMU on x86; the 1.5B is
@@ -332,7 +334,8 @@ protocols someone had to write and bound:
 - **Web:** HTML, CSS (cascade, flexbox, grid, generated
   content, media queries, variables, calc()), DOM, a
   V8-compatible JavaScript surface, localStorage, cookies
-  with SameSite, WebAssembly parsing (execution deferred).
+  with SameSite, WebAssembly core execution (no full type
+  validation yet).
   Measured against WPT and Test262 in Chapter 7.
 - **Text:** Unicode bidi (UAX #9, bounded), Arabic shaping,
   TrueType glyf and OpenType CFF/Type2 outlines, cmap
@@ -610,7 +613,8 @@ and the book does not pretend otherwise.
   (17 Dec 2026, sprints 1-21, sprints 20-21 on their branch):
   CSS2 397/416 (95.4%), flexbox 993/1013 (98.0%);
   full-suite numbers are a
-  14 December baseline. WebAssembly execution is deferred.
+  14 December baseline. WebAssembly core execution has since
+  landed; full type validation has not.
 - **The model is small.** 0.5B/1.5B local models with
   entropy-triggered retrieval and an honest don't-know are
   the design, not a stepping stone to pretending otherwise.
