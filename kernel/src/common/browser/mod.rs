@@ -331,6 +331,17 @@ impl Browser {
                 // + JS engine + new layout must fit in it. The fetch
                 // already succeeded, so a failure from here is a
                 // failed navigation, not a lost page.
+                // OOM slice 3: break the old page's JS cycles
+                // before dropping the context, or they leak
+                // (~11 MB per writer navigation measured).
+                if let Some(js) = self.js.as_mut() {
+                    let cleared = js.teardown();
+                    println!(
+                        "[browser] navigate: JS teardown cleared {} nodes, heap used {} KB",
+                        cleared,
+                        crate::mm::allocator::used_heap() / 1024
+                    );
+                }
                 self.document = None;
                 self.render_context.layout_tree = None;
                 self.js = None;
@@ -2497,88 +2508,104 @@ fn byte_at_char(s: &str, n: usize) -> usize {
 /// The dispatcher + hook functions installed once per page.
 /// ES5-ish on purpose (the engine's sweet spot).
 const INSTALL_JS: &str = r#"
+// OOM slice 3: dispatcher helpers live at window level and
+// the event methods are shared `this`-based functions. The
+// old dispatcher declared entryFn/entryCapture/fire inside
+// itself and created preventDefault/stopPropagation closures
+// capturing its call scope (which held the event): scope ->
+// nested functions -> captured scope, plus event ->
+// preventDefault -> scope -> event. Every dispatched event
+// leaked its dispatcher scope. Nothing here captures a
+// per-event scope now.
+window.__lena_ev_prevent_default = function() {
+  if (this && this.cancelable) { this.defaultPrevented = true; }
+};
+window.__lena_ev_stop = function() { if (this) { this.__stop = true; } };
+window.__lena_ev_stop_imm = function() {
+  if (this) { this.__stop = true; this.__stopImm = true; }
+};
+window.__lena_entry_fn = function(e) {
+  if (typeof e === 'function') { return e; }
+  if (e && typeof e === 'object') {
+    if (typeof e.fn === 'function') { return e.fn; }
+    if (typeof e.listener === 'function') { return e.listener; }
+    if (typeof e.handler === 'function') { return e.handler; }
+    if (typeof e.callback === 'function') { return e.callback; }
+    if (typeof e.handleEvent === 'function') { return e.handleEvent; }
+  }
+  return null;
+};
+window.__lena_entry_capture = function(e) {
+  if (e && typeof e === 'object') {
+    if (e.capture) { return true; }
+    if (e.options && e.options.capture) { return true; }
+  }
+  return false;
+};
+window.__lena_fire = function(ev, node, phase) {
+  ev.currentTarget = node;
+  ev.eventPhase = phase;
+  var key = '__listeners_' + ev.type;
+  var list = node[key];
+  if (list && list.length) {
+    var copy = [];
+    for (var i = 0; i < list.length; i++) { copy.push(list[i]); }
+    for (var j = 0; j < copy.length; j++) {
+      if (ev.__stopImm) { break; }
+      var entry = copy[j];
+      var cap = window.__lena_entry_capture(entry);
+      if (phase === 1 && !cap) { continue; }
+      if (phase === 3 && cap) { continue; }
+      var fn = window.__lena_entry_fn(entry);
+      if (!fn) { continue; }
+      ev.__handled = ev.__handled + 1;
+      try {
+        var r = fn.call(node, ev);
+        if (r === false) { ev.preventDefault(); }
+      } catch (err) {
+        console.log('Uncaught in ' + ev.type + ' handler: ' + err);
+      }
+      if (entry && typeof entry === 'object' && entry.once) {
+        var kept = [];
+        for (var k = 0; k < list.length; k++) {
+          if (list[k] !== entry) { kept.push(list[k]); }
+        }
+        node[key] = kept;
+        list = kept;
+      }
+    }
+  }
+  if (phase !== 1 && !ev.__stopImm) {
+    var prop = node['on' + ev.type];
+    if (typeof prop === 'function') {
+      ev.__handled = ev.__handled + 1;
+      try {
+        var r2 = prop.call(node, ev);
+        if (r2 === false) { ev.preventDefault(); }
+      } catch (err2) {
+        console.log('Uncaught in on' + ev.type + ' handler: ' + err2);
+      }
+    }
+  }
+};
 window.__lena_dispatch = function(path, ev, bubbles) {
   ev.__handled = 0;
   if (!ev.preventDefault) {
-    ev.preventDefault = function() { if (ev.cancelable) { ev.defaultPrevented = true; } };
-    ev.stopPropagation = function() { ev.__stop = true; };
-    ev.stopImmediatePropagation = function() { ev.__stop = true; ev.__stopImm = true; };
-  }
-  function entryFn(e) {
-    if (typeof e === 'function') { return e; }
-    if (e && typeof e === 'object') {
-      if (typeof e.fn === 'function') { return e.fn; }
-      if (typeof e.listener === 'function') { return e.listener; }
-      if (typeof e.handler === 'function') { return e.handler; }
-      if (typeof e.callback === 'function') { return e.callback; }
-      if (typeof e.handleEvent === 'function') { return e.handleEvent; }
-    }
-    return null;
-  }
-  function entryCapture(e) {
-    if (e && typeof e === 'object') {
-      if (e.capture) { return true; }
-      if (e.options && e.options.capture) { return true; }
-    }
-    return false;
-  }
-  function fire(node, phase) {
-    ev.currentTarget = node;
-    ev.eventPhase = phase;
-    var key = '__listeners_' + ev.type;
-    var list = node[key];
-    if (list && list.length) {
-      var copy = [];
-      for (var i = 0; i < list.length; i++) { copy.push(list[i]); }
-      for (var j = 0; j < copy.length; j++) {
-        if (ev.__stopImm) { break; }
-        var entry = copy[j];
-        var cap = entryCapture(entry);
-        if (phase === 1 && !cap) { continue; }
-        if (phase === 3 && cap) { continue; }
-        var fn = entryFn(entry);
-        if (!fn) { continue; }
-        ev.__handled = ev.__handled + 1;
-        try {
-          var r = fn.call(node, ev);
-          if (r === false) { ev.preventDefault(); }
-        } catch (err) {
-          console.log('Uncaught in ' + ev.type + ' handler: ' + err);
-        }
-        if (entry && typeof entry === 'object' && entry.once) {
-          var kept = [];
-          for (var k = 0; k < list.length; k++) {
-            if (list[k] !== entry) { kept.push(list[k]); }
-          }
-          node[key] = kept;
-          list = kept;
-        }
-      }
-    }
-    if (phase !== 1 && !ev.__stopImm) {
-      var prop = node['on' + ev.type];
-      if (typeof prop === 'function') {
-        ev.__handled = ev.__handled + 1;
-        try {
-          var r2 = prop.call(node, ev);
-          if (r2 === false) { ev.preventDefault(); }
-        } catch (err2) {
-          console.log('Uncaught in on' + ev.type + ' handler: ' + err2);
-        }
-      }
-    }
+    ev.preventDefault = window.__lena_ev_prevent_default;
+    ev.stopPropagation = window.__lena_ev_stop;
+    ev.stopImmediatePropagation = window.__lena_ev_stop_imm;
   }
   var n = path.length;
   if (bubbles) {
     for (var a = n - 1; a >= 1; a--) {
-      fire(path[a], 1);
+      window.__lena_fire(ev, path[a], 1);
       if (ev.__stop) { ev.currentTarget = null; ev.eventPhase = 0; return ev.__handled; }
     }
   }
-  fire(path[0], 2);
+  window.__lena_fire(ev, path[0], 2);
   if (bubbles && !ev.__stop) {
     for (var b = 1; b < n; b++) {
-      fire(path[b], 3);
+      window.__lena_fire(ev, path[b], 3);
       if (ev.__stop) { break; }
     }
   }

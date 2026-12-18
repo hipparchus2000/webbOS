@@ -126,6 +126,10 @@ pub fn churn() -> (u64, u64, u64) {
     ALLOCATOR.0.lock().churn()
 }
 
+pub fn live_histogram() -> [(u64, u64); 26] {
+    ALLOCATOR.0.lock().live_histogram()
+}
+
 /// Allocation error handler
 #[alloc_error_handler]
 fn alloc_error_handler(layout: alloc::alloc::Layout) -> ! {

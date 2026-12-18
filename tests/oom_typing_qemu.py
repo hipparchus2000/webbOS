@@ -70,6 +70,15 @@ def heap_stats(vm):
     return tuple(int(g) if g else -1 for g in mm.groups()) + extra
 
 
+def memory_detail(vm, label):
+    m = vm.mark()
+    vm.cmd("memory", wait="JS scope release", timeout=60)
+    vm.pump(1)
+    for line in vm.buf[m:].decode(errors="replace").splitlines():
+        if "Heap live" in line or "JS scope" in line:
+            print(f"{label}: {line.strip()}", flush=True)
+
+
 def panicked(vm, since):
     text = vm.buf[since:].decode(errors="replace")
     return any(marker in text for marker in PANIC_MARKERS)
@@ -164,6 +173,7 @@ def main():
         vm.cmd("browser click 300 400", wait="click", timeout=90)
         base = heap_stats(vm)
         print("heap after writer load:", base, flush=True)
+        memory_detail(vm, "at load")
         t_type0 = time.time()
 
         typed = 0
@@ -187,6 +197,7 @@ def main():
         print(f"PASS: typed {typed} chars, no panic; heap used {stats[0]} KB "
               f"/ {stats[1]} KB, largest free {stats[3]} KB, "
               f"{time.time()-t0:.0f}s total")
+        memory_detail(vm, "at end")
         if base and stats and len(stats) > 6 and stats[5] >= 0 and base[5] >= 0:
             print(f"per char: retained {(stats[0]-base[0])*1024/typed:.0f} B, "
                   f"churn {(stats[5]-base[5])*1024/typed:.0f} B allocated, "

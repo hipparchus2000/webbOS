@@ -600,8 +600,8 @@ and the book does not pretend otherwise.
   playback in emulation.
   VP9, AV1 and H.264 are rejected by name; royalty-free
   first, no H.264 anywhere.
-- **Memory: the fragmentation panic is fixed, the leak is
-  not.** On 18 Dec 2026 typing ~50 characters into the empty
+- **Memory: the fragmentation panic and the JS cycle leak
+  are fixed; allocation failure still halts.** On 18 Dec 2026 typing ~50 characters into the empty
   writer panicked the kernel at 1 GiB RAM with ~37 MiB of a
   496 MiB heap used — the exact-size-class allocator had no
   coalescing and carved fresh heap monotonically, so
@@ -617,11 +617,19 @@ and the book does not pretend otherwise.
   contiguous instead of stranding. Thirty consecutive writer
   navigations also complete (the old allocator panicked on
   the 28th). What remains, measured the
-  same way: retained growth of ~60 KB per character typed and
-  11,116 KB per writer navigation (JS object cycles with no
-  collector — teardown on navigate is still open), and
-  allocation failure still panics and halts with unsaved
-  work lost. Per-keystroke churn was cut on 18 Dec (cached
+  same way at that point: retained growth of ~60 KB per
+  character typed and 11,116 KB per writer navigation, both
+  JS object cycles with no collector. That leak was closed
+  later on 18 Dec without a collector: a call/block scope
+  is cleared on exit only when its Arc count proves nothing
+  outside it can still reach it (an escaping closure keeps
+  its scope whole), the event dispatcher stopped creating
+  per-event closures capturing its own scope, and navigate
+  walks and clears the whole reachable JS graph before
+  dropping the context. Re-measured the same way, retained
+  growth fell to 4.5 KB per typed character and the
+  navigation leak to ~35 KB per writer load. Allocation
+  failure still panics and halts with unsaved work lost. Per-keystroke churn was cut on 18 Dec (cached
   cascade and computed declarations, hook/image sweeps
   skipped while the DOM structure is unchanged, direct
   event dispatch, one layout+render per key press): churn

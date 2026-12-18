@@ -251,6 +251,22 @@ pub fn print_stats() {
     let (allocs, alloc_bytes, frees) = allocator::churn();
     println!("  Heap churn: {} allocs, {} KB allocated cumulative, {} frees",
         allocs, alloc_bytes / 1024, frees);
+    // Live-block histogram, classes with anything in them:
+    // "<=SIZE:count/bytesKB" — retained-growth deltas show
+    // up here by allocation shape.
+    let hist = allocator::live_histogram();
+    let mut line = alloc::string::String::from("  Heap live:");
+    for (i, (count, bytes)) in hist.iter().enumerate() {
+        if *count > 0 {
+            line.push_str(&alloc::format!(
+                " <={}: {}/{}KB",
+                32usize << i,
+                count,
+                bytes / 1024
+            ));
+        }
+    }
+    println!("{}", line);
 }
 
 /// Convert physical address to virtual address

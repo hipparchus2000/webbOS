@@ -1,0 +1,102 @@
+<!doctype html>
+<html><head><title>OOM slice 3 closure semantics</title></head>
+<body><div id="x">hi</div>
+<script>
+// Scope-release (OOM slice 3) must not break escaping
+// closures: a call/block scope is only cleared when nothing
+// outside it can reach it. Each case logs PASS/FAIL; run via
+// the compliance harness page mode:
+//   lenaos-browser-compliance page tests/oom_closure_semantics.html
+function check(name, got, want) {
+  console.log((got === want ? 'PASS ' : 'FAIL ') + name +
+              ' got=' + got + ' want=' + want);
+}
+// Counter: closure returned directly.
+function makeCounter() {
+  var n = 0;
+  function inc() { n += 1; return n; }
+  return inc;
+}
+var c = makeCounter();
+c(); c();
+check('counter', c(), 3);
+// Closure inside a returned object, referencing a nested
+// declaration in the same scope.
+function makePair() {
+  var base = 40;
+  function add(x) { return base + x; }
+  return { add: add, two: function() { return add(2); } };
+}
+var pair = makePair();
+check('returned-object', pair.two(), 42);
+check('returned-object-direct', pair.add(1), 41);
+// Nested declaration recursion + local closure assigned to var.
+function outer(n) {
+  function fib(k) { return k < 2 ? k : fib(k - 1) + fib(k - 2); }
+  var f = function() { return fib(n); };
+  return f();
+}
+check('nested-recursion', outer(10), 55);
+// Block-scope closure escaping the block.
+var blockFn;
+{
+  let secret = 7;
+  function reveal() { return secret; }
+  blockFn = reveal;
+}
+check('block-escape', blockFn(), 7);
+// Loop closures: the engine has one scope for the whole
+// for loop (pre-existing: no per-iteration let binding), so
+// all three see the final value. What slice 3 must not do
+// is clear that scope while the closures still reach it.
+var fns = [];
+for (let i = 0; i < 3; i++) {
+  fns.push(function() { return i; });
+}
+check('loop-closures-shared-scope', fns[0]() + ',' + fns[1]() + ',' + fns[2](), '3,3,3');
+// Closure stored on a DOM element wrapper (listener).
+var el = document.getElementById('x');
+var clicks = 0;
+el.addEventListener('click', function() { clicks += 1; });
+el.click();
+check('listener-closure', clicks, 1);
+// Class instance method closing over constructor scope.
+function makeGreeter(name) {
+  class Greeter { greet() { return 'hi ' + name; } }
+  return new Greeter();
+}
+check('class-closure', makeGreeter('jeff').greet(), 'hi jeff');
+// Generator with nested declaration.
+function* gen() {
+  function dbl(x) { return x * 2; }
+  yield dbl(1);
+  yield dbl(2);
+}
+var g = gen();
+check('generator', g.next().value + ',' + g.next().value, '2,4');
+// Async function with nested declaration and await.
+async function asyncWork() {
+  function triple(x) { return x * 3; }
+  var v = await Promise.resolve(14);
+  return triple(v);
+}
+asyncWork().then(function(v) { check('async-closure', v, 42); });
+// Timer closure capturing a call scope.
+function schedule() {
+  var msg = 'timer-ok';
+  setTimeout(function() { check('timer-closure', msg, 'timer-ok'); }, 0);
+}
+schedule();
+// Object graph cycle created and dropped in a loop: must not
+// throw or hang (retention is measured in QEMU, not here).
+for (var i = 0; i < 1000; i++) {
+  (function() {
+    var o = { n: i };
+    o.self = o;
+    function helper() { return o.n; }
+    if (helper() !== i) { check('cycle-loop', helper(), i); }
+  })();
+}
+console.log('DONE');
+</script>
+</body></html>

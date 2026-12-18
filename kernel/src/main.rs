@@ -3014,6 +3014,12 @@ fn process_command(cmd: &[u8]) {
         }
         "memory" => {
             mm::print_stats();
+            let (tries, cleared, kept) =
+                crate::browser::js::scope_release_stats();
+            println!(
+                "  JS scope release: {} tries, {} cleared, {} kept (still reachable)",
+                tries, cleared, kept
+            );
         }
         "processes" | "ps" => {
             process::print_process_list();

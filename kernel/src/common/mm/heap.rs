@@ -383,6 +383,39 @@ impl Heap {
         self.insert_free(base, size);
     }
 
+    /// Live blocks by size class (power-of-two upper bound):
+    /// (count, bytes) per class index 0..26 for bounds
+    /// 32 B..1 GiB. OOM retained-growth hunting: the delta
+    /// between two snapshots says what shape of allocation
+    /// is being retained.
+    pub fn live_histogram(&self) -> [(u64, u64); 26] {
+        let mut out = [(0u64, 0u64); 26];
+        if self.total == 0 {
+            return out;
+        }
+        let mut addr = self.start;
+        while addr < self.end {
+            let header = unsafe { *(addr as *const usize) };
+            let size = header & !15;
+            if size < MIN_BLOCK || addr + size > self.end {
+                break;
+            }
+            if header & ALLOCATED != 0 {
+                let e = 63 - (size as u64).leading_zeros() as usize;
+                let idx = if size.is_power_of_two() {
+                    e.saturating_sub(5)
+                } else {
+                    e - 4
+                };
+                let idx = idx.min(25);
+                out[idx].0 += 1;
+                out[idx].1 += size as u64;
+            }
+            addr += size;
+        }
+        out
+    }
+
     /// Structural self-check for the host tests: blocks tile the
     /// window exactly, header equals footer everywhere, `used`
     /// matches the allocated blocks, every free block is in the

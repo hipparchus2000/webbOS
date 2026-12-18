@@ -1705,6 +1705,24 @@ pub struct WsEntry {
     sent_close: Option<(u16, String)>,
 }
 
+/// Scope-release counters (OOM slice 3 diagnostics):
+/// (tries, cleared, kept-because-still-reachable).
+pub static SCOPE_RELEASE_TRIES: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static SCOPE_RELEASE_CLEARED: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+pub static SCOPE_RELEASE_KEPT: core::sync::atomic::AtomicU64 =
+    core::sync::atomic::AtomicU64::new(0);
+
+pub fn scope_release_stats() -> (u64, u64, u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    (
+        SCOPE_RELEASE_TRIES.load(Relaxed),
+        SCOPE_RELEASE_CLEARED.load(Relaxed),
+        SCOPE_RELEASE_KEPT.load(Relaxed),
+    )
+}
+
 pub struct JsContext {
     /// Global scope (bottom of the chain).
     pub global: Arc<Scope>,
@@ -3032,8 +3050,655 @@ impl JsContext {
 
     pub fn pop_scope(&mut self) {
         if self.scopes.len() > 1 {
-            self.scopes.pop();
+            if let Some(scope) = self.scopes.pop() {
+                Self::release_scope(&scope, 0);
+            }
         }
+    }
+
+    /// OOM slice 3: break the self-reference cycle of a scope
+    /// that is leaving the stack, when nothing outside it can
+    /// still reach it.
+    ///
+    /// Every function declaration hoisted into a scope, and
+    /// every closure assigned to a local, captures that scope
+    /// while the scope's vars hold the function: scope ->
+    /// function -> captured scope. With Arc reference
+    /// counting and no collector, that cycle leaked every
+    /// call/block scope that contained a nested function —
+    /// measured at ~61.6 KB retained per character typed in
+    /// the writer (the event dispatcher's own call scope,
+    /// with its three nested declarations, leaked five times
+    /// per character before this).
+    ///
+    /// The guard is exact, not heuristic: walk the scope's
+    /// vars through sole-held objects/arrays/functions
+    /// (Arc strong_count == 1, so nothing outside the vars
+    /// structure holds them) and count the distinct
+    /// functions capturing this scope. Clear the vars only
+    /// when the scope's strong count is exactly our handle
+    /// plus those self-references. An escaping closure —
+    /// returned, stored in a global/timer/wrapper, or inside
+    /// a shared object — raises the count above that and the
+    /// scope is kept whole, so closure semantics are
+    /// unchanged. After clearing, captured child scopes of
+    /// the dropped functions are released recursively.
+    fn release_scope(scope: &Arc<Scope>, depth: usize) {
+        if depth > 32 || scope.parent.is_none() {
+            return; // global scope: teardown's job, not ours
+        }
+        SCOPE_RELEASE_TRIES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        struct Walk {
+            seen: alloc::collections::BTreeSet<usize>,
+            self_refs: usize,
+            captured: Vec<Arc<Scope>>,
+        }
+        fn walk_value(w: &mut Walk, scope: &Arc<Scope>, v: &Value, depth: usize) {
+            if depth > 64 {
+                return;
+            }
+            match v {
+                Value::Function(f) => {
+                    if Arc::strong_count(f) != 1 {
+                        return; // shared/escaped: not ours to drop
+                    }
+                    if !w.seen.insert(Arc::as_ptr(f) as usize) {
+                        return;
+                    }
+                    if let Some(captured) = &f.captured {
+                        if Arc::ptr_eq(captured, scope) {
+                            w.self_refs += 1;
+                        } else if !w.captured.iter().any(|c| Arc::ptr_eq(c, captured)) {
+                            w.captured.push(captured.clone());
+                        }
+                    }
+                    let props: Vec<Value> =
+                        f.props.lock().values().cloned().collect();
+                    for prop in &props {
+                        walk_value(w, scope, prop, depth + 1);
+                    }
+                    walk_value(
+                        w,
+                        scope,
+                        &Value::Object(f.prototype.clone()),
+                        depth + 1,
+                    );
+                    if let Some(parent) = &f.parent_ctor {
+                        walk_value(w, scope, parent, depth + 1);
+                    }
+                    if let Some(proxy) = &f.proxy {
+                        walk_value(w, scope, &proxy.target, depth + 1);
+                        walk_value(w, scope, &proxy.handler, depth + 1);
+                    }
+                }
+                Value::Object(o) => {
+                    if Arc::strong_count(o) != 1 {
+                        return;
+                    }
+                    if !w.seen.insert(Arc::as_ptr(o) as usize) {
+                        return;
+                    }
+                    let (mut children, promise, map, set, iter, generator, proto) = {
+                        let obj = o.lock();
+                        let mut children: Vec<Value> = Vec::new();
+                        children.extend(obj.properties.values().cloned());
+                        children.extend(obj.getters.values().cloned());
+                        children.extend(obj.setters.values().cloned());
+                        children.extend(obj.private_fields.values().cloned());
+                        children.extend(obj.private_methods.values().cloned());
+                        if let Some(proxy) = &obj.proxy {
+                            children.push(proxy.target.clone());
+                            children.push(proxy.handler.clone());
+                        }
+                        (
+                            children,
+                            obj.promise.clone(),
+                            obj.map.clone(),
+                            obj.set.clone(),
+                            obj.iter.clone(),
+                            obj.generator.clone(),
+                            obj.proto.clone(),
+                        )
+                    };
+                    if let Some(proto) = proto {
+                        children.push(Value::Object(proto));
+                    }
+                    if let Some(map) = map {
+                        for (k, val) in &map.lock().entries {
+                            children.push(k.clone());
+                            children.push(val.clone());
+                        }
+                    }
+                    if let Some(set) = set {
+                        children.extend(set.lock().items.iter().cloned());
+                    }
+                    if let Some(iter) = iter {
+                        children.extend(iter.lock().items.iter().cloned());
+                    }
+                    if let Some(generator) = generator {
+                        let g = generator.lock();
+                        children.push(Value::Function(g.func.clone()));
+                        children.push(g.this_val.clone());
+                        children.extend(g.args.iter().cloned());
+                        for slot in &g.slots {
+                            match slot {
+                                GenSlot::Sent(v)
+                                | GenSlot::Thrown(v)
+                                | GenSlot::Return(v) => children.push(v.clone()),
+                            }
+                        }
+                    }
+                    if let Some(promise) = promise {
+                        let inner = promise.lock();
+                        children.push(inner.value.clone());
+                        for handler in &inner.handlers {
+                            if let Some(v) = &handler.on_fulfilled {
+                                children.push(v.clone());
+                            }
+                            if let Some(v) = &handler.on_rejected {
+                                children.push(v.clone());
+                            }
+                        }
+                        for (cb, _) in &inner.finallys {
+                            children.push(cb.clone());
+                        }
+                        for resume in &inner.resumes {
+                            if Arc::ptr_eq(&resume.scope, scope) {
+                                w.self_refs += 1;
+                            } else if !w
+                                .captured
+                                .iter()
+                                .any(|c| Arc::ptr_eq(c, &resume.scope))
+                            {
+                                w.captured.push(resume.scope.clone());
+                            }
+                        }
+                    }
+                    for child in &children {
+                        walk_value(w, scope, child, depth + 1);
+                    }
+                }
+                Value::Array(a) => {
+                    if Arc::strong_count(a) != 1 {
+                        return;
+                    }
+                    if !w.seen.insert(Arc::as_ptr(a) as usize) {
+                        return;
+                    }
+                    let items: Vec<Value> = a.lock().clone();
+                    for item in &items {
+                        walk_value(w, scope, item, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut walk = Walk {
+            seen: alloc::collections::BTreeSet::new(),
+            self_refs: 0,
+            captured: Vec::new(),
+        };
+        let vars: Vec<Value> = scope.vars.lock().values().cloned().collect();
+        for v in &vars {
+            walk_value(&mut walk, scope, v, 0);
+        }
+        drop(vars);
+        if Arc::strong_count(scope) != 1 + walk.self_refs {
+            SCOPE_RELEASE_KEPT.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return; // still reachable from outside: keep whole
+        }
+        SCOPE_RELEASE_CLEARED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        scope.vars.lock().clear();
+        scope.consts.lock().clear();
+        for captured in &walk.captured {
+            Self::release_scope(captured, depth + 1);
+        }
+    }
+
+
+    /// OOM slice 3: tear down every JS object cycle reachable
+    /// from this context, before the Browser drops it on
+    /// navigate.
+    ///
+    /// The engine is Arc<Mutex<..>> objects with no collector:
+    /// `window.window = window`, global functions capturing
+    /// the global scope, prototype/constructor links, element
+    /// wrappers holding listeners whose closures capture the
+    /// global scope — dropping the context freed none of it,
+    /// measured at 11,116 KB retained per writer navigation.
+    /// This walks the whole reachable graph from every root
+    /// the context owns (global scope, wrappers, window/
+    /// document, timers, microtasks, promise/module/observer
+    /// registries, detached nodes, canvas, wasm imports) and
+    /// clears each node's contents: object properties,
+    /// getters/setters, private fields, proto, promise/map/
+    /// set/iterator/generator/proxy state, array elements,
+    /// function props, scope vars, promise handlers/resumes,
+    /// module exports. Function `captured`/`prototype`/
+    /// `parent_ctor` edges are immutable Arcs and stay, but
+    /// everything they point at is emptied, so no cycle
+    /// retains anything once the context itself is dropped.
+    ///
+    /// Explicit worklist, not recursion: page graphs can be
+    /// arbitrarily deep. Children are cloned into the
+    /// worklist before their parent is cleared, so clearing
+    /// never frees a node still to be visited. Returns the
+    /// number of nodes cleared, for the navigate log.
+    /// The context must not be used afterwards.
+    pub fn teardown(&mut self) -> usize {
+        enum Work {
+            Value(Value),
+            Scope(Arc<Scope>),
+            Promise(Arc<Mutex<PromiseInner>>),
+            Module(Arc<Mutex<ModuleRecord>>),
+        }
+        let mut work: Vec<Work> = Vec::new();
+        let mut push_value = |work: &mut Vec<Work>, v: Value| work.push(Work::Value(v));
+        work.push(Work::Scope(self.global.clone()));
+        for scope in &self.scopes {
+            work.push(Work::Scope(scope.clone()));
+        }
+        for w in self.wrappers.values() {
+            push_value(&mut work, Value::Object(w.clone()));
+        }
+        if let Some(w) = &self.window_obj {
+            push_value(&mut work, Value::Object(w.clone()));
+        }
+        if let Some(d) = &self.document_obj {
+            push_value(&mut work, Value::Object(d.clone()));
+        }
+        for timer in &self.timers {
+            push_value(&mut work, timer.func.clone());
+            for arg in &timer.args {
+                push_value(&mut work, arg.clone());
+            }
+        }
+        for task in &self.microtasks {
+            match task {
+                Microtask::Then { handler, value, next, .. } => {
+                    if let Some(h) = handler {
+                        push_value(&mut work, h.clone());
+                    }
+                    push_value(&mut work, value.clone());
+                    work.push(Work::Promise(next.clone()));
+                }
+                Microtask::Finally { callback, value, next, .. } => {
+                    push_value(&mut work, callback.clone());
+                    push_value(&mut work, value.clone());
+                    work.push(Work::Promise(next.clone()));
+                }
+                Microtask::Resume { resume, value, .. } => {
+                    work.push(Work::Scope(resume.scope.clone()));
+                    push_value(&mut work, Value::Function(resume.func.clone()));
+                    push_value(&mut work, value.clone());
+                    work.push(Work::Promise(resume.async_promise.clone()));
+                    for slot in resume.slots.values() {
+                        match slot {
+                            AwaitSlot::Fulfilled(v) | AwaitSlot::Rejected(v) => {
+                                push_value(&mut work, v.clone())
+                            }
+                        }
+                    }
+                    if let Some(m) = &resume.module {
+                        work.push(Work::Module(m.clone()));
+                    }
+                }
+                Microtask::Call { func, args } => {
+                    push_value(&mut work, func.clone());
+                    for arg in args {
+                        push_value(&mut work, arg.clone());
+                    }
+                }
+                Microtask::XhrReadyState { obj, .. }
+                | Microtask::XhrEvent { obj, .. } => {
+                    push_value(&mut work, obj.clone());
+                }
+                Microtask::MutationDelivery { .. } => {}
+            }
+        }
+        for (inner, _) in self.promise_ids.values() {
+            work.push(Work::Promise(inner.clone()));
+        }
+        for state in self.all_states.values() {
+            let state = state.lock();
+            for v in &state.results {
+                push_value(&mut work, v.clone());
+            }
+            work.push(Work::Promise(state.next.clone()));
+        }
+        for state in self.any_states.values() {
+            work.push(Work::Promise(state.lock().next.clone()));
+        }
+        for module in self.modules.values() {
+            work.push(Work::Module(module.clone()));
+        }
+        if let Some(m) = &self.current_module {
+            work.push(Work::Module(m.clone()));
+        }
+        for v in &self.super_stack {
+            push_value(&mut work, v.clone());
+        }
+        for v in self.symbol_registry.values() {
+            push_value(&mut work, v.clone());
+        }
+        for v in self.object_urls.values() {
+            push_value(&mut work, v.clone());
+        }
+        for proto in self.error_protos.values() {
+            push_value(&mut work, Value::Object(proto.clone()));
+        }
+        if let Some(v) = &self.eval_fn {
+            push_value(&mut work, v.clone());
+        }
+        for entry in &self.websockets {
+            push_value(&mut work, entry.obj.clone());
+        }
+        for observer in &self.mutation_observers {
+            push_value(&mut work, observer.callback.clone());
+            push_value(&mut work, observer.observer_obj.clone());
+            for record in &observer.records {
+                push_value(&mut work, record.target.clone());
+                for v in record.added.iter().chain(record.removed.iter()) {
+                    push_value(&mut work, v.clone());
+                }
+                if let Some(v) = &record.previous_sibling {
+                    push_value(&mut work, v.clone());
+                }
+                if let Some(v) = &record.next_sibling {
+                    push_value(&mut work, v.clone());
+                }
+            }
+        }
+        for (_, doc, win) in self.iframe_docs.values() {
+            push_value(&mut work, doc.clone());
+            push_value(&mut work, win.clone());
+        }
+        for v in &self.live_ranges {
+            push_value(&mut work, v.clone());
+        }
+        for v in self.owners.values() {
+            push_value(&mut work, v.clone());
+        }
+        for (ctor, _) in self.custom_elements.values() {
+            push_value(&mut work, ctor.clone());
+        }
+        for inners in self.custom_when_defined.values() {
+            for inner in inners {
+                work.push(Work::Promise(inner.clone()));
+            }
+        }
+        if let Some(v) = &self.constructing_element {
+            push_value(&mut work, v.clone());
+        }
+        for imports in &self.wasm_imports {
+            for v in imports {
+                push_value(&mut work, v.clone());
+            }
+        }
+        if let Some(v) = &self.wasm_host_error {
+            push_value(&mut work, v.clone());
+        }
+        for slot in self.await_slots.values() {
+            match slot {
+                AwaitSlot::Fulfilled(v) | AwaitSlot::Rejected(v) => {
+                    push_value(&mut work, v.clone())
+                }
+            }
+        }
+        for slots in &self.await_slots_stack {
+            for slot in slots.values() {
+                match slot {
+                    AwaitSlot::Fulfilled(v) | AwaitSlot::Rejected(v) => {
+                        push_value(&mut work, v.clone())
+                    }
+                }
+            }
+        }
+        if let Some(gen) = &self.gen_run {
+            for slot in &gen.slots {
+                match slot {
+                    GenSlot::Sent(v) | GenSlot::Thrown(v) | GenSlot::Return(v) => {
+                        push_value(&mut work, v.clone())
+                    }
+                }
+            }
+        }
+
+        let mut seen: alloc::collections::BTreeSet<(usize, u8)> =
+            alloc::collections::BTreeSet::new();
+        let mut cleared = 0usize;
+        while let Some(item) = work.pop() {
+            match item {
+                Work::Scope(scope) => {
+                    if !seen.insert((Arc::as_ptr(&scope) as usize, 0)) {
+                        continue;
+                    }
+                    cleared += 1;
+                    let vars = core::mem::take(&mut *scope.vars.lock());
+                    scope.consts.lock().clear();
+                    for v in vars.into_values() {
+                        work.push(Work::Value(v));
+                    }
+                    if let Some(parent) = &scope.parent {
+                        work.push(Work::Scope(parent.clone()));
+                    }
+                }
+                Work::Promise(inner) => {
+                    if !seen.insert((Arc::as_ptr(&inner) as usize, 1)) {
+                        continue;
+                    }
+                    cleared += 1;
+                    let (value, handlers, resumes, finallys) = {
+                        let mut inner = inner.lock();
+                        (
+                            core::mem::replace(&mut inner.value, Value::Undefined),
+                            core::mem::take(&mut inner.handlers),
+                            core::mem::take(&mut inner.resumes),
+                            core::mem::take(&mut inner.finallys),
+                        )
+                    };
+                    work.push(Work::Value(value));
+                    for handler in handlers {
+                        if let Some(v) = handler.on_fulfilled {
+                            work.push(Work::Value(v));
+                        }
+                        if let Some(v) = handler.on_rejected {
+                            work.push(Work::Value(v));
+                        }
+                        work.push(Work::Promise(handler.next));
+                    }
+                    for resume in resumes {
+                        work.push(Work::Scope(resume.scope));
+                        work.push(Work::Value(Value::Function(resume.func)));
+                        work.push(Work::Promise(resume.async_promise));
+                        for slot in resume.slots.into_values() {
+                            match slot {
+                                AwaitSlot::Fulfilled(v)
+                                | AwaitSlot::Rejected(v) => {
+                                    work.push(Work::Value(v))
+                                }
+                            }
+                        }
+                        if let Some(m) = resume.module {
+                            work.push(Work::Module(m));
+                        }
+                    }
+                    for (cb, next) in finallys {
+                        work.push(Work::Value(cb));
+                        work.push(Work::Promise(next));
+                    }
+                }
+                Work::Module(module) => {
+                    if !seen.insert((Arc::as_ptr(&module) as usize, 2)) {
+                        continue;
+                    }
+                    cleared += 1;
+                    let (exports, namespace) = {
+                        let mut module = module.lock();
+                        (
+                            core::mem::take(&mut module.exports),
+                            module.namespace.clone(),
+                        )
+                    };
+                    for v in exports.into_values() {
+                        work.push(Work::Value(v));
+                    }
+                    work.push(Work::Value(Value::Object(namespace)));
+                }
+                Work::Value(Value::Object(o)) => {
+                    if !seen.insert((Arc::as_ptr(&o) as usize, 3)) {
+                        continue;
+                    }
+                    cleared += 1;
+                    let mut children: Vec<Value> = Vec::new();
+                    {
+                        let mut obj = o.lock();
+                        children.extend(
+                            core::mem::take(&mut obj.properties).into_values(),
+                        );
+                        children.extend(
+                            core::mem::take(&mut obj.getters).into_values(),
+                        );
+                        children.extend(
+                            core::mem::take(&mut obj.setters).into_values(),
+                        );
+                        children.extend(
+                            core::mem::take(&mut obj.private_fields).into_values(),
+                        );
+                        children.extend(
+                            core::mem::take(&mut obj.private_methods).into_values(),
+                        );
+                        obj.descriptors.clear();
+                        obj.dom = None;
+                        obj.ctor = None;
+                        obj.resp_body = None;
+                        obj.date_ms = None;
+                        if let Some(proto) = obj.proto.take() {
+                            children.push(Value::Object(proto));
+                        }
+                        if let Some(promise) = obj.promise.take() {
+                            work.push(Work::Promise(promise));
+                        }
+                        if let Some(map) = obj.map.take() {
+                            for (k, v) in core::mem::take(&mut map.lock().entries) {
+                                children.push(k);
+                                children.push(v);
+                            }
+                        }
+                        if let Some(set) = obj.set.take() {
+                            children.extend(core::mem::take(&mut set.lock().items));
+                        }
+                        if let Some(iter) = obj.iter.take() {
+                            let mut iter = iter.lock();
+                            children.extend(core::mem::take(&mut iter.items));
+                            iter.live = None;
+                            iter.live_class_list = None;
+                        }
+                        if let Some(generator) = obj.generator.take() {
+                            let mut g = generator.lock();
+                            children.push(Value::Function(g.func.clone()));
+                            children.push(core::mem::replace(
+                                &mut g.this_val,
+                                Value::Undefined,
+                            ));
+                            children.extend(core::mem::take(&mut g.args));
+                            for slot in core::mem::take(&mut g.slots) {
+                                match slot {
+                                    GenSlot::Sent(v)
+                                    | GenSlot::Thrown(v)
+                                    | GenSlot::Return(v) => children.push(v),
+                                }
+                            }
+                            g.done = true;
+                        }
+                        if let Some(proxy) = obj.proxy.take() {
+                            children.push(proxy.target);
+                            children.push(proxy.handler);
+                        }
+                        obj.regex = None;
+                        obj.xhr = None;
+                        obj.bytes = None;
+                        obj.typed = None;
+                    }
+                    for child in children {
+                        work.push(Work::Value(child));
+                    }
+                }
+                Work::Value(Value::Array(a)) => {
+                    if !seen.insert((Arc::as_ptr(&a) as usize, 4)) {
+                        continue;
+                    }
+                    cleared += 1;
+                    for v in core::mem::take(&mut *a.lock()) {
+                        work.push(Work::Value(v));
+                    }
+                }
+                Work::Value(Value::Function(f)) => {
+                    if !seen.insert((Arc::as_ptr(&f) as usize, 5)) {
+                        continue;
+                    }
+                    cleared += 1;
+                    let props = core::mem::take(&mut *f.props.lock());
+                    for v in props.into_values() {
+                        work.push(Work::Value(v));
+                    }
+                    work.push(Work::Value(Value::Object(f.prototype.clone())));
+                    if let Some(captured) = &f.captured {
+                        work.push(Work::Scope(captured.clone()));
+                    }
+                    if let Some(parent) = &f.parent_ctor {
+                        work.push(Work::Value(parent.clone()));
+                    }
+                    if let Some(proxy) = &f.proxy {
+                        work.push(Work::Value(proxy.target.clone()));
+                        work.push(Work::Value(proxy.handler.clone()));
+                    }
+                }
+                Work::Value(_) => {}
+            }
+        }
+
+        // Registries and buffers: drop everything the walk
+        // has emptied, so the context shell itself is small.
+        self.wrappers.clear();
+        self.detached.clear();
+        self.window_obj = None;
+        self.document_obj = None;
+        self.timers.clear();
+        self.microtasks.clear();
+        self.promise_ids.clear();
+        self.all_states.clear();
+        self.any_states.clear();
+        self.modules.clear();
+        self.current_module = None;
+        self.super_stack.clear();
+        self.symbol_registry.clear();
+        self.object_urls.clear();
+        self.canvas_ops.clear();
+        self.canvas_transforms.clear();
+        self.error_protos.clear();
+        self.eval_fn = None;
+        self.websockets.clear();
+        self.mutation_observers.clear();
+        self.iframe_docs.clear();
+        self.live_ranges.clear();
+        self.owners.clear();
+        self.custom_elements.clear();
+        self.custom_when_defined.clear();
+        self.constructing_element = None;
+        self.wasm_instances.clear();
+        self.wasm_imports.clear();
+        self.wasm_modules.clear();
+        self.wasm_host_error = None;
+        self.await_slots.clear();
+        self.await_slots_stack.clear();
+        self.gen_run = None;
+        self.output.clear();
+        self.clipboard.clear();
+        self.selection = None;
+        self.scopes.truncate(1);
+        self.dom = None;
+        cleared
     }
 
     /// Log output: appended to the buffer and printed to serial.
@@ -3570,6 +4235,9 @@ impl JsContext {
         self.current_module = prev_module;
         self.strict = prev_strict;
         self.scopes.pop();
+        if matches!(outcome, Outcome::Settled) {
+            Self::release_scope(&scope, 0);
+        }
         if let Outcome::Suspended { id, promise } = outcome {
             if let Some(inner) = self.promise_of(&promise) {
                 let resume = AsyncResume {
@@ -8050,6 +8718,7 @@ impl JsContext {
         // expression evaluates with earlier parameters visible.
         if let Err(e) = self.bind_params(&func.params, &args) {
             self.scopes.truncate(saved_scope_depth);
+            Self::release_scope(&call_scope, 0);
             self.depth -= 1;
             self.gen_run = prev_gen;
             self.strict = prev_strict;
@@ -8116,6 +8785,9 @@ impl JsContext {
             }
         }
         self.scopes.truncate(saved_scope_depth);
+        // Result/throw values are still held here, so an
+        // escaping closure keeps the scope (see release_scope).
+        Self::release_scope(&call_scope, 0);
         if func.parent_ctor.is_some() {
             self.super_stack.pop();
         }
@@ -8615,6 +9287,7 @@ impl JsContext {
         // Stage 63 (spread): bind parameters as in call_function.
         if let Err(e) = self.bind_params(&func.params, &args) {
             self.scopes.pop();
+            Self::release_scope(&call_scope, 0);
             self.gen_run = prev_gen;
             self.depth -= 1;
             self.in_async_fn = prev_async;
@@ -8666,6 +9339,7 @@ impl JsContext {
         }
         self.gen_run = prev_gen;
         self.scopes.pop();
+        Self::release_scope(&call_scope, 0);
         if func.parent_ctor.is_some() {
             self.super_stack.pop();
         }

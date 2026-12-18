@@ -80,10 +80,17 @@ time.
   and 210,564 allocs per typed character down to 8.6 MB and
   71,384 allocs, typing 1,236 -> 742 ms/char in QEMU at
   1 GiB; full relayout/re-render per key press remains (no
-  incremental layout). Still open: slice 3 (JS cycle
-  teardown on navigate; the ~60 KB/char retained growth and
-  ~11 MB/navigation leak are still there), slice 5 (heap
-  watermark / graceful OOM), slice 6 (panic log persistence).
+  incremental layout). Slice 3 done 18 Dec: JS cycle
+  teardown. Scope-exit release clears a call/block scope
+  only when its Arc count proves nothing outside can reach
+  it (escaping closures keep it whole); the event
+  dispatcher no longer creates per-event closures capturing
+  its scope; navigate walks and clears the whole reachable
+  JS graph before dropping the context. Measured QEMU
+  1 GiB: retained growth 61.6 KB -> 4.5 KB per typed
+  character, writer navigation leak 11,116 KB -> ~35 KB
+  per load. Still open: slice 5 (heap watermark / graceful
+  OOM), slice 6 (panic log persistence).
   Allocation failure still panics and halts; slices 1+4
   remove the fragmentation amplifier and the silent autosave
   loss, not the leak or the halt.
