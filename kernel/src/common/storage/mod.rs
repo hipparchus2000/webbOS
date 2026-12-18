@@ -162,6 +162,19 @@ pub fn write(idx: usize, start: u64, count: usize, buf: &[u8]) -> Result<(), Sto
     }
 }
 
+/// Non-blocking write for the panic handler (OOM slice 6):
+/// if the device list lock is held (the panic may have
+/// happened inside a storage call), report failure instead
+/// of deadlocking the halt path.
+pub fn try_write(idx: usize, start: u64, count: usize, buf: &[u8]) -> Result<(), StorageError> {
+    let devices = BLOCK_DEVICES.try_lock().ok_or(StorageError::NotFound)?;
+    if let Some(device) = devices.get(idx) {
+        device.write_blocks(start, count, buf)
+    } else {
+        Err(StorageError::NotFound)
+    }
+}
+
 /// Flush a device's write cache (Stage 71 F0: real barrier).
 pub fn flush(idx: usize) -> Result<(), StorageError> {
     let devices = BLOCK_DEVICES.lock();

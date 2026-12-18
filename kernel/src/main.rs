@@ -355,6 +355,9 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     // kernel/src/storage/ata.rs. The FAT read is 256 sectors.
     println!("\n[fs] Mounting boot disk FAT32...");
     if crate::fs::boot_disk::mount_boot_disk() {
+        // OOM slice 6: report/clear last boot's panic record
+        // and arm the panic sector for this boot.
+        crate::panic::init_panic_log();
         platform::load_settings();
         // Full-coverage font pack (e.g. CJK) from /fonts/*.
         if let Some((path, glyphs, cff)) =
@@ -368,6 +371,9 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
             );
         }
         bundle2::init();
+        if let Some(prev) = crate::panic::take_previous_panic() {
+            bundle2::notify::post("System", "Previous boot panicked", &prev);
+        }
         println!("[fs] FAT32 mounted");
         match crate::fs::boot_disk::read_file("/hello.html") {
             Some(data) => {
@@ -3077,6 +3083,12 @@ fn process_command(cmd: &[u8]) {
                 "[oom-test] done reserve_held={}",
                 mm::emergency_reserve_held()
             );
+        }
+        // OOM slice 6 self-test: deliberate panic to prove
+        // the panic-log sector write; next boot must report
+        // it once and clear it. Guarded by its explicit name.
+        "panic-test" => {
+            panic!("deliberate panic-test from serial command");
         }
         "processes" | "ps" => {
             process::print_process_list();

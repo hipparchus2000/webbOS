@@ -84,6 +84,50 @@ def panicked(vm, since):
     return any(marker in text for marker in PANIC_MARKERS)
 
 
+def panic_log_mode(img, mem):
+    # Boot 1: arm, deliberate panic, record must be written.
+    vm = VM([img], mem=mem, log_path=os.path.join(WORK, "panic1.log"))
+    try:
+        print("boot1 login:", login(vm), flush=True)
+        armed = b"[panic-log] armed at sector" in vm.buf
+        m = vm.mark()
+        ok, _ = vm.cmd("panic-test", wait="[panic-log] record written",
+                       timeout=120)
+        vm.pump(1)
+        text = vm.buf[m:].decode(errors="replace")
+        for line in text.splitlines():
+            if "PANIC" in line or "panic" in line:
+                print("boot1:", line.strip(), flush=True)
+        boot1 = armed and ok and "KERNEL PANIC" in text
+    finally:
+        vm.kill()
+    # Boot 2: same image; previous panic reported.
+    vm = VM([img], mem=mem, log_path=os.path.join(WORK, "panic2.log"))
+    try:
+        print("boot2 login:", login(vm), flush=True)
+        text = vm.buf.decode(errors="replace")
+        for line in text.splitlines():
+            if "[panic-log]" in line:
+                print("boot2:", line.strip(), flush=True)
+        boot2 = ("previous boot panicked" in text
+                 and "deliberate panic-test" in text)
+    finally:
+        vm.kill()
+    # Boot 3: record cleared, not reported again.
+    vm = VM([img], mem=mem, log_path=os.path.join(WORK, "panic3.log"))
+    try:
+        print("boot3 login:", login(vm), flush=True)
+        text = vm.buf.decode(errors="replace")
+        boot3 = "previous boot panicked" not in text
+        print("boot3: no repeat report:", boot3, flush=True)
+    finally:
+        vm.kill()
+    checks = [boot1, boot2, boot3]
+    print("PASS: panic-log" if all(checks)
+          else f"FAIL: panic-log checks={checks}")
+    return 0 if all(checks) else 1
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--chars", type=int, default=1000)
@@ -95,10 +139,16 @@ def main():
                     help="slice 5: hog heap to refuse watermark, "
                          "navigation must be refused not panic, "
                          "then recover after freeing")
+    ap.add_argument("--panic-log", action="store_true",
+                    help="slice 6: deliberate panic, reboot same "
+                         "image, previous panic reported once "
+                         "and cleared")
     ap.add_argument("--mem", default="1024M")
     args = ap.parse_args()
 
     img = make_image()
+    if args.panic_log:
+        return panic_log_mode(img, args.mem)
     vm = VM([img], mem=args.mem, log_path=os.path.join(WORK, "oom.log"))
     t0 = time.time()
     try:

@@ -109,6 +109,14 @@ lazy_static! {
     static ref BOOT_PARTITIONS: Mutex<Vec<(usize, u64)>> = Mutex::new(Vec::new());
 }
 
+/// Start LBA of the root volume on device 0 (0 for a
+/// superfloppy, the ESP start on a GPT disk), once
+/// mount_boot_disk has run. Used by the panic log to find
+/// the FAT32 reserved area without touching the filesystem.
+pub fn root_volume_start() -> Option<u64> {
+    BOOT_PARTITIONS.lock().first().map(|p| p.1)
+}
+
 /// True when a second-drive ext4 filesystem is mounted at /linux.
 pub fn linux_mounted() -> bool {
     LINUX_FS.lock().is_some()

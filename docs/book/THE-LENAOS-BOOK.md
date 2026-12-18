@@ -638,7 +638,15 @@ and the book does not pretend otherwise.
   and an 8 MiB emergency reserve is held back purely so
   the storage autosave can retry when its buffer cannot
   be reserved. Allocation failure outside those paths
-  still panics and halts. Per-keystroke churn was cut on 18 Dec (cached
+  still panics and halts, but the panic handler now
+  writes a one-sector record — location, message, heap
+  figures — into a reserved sector of the FAT32 volume,
+  with no allocation and no filesystem code in the panic
+  path, and the next boot prints and toasts it before
+  clearing it. There is no timed reboot: a panic during
+  early boot would loop, so the machine halts with the
+  message on screen and the record waiting for the next
+  manual boot. Per-keystroke churn was cut on 18 Dec (cached
   cascade and computed declarations, hook/image sweeps
   skipped while the DOM structure is unchanged, direct
   event dispatch, one layout+render per key press): churn

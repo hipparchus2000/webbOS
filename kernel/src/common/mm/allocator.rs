@@ -126,6 +126,18 @@ pub fn churn() -> (u64, u64, u64) {
     ALLOCATOR.0.lock().churn()
 }
 
+/// (used, total, largest free) without blocking, for the
+/// panic handler: a panic inside the allocator holds the
+/// heap lock, and the halt path must not deadlock on it.
+pub fn try_stats() -> Option<(u64, u64, u64)> {
+    let heap = ALLOCATOR.0.try_lock()?;
+    Some((
+        heap.used() as u64,
+        heap.total() as u64,
+        heap.largest_free() as u64,
+    ))
+}
+
 pub fn live_histogram() -> [(u64, u64); 26] {
     ALLOCATOR.0.lock().live_histogram()
 }

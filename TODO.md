@@ -98,8 +98,17 @@ time.
   8 MiB emergency reserve held from early use, released
   only for a storage-persist (autosave) retry, re-acquired
   on recovery. Serial `oom-test` hogs the heap and checks
-  refusal-not-panic plus recovery. Still open: slice 6
-  (panic log persistence).
+  refusal-not-panic plus recovery. Slice 6 done 18 Dec:
+  panic log persistence. One-sector record (magic, length,
+  FNV checksum, location/message/heap stats) written by
+  the panic handler into the second-to-last FAT32 reserved
+  sector — no allocation, no FAT, try-locked storage/heap
+  so a panic inside either cannot deadlock the halt; next
+  boot prints it, toasts it, clears it. No timed reboot
+  (early-boot panic would loop). Serial `panic-test` +
+  `--panic-log` three-boot QEMU test. OOM programme
+  slices 1-6 complete; remaining acceptance is the
+  10,000-char typing run.
   Allocation failure still panics and halts; slices 1+4
   remove the fragmentation amplifier and the silent autosave
   loss, not the leak or the halt.
