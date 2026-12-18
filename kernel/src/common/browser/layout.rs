@@ -234,6 +234,20 @@ pub struct LayoutBox {
     /// against it (in a vertical writing mode that is the
     /// containing height, not the width).
     pub pct_inline_basis: Option<f32>,
+    /// Containing block's height, when definite, recorded
+    /// by calculate_layout so percentage min/max-height
+    /// can resolve inside container layout (grid-lanes
+    /// fit-tolerance basis) where the containing
+    /// dimensions are not otherwise threaded through.
+    pub pct_block_basis: Option<f32>,
+    /// Containing block's width, when definite and this
+    /// box's inline axis is the containing block's block
+    /// axis (horizontal box in a vertical containing
+    /// block): percentage/stretch max-width resolves
+    /// against it for auto-repeat counting, and the
+    /// containing block's auto height does not make it
+    /// cyclic.
+    pub pct_width_basis: Option<f32>,
     /// Text box whose vertical-align came from an inline
     /// element it was flattened out of (span.super and the
     /// like), as opposed to anonymous text carrying its
@@ -327,6 +341,8 @@ impl LayoutBox {
             suppress_border_paint: false,
             collapsed_orig_border: None,
             pct_inline_basis: None,
+            pct_block_basis: None,
+            pct_width_basis: None,
             text_va_own: false,
             first_line_decls: Vec::new(),
         }
@@ -381,6 +397,8 @@ impl LayoutBox {
         b.float_bottom_left = self.float_bottom_left;
         b.float_bottom_right = self.float_bottom_right;
         b.pct_inline_basis = self.pct_inline_basis;
+        b.pct_block_basis = self.pct_block_basis;
+        b.pct_width_basis = self.pct_width_basis;
         b
     }
     pub fn attr(&self, name: &str) -> Option<&str> {
@@ -6447,6 +6465,14 @@ fn font_normal_lh_factor(styles: &LayoutStyles) -> f32 {
 /// diff but regressed the changes-grid-area-size
 /// 007-012 references, which align vertical-lr mixed
 /// items by the central baseline, so mixed stays central.
+/// Sprint gS retried it for vertical-rl only (the
+/// justify-001 reference aligns vertical-rl mixed items
+/// at alphabetic offsets): no grid test was gained and
+/// flexbox baseline-synthesis-001 regressed, whose
+/// vertical-rl mixed item must align by the central
+/// dominant baseline, so mixed stays central in both
+/// vertical modes and justify-001's reference is treated
+/// as an outdated expectation.
 fn vertical_text_alphabetic(
     styles: &LayoutStyles,
     _text: Option<&str>,
@@ -7799,6 +7825,55 @@ fn min_content_width(b: &LayoutBox, ctx: &Ctx) -> f32 {
     min_content_width_hb(b, None, None, ctx)
 }
 
+/// Min-content border-box height, margins excluded. A
+/// horizontal box's is its height at min-content width;
+/// a vertical box's inline axis is physical Y, so it
+/// is the longest unbreakable inline run (a vertical
+/// item "XXX XX XXX" at 10px Ahem is 30px, not the
+/// 100px unwrapped height its width gives).
+fn min_content_height(b: &LayoutBox, ctx: &Ctx) -> f32 {
+    if !b.styles.is_vertical() {
+        return natural_height_at_width(
+            b, min_content_width(b, ctx), ctx);
+    }
+    fn inline_min(b: &LayoutBox, ctx: &Ctx) -> f32 {
+        if let Some(text) = &b.text {
+            return match b.styles.white_space {
+                WhiteSpace::Nowrap | WhiteSpace::Pre
+                | WhiteSpace::PreWrap => text_width(b, text),
+                _ if b.styles.break_word => text.chars()
+                    .filter(|c| !c.is_whitespace())
+                    .map(|c| text_width(
+                        b, &alloc::string::String::from(c)))
+                    .fold(0.0f32, f32::max),
+                _ => collapse_ws(text)
+                    .split(' ')
+                    .filter(|w| !w.is_empty())
+                    .flat_map(|w| w.split_inclusive('-'))
+                    .filter(|w| !w.is_empty())
+                    .map(|w| text_width(b, w))
+                    .fold(0.0f32, f32::max),
+            };
+        }
+        if b.children.is_empty() {
+            return natural_height(b, natural_width(b, ctx), ctx);
+        }
+        b.children.iter()
+            .filter(|c| !c.is_out_of_flow()
+                && c.box_type != BoxType::None)
+            .map(|c| {
+                if c.is_inline_level() || c.text.is_some() {
+                    inline_min(c, ctx)
+                } else {
+                    min_content_height(c, ctx)
+                        + margin_estimate_v(c, ctx)
+                }
+            })
+            .fold(0.0f32, f32::max)
+    }
+    inline_min(b, ctx) + extras_estimate_h(b, ctx)
+}
+
 fn min_content_width_hb(
     b: &LayoutBox,
     height_basis: Option<f32>,
@@ -8305,23 +8380,39 @@ fn min_content_content_width(
             return natural_content_width_hb(b, height_basis, forced_h, ctx);
         }
         // Block size: block children sum; an inline run can
-        // wrap to a single line's thickness.
+        // wrap to a single line's thickness. The thickness
+        // is the widest atom's min-content width, not just
+        // the strut line-height: an orthogonal inline-block
+        // atom 50px wide in a line-height:0 vertical block
+        // makes the min-content width 50px, not 0
+        // (grid-with-orthogonal-child-within-flexbox).
         let mut total = 0.0f32;
+        let mut run_thick = 0.0f32;
         let mut in_run = false;
         for child in &b.children {
             if child.is_out_of_flow() || child.box_type == BoxType::None {
                 continue;
             }
             if child.is_inline_level() {
-                if !in_run && !is_whitespace_text(child) {
-                    total += b.styles.line_height(ctx);
+                if !is_whitespace_text(child) {
                     in_run = true;
+                    run_thick = run_thick.max(
+                        min_content_width_hb(child, child_basis, None, ctx)
+                            + margin_estimate(child, ctx),
+                    );
                 }
             } else {
-                in_run = false;
+                if in_run {
+                    total += run_thick.max(b.styles.line_height(ctx));
+                    run_thick = 0.0;
+                    in_run = false;
+                }
                 total += min_content_width_hb(child, child_basis, None, ctx)
                     + margin_estimate(child, ctx);
             }
+        }
+        if in_run {
+            total += run_thick.max(b.styles.line_height(ctx));
         }
         if total == 0.0 && b.attr("contenteditable").is_some() {
             return b.styles.line_height(ctx);
@@ -10262,6 +10353,11 @@ fn calculate_layout(
         b.height = 0.0;
         return;
     }
+    b.pct_block_basis = if containing.indefinite_height {
+        None
+    } else {
+        containing.height
+    };
     resolve_edges(b, containing.width, ctx);
     // Scroll extents are recomputed by this layout; a tree
     // reused across a script resize must not keep the wider
@@ -10603,6 +10699,30 @@ fn calculate_layout(
         // is the containing width).
         if intrinsic_ratio(b, ctx).is_some() {
             definite_height = height_from_width(b, b.width, ctx);
+            // A grid/flex container's automatic minimum
+            // height (min-height: auto) is its content
+            // height, so a ratio-derived height below the
+            // content does not shrink the container: the
+            // content wins and align-content distribution
+            // sees the used height, not the ratio height
+            // (grid-lanes-content-distribution-001: width
+            // clamped to 50px by max-width, aspect-ratio 2
+            // gives 25px, but the 100px item makes the
+            // container 100px tall). A plain block keeps
+            // the ratio height and overflows.
+            if b.styles.height.is_none()
+                && b.styles.min_height.as_deref()
+                    .map(|v| v.trim().eq_ignore_ascii_case("auto"))
+                    .unwrap_or(true)
+                && matches!(b.box_type,
+                    BoxType::Grid | BoxType::InlineGrid
+                    | BoxType::Flex | BoxType::InlineFlex)
+            {
+                if let Some(h) = definite_height {
+                    definite_height = Some(
+                        h.max(natural_height_at_width(b, b.width, ctx)));
+                }
+            }
         }
     }
     if definite_height.is_none()
@@ -10793,6 +10913,24 @@ fn calculate_layout(
         // width clamp still applies on its own.
         b.width = clamp_width(b, b.width, containing.width, ctx).max(extras_w(b));
         b.content_width = (b.width - extras_w(b)).max(0.0);
+    }
+    // The joint ratio resolution above resets the
+    // tentative height to the ratio height, so re-apply
+    // the grid/flex automatic-minimum floor (see the
+    // ratio transfer above) at the resolved width.
+    if b.styles.height.is_none()
+        && intrinsic_ratio(b, ctx).is_some()
+        && b.styles.min_height.as_deref()
+            .map(|v| v.trim().eq_ignore_ascii_case("auto"))
+            .unwrap_or(true)
+        && matches!(b.box_type,
+            BoxType::Grid | BoxType::InlineGrid
+            | BoxType::Flex | BoxType::InlineFlex)
+    {
+        if let Some(h) = definite_height {
+            definite_height = Some(
+                h.max(natural_height_at_width(b, b.width, ctx)));
+        }
     }
     // Auto-repeat repetitions cover a definite minimum
     // width floor (percentage min-width resolved against
@@ -11206,6 +11344,30 @@ fn calculate_layout(
     }
     if is_table_box(b) {
         // Table height is a minimum: rows may grow it.
+        height = height.max(content_height + extras_h(b));
+    }
+    if containing.forced_height.is_none()
+        && b.styles.height.is_none()
+        && b.styles.aspect_ratio.is_some()
+        && matches!(b.box_type,
+            BoxType::Grid | BoxType::InlineGrid)
+        && b.styles.min_height.as_deref()
+            .map(|v| v.trim().eq_ignore_ascii_case("auto"))
+            .unwrap_or(true)
+        && b.styles.overflow_y == Overflow::Visible
+    {
+        // Automatic minimum size: a grid container
+        // whose block size comes from aspect-ratio
+        // transfer does not shrink below its content
+        // (two 100px row lanes in a 200px-wide
+        // aspect-ratio:2/1 container make it 200px tall,
+        // not the transferred 100px). An explicit
+        // min-height or non-visible overflow removes the
+        // automatic minimum; max-height still clamps
+        // below. Flex containers are excluded: nested
+        // aspect-ratio flex containers must not inflate
+        // through content min-size feedback
+        // (flex-aspect-ratio-cross-size-002).
         height = height.max(content_height + extras_h(b));
     }
     if b.inline_decorated && definite_height.is_none() {
@@ -14208,6 +14370,9 @@ fn layout_vertical_block(
                     pct_max_only: false,
         };
         let child = &mut b.children[i];
+        if !child_is_vertical {
+            child.pct_width_basis = Some(content_w);
+        }
         child.x = content_x;
         child.y = content_y;
         let child_abs = (abs_pos.0 + content_x, abs_pos.1 + content_y);
@@ -18884,7 +19049,14 @@ fn layout_flex(
             let cross_definite = if row {
                 content_h_def.is_some()
             } else {
-                b.styles.width.is_some()
+                // A forced width (grid stretch, block fill)
+                // is definite even when width itself is
+                // auto: the single line's cross size is
+                // that width, so a percentage-width item
+                // overflowing it does not widen the line
+                // and stretch its siblings to the overflow.
+                b.width_definite
+                    || b.styles.width.is_some()
                     || b.styles.max_width.is_some()
                     || b.styles.min_width.is_some()
             };
@@ -20950,6 +21122,17 @@ impl Track {
     }
 }
 
+
+/// Prepend `shift` implicit tracks before the explicit
+/// grid, cycling the pattern backwards from it.
+fn prepend_implicit(tracks: &mut Vec<Track>, pattern: &[Track], shift: usize) {
+    let mut pre: Vec<Track> = (0..shift)
+        .map(|i| implicit_pattern_track(pattern, i as i32 - shift as i32))
+        .collect();
+    pre.append(tracks);
+    *tracks = pre;
+}
+
 /// Parse a track list, returning the tracks and the named
 /// lines (one entry per line, tracks.len()+1 entries).
 /// `pct_base` is the grid container's content size in this
@@ -20987,10 +21170,24 @@ fn definite_max_content_size(
     } else {
         b.styles.max_height.as_ref()?
     };
-    if raw.contains('%') || sizing_keyword(raw).is_some() {
-        return None;
-    }
-    let v = eval(raw, 0.0, b.styles.font_size, ctx)?;
+    let basis = if width_axis {
+        b.pct_width_basis
+    } else {
+        b.pct_block_basis
+    };
+    let v = match sizing_keyword(raw) {
+        Some(SizingKw::Stretch(_)) => {
+            // max-width: stretch bounds the auto-repeat
+            // count by the containing block size in that
+            // axis, when known.
+            basis?
+        }
+        Some(_) => return None,
+        None if raw.contains('%') => {
+            eval(raw, basis?, b.styles.font_size, ctx)?
+        }
+        None => eval(raw, 0.0, b.styles.font_size, ctx)?,
+    };
     let extras = if width_axis {
         extras_estimate_w(b, ctx)
     } else {
@@ -21406,6 +21603,23 @@ fn grid_tracks(
     grid_tracks_named(raw, b, pct_base, gap, ctx).0
 }
 
+/// The implicit track at signed `offset` from the
+/// explicit grid in a `grid-auto-columns`/`-rows` pattern:
+/// offset 0 is the first implicit track after the
+/// explicit grid (pattern[0]), offset -1 the track
+/// immediately before it (the pattern cycles backwards,
+/// so pattern[last]). With `grid-auto-columns: 2px 3px`
+/// and three implicit tracks before a one-track explicit
+/// grid, they are 3px 2px 3px, and the implicit tracks
+/// after it are 2px 3px regardless of how many explicit
+/// or before-grid tracks precede them.
+fn implicit_pattern_track(pattern: &[Track], offset: i32) -> Track {
+    if pattern.is_empty() {
+        return Track::auto();
+    }
+    pattern[offset.rem_euclid(pattern.len() as i32) as usize]
+}
+
 /// A named area from grid-template-areas: 0-based start
 /// track and span in each axis.
 struct GridArea {
@@ -21580,12 +21794,18 @@ fn parse_grid_line(raw: &Option<String>) -> LineSpec {
 /// or None. `suffix` is "-start"/"-end": a bare area name
 /// resolves to its start line for a start placement and its
 /// end line for an end placement when no line carries the
-/// bare name itself.
+/// bare name itself. A name with an explicit ordinal
+/// (`B -1`, `A-start 2`) counts only lines carrying that
+/// exact name -- the area-boundary lines `B-start`/`B-end`
+/// do not count for `B`, so `B -1` lands on the first
+/// implicit line before the explicit grid (all implicit
+/// lines are assumed to carry the name).
 fn named_line(
     lines: &[Vec<String>],
     name: &str,
     ordinal: i32,
     suffix: &str,
+    bare: bool,
     clamp: bool,
     n_tracks: usize,
 ) -> Option<i32> {
@@ -21599,7 +21819,11 @@ fn named_line(
     // start placement and its -end line for an end
     // placement, ahead of any explicit line carrying the
     // bare name.
-    let mut hits = find(&alloc::format!("{}{}", name, suffix));
+    let mut hits = if bare {
+        find(&alloc::format!("{}{}", name, suffix))
+    } else {
+        Vec::new()
+    };
     if hits.is_empty() {
         hits = find(name);
     }
@@ -21646,7 +21870,7 @@ fn resolve_grid_axis(
     let e = parse_grid_line(end);
     let line_index = |num: Option<i32>, name: &Option<String>, suffix: &str| -> Option<i32> {
         match (num, name) {
-            (Some(n), Some(name)) => named_line(lines, name, n, suffix, clamp, n_tracks),
+            (Some(n), Some(name)) => named_line(lines, name, n, suffix, false, clamp, n_tracks),
             (Some(n), None) => {
                 if n > 0 {
                     Some(n - 1)
@@ -21657,7 +21881,7 @@ fn resolve_grid_axis(
                     Some(n_tracks as i32 + 1 + n)
                 }
             }
-            (None, Some(name)) => named_line(lines, name, 1, suffix, clamp, n_tracks),
+            (None, Some(name)) => named_line(lines, name, 1, suffix, true, clamp, n_tracks),
             (None, None) => None,
         }
     };
@@ -21686,7 +21910,19 @@ fn resolve_grid_axis(
                 // subgridded range.
                 (n_tracks as i32 - from).max(1) as usize
             } else {
-                1
+                // All implicit lines are assumed to carry
+                // the name: counting continues on the
+                // implicit lines past the explicit grid
+                // (or past `from` itself, when that is
+                // already an implicit line). `span B` from
+                // line 1 of a 3-track grid with no B line
+                // ends at the first implicit line, line 5;
+                // `span A-start 2` from the last explicit
+                // line ends two implicit lines later.
+                let first_implicit = (from + 1).max(n_tracks as i32 + 1);
+                let end = first_implicit
+                    + (count - after.len() - 1) as i32;
+                (end - from).max(1) as usize
             }
         } else {
             let before: Vec<i32> = hits.into_iter().filter(|&i| i < from).collect();
@@ -21695,7 +21931,14 @@ fn resolve_grid_axis(
             } else if clamp {
                 from.max(1) as usize
             } else {
-                1
+                // Counting backwards continues on the
+                // implicit lines before the explicit grid
+                // (or before `from` itself, when that is
+                // already an implicit line).
+                let first_implicit = (from - 1).min(-1);
+                let start = first_implicit
+                    - (count - before.len() - 1) as i32;
+                (from - start).max(1) as usize
             }
         }
     };
@@ -22329,10 +22572,8 @@ fn grid_intrinsic_width_inh(
         // with the row (block) gap. The logical column
         // tracks give each item its inline-axis (physical
         // height) basis for percentage/aspect transfer.
-        for _ in 0..row_shift {
-            rows.insert(0, implicit_rows0.first().copied()
-                .unwrap_or(Track::auto()));
-        }
+        let explicit_rows = rows.len();
+        prepend_implicit(&mut rows, &implicit_rows0, row_shift);
         let need_rows = placed.iter().zip(&specs)
             .map(|(&(r, _), s)| r + s.row_span).max().unwrap_or(0)
             .max(rows.len());
@@ -22340,8 +22581,9 @@ fn grid_intrinsic_width_inh(
             b.styles.grid_auto_rows.as_deref(), b, None, 0.0, ctx);
         while rows.len() < need_rows {
             let idx = rows.len();
-            rows.push(implicit_r.get(idx % implicit_r.len().max(1))
-                .copied().unwrap_or(Track::auto()));
+            rows.push(implicit_pattern_track(
+                &implicit_r,
+                idx as i32 - (row_shift + explicit_rows) as i32));
         }
         let gap = if b.styles.row_gap.is_some() {
             gap_value(&b.styles.row_gap, b, 0.0, ctx)
@@ -22445,12 +22687,10 @@ fn grid_intrinsic_width_inh(
         }
         return total + gap * (live.saturating_sub(1)) as f32;
     }
-    for _ in 0..col_shift {
-        cols.insert(0, implicit_cols0.first().copied().unwrap_or(Track::auto()));
-    }
-    for _ in 0..row_shift {
-        rows.insert(0, implicit_rows0.first().copied().unwrap_or(Track::auto()));
-    }
+    let explicit_cols = cols.len();
+    let explicit_rows = rows.len();
+    prepend_implicit(&mut cols, &implicit_cols0, col_shift);
+    prepend_implicit(&mut rows, &implicit_rows0, row_shift);
     // Axis (summed, physical X) and cross (physical Y)
     // placement per item.
     let placed_axis: Vec<usize> = placed.iter()
@@ -22469,10 +22709,15 @@ fn grid_intrinsic_width_inh(
     let need_axis = placed_axis.iter().zip(&span_axis)
         .map(|(&a, &sp)| a + sp).max().unwrap_or(0).max(axis_tracks.len());
     let implicit_axis = if vertical { &implicit_rows0 } else { &implicit_cols0 };
+    let axis_explicit_end = if vertical {
+        row_shift + explicit_rows
+    } else {
+        col_shift + explicit_cols
+    };
     while axis_tracks.len() < need_axis {
         let idx = axis_tracks.len();
-        axis_tracks.push(implicit_axis.get(idx % implicit_axis.len().max(1)).copied()
-            .unwrap_or(Track::auto()));
+        axis_tracks.push(implicit_pattern_track(
+            implicit_axis, idx as i32 - axis_explicit_end as i32));
     }
     // Implicit cross tracks too: an item in an implicit
     // auto row of a definite-height container is measured
@@ -22483,10 +22728,15 @@ fn grid_intrinsic_width_inh(
     let need_cross = placed_cross.iter().zip(&span_cross)
         .map(|(&a, &sp)| a + sp).max().unwrap_or(0).max(cross_tracks.len());
     let implicit_cross = if vertical { &implicit_cols0 } else { &implicit_rows0 };
+    let cross_explicit_end = if vertical {
+        col_shift + explicit_cols
+    } else {
+        row_shift + explicit_rows
+    };
     while cross_tracks.len() < need_cross {
         let idx = cross_tracks.len();
-        cross_tracks.push(implicit_cross.get(idx % implicit_cross.len().max(1)).copied()
-            .unwrap_or(Track::auto()));
+        cross_tracks.push(implicit_pattern_track(
+            implicit_cross, idx as i32 - cross_explicit_end as i32));
     }
     let gap = if vertical {
         if b.styles.row_gap.is_some() {
@@ -22955,25 +23205,25 @@ fn grid_natural_height_inh(
         } else {
             (implicit_log_cols, implicit_log_rows, col_shift, row_shift)
         };
-    for _ in 0..phys_col_shift {
-        cols.insert(0, implicit_cols.first().copied().unwrap_or(Track::auto()));
-    }
-    for _ in 0..phys_row_shift {
-        rows.insert(0, implicit_rows.first().copied().unwrap_or(Track::auto()));
-    }
+    let explicit_phys_cols = cols.len();
+    let explicit_phys_rows = rows.len();
+    prepend_implicit(&mut cols, &implicit_cols, phys_col_shift);
+    prepend_implicit(&mut rows, &implicit_rows, phys_row_shift);
     let need_cols = placed.iter().zip(&span_c)
         .map(|(&(_, c), &sp)| c + sp).max().unwrap_or(0).max(cols.len());
     while cols.len() < need_cols {
         let idx = cols.len();
-        cols.push(implicit_cols.get(idx % implicit_cols.len().max(1))
-            .copied().unwrap_or(Track::auto()));
+        cols.push(implicit_pattern_track(
+            &implicit_cols,
+            idx as i32 - (phys_col_shift + explicit_phys_cols) as i32));
     }
     let need_rows = placed.iter().zip(&span_r)
         .map(|(&(r, _), &sp)| r + sp).max().unwrap_or(0).max(rows.len());
     while rows.len() < need_rows {
         let idx = rows.len();
-        rows.push(implicit_rows.get(idx % implicit_rows.len().max(1))
-            .copied().unwrap_or(Track::auto()));
+        rows.push(implicit_pattern_track(
+            &implicit_rows,
+            idx as i32 - (phys_row_shift + explicit_phys_rows) as i32));
     }
     // Subgrid items contribute per parent track in both
     // physical axes (max- and min-content variants for
@@ -23835,14 +24085,8 @@ fn layout_grid(
     let (placed_logical, row_shift, col_shift) = grid_place(&specs, flow_column,
         b.styles.grid_auto_flow_dense, cross_explicit, cross_hint);
     // Implicit tracks before the explicit grid.
-    for _ in 0..col_shift {
-        logical_cols.insert(0, implicit_logical_cols.first().copied()
-            .unwrap_or(Track::auto()));
-    }
-    for _ in 0..row_shift {
-        logical_rows.insert(0, implicit_logical_rows.first().copied()
-            .unwrap_or(Track::auto()));
-    }
+    prepend_implicit(&mut logical_cols, &implicit_logical_cols, col_shift);
+    prepend_implicit(&mut logical_rows, &implicit_logical_rows, row_shift);
     // Physical placement (pos, row, col, row_span, col_span):
     // vertical writing transposes the logical grid.
     let placement: Vec<(usize, usize, usize, usize, usize)> = placed_logical.iter()
@@ -23906,14 +24150,20 @@ fn layout_grid(
             }
         }
     }
+    // The pattern anchors at the explicit grid's end:
+    // the first implicit track after it takes the first
+    // pattern value however many explicit/implicit-before
+    // tracks precede it.
+    let explicit_end_cols = if vertical {
+        row_shift + explicit_logical_rows
+    } else {
+        col_shift + explicit_logical_cols
+    };
     while tracks.len() < need_cols {
         let idx = tracks.len();
-        tracks.push(
-            implicit_col_tracks
-                .get(idx % implicit_col_tracks.len().max(1))
-                .copied()
-                .unwrap_or(Track::auto()),
-        );
+        tracks.push(implicit_pattern_track(
+            &implicit_col_tracks,
+            idx as i32 - explicit_end_cols as i32));
     }
     let ncols = tracks.len();
     // Explicit tracks exist even when no item lands in them:
@@ -24144,16 +24394,74 @@ fn layout_grid(
                             for &(pos2, r2, _, rs2, _) in &placement {
                                 if r2 == r && rs2 == 1 && pos2 != pos {
                                     let sib = &b.children[items[pos2]];
-                                    let h = definite_height_value(
-                                        sib, content_h_def, ctx)
-                                        .unwrap_or_else(|| {
-                                            natural_height(
-                                                sib,
-                                                natural_width(sib, ctx),
-                                                ctx)
-                                        });
+                                    // A percentage height resolves
+                                    // against the row, not the
+                                    // container: estimating the
+                                    // row from a sibling's
+                                    // height:100% against the
+                                    // container height would make
+                                    // the row the whole container
+                                    // (an img at height:100% in
+                                    // one of three auto rows
+                                    // contributing a 400px-tall
+                                    // ratio width). Use its
+                                    // intrinsic height instead.
+                                    let h = if sib.styles.height
+                                        .as_deref()
+                                        .map(|v| v.contains('%'))
+                                        .unwrap_or(false)
+                                    {
+                                        natural_height(
+                                            sib,
+                                            natural_width(sib, ctx),
+                                            ctx)
+                                    } else {
+                                        definite_height_value(
+                                            sib, content_h_def, ctx)
+                                            .unwrap_or_else(|| {
+                                                natural_height(
+                                                    sib,
+                                                    natural_width(sib, ctx),
+                                                    ctx)
+                                            })
+                                    };
                                     est = est.max(h
                                         + margin_estimate_v(sib, ctx));
+                                }
+                            }
+                            // A fit-content/fixed-maximum row
+                            // caps the estimate at its
+                            // argument/maximum (a vertical
+                            // item in a fit-content(40px)
+                            // row wraps at 40px, contributing
+                            // two columns' width, not one
+                            // unwrapped column at the
+                            // container height), and seeds it
+                            // when no sibling sizes the row.
+                            if subtree_is_orthogonal(child, vertical) {
+                                let row_track = if r < row_tracks.len() {
+                                    Some(row_tracks[r])
+                                } else if implicit_row_tracks.is_empty() {
+                                    None
+                                } else {
+                                    Some(implicit_row_tracks[
+                                        (r - row_tracks.len())
+                                            % implicit_row_tracks.len()])
+                                };
+                                if let Some(t) = row_track {
+                                    let cap = match t.kind {
+                                        TrackKind::Fixed(v) if t.growth => v,
+                                        _ => t.max,
+                                    };
+                                    if cap.is_finite() && cap < f32::MAX {
+                                        let own = natural_height(
+                                            child,
+                                            natural_width(child, ctx),
+                                            ctx);
+                                        est = est.max(cap.min(own));
+                                        est = est.min(cap.max(
+                                            extras_estimate_h(child, ctx)));
+                                    }
                                 }
                             }
                             if est > 0.0 {
@@ -24235,113 +24543,266 @@ fn layout_grid(
             }
         }
     }
-    // Spanning items distribute any width deficit over the
-    // content-sized tracks they span. Subgrid items already
+    // Spanning items, in two phases over all spanners
+    // (CSS Grid track sizing: intrinsic sizes resolve
+    // before maximize). Phase A distributes each
+    // spanner's minimum contribution (its specified
+    // minimum size, or its automatic minimum size) to
+    // the spanned tracks with an intrinsic minimum, and
+    // its min-content contribution to min-content
+    // tracks, raising their base sizes. Phase B
+    // distributes the max-content deficit as growth
+    // limits, in priority order -- fixed-maximum
+    // growth tracks, then max-content tracks, then
+    // fit-content/auto tracks -- and the maximize step
+    // below grows the bases toward those limits with
+    // the container's free space. (fit-content(40px)
+    // beside max-content, spanned by a 30px-min /
+    // 100px-max item in a 100px container: bases 12.5px
+    // each from the minimum contribution, the
+    // max-content track takes the whole max-content
+    // deficit as its growth limit, and maximize gives
+    // it the free space: 12.5px / 82.5px. fit-content
+    // beside minmax(0px, auto) with a 55px specified
+    // minimum: the fit-content base is 50px, growth
+    // limits share the remaining deficit equally, and
+    // stretch gives the auto track the leftover:
+    // 67.5px / 27.5px.) Subgrid items already
     // contributed per track above.
-    for (pi, &(pos, r, c, rs, cs)) in placement.iter().enumerate() {
-        if cs <= 1 || subgrid_col_contribs[pi].is_some() {
+    // Base sizes phase A / max-content distribution
+    // establish: the shrink step below does not shrink
+    // a spanned track below its base (max-content
+    // beside fit-content(110px) overflows a 100px
+    // container at 92.5px / 12.5px, it does not shrink
+    // equally to fit).
+    let mut spanning_base = vec![0.0f32; ncols];
+    let spanners: Vec<usize> = placement.iter().enumerate()
+        .filter(|(pi, &(_, _, _, _, cs))| {
+            cs > 1 && subgrid_col_contribs[*pi].is_none()
+        })
+        .map(|(pi, _)| pi)
+        .collect();
+    for &pi in &spanners {
+        let (pos, r, c, rs, cs) = placement[pi];
+        let child = &b.children[items[pos]];
+        let autos: Vec<usize> = (c..c + cs)
+            .filter(|&ci| matches!(tracks[ci].kind, TrackKind::Auto))
+            .collect();
+        if autos.is_empty() {
             continue;
         }
+        let have: f32 = col_w[c..c + cs].iter().sum::<f32>()
+            + col_gap * (cs - 1) as f32;
+        let min_content_need = min_content_width_hb(
+            child, row_basis_of(r, rs), None, ctx)
+            + margin_estimate(child, ctx);
+        let has_min_content_track = autos.iter().any(|&ci| {
+            tracks[ci].sizing_min_content
+                || tracks[ci].min_is_min_content
+        });
+        let contribution = if has_min_content_track
+            || child.styles.min_width.as_deref()
+                .map(|v| v.contains('%')).unwrap_or(false)
+        {
+            // A percentage minimum against an intrinsic
+            // track is cyclic: the minimum contribution
+            // is the min-content contribution, not the
+            // percentage resolved against the container.
+            min_content_need
+        } else if let Some(v) = child.styles.min_width.as_ref()
+            .and_then(|v| {
+                let low = v.trim().to_ascii_lowercase();
+                if low == "max-content" {
+                    Some(natural_width_hb(
+                        child, row_basis_of(r, rs), None, ctx))
+                } else if low == "min-content" {
+                    Some(min_content_need
+                        - margin_estimate(child, ctx))
+                } else {
+                    eval(v, content_w, child.styles.font_size, ctx)
+                        .map(|x| if child.styles.box_sizing_border {
+                            x
+                        } else {
+                            x + extras_estimate_w(child, ctx)
+                        })
+                }
+            })
+        {
+            v + margin_estimate(child, ctx)
+        } else {
+            min_content_need
+        };
+        if contribution <= have {
+            continue;
+        }
+        let targets: Vec<usize> = autos.iter().copied()
+            .filter(|&ci| {
+                tracks[ci].min_content
+                    || tracks[ci].sizing_min_content
+                    || tracks[ci].min_is_min_content
+            })
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        // A min-content track's cap is its share of the
+        // min-content contribution over all the intrinsic
+        // tracks spanned (minmax(0px, min-content) beside
+        // a 5px track, spanned by a 40px-min-content
+        // item, is a 35px track; beside a max-content
+        // track too, 17.5px), not the whole deficit when
+        // it is the only intrinsic-minimum target.
+        let min_share = (min_content_need - have).max(0.0)
+            / autos.len().max(1) as f32;
+        let share = (contribution - have)
+            / targets.len() as f32;
+        for &ci in &targets {
+            let cap = if tracks[ci].sizing_min_content {
+                col_w[ci] + min_share
+            } else {
+                tracks[ci].max.max(col_w[ci])
+            };
+            let grown = (col_w[ci] + share).min(cap);
+            if grown > col_w[ci] {
+                fixed_total += grown - col_w[ci];
+                col_w[ci] = grown;
+            }
+            // A percentage size/min/max against the
+            // intrinsic track is cyclic: the track can
+            // still shrink below the contribution in a
+            // definite container, the percentage then
+            // resolving against the shrunk area.
+            if !child.styles.width.as_deref()
+                .map(|v| v.contains('%')).unwrap_or(false)
+                && !child.styles.min_width.as_deref()
+                    .map(|v| v.contains('%')).unwrap_or(false)
+                && !child.styles.max_width.as_deref()
+                    .map(|v| v.contains('%')).unwrap_or(false)
+            {
+                spanning_base[ci] =
+                    spanning_base[ci].max(col_w[ci]);
+            }
+        }
+    }
+    for &pi in &spanners {
+        let (pos, r, c, rs, cs) = placement[pi];
         let child = &b.children[items[pos]];
         let need = natural_width_hb(child, row_basis_of(r, rs), None, ctx)
             + margin_estimate(child, ctx);
         let have: f32 = col_w[c..c + cs].iter().sum::<f32>()
             + col_gap * (cs - 1) as f32;
-        if need > have {
-            let autos: Vec<usize> = (c..c + cs)
-                .filter(|&ci| matches!(tracks[ci].kind, TrackKind::Auto))
-                .collect();
-            // Water-fill the deficit, respecting each
-            // track's growth limit. A min-content track's
-            // limit is its share of the item's min-content
-            // contribution (the deficit divided over the
-            // intrinsic tracks spanned: minmax(0,
-            // min-content) beside a 5px track, spanned by
-            // a 40px-min-content item, is a 35px track;
-            // beside a max-content track too, 17.5px).
-            // Other intrinsic tracks stop at their
-            // maximum, and record a growth limit from the
-            // item's max-content contribution so the
-            // maximize step below can grow them equally
-            // with free space (fit-content + auto spanned
-            // by a 90px item in a 100px container with a
-            // 5px track: 47.5px each, not 42.5 + stretch).
-            let min_need = min_content_width_hb(
-                child, row_basis_of(r, rs), None, ctx)
-                + margin_estimate(child, ctx);
-            let min_share = (min_need - have).max(0.0)
-                / autos.len().max(1) as f32;
-            let caps: Vec<f32> = autos.iter().map(|&ci| {
-                if tracks[ci].sizing_min_content && tracks[ci].growth {
-                    col_w[ci] + min_share
-                } else if tracks[ci].sizing_min_content {
-                    // A bare min-content track is already
-                    // at its limit; a spanning item does
-                    // not grow it past the single-span
-                    // min-content contributions.
-                    col_w[ci]
-                } else {
-                    tracks[ci].max
-                }
-            }).collect();
-            let sizing_caps: f32 = autos.iter().enumerate()
-                .filter(|(_, &ci)| tracks[ci].sizing_min_content)
-                .map(|(k, _)| caps[k]).sum();
-            for &ci in &autos {
-                let growth_cap = if tracks[ci].sizing_min_content
-                    && tracks[ci].growth
-                {
-                    col_w[ci] + min_share
-                } else if matches!(b.styles.justify_content,
-                    Justify::Stretch | Justify::FlexStart)
-                {
-                    (need - (have - col_w[ci]) - sizing_caps)
-                        .min(tracks[ci].max)
-                } else {
-                    // justify-content: start and friends do
-                    // not maximize intrinsic tracks past
-                    // their share of the spanning item's
-                    // contribution (fit-content(40px) x2
-                    // spanned by a 70px item in a 100px
-                    // container stays 32.5px each).
-                    (col_w[ci] + (need - have).max(0.0)
-                        / autos.len().max(1) as f32)
-                        .min(tracks[ci].max)
-                };
-                if growth_cap > col_w[ci] + 0.01 {
-                    // col_growth_limit starts at MAX for
-                    // non-growth tracks; the spanning cap
-                    // replaces that, it does not max with it.
-                    col_growth_limit[ci] =
-                        if col_growth_limit[ci] == f32::MAX {
-                            growth_cap
-                        } else {
-                            col_growth_limit[ci].max(growth_cap)
-                        };
-                    tracks[ci].growth = true;
-                }
+        if need <= have {
+            continue;
+        }
+        let autos: Vec<usize> = (c..c + cs)
+            .filter(|&ci| matches!(tracks[ci].kind, TrackKind::Auto))
+            .collect();
+        // Growth-limit targets in priority order.
+        let mut groups: Vec<Vec<usize>> = vec![Vec::new(), Vec::new(), Vec::new()];
+        for ci in c..c + cs {
+            let t = &tracks[ci];
+            if t.sizing_min_content {
+                continue;
             }
-            let mut remaining = need - have;
+            match t.kind {
+                TrackKind::Fixed(_) if t.growth => groups[0].push(ci),
+                TrackKind::Auto if !t.stretchable
+                    && t.max == f32::MAX => groups[1].push(ci),
+                TrackKind::Auto => groups[2].push(ci),
+                _ => {}
+            }
+        }
+        let mut deficit = need - have;
+        let mut caps: Vec<(usize, f32)> = Vec::new();
+        for group in &groups {
+            if deficit <= 0.01 {
+                for &ci in group {
+                    caps.push((ci, col_w[ci]));
+                }
+                continue;
+            }
+            let mut inc = vec![0.0f32; group.len()];
+            let mut remaining = deficit;
             loop {
-                let open: Vec<usize> = autos.iter().enumerate()
-                    .filter(|(k, &ci)| col_w[ci] < caps[*k] - 0.01)
-                    .map(|(_, &ci)| ci).collect();
+                let open: Vec<usize> = group.iter().enumerate()
+                    .filter(|(k, &ci)| {
+                        col_w[ci] + inc[*k]
+                            < tracks[ci].max.max(col_w[ci]) - 0.01
+                            && match tracks[ci].kind {
+                                TrackKind::Fixed(v) => {
+                                    col_w[ci] + inc[*k] < v - 0.01
+                                }
+                                _ => true,
+                            }
+                    })
+                    .map(|(k, _)| k)
+                    .collect();
                 if open.is_empty() || remaining <= 0.01 {
                     break;
                 }
-                let extra = remaining / open.len() as f32;
+                let per = remaining / open.len() as f32;
                 let mut used = 0.0f32;
-                for ci in open {
-                    let k = autos.iter().position(|&x| x == ci).unwrap();
-                    let grown = (col_w[ci] + extra).min(caps[k]);
-                    used += grown - col_w[ci];
-                    fixed_total += grown - col_w[ci];
-                    col_w[ci] = grown;
+                for k in open {
+                    let ci = group[k];
+                    let cap = match tracks[ci].kind {
+                        TrackKind::Fixed(v) => v.max(col_w[ci]),
+                        _ => tracks[ci].max.max(col_w[ci]),
+                    };
+                    let grown = (col_w[ci] + inc[k] + per).min(cap);
+                    used += grown - col_w[ci] - inc[k];
+                    inc[k] = grown - col_w[ci];
                 }
                 remaining -= used;
                 if used <= 0.01 {
                     break;
                 }
+            }
+            deficit = remaining;
+            for (k, &ci) in group.iter().enumerate() {
+                caps.push((ci, col_w[ci] + inc[k]));
+            }
+        }
+        // Min-content tracks freeze at their phase-A
+        // base.
+        for &ci in &autos {
+            if tracks[ci].sizing_min_content {
+                caps.push((ci, col_w[ci]));
+            }
+        }
+        for (ci, cap) in caps {
+            // A max-content track bases at its share of
+            // the max-content contribution outright (it
+            // can overflow the container: max-content
+            // beside fit-content(110px) under two
+            // spanners is 92.5px / 12.5px in a 100px
+            // container), unlike fit-content/auto tracks,
+            // whose share is a growth limit maximize
+            // grows toward with the free space available.
+            if matches!(tracks[ci].kind, TrackKind::Auto)
+                && !tracks[ci].stretchable
+                && !tracks[ci].sizing_min_content
+                && tracks[ci].max == f32::MAX
+                && cap > col_w[ci]
+            {
+                fixed_total += cap - col_w[ci];
+                col_w[ci] = cap;
+                spanning_base[ci] = spanning_base[ci].max(cap);
+            }
+            if cap > col_w[ci] + 0.01 || tracks[ci].sizing_min_content {
+                col_growth_limit[ci] =
+                    if col_growth_limit[ci] == f32::MAX {
+                        cap
+                    } else {
+                        col_growth_limit[ci].max(cap)
+                    };
+                tracks[ci].growth = true;
+            } else if col_growth_limit[ci] == f32::MAX {
+                // No share of this spanner's deficit: the
+                // track does not grow in maximize for it,
+                // unless an earlier spanner or its own
+                // content already recorded a limit.
+                col_growth_limit[ci] = cap;
+                tracks[ci].growth = true;
             }
         }
     }
@@ -24505,7 +24966,7 @@ fn layout_grid(
             .map(|(i, _)| i).collect();
         let mut excess = fixed_total - content_w;
         let floors: Vec<f32> = autos.iter().map(|&ci| {
-            let mut floor = tracks[ci].min;
+            let mut floor = tracks[ci].min.max(spanning_base[ci]);
             // A spanning item floors each auto track it
             // spans at its min-content contribution minus
             // the other spanned tracks, unless its
@@ -24586,16 +25047,65 @@ fn layout_grid(
                             for &(pos2, r2, _, rs2, _) in &placement {
                                 if r2 == r && rs2 == 1 && pos2 != pos {
                                     let sib = &b.children[items[pos2]];
-                                    let h = definite_height_value(
-                                        sib, content_h_def, ctx)
-                                        .unwrap_or_else(|| {
-                                            natural_height(
-                                                sib,
-                                                natural_width(sib, ctx),
-                                                ctx)
-                                        });
+                                    // Percentage height resolves
+                                    // against the row, not the
+                                    // container (see base pass).
+                                    let h = if sib.styles.height
+                                        .as_deref()
+                                        .map(|v| v.contains('%'))
+                                        .unwrap_or(false)
+                                    {
+                                        natural_height(
+                                            sib,
+                                            natural_width(sib, ctx),
+                                            ctx)
+                                    } else {
+                                        definite_height_value(
+                                            sib, content_h_def, ctx)
+                                            .unwrap_or_else(|| {
+                                                natural_height(
+                                                    sib,
+                                                    natural_width(sib, ctx),
+                                                    ctx)
+                                            })
+                                    };
                                     est = est.max(h
                                         + margin_estimate_v(sib, ctx));
+                                }
+                            }
+                            // A fit-content/fixed-maximum row
+                            // caps the estimate at its
+                            // argument/maximum (a vertical
+                            // item in a fit-content(40px)
+                            // row wraps at 40px, contributing
+                            // two columns' width, not one
+                            // unwrapped column at the
+                            // container height), and seeds it
+                            // when no sibling sizes the row.
+                            if subtree_is_orthogonal(child, vertical) {
+                                let row_track = if r < row_tracks.len() {
+                                    Some(row_tracks[r])
+                                } else if implicit_row_tracks.is_empty() {
+                                    None
+                                } else {
+                                    Some(implicit_row_tracks[
+                                        (r - row_tracks.len())
+                                            % implicit_row_tracks.len()])
+                                };
+                                if let Some(t) = row_track {
+                                    let cap = match t.kind {
+                                        TrackKind::Fixed(v) if t.growth => v,
+                                        _ => t.max,
+                                    };
+                                    if cap.is_finite() && cap < f32::MAX {
+                                        let own = natural_height(
+                                            child,
+                                            natural_width(child, ctx),
+                                            ctx);
+                                        est = est.max(cap.min(own));
+                                        est = est.min(cap.max(
+                                            extras_estimate_h(child, ctx)));
+                                    }
                                 }
                             }
                             if est > 0.0 {
@@ -24884,7 +25394,7 @@ fn layout_grid(
     // unset). A fixed track is exactly its size — taller
     // content overflows it rather than growing it. An empty
     // repeat(auto-fit) track collapses to zero.
-    let eff_row_tracks: Vec<Track> = (0..nrows)
+    let mut eff_row_tracks: Vec<Track> = (0..nrows)
         .map(|ri| {
             if ri < row_tracks.len() {
                 row_tracks[ri]
@@ -24923,9 +25433,8 @@ fn layout_grid(
             for &(pos, r, _, rs, _) in &placement {
                 if r == ri && rs == 1 {
                     let child = &b.children[items[pos]];
-                    let w = min_content_width(child, ctx);
                     let h = definite_height_value(child, None, ctx)
-                        .unwrap_or_else(|| natural_height_at_width(child, w, ctx));
+                        .unwrap_or_else(|| min_content_height(child, ctx));
                     cap = cap.max(h + margin_estimate_v(child, ctx));
                 }
             }
@@ -25029,49 +25538,209 @@ fn layout_grid(
             }
         }
     }
-    // Spanning items distribute any height deficit over the
-    // auto rows they span. Subgrid items already contributed
-    // per track above.
-    for (pi, &(pos, r, _, rs, _)) in placement.iter().enumerate() {
-        if rs <= 1 || subgrid_row_contribs[pi].is_some() {
+    // Spanning items over rows, in the same two phases
+    // as columns above: minimum/min-content
+    // contribution to intrinsic-minimum rows' bases,
+    // then the max-content deficit as growth limits in
+    // priority order (fixed-maximum, max-content, then
+    // fit-content/auto), which maximize grows toward
+    // with a definite container height. With an
+    // indefinite height the growth share bases the row
+    // outright, as a max-content row's share does.
+    // Subgrid items already contributed per track above.
+    let row_spanners: Vec<usize> = placement.iter().enumerate()
+        .filter(|(pi, &(_, _, _, rs, _))| {
+            rs > 1 && subgrid_row_contribs[*pi].is_none()
+        })
+        .map(|(pi, _)| pi)
+        .collect();
+    for &pi in &row_spanners {
+        let (pos, r, _, rs, _) = placement[pi];
+        let child = &b.children[items[pos]];
+        let autos: Vec<usize> = (r..r + rs)
+            .filter(|&ri| matches!(eff_row_tracks[ri].kind, TrackKind::Auto)
+                && !(eff_row_tracks[ri].collapse_empty && !row_occupied[ri]))
+            .collect();
+        if autos.is_empty() {
             continue;
         }
+        let have: f32 = row_h[r..r + rs].iter().sum::<f32>()
+            + row_gap * (rs - 1) as f32;
+        let min_content_need = min_content_height(child, ctx)
+            + margin_estimate_v(child, ctx);
+        let has_min_content_track = autos.iter().any(|&ri| {
+            eff_row_tracks[ri].sizing_min_content
+                || eff_row_tracks[ri].min_is_min_content
+        });
+        let contribution = if has_min_content_track
+            || child.styles.min_height.as_deref()
+                .map(|v| v.contains('%')).unwrap_or(false)
+        {
+            min_content_need
+        } else if let Some(v) = child.styles.min_height.as_ref()
+            .and_then(|v| {
+                let low = v.trim().to_ascii_lowercase();
+                if low == "max-content" {
+                    Some(child.height)
+                } else if low == "min-content" {
+                    Some(min_content_need
+                        - margin_estimate_v(child, ctx))
+                } else {
+                    eval(v, content_h_def.unwrap_or(0.0),
+                        child.styles.font_size, ctx)
+                        .map(|x| if child.styles.box_sizing_border {
+                            x
+                        } else {
+                            x + extras_estimate_h(child, ctx)
+                        })
+                }
+            })
+        {
+            v + margin_estimate_v(child, ctx)
+        } else if child.styles.is_vertical() {
+            min_content_need
+        } else {
+            // A horizontal item's automatic minimum
+            // block size is its content height at its
+            // used inline size, not its height at
+            // min-content width (a subgrid card spanning
+            // three auto rows bases them from its height
+            // at the column width).
+            child.height + margin_estimate_v(child, ctx)
+        };
+        if contribution <= have {
+            continue;
+        }
+        let targets: Vec<usize> = autos.iter().copied()
+            .filter(|&ri| {
+                eff_row_tracks[ri].min_content
+                    || eff_row_tracks[ri].sizing_min_content
+                    || eff_row_tracks[ri].min_is_min_content
+            })
+            .collect();
+        if targets.is_empty() {
+            continue;
+        }
+        let min_share = (min_content_need - have).max(0.0)
+            / autos.len().max(1) as f32;
+        let share = (contribution - have)
+            / targets.len() as f32;
+        for &ri in &targets {
+            let cap = if eff_row_tracks[ri].sizing_min_content {
+                row_h[ri] + min_share
+            } else {
+                eff_row_tracks[ri].max.max(row_h[ri])
+            };
+            let grown = (row_h[ri] + share).min(cap);
+            if grown > row_h[ri] {
+                row_h[ri] = grown;
+            }
+        }
+    }
+    for &pi in &row_spanners {
+        let (pos, r, _, rs, _) = placement[pi];
         let child = &b.children[items[pos]];
         let need = child.height + child.margin.vertical();
         let have: f32 = row_h[r..r + rs].iter().sum::<f32>()
             + row_gap * (rs - 1) as f32;
-        if need > have {
-            let autos: Vec<usize> = (r..r + rs)
-                .filter(|&ri| matches!(eff_row_tracks[ri].kind, TrackKind::Auto)
-                    && !(eff_row_tracks[ri].collapse_empty && !row_occupied[ri]))
-                .collect();
-            let caps: Vec<f32> = autos.iter().map(|&ri| {
-                if eff_row_tracks[ri].sizing_min_content {
-                    row_h[ri]
-                } else {
-                    eff_row_tracks[ri].max
+        if need <= have {
+            continue;
+        }
+        let autos: Vec<usize> = (r..r + rs)
+            .filter(|&ri| matches!(eff_row_tracks[ri].kind, TrackKind::Auto)
+                && !(eff_row_tracks[ri].collapse_empty && !row_occupied[ri]))
+            .collect();
+        let mut groups: Vec<Vec<usize>> =
+            vec![Vec::new(), Vec::new(), Vec::new()];
+        for ri in r..r + rs {
+            let t = &eff_row_tracks[ri];
+            if t.sizing_min_content
+                || (t.collapse_empty && !row_occupied[ri])
+            {
+                continue;
+            }
+            match t.kind {
+                TrackKind::Fixed(_) if t.growth => groups[0].push(ri),
+                TrackKind::Auto if !t.stretchable
+                    && t.max == f32::MAX => groups[1].push(ri),
+                TrackKind::Auto => groups[2].push(ri),
+                _ => {}
+            }
+        }
+        let mut deficit = need - have;
+        let mut caps: Vec<(usize, f32)> = Vec::new();
+        for group in &groups {
+            if deficit <= 0.01 {
+                for &ri in group {
+                    caps.push((ri, row_h[ri]));
                 }
-            }).collect();
-            let mut remaining = need - have;
+                continue;
+            }
+            let mut inc = vec![0.0f32; group.len()];
+            let mut remaining = deficit;
             loop {
-                let open: Vec<usize> = autos.iter().enumerate()
-                    .filter(|(k, &ri)| row_h[ri] < caps[*k] - 0.01)
-                    .map(|(_, &ri)| ri).collect();
+                let open: Vec<usize> = group.iter().enumerate()
+                    .filter(|(k, &ri)| {
+                        let cap = match eff_row_tracks[ri].kind {
+                            TrackKind::Fixed(v) => v.max(row_h[ri]),
+                            _ => eff_row_tracks[ri].max.max(row_h[ri]),
+                        };
+                        row_h[ri] + inc[*k] < cap - 0.01
+                    })
+                    .map(|(k, _)| k)
+                    .collect();
                 if open.is_empty() || remaining <= 0.01 {
                     break;
                 }
-                let extra = remaining / open.len() as f32;
+                let per = remaining / open.len() as f32;
                 let mut used = 0.0f32;
-                for ri in open {
-                    let k = autos.iter().position(|&x| x == ri).unwrap();
-                    let grown = (row_h[ri] + extra).min(caps[k]);
-                    used += grown - row_h[ri];
-                    row_h[ri] = grown;
+                for k in open {
+                    let ri = group[k];
+                    let cap = match eff_row_tracks[ri].kind {
+                        TrackKind::Fixed(v) => v.max(row_h[ri]),
+                        _ => eff_row_tracks[ri].max.max(row_h[ri]),
+                    };
+                    let grown = (row_h[ri] + inc[k] + per).min(cap);
+                    used += grown - row_h[ri] - inc[k];
+                    inc[k] = grown - row_h[ri];
                 }
                 remaining -= used;
                 if used <= 0.01 {
                     break;
                 }
+            }
+            deficit = remaining;
+            for (k, &ri) in group.iter().enumerate() {
+                caps.push((ri, row_h[ri] + inc[k]));
+            }
+        }
+        for &ri in &autos {
+            if eff_row_tracks[ri].sizing_min_content {
+                caps.push((ri, row_h[ri]));
+            }
+        }
+        for (ri, cap) in caps {
+            let max_content_row =
+                matches!(eff_row_tracks[ri].kind, TrackKind::Auto)
+                    && !eff_row_tracks[ri].stretchable
+                    && !eff_row_tracks[ri].sizing_min_content
+                    && eff_row_tracks[ri].max == f32::MAX;
+            if (max_content_row || content_h_def.is_none())
+                && cap > row_h[ri]
+            {
+                row_h[ri] = cap;
+            }
+            if cap > row_h[ri] + 0.01
+                || eff_row_tracks[ri].sizing_min_content
+                || row_growth_limit[ri] == f32::MAX
+            {
+                row_growth_limit[ri] =
+                    if row_growth_limit[ri] == f32::MAX {
+                        cap
+                    } else {
+                        row_growth_limit[ri].max(cap)
+                    };
+                eff_row_tracks[ri].growth = true;
             }
         }
     }
@@ -25902,6 +26571,7 @@ fn layout_grid(
                          gap: f32,
                          container: Option<f32>,
                          dist: Justify,
+                         dist_safe: bool,
                          start: f32,
                          start_at_end: bool|
      -> Vec<f32> {
@@ -25910,7 +26580,16 @@ fn layout_grid(
             + gap * (live.len().saturating_sub(1)) as f32;
         let leftover = container.map(|c| c - used).unwrap_or(0.0);
         let (mut lead, mut extra) = (0.0f32, 0.0f32);
-        if leftover > 0.0 && !live.is_empty() {
+        // Negative free space: centre/end distribution is
+        // unsafe by default and overflows past the start
+        // side (as flex distribution already does here);
+        // space-between falls back to start and
+        // space-around/evenly to safe centre (start on
+        // overflow). A safe keyword
+        // falls back to start instead.
+        if container.is_some() && !live.is_empty()
+            && !(dist_safe && leftover < 0.0)
+        {
             match dist {
                 Justify::Center => lead = leftover / 2.0,
                 Justify::End | Justify::FlexEnd => lead = leftover,
@@ -25924,17 +26603,19 @@ fn layout_grid(
                         lead = leftover;
                     }
                 }
-                Justify::SpaceBetween if live.len() > 1 => {
+                Justify::SpaceBetween if live.len() > 1
+                    && leftover > 0.0 => {
                     extra = leftover / (live.len() - 1) as f32;
                 }
-                Justify::SpaceAround => {
+                Justify::SpaceAround if leftover > 0.0 => {
                     extra = leftover / live.len() as f32;
                     lead = extra / 2.0;
                 }
-                Justify::SpaceEvenly => {
+                Justify::SpaceEvenly if leftover > 0.0 => {
                     extra = leftover / (live.len() + 1) as f32;
                     lead = extra;
                 }
+
                 _ => {}
             }
         }
@@ -26014,10 +26695,15 @@ fn layout_grid(
             }
         }
     }
+    let (dist_x_safe, dist_y_safe) = if vertical {
+        (b.styles.align_content_safe, b.styles.justify_content_safe)
+    } else {
+        (b.styles.justify_content_safe, b.styles.align_content_safe)
+    };
     let col_x = track_offsets(&col_w, &col_collapsed, col_gap, Some(content_w),
-        dist_x, content_x, start_at_end_x);
+        dist_x, dist_x_safe, content_x, start_at_end_x);
     let row_y = track_offsets(&row_h, &row_collapsed, row_gap, content_h_def,
-        dist_y, content_y, start_at_end_y);
+        dist_y, dist_y_safe, content_y, start_at_end_y);
     // Grid area rect for a physical track range (collapsed
     // tracks inside the range contribute nothing).
     let area_rect = |r: usize, c: usize, rs: usize, cs: usize| -> (f32, f32, f32, f32) {
@@ -26222,6 +26908,7 @@ fn layout_grid(
             && !(area_h - b.children[i].margin.vertical() < b.children[i].height
                 && !matches!(eff_row_tracks[r].kind, TrackKind::Fixed(_))
                 && !eff_row_tracks[r].growth
+                && eff_row_tracks[r].max == f32::MAX
                 && eff_row_tracks[r].pct.is_none()
                 && b.children[i].styles.overflow_y == Overflow::Visible
                 && b.children[i].styles.min_height.as_deref()
@@ -27289,6 +27976,23 @@ fn lanes_size_tracks(
                 if targets.is_empty() {
                     continue;
                 }
+                // Block-axis min-content (which sizes as
+                // max-content for contributions but
+                // redistributes as min-content): a spanning
+                // item does not size a flexible lane when
+                // no intrinsic lane beside it can absorb
+                // the deficit -- 1fr + 30px lanes under
+                // height: min-content are 30px tall, the
+                // item overflowing, as in plain grid. (The
+                // inline-axis min-content case is the
+                // intrinsic_min mode and keeps the
+                // distribution.)
+                if min_keyword && !intrinsic_min
+                    && targets.iter().all(|&li| matches!(
+                        tracks[li].kind, TrackKind::Fr(_)))
+                {
+                    continue;
+                }
                 let want_min = intrinsic_min || targets.iter()
                     .all(|&li| tracks[li].sizing_min_content);
                 let need = contribution(pos, want_min);
@@ -27301,7 +28005,9 @@ fn lanes_size_tracks(
                     let mut cap = tracks[li].max;
                     if tracks[li].sizing_min_content
                         && !intrinsic_min
-                        && (tracks[li].growth || has_definite[li])
+                        && ((!phys_row_lanes && start.is_none())
+                            || tracks[li].growth
+                            || has_definite[li])
                     {
                         // A min-content lane does not grow
                         // for a spanning item's max-content
@@ -27823,7 +28529,8 @@ fn lanes_size_tracks(
                     let caps: Vec<f32> = targets.iter().map(|&li| {
                         let mut cap = tracks[li].max;
                         if tracks[li].sizing_min_content
-                            && (tracks[li].growth
+                            && ((!phys_row_lanes && start.is_none())
+                                || tracks[li].growth
                                 || has_definite[li]
                                 || spanner_growth[li]
                                 || min_keyword)
@@ -28413,6 +29120,51 @@ fn lanes_template_invalid(raw: Option<&str>, b: &LayoutBox, ctx: &Ctx) -> bool {
     repeats == 1 && pattern_intrinsic && other_intrinsic
 }
 
+/// Running position of a lane from its occupied flow
+/// intervals: the latest interval end plus the flow gap.
+fn lanes_running(intervals: &[Vec<(f32, f32)>], k: usize, flow_gap: f32) -> f32 {
+    intervals[k].iter().map(|&(_, e)| e + flow_gap)
+        .fold(0.0f32, f32::max)
+}
+
+/// Earliest opening in the spanned lanes that fits an
+/// item of `fit_size` (border box plus positive flow
+/// margins), for dense packing. The opening start
+/// already includes the gap after the previous item;
+/// no trailing gap is required before the next item
+/// (a 37px item backfills the 45px opening between
+/// items at 0-37 and 92 with a 10px gap). A start
+/// inside an occupied interval never fits, even when a
+/// negative margin makes the outer size negative.
+fn lanes_dense_opening(
+    intervals: &[Vec<(f32, f32)>],
+    lane: usize,
+    span: usize,
+    fit_size: f32,
+    flow_gap: f32,
+) -> f32 {
+    let mut occ: Vec<(f32, f32)> = (lane..lane + span)
+        .flat_map(|k| intervals[k].iter().copied())
+        .collect();
+    occ.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let mut tries: Vec<f32> = vec![0.0];
+    for &(_, e) in &occ {
+        tries.push(e + flow_gap);
+    }
+    tries.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    tries.iter().copied().find(|&s| {
+        occ.iter().all(|&(os, oe)| {
+            !(s >= os - 0.01 && s < oe - 0.01)
+                && (s + fit_size <= os + 0.01
+                    || s >= oe + flow_gap - 0.01)
+        })
+    }).unwrap_or_else(|| {
+        (lane..lane + span)
+            .map(|k| lanes_running(intervals, k, flow_gap))
+            .fold(0.0f32, f32::max)
+    })
+}
+
 fn lanes_intrinsic_width_inh(
     b: &LayoutBox,
     ctx: &Ctx,
@@ -28562,16 +29314,14 @@ fn lanes_intrinsic_width_inh(
         } else {
             b.styles.grid_auto_columns.as_deref()
         }, b, None, lane_gap, ctx);
-    let implicit_track = |idx: usize| -> Track {
-        implicit.get(idx % implicit.len().max(1)).copied()
-            .unwrap_or(Track::auto())
-    };
+    let explicit_lanes0 = tracks.len();
     while tracks.len() < need && !subgrid_axis {
         let idx = tracks.len();
-        tracks.push(implicit_track(idx));
+        tracks.push(implicit_pattern_track(
+            &implicit, idx as i32 - explicit_lanes0 as i32));
     }
     if tracks.is_empty() {
-        tracks.push(implicit_track(0));
+        tracks.push(implicit_pattern_track(&implicit, 0));
     }
     let nlanes = tracks.len();
     let mode = if phys_row_lanes {
@@ -28704,142 +29454,246 @@ fn lanes_intrinsic_width_inh(
     // Fit-tolerance percentages resolve against the
     // used block size: definite height, else the lane
     // extent clamped by definite min/max-height.
+    // Percentage height/min/max resolve against the
+    // containing block's definite height when known
+    // (max-block-size:25% in a 400px parent caps the
+    // basis at 100px, so the intrinsic simulation
+    // places items as final layout does); against an
+    // indefinite containing height they behave as
+    // auto/none.
     let lane_extent = lane_w.iter().sum::<f32>()
         + lane_gap * (nlanes.saturating_sub(1)) as f32;
-    let mut block_basis = definite_height_value(b, None, ctx)
+    let bound_h = |raw: &Option<String>| -> Option<f32> {
+        let raw = raw.as_ref()?;
+        if sizing_keyword(raw).is_some() {
+            return None;
+        }
+        let basis = if raw.contains('%') {
+            b.pct_block_basis?
+        } else {
+            0.0
+        };
+        let v = eval(raw, basis, b.styles.font_size, ctx)?;
+        Some(if b.styles.box_sizing_border {
+            (v - extras_estimate_h(b, ctx)).max(0.0)
+        } else {
+            v.max(0.0)
+        })
+    };
+    let mut block_basis = definite_height_value(b, b.pct_block_basis, ctx)
         .map(|h| (h - extras_estimate_h(b, ctx)).max(0.0))
         .unwrap_or(lane_extent);
-    if let Some(max_h) = definite_max_content_size(b, false, ctx) {
+    if let Some(max_h) = bound_h(&b.styles.max_height) {
         block_basis = block_basis.min(max_h);
     }
-    if let Some(raw) = &b.styles.min_height {
-        if !raw.contains('%') && sizing_keyword(raw).is_none() {
-            if let Some(v) = eval(raw, 0.0, b.styles.font_size, ctx) {
-                let min_h = if b.styles.box_sizing_border {
-                    (v - extras_estimate_h(b, ctx)).max(0.0)
-                } else {
-                    v.max(0.0)
-                };
-                block_basis = block_basis.max(min_h);
-            }
-        }
+    if let Some(min_h) = bound_h(&b.styles.min_height) {
+        block_basis = block_basis.max(min_h);
     }
     let tolerance = lanes_fit_tolerance(
         b, true, 0.0, Some(block_basis), ctx);
-    let mut running = vec![0.0f32; nlanes];
+    // Placement simulation with flow intervals, as in
+    // final layout: dense packing backfills openings, so
+    // a min-content row-lanes container is as wide as
+    // the dense flow extent, not the sequential one
+    // (row-negative-margin-004).
+    let mut intervals: Vec<Vec<(f32, f32)>> = vec![Vec::new(); nlanes];
     let dense_sim = b.styles.grid_lanes_pack_dense
         || b.styles.grid_auto_flow_dense;
     let mut cursor_sim: Option<usize> = None;
     for (pos, &i) in items.iter().enumerate() {
         let (start, span) = specs[pos];
         let span = span.min(nlanes);
-        let lane = match start {
-            Some(s) => s.min(nlanes - span),
-            None => {
-                let starts: Vec<f32> = (0..=nlanes - span).map(|lane| {
-                    (lane..lane + span).map(|k| running[k])
-                        .fold(0.0f32, f32::max)
-                }).collect();
-                let min_start = starts.iter().copied()
-                    .fold(f32::MAX, f32::min);
-                let ncand = starts.len();
-                let first = if dense_sim {
-                    0
+        let child = &b.children[i];
+        let size_of = |lane: usize| -> f32 {
+            let child = &b.children[i];
+            let template_lane = if track_reverse {
+                nlanes - span - lane
+            } else {
+                lane
+            };
+            let lines_slice = if start.is_some() {
+                subgrid_parent_lines(&lines, template_lane, span)
+            } else {
+                vec![Vec::new(); span + 1]
+            };
+            let tracks_slice: Vec<f32> = if track_reverse {
+                lane_w[lane..lane + span].iter().rev().copied().collect()
+            } else {
+                lane_w[lane..lane + span].to_vec()
+            };
+            // The flow axis is not the constrained axis: under
+            // a min-content inline size, row-lane items still
+            // lay out at their max-content inline size (a
+            // subgrid's flow-axis contribution likewise does
+            // not wrap its auto-sized items), and the
+            // container's min-content size is the longest
+            // lane's flow extent at those sizes.
+            let flow_min = false;
+            subgrid_child_width(
+                child, false, &tracks_slice,
+                subgrid_lane_gap.unwrap_or_else(|| gap_value(
+                    if row_lanes { &b.styles.row_gap } else { &b.styles.column_gap },
+                    b, 0.0, ctx)),
+                lines_slice, parent_reversed, flow_min, def_content_h, ctx)
+                .map(|w| w + margin_estimate(child, ctx))
+                .unwrap_or_else(|| {
+                    // Lane span height basis, as in final
+                    // layout: a stretched aspect-ratio item
+                    // sizes its flow width from the lane.
+                    let lane_span_h: f32 =
+                        lane_w[lane..lane + span].iter().sum::<f32>()
+                        + subgrid_lane_gap.unwrap_or_else(|| gap_value(
+                            if row_lanes { &b.styles.row_gap }
+                            else { &b.styles.column_gap }, b, 0.0, ctx))
+                            * (span.saturating_sub(1)) as f32;
+                    let align = child.styles.align_self
+                        .unwrap_or(b.styles.align_items);
+                    // A replaced item stretched in the lane
+                    // axis takes the lane span as its height
+                    // and transfers through its ratio to the
+                    // flow width (an img stretched into a
+                    // minmax(auto, 0) lane contributes only
+                    // its border width); normal alignment
+                    // does not stretch a replaced item.
+                    let forced_h = if child.styles.height.is_none()
+                        && (align == Align::Stretch
+                            || (align == Align::Normal
+                                && !is_replaced(child)))
+                    {
+                        Some((lane_span_h - margin_estimate_v(child, ctx))
+                            .max(extras_estimate_h(child, ctx)))
+                    } else {
+                        None
+                    };
+                    // A percentage height resolves against the
+                    // lane area; an auto lane sized by that very
+                    // percentage contribution collapses to zero
+                    // here, so fall back to the container's
+                    // definite content height.
+                    let basis = if lane_span_h > 0.0 {
+                        Some(lane_span_h)
+                    } else {
+                        def_content_h
+                    };
+                    if flow_min {
+                        min_content_width_hb(child, basis, forced_h, ctx)
+                    } else {
+                        definite_width_value(child, None, ctx)
+                            .unwrap_or_else(|| natural_width_hb(
+                                child, basis, forced_h, ctx))
+                    }
+                } + margin_estimate(child, ctx))
+        };
+        let lane_span_of = |lane: usize| -> f32 {
+            lane_w[lane..lane + span].iter().sum::<f32>()
+                + lane_gap * (span.saturating_sub(1)) as f32
+        };
+        let running_of = |lane: usize| -> f32 {
+            (lane..lane + span)
+                .map(|k| lanes_running(&intervals, k, flow_gap))
+                .fold(0.0f32, f32::max)
+        };
+        // Fit size for a dense opening: border box plus
+        // positive flow margins (negative margins shrink
+        // the contribution, not the box that must fit).
+        let fit_of = |lane: usize| -> f32 {
+            let neg: f32 = [3usize, 1].iter()
+                .map(|&side| {
+                    eval(&child.styles.margin[side], 0.0,
+                        child.styles.font_size, ctx)
+                        .unwrap_or(0.0).min(0.0)
+                }).sum();
+            size_of(lane) - neg
+        };
+        let (lane, off) = match start {
+            Some(s) => {
+                let lane = s.min(nlanes - span);
+                let off = if dense_sim {
+                    lanes_dense_opening(
+                        &intervals, lane, span, fit_of(lane), flow_gap)
                 } else {
-                    cursor_sim.map(|cur| {
+                    running_of(lane)
+                };
+                (lane, off)
+            }
+            None => {
+                let ncand = nlanes - span + 1;
+                if dense_sim {
+                    // As final layout: dense does not
+                    // replace the auto-placement position
+                    // with an opening only within
+                    // fit-tolerance of it, and the opening
+                    // must be in a lane group of the same
+                    // used size.
+                    let auto_starts: Vec<f32> =
+                        (0..ncand).map(&running_of).collect();
+                    let auto_min = auto_starts.iter().copied()
+                        .fold(f32::MAX, f32::min);
+                    let auto = (0..ncand)
+                        .find(|&lane| {
+                            auto_starts[lane]
+                                <= auto_min + tolerance + 0.01
+                        }).unwrap_or(0);
+                    let auto_w = lane_span_of(auto);
+                    let starts: Vec<f32> = (0..ncand).map(|lane| {
+                        lanes_dense_opening(
+                            &intervals, lane, span, fit_of(lane),
+                            flow_gap)
+                    }).collect();
+                    let dense_min = (0..ncand)
+                        .filter(|&lane| {
+                            (lane_span_of(lane) - auto_w).abs() <= 0.01
+                        })
+                        .map(|lane| starts[lane])
+                        .fold(f32::MAX, f32::min)
+                        .min(auto_starts[auto]);
+                    let dense = (0..ncand)
+                        .filter(|&lane| {
+                            (lane_span_of(lane) - auto_w).abs() <= 0.01
+                        })
+                        .find(|&lane| {
+                            starts[lane] <= dense_min + tolerance + 0.01
+                        }).unwrap_or(auto);
+                    if auto_starts[auto] - starts[dense]
+                        > tolerance + 0.01
+                    {
+                        (dense, starts[dense])
+                    } else {
+                        (auto, auto_starts[auto])
+                    }
+                } else {
+                    let starts: Vec<f32> =
+                        (0..ncand).map(&running_of).collect();
+                    let min_start = starts.iter().copied()
+                        .fold(f32::MAX, f32::min);
+                    let first = cursor_sim.map(|cur| {
                         (0..ncand).find(|&k| {
                             let lane = (cur + 1 + k) % ncand.max(1);
                             lane > cur
                         }).map(|k| (cur + 1 + k) % ncand.max(1))
                             .unwrap_or(0)
-                    }).unwrap_or(0)
-                };
-                (0..ncand).map(|k| (first + k) % ncand.max(1))
-                    .find(|&lane| {
-                        starts[lane] <= min_start + tolerance + 0.01
-                    }).unwrap_or(0)
+                    }).unwrap_or(0);
+                    let lane = (0..ncand)
+                        .map(|k| (first + k) % ncand.max(1))
+                        .find(|&lane| {
+                            starts[lane] <= min_start + tolerance + 0.01
+                        }).unwrap_or(0);
+                    (lane, starts[lane])
+                }
             }
         };
-        let child = &b.children[i];
-        let template_lane = if track_reverse {
-            nlanes - span - lane
-        } else {
-            lane
-        };
-        let lines_slice = if start.is_some() {
-            subgrid_parent_lines(&lines, template_lane, span)
-        } else {
-            vec![Vec::new(); span + 1]
-        };
-        let tracks_slice: Vec<f32> = if track_reverse {
-            lane_w[lane..lane + span].iter().rev().copied().collect()
-        } else {
-            lane_w[lane..lane + span].to_vec()
-        };
-        // The flow axis is not the constrained axis: under
-        // a min-content inline size, row-lane items still
-        // lay out at their max-content inline size (a
-        // subgrid's flow-axis contribution likewise does
-        // not wrap its auto-sized items), and the
-        // container's min-content size is the longest
-        // lane's flow extent at those sizes.
-        let flow_min = false;
-        let w = subgrid_child_width(
-            child, false, &tracks_slice,
-            subgrid_lane_gap.unwrap_or_else(|| gap_value(
-                if row_lanes { &b.styles.row_gap } else { &b.styles.column_gap },
-                b, 0.0, ctx)),
-            lines_slice, parent_reversed, flow_min, def_content_h, ctx)
-            .map(|w| w + margin_estimate(child, ctx))
-            .unwrap_or_else(|| {
-                // Lane span height basis, as in final
-                // layout: a stretched aspect-ratio item
-                // sizes its flow width from the lane.
-                let lane_span_h: f32 =
-                    lane_w[lane..lane + span].iter().sum::<f32>()
-                    + subgrid_lane_gap.unwrap_or_else(|| gap_value(
-                        if row_lanes { &b.styles.row_gap }
-                        else { &b.styles.column_gap }, b, 0.0, ctx))
-                        * (span.saturating_sub(1)) as f32;
-                let align = child.styles.align_self
-                    .unwrap_or(b.styles.align_items);
-                let forced_h = if child.styles.height.is_none()
-                    && matches!(align, Align::Stretch | Align::Normal)
-                    && !is_replaced(child)
-                {
-                    Some((lane_span_h - margin_estimate_v(child, ctx))
-                        .max(extras_estimate_h(child, ctx)))
-                } else {
-                    None
-                };
-                // A percentage height resolves against the
-                // lane area; an auto lane sized by that very
-                // percentage contribution collapses to zero
-                // here, so fall back to the container's
-                // definite content height.
-                let basis = if lane_span_h > 0.0 {
-                    Some(lane_span_h)
-                } else {
-                    def_content_h
-                };
-                if flow_min {
-                    min_content_width_hb(child, basis, forced_h, ctx)
-                } else {
-                    definite_width_value(child, None, ctx)
-                        .unwrap_or_else(|| natural_width_hb(
-                            child, basis, forced_h, ctx))
-                }
-            } + margin_estimate(child, ctx));
-        let off = (lane..lane + span).map(|k| running[k])
-            .fold(0.0f32, f32::max);
+        let w = size_of(lane);
+        let contribution = (w + flow_gap).max(0.0);
         for k in lane..lane + span {
-            running[k] = off + (w + flow_gap).max(0.0);
+            intervals[k].push((off, off + contribution - flow_gap));
         }
         if start.is_none() {
             cursor_sim = Some(lane + span - 1);
         }
     }
-    let total = running.iter().copied().fold(0.0f32, f32::max);
+    let total = (0..nlanes)
+        .map(|k| lanes_running(&intervals, k, flow_gap))
+        .fold(0.0f32, f32::max);
     if total > 0.0 { (total - flow_gap).max(0.0) } else { 0.0 }
 }
 
@@ -30234,16 +31088,14 @@ fn lanes_natural_height_inh(
         } else {
             b.styles.grid_auto_columns.as_deref()
         }, b, None, lane_gap, ctx);
-    let implicit_track = |idx: usize| -> Track {
-        implicit.get(idx % implicit.len().max(1)).copied()
-            .unwrap_or(Track::auto())
-    };
+    let explicit_lanes0 = tracks.len();
     while tracks.len() < need && !subgrid_axis {
         let idx = tracks.len();
-        tracks.push(implicit_track(idx));
+        tracks.push(implicit_pattern_track(
+            &implicit, idx as i32 - explicit_lanes0 as i32));
     }
     if tracks.is_empty() {
-        tracks.push(implicit_track(0));
+        tracks.push(implicit_pattern_track(&implicit, 0));
     }
     let nlanes = tracks.len();
     let lane_gap = subgrid_lane_gap.unwrap_or(lane_gap);
@@ -30593,7 +31445,51 @@ fn layout_grid_lanes(
                         tracks = Vec::new();
                         lines = vec![Vec::new()];
                     } else if pattern_intrinsic && !pattern.is_empty() && !has_line_names {
-                        if let Some(container) = container_lane_size {
+                        // A definite min size in the lane
+                        // axis (min-height:60% of a 100px
+                        // parent) determines the repetition
+                        // count when the size itself is
+                        // indefinite: repetitions cover the
+                        // min size (two 50px tracks for
+                        // 60px), so the used size can exceed
+                        // the minimum.
+                        let min_bound = {
+                            let raw = if phys_row_lanes {
+                                &b.styles.min_height
+                            } else {
+                                &b.styles.min_width
+                            };
+                            raw.as_ref().and_then(|raw| {
+                                if sizing_keyword(raw).is_some() {
+                                    return None;
+                                }
+                                let basis = if raw.contains('%') {
+                                    if phys_row_lanes {
+                                        b.pct_block_basis?
+                                    } else {
+                                        b.pct_width_basis?
+                                    }
+                                } else {
+                                    0.0
+                                };
+                                let v = eval(raw, basis,
+                                    b.styles.font_size, ctx)?;
+                                let extras = if phys_row_lanes {
+                                    extras_h(b)
+                                } else {
+                                    extras_w(b)
+                                };
+                                Some(if b.styles.box_sizing_border {
+                                    (v - extras).max(0.0)
+                                } else {
+                                    v.max(0.0)
+                                })
+                            })
+                        };
+                        let min_cover = container_lane_size.is_none()
+                            && min_bound.is_some();
+                        if let Some(container) = container_lane_size
+                            .or(min_bound) {
                             // Estimate each pattern track:
                             // span-1 items size intrinsic tracks
                             // directly; spanning items distribute
@@ -30739,8 +31635,12 @@ fn layout_grid_lanes(
                                 let avail = container + lane_gap
                                     - other_sum
                                     - lane_gap * other_count as f32;
-                                let reps = ((avail / denom) as i32)
-                                    .clamp(if other_count > 0 { 0 } else { 1 }, 4096)
+                                let reps = if min_cover {
+                                    ceil_f32(avail / denom) as i32
+                                } else {
+                                    (avail / denom) as i32
+                                }
+                                .clamp(if other_count > 0 && !min_cover { 0 } else { 1 }, 4096)
                                     as usize;
                                 let mut new_tracks: Vec<Track> = Vec::new();
                                 let mut new_lines: Vec<Vec<String>> = vec![Vec::new()];
@@ -30795,14 +31695,12 @@ fn layout_grid_lanes(
             b.styles.grid_auto_columns.as_deref()
         },
         b, container_lane_size, lane_gap, ctx);
-    let implicit_track = |idx: usize| -> Track {
-        implicit.get(idx % implicit.len().max(1)).copied()
-            .unwrap_or(Track::auto())
-    };
     if !subgrid_axis {
+        let template_lanes = tracks.len();
         while tracks.len() < area_lanes {
             let idx = tracks.len();
-            tracks.push(implicit_track(idx));
+            tracks.push(implicit_pattern_track(
+                &implicit, idx as i32 - template_lanes as i32));
         }
     }
     // No template: the explicit grid has zero lanes, and
@@ -30838,7 +31736,9 @@ fn layout_grid_lanes(
         .max().unwrap_or(0) as usize;
     if lane_shift > 0 {
         let mut shifted: Vec<Track> = (0..lane_shift)
-            .map(|idx| implicit_track(idx)).collect();
+            .map(|idx| implicit_pattern_track(
+                &implicit, idx as i32 - lane_shift as i32))
+            .collect();
         shifted.extend(tracks.iter().copied());
         tracks = shifted;
         let mut shifted_lines: Vec<Vec<String>> =
@@ -30855,10 +31755,12 @@ fn layout_grid_lanes(
         .max().unwrap_or(0);
     while tracks.len() < need {
         let idx = tracks.len();
-        tracks.push(implicit_track(idx));
+        tracks.push(implicit_pattern_track(
+            &implicit,
+            idx as i32 - (lane_shift + explicit_lanes) as i32));
     }
     if tracks.is_empty() {
-        tracks.push(implicit_track(0));
+        tracks.push(implicit_pattern_track(&implicit, 0));
     }
     let nlanes = tracks.len();
     // Lane track sizes. A min-content lane-axis size
@@ -30901,10 +31803,22 @@ fn layout_grid_lanes(
         let gaps = lane_gap * (nlanes.saturating_sub(1)) as f32;
         let bound = |raw: &Option<String>| -> Option<f32> {
             let raw = raw.as_ref()?;
-            if sizing_keyword(raw).is_some() || raw.contains('%') {
+            if sizing_keyword(raw).is_some() {
                 return None;
             }
-            let v = eval(raw, 0.0, b.styles.font_size, ctx)?;
+            // A percentage min/max-height resolves against
+            // the containing block's definite height: a
+            // max-height:25% in a 400px parent caps the
+            // used block size (and the fit-tolerance
+            // basis) at 100px even though the height
+            // itself is auto. Against an indefinite
+            // containing height it behaves as none/auto.
+            let basis = if raw.contains('%') {
+                b.pct_block_basis?
+            } else {
+                0.0
+            };
+            let v = eval(raw, basis, b.styles.font_size, ctx)?;
             Some(if b.styles.box_sizing_border {
                 (v - extras_h(b)).max(0.0)
             } else {
@@ -31111,36 +32025,34 @@ fn layout_grid_lanes(
         let mut starts: Vec<f32> = Vec::with_capacity(candidates.len());
         for &lane in &candidates {
             let st = if dense {
+                // The size that must fit an opening is the
+                // border box plus positive flow margins: a
+                // negative margin shrinks the item's
+                // contribution to the running position
+                // (floored at zero below), but it does not
+                // shrink the box that has to fit the
+                // opening. A 30px item with margin-top:-40px
+                // does not fit the 10px opening before an
+                // item placed 10px into its lane, even
+                // though its contribution is zero; it
+                // backfills a lane with a full opening.
+                let child = &b.children[i];
+                let flow_margins: [usize; 2] = if phys_row_lanes {
+                    [3, 1]
+                } else {
+                    [0, 2]
+                };
+                let neg_margins: f32 = flow_margins.iter()
+                    .map(|&side| {
+                        eval(&child.styles.margin[side], content_w,
+                            child.styles.font_size, ctx)
+                            .unwrap_or(0.0).min(0.0)
+                    }).sum();
                 let size = lanes_item_flow_estimate(
-                    &b.children[i], phys_row_lanes,
+                    child, phys_row_lanes,
                     lane_span_w_of(lane, &lane_w),
-                    content_w, content_h_def, ctx);
-                // Earliest opening in the spanned lanes that
-                // fits the item (gaps included).
-                let mut occ: Vec<(f32, f32)> = (lane..lane + span)
-                    .flat_map(|k| intervals[k].iter().copied())
-                    .collect();
-                occ.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
-                let mut tries: Vec<f32> = vec![0.0];
-                for &(_, e) in &occ {
-                    tries.push(e + flow_gap);
-                }
-                tries.sort_by(|a, b| a.partial_cmp(b).unwrap());
-                tries.iter().copied().find(|&s| {
-                    occ.iter().all(|&(os, oe)| {
-                        // A start inside an occupied interval
-                        // never fits, even when a negative
-                        // margin makes the outer size negative
-                        // (it backfills the next gap instead).
-                        !(s >= os - 0.01 && s < oe - 0.01)
-                            && (s + size + flow_gap <= os + 0.01
-                                || s >= oe + flow_gap - 0.01
-                                || (s + size <= os + 0.01 && os == 0.0))
-                    })
-                }).unwrap_or_else(|| {
-                    (lane..lane + span).map(|k| running(&intervals, k))
-                        .fold(0.0f32, f32::max)
-                })
+                    content_w, content_h_def, ctx) - neg_margins;
+                lanes_dense_opening(&intervals, lane, span, size, flow_gap)
             } else {
                 (lane..lane + span).map(|k| running(&intervals, k))
                     .fold(0.0f32, f32::max)
@@ -31256,6 +32168,29 @@ fn layout_grid_lanes(
             )
         };
         let outer_flow = if phys_row_lanes {
+            // A stretch-aligned item whose automatic
+            // minimum size (min-content) exceeds the
+            // container's flow size keeps that minimum
+            // and overflows, as in plain grid: a replaced
+            // item stretched in a minmax(auto, 0) lane of
+            // a shrink-to-fit container is its natural
+            // width, not the ratio transfer from the
+            // collapsed lane height.
+            let forced_w = if child_styles.width.is_none()
+                && x_align == Align::Stretch
+                && b.children[i].styles.overflow_x == Overflow::Visible
+                && child_styles.min_width.as_deref()
+                    .map(|v| v == "auto").unwrap_or(true)
+            {
+                let auto_min = min_content_width(&b.children[i], ctx);
+                if auto_min > content_w + 0.01 {
+                    Some(auto_min)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
             let dims = Dimensions {
                 width: content_w,
                 // Percentage height resolves against the
@@ -31266,7 +32201,7 @@ fn layout_grid_lanes(
                 // a subgrid's bottom border). Track sizing
                 // already treated the percentage as cyclic.
                 height: Some(lane_span_w),
-                forced_width: None,
+                forced_width: forced_w,
                 forced_height: if subgrids_physical_axis(&b.children[i], false)
                     || (child_styles.height.is_none()
                         && (y_align == Align::Stretch
@@ -31709,10 +32644,20 @@ fn layout_grid_lanes(
             acc += lane_w[li];
         }
         if mirror_lanes {
+            // The mirrored segment extent includes the
+            // distributed extra gaps, not just the used
+            // track size: with space-between/around/evenly
+            // in a vertical-rl (mirrored) container the
+            // segment fills the container, and mirroring
+            // within `used` alone shifted every lane toward
+            // the physical start by the distributed amount
+            // (grid-lanes-align-content-004).
+            let extent = used
+                + extra_gap * (live_lanes.saturating_sub(1)) as f32;
             for li in 0..nlanes {
                 if !collapsed[li] {
                     lane_off[li] = segment_start
-                        + (used - (lane_off[li] - segment_start) - lane_w[li]);
+                        + (extent - (lane_off[li] - segment_start) - lane_w[li]);
                 }
             }
         }
@@ -31749,14 +32694,23 @@ fn layout_grid_lanes(
         Justify::Right => flow_leftover,
         // The stacking range distributes as a single
         // group: space-between is start, space-around
-        // and space-evenly centre it.
+        // and space-evenly centre it, falling back to
+        // safe centre (the flow-start side) on overflow.
         Justify::SpaceAround | Justify::SpaceEvenly => {
-            flow_leftover / 2.0
+            if flow_leftover < 0.0 {
+                at_end(mirror_flow)
+            } else {
+                flow_leftover / 2.0
+            }
         }
         _ => at_end(mirror_flow),
     };
     if flow_safe && flow_leftover < 0.0 {
-        flow_lead = at_end(flow_axis_start_at_end);
+        // Safe distribution falls back to start, which
+        // fill-reverse puts at the physical end: the
+        // content block overflows toward the physical
+        // start, its end edge flush with the container.
+        flow_lead = at_end(flow_axis_start_at_end ^ fill_reverse);
     }
     // Stacking-axis area end for each item: the next
     // overlapping item's start (less the gap), or the
@@ -32494,7 +33448,15 @@ fn layout_grid_lanes(
         .map(|i| {
             // Abspos placement is not clamped into the
             // subgridded range (auto / 1 area, as in grid).
-            let (start, span) = spec_of_clamp(&b.children[i], &lines, nlanes, false);
+            // It resolves against the explicit grid (the
+            // shifted line list and total lane count would
+            // count negative lines from the end of the
+            // implicit grid), then shifts with the lanes.
+            let explicit_lines = &lines[lane_shift.min(lines.len())
+                ..(lane_shift + explicit_lanes + 1).min(lines.len())];
+            let (start, span) = spec_of_clamp(
+                &b.children[i], explicit_lines, explicit_lanes, false);
+            let start = start.map(|s| s + lane_shift as i32);
             let pad = [b.border.left, b.border.top,
                 content_w + b.padding.horizontal(),
                 content_h_def.unwrap_or(if phys_row_lanes { used } else { total_flow })
