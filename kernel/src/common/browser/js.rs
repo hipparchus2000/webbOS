@@ -22489,22 +22489,63 @@ fn storage_load() {
     }
 }
 
-fn storage_persist() {
+/// Persist localStorage to /WEBSTOR.TXT. Fallible (OOM slice 4):
+/// the serialised text is reserved up front with `try_reserve`
+/// and escaped in a single pass, so a heap that cannot hold the
+/// copy reports failure instead of panicking in the allocator,
+/// and the caller can throw to JS rather than let an app
+/// believe its autosave landed. Returns false on allocation or
+/// disk-write failure; the in-memory store is unchanged either
+/// way, so the next successful persist writes everything.
+fn storage_persist() -> bool {
+    // Tab/newline in keys/values would corrupt the file;
+    // percent-escape the three structural chars (% itself, tab,
+    // newline), each expanding 1 byte to 3.
+    fn esc_len(s: &str) -> usize {
+        s.len() + 2 * s.bytes().filter(|b| matches!(b, b'%' | b'\t' | b'\n')).count()
+    }
+    fn esc_push(text: &mut String, s: &str) {
+        for c in s.chars() {
+            match c {
+                '%' => text.push_str("%25"),
+                '\t' => text.push_str("%09"),
+                '\n' => text.push_str("%0A"),
+                _ => text.push(c),
+            }
+        }
+    }
     let store = WEB_STORAGE.lock();
-    let mut text = String::new();
+    let mut total = 0usize;
     for (origin, map) in store.iter() {
         if origin.starts_with("session:") { continue; }
         for (k, v) in map {
-            // Tab/newline in keys/values would corrupt the file;
-            // percent-escape the three structural chars.
-            let esc = |s: &str| s.replace('%', "%25").replace('\t', "%09").replace('\n', "%0A");
-            text.push_str(&alloc::format!("{}\t{}\t{}\n", esc(origin), esc(k), esc(v)));
+            total += esc_len(origin) + esc_len(k) + esc_len(v) + 3;
+        }
+    }
+    let mut text = String::new();
+    if text.try_reserve_exact(total).is_err() {
+        println!("[js] storage persist: cannot reserve {} bytes", total);
+        return false;
+    }
+    for (origin, map) in store.iter() {
+        if origin.starts_with("session:") { continue; }
+        for (k, v) in map {
+            esc_push(&mut text, origin);
+            text.push('\t');
+            esc_push(&mut text, k);
+            text.push('\t');
+            esc_push(&mut text, v);
+            text.push('\n');
         }
     }
     drop(store);
-    crate::platform::permissions::with_system_broker(|| {
+    let ok = crate::platform::permissions::with_system_broker(|| {
         crate::fs::boot_disk::write_file("/WEBSTOR.TXT", text.as_bytes())
     });
+    if !ok {
+        println!("[js] storage persist: write to /WEBSTOR.TXT failed");
+    }
+    ok
 }
 
 fn values_same_object(a: &Value, b: &Value) -> bool {
@@ -22794,6 +22835,12 @@ fn native_storage(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
     } else {
         partition
     };
+    // OOM slice 4: an over-quota setItem throws a real
+    // QuotaExceededError to JS (the writer's autosave already
+    // catches and warns) instead of silently dropping the value
+    // and returning success, which left apps believing a draft
+    // was saved when it was not.
+    let mut quota_exceeded = false;
     let result = {
         let mut store = WEB_STORAGE.lock();
         let map = store.entry(key_name).or_default();
@@ -22807,7 +22854,7 @@ fn native_storage(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
                 if used - old.min(used) + k.len() + v.len()
                     > crate::platform::permissions::STORAGE_QUOTA
                 {
-                    println!("[js] storage quota exceeded for {}", ctx.principal.app_id);
+                    quota_exceeded = true;
                 } else {
                     map.insert(k, v);
                 }
@@ -22822,8 +22869,25 @@ fn native_storage(ctx: &mut JsContext, kind: u32, _this: Value, args: Vec<Value>
             _ => Value::Number(map.len() as f64),
         }
     };
-    if !session && matches!(op, 1 | 2 | 3) {
-        storage_persist();
+    if quota_exceeded {
+        println!("[js] storage quota exceeded for {}", ctx.principal.app_id);
+        return Err(ctx.dom_exception(
+            "QuotaExceededError",
+            alloc::format!(
+                "storage quota of {} bytes exceeded",
+                crate::platform::permissions::STORAGE_QUOTA
+            ),
+        ));
+    }
+    if !session && matches!(op, 1 | 2 | 3) && !storage_persist() && op == 1 {
+        // The value is in the in-memory store but did not reach
+        // disk; tell the app its save did not land. (removeItem
+        // and clear only shrink the file, so a persist failure
+        // there is logged by storage_persist and not thrown.)
+        return Err(ctx.dom_exception(
+            "QuotaExceededError",
+            String::from("storage could not be persisted to disk"),
+        ));
     }
     Ok(result)
 }
@@ -22835,7 +22899,7 @@ pub fn clear_storage_partition(partition: &str) {
         store.remove(partition);
         store.remove(&alloc::format!("session:{}", partition));
     }
-    storage_persist();
+    let _ = storage_persist();
 }
 
 fn storage_object(session: bool) -> Value {

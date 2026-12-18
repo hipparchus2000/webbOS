@@ -600,6 +600,31 @@ and the book does not pretend otherwise.
   playback in emulation.
   VP9, AV1 and H.264 are rejected by name; royalty-free
   first, no H.264 anywhere.
+- **Memory: the fragmentation panic is fixed, the leak is
+  not.** On 18 Dec 2026 typing ~50 characters into the empty
+  writer panicked the kernel at 1 GiB RAM with ~37 MiB of a
+  496 MiB heap used — the exact-size-class allocator had no
+  coalescing and carved fresh heap monotonically, so
+  per-keystroke churn stranded it as unusable holes. The heap
+  is now TLSF (two-level segregated fit) with boundary-tag
+  coalescing (`kernel/src/common/mm/heap.rs`; host test
+  326,294 checks including a keystroke-churn regression and
+  200k-op randomised stress). QEMU at 1 GiB, serial-driven
+  writer typing: 1,000 characters typed with no panic
+  (20× the old failure point; the run was stopped there,
+  not at a ceiling), heap used 95,236 KB of 507,904 KB,
+  largest free block 402,650 KB — free space stays
+  contiguous instead of stranding. Thirty consecutive writer
+  navigations also complete (the old allocator panicked on
+  the 28th). What remains, measured the
+  same way: retained growth of ~60 KB per character typed and
+  11,116 KB per writer navigation (JS object cycles with no
+  collector — teardown on navigate is still open), full
+  relayout/re-render per keystroke, and allocation failure
+  still panics and halts with unsaved work lost. Over-quota
+  `localStorage.setItem` now throws `QuotaExceededError`
+  instead of silently dropping the value, so an autosave
+  that did not land is at least visible to the app.
 - **Bluetooth is unproven over the air.** The full sequence
   is verified against a scripted fake controller and SBC
   frames decode in ffmpeg. Pairing quirks will shake out

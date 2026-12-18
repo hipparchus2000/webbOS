@@ -13,6 +13,7 @@ use crate::println;
 
 pub mod allocator;
 pub mod bump;
+pub mod heap;
 
 /// Physical memory offset for kernel
 ///
@@ -241,10 +242,11 @@ pub fn print_stats() {
     // SAFETY: written once by `init` before any other code reads it.
     let total = unsafe { HEAP_SIZE_BYTES };
 
-    println!("  Heap: {} KB used / {} KB total ({} KB free)",
+    println!("  Heap: {} KB used / {} KB total ({} KB free, largest free block {} KB)",
         used / 1024,
         total / 1024,
-        free / 1024
+        free / 1024,
+        allocator::largest_free_block() / 1024
     );
 }
 

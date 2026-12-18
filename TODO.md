@@ -1,6 +1,6 @@
 # LenaOS TODO — open work
 
-**Last updated:** 17 Dec 2026
+**Last updated:** 18 Dec 2026
 
 Status, features, standards and test evidence live in
 [The LenaOS Book](docs/book/THE-LENAOS-BOOK.md) (single source
@@ -62,6 +62,23 @@ time.
 
 ## Open
 
+- [ ] **OOM panic programme** (18 Dec 2026 investigation:
+  typing ~50 chars into the empty writer panicked the kernel
+  at 1 GiB with ~37 MiB of a 496 MiB heap used; writer
+  navigations retained 10,990 KB/load). Slice 1 done
+  18 Dec: TLSF heap with boundary-tag coalescing
+  (`kernel/src/common/mm/heap.rs`, host test 326,294 checks;
+  QEMU typing measurement in the book, ch. 10). Slice 4 done
+  18 Dec: fallible storage persist, over-quota `setItem`
+  throws `QuotaExceededError` instead of silently dropping.
+  Still open: slice 2 (cut per-keystroke churn — full
+  relayout/render + hooks sweep per key), slice 3 (JS cycle
+  teardown on navigate; the ~60 KB/char retained growth and
+  ~11 MB/navigation leak are still there), slice 5 (heap
+  watermark / graceful OOM), slice 6 (panic log persistence).
+  Allocation failure still panics and halts; slices 1+4
+  remove the fragmentation amplifier and the silent autosave
+  loss, not the leak or the halt.
 - [ ] **Real-hardware verification** — everything Pi is
   emulation so far. WiFi (no driver yet), Bluetooth over
   the air, webcam, touchscreen, microphone fidelity, LAN

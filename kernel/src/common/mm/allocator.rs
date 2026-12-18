@@ -1,27 +1,17 @@
-//! Kernel heap allocator — segregated-fit free lists.
+//! Kernel heap allocator — `GlobalAlloc` wrapper over the TLSF
+//! heap core in `heap.rs` (two-level segregated fit with
+//! boundary-tag coalescing; see that file for the design and
+//! why it replaced the exact-size-class allocator that panicked
+//! after ~50 typed characters in the writer — OOM investigation,
+//! 18 Dec 2026).
 //!
-//! This replaces `linked_list_allocator::LockedHeap` (first-fit
-//! over one address-ordered free list). First-fit was quadratic
-//! in practice: after a big JS script's AST was dropped, the free
-//! list held tens of thousands of small holes and every DOM
-//! allocation scanned them. sheet.html's grid build (2,700
-//! elements) took ~38 s under QEMU/TCG with per-row cost growing
-//! linearly; a minimal createElement/appendChild grid repro took
-//! 29 s on a fresh heap. Segregated fit makes alloc/dealloc O(1)
-//! for the common sizes: size classes up to 64 KiB, each with its
-//! own intrusive free list; larger blocks go on one first-fit
-//! list (there are few of them — framebuffers, model buffers).
-//! No coalescing: a freed block is reused by the next allocation
-//! in its class, and the classes are granular (≤25% steps) so
-//! cross-phase reuse is high. The wilderness (never-carved heap)
-//! is bump-allocated; if it runs out, large free blocks are split
-//! to serve smaller requests before failing.
-//!
-//! Block layout: [base .. base+size). The user pointer is
-//! `align_up(base+16, align)`; the 16 bytes before it hold
-//! (base, block_size) so dealloc needs no size-class guesswork
-//! from the layout. Free blocks store the next-free pointer at
-//! `base` (and, on the large list, the size at `base+8`).
+//! This file owns only the kernel plumbing: the spin lock, the
+//! `#[global_allocator]` static, heap initialisation (x86 page
+//! mapping / aarch64 identity window), the used/free counters
+//! other subsystems read, and the alloc-error handler. The
+//! kernel is single-core and interrupt handlers do not
+//! allocate, so a plain spin mutex is sufficient — unchanged
+//! from the previous allocator.
 
 use core::alloc::{GlobalAlloc, Layout};
 use spin::Mutex;
@@ -30,165 +20,24 @@ use spin::Mutex;
 use crate::arch::paging::{Page, PageTableFlags, BootInfoFrameAllocator, OffsetPageTable, MapToError};
 #[cfg(target_arch = "x86_64")]
 use super::HEAP_START;
+use super::heap::Heap;
 use super::HEAP_SIZE_BYTES;
 
-/// Block-size classes (total block bytes, header included).
-const CLASSES: &[usize] = &[
-    32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448,
-    512, 640, 768, 896, 1024, 1280, 1536, 1792, 2048, 2560, 3072,
-    3584, 4096, 5120, 6144, 8192, 10240, 12288, 16384, 24576,
-    32768, 49152, 65536,
-];
-const MAX_CLASS: usize = 65536;
-/// Header bytes before the user pointer: (base, block_size).
-const HEADER: usize = 16;
+/// Global heap allocator (TLSF + coalescing, spin-locked).
+pub struct TlsfHeap(Mutex<Heap>);
 
-struct Heap {
-    /// Bump pointer into the never-carved wilderness.
-    bump: usize,
-    end: usize,
-    total: usize,
-    used: usize,
-    /// Intrusive free-list heads, one per class (0 = empty).
-    free: [usize; CLASSES.len()],
-    /// Large-block free list head (0 = empty).
-    large: usize,
-}
-
-impl Heap {
-    const fn empty() -> Self {
-        Self { bump: 0, end: 0, total: 0, used: 0,
-               free: [0; CLASSES.len()], large: 0 }
-    }
-
-    unsafe fn init(&mut self, base: *mut u8, size: usize) {
-        let start = (base as usize + 15) & !15;
-        self.bump = start;
-        self.end = base as usize + size;
-        self.total = self.end - start;
-        self.used = 0;
-        self.free = [0; CLASSES.len()];
-        self.large = 0;
-    }
-
-    fn class_index(block_size: usize) -> Option<usize> {
-        CLASSES.iter().position(|&c| c == block_size)
-    }
-
-    /// Push a free block onto its list.
-    unsafe fn push_free(&mut self, base: usize, size: usize) {
-        if let Some(i) = Self::class_index(size) {
-            *(base as *mut usize) = self.free[i];
-            self.free[i] = base;
-        } else {
-            *(base as *mut usize) = self.large;
-            *((base + 8) as *mut usize) = size;
-            self.large = base;
-        }
-    }
-
-    /// Carve `size` bytes from the wilderness, if it fits.
-    fn carve(&mut self, size: usize) -> Option<usize> {
-        let base = (self.bump + 15) & !15;
-        if base.checked_add(size)? <= self.end {
-            self.bump = base + size;
-            Some(base)
-        } else {
-            None
-        }
-    }
-
-    /// Take a block of at least `need` bytes from the large list,
-    /// splitting off any remainder worth keeping (≥ one small
-    /// class block). Returns (base, block_size).
-    unsafe fn take_large(&mut self, need: usize) -> Option<(usize, usize)> {
-        let mut prev = 0usize;
-        let mut cur = self.large;
-        while cur != 0 {
-            let next = *(cur as *const usize);
-            let size = *((cur + 8) as *const usize);
-            if size >= need {
-                if prev == 0 {
-                    self.large = next;
-                } else {
-                    *(prev as *mut usize) = next;
-                }
-                if size - need >= CLASSES[0] {
-                    // Split: remainder goes back on a free list
-                    // (rounded down to a class if it fits one
-                    // exactly is not required — push_free puts
-                    // non-class sizes on the large list).
-                    self.push_free(cur + need, size - need);
-                    return Some((cur, need));
-                }
-                return Some((cur, size));
-            }
-            prev = cur;
-            cur = next;
-        }
-        None
-    }
-
-    unsafe fn alloc_block(&mut self, need: usize) -> Option<(usize, usize)> {
-        if need <= MAX_CLASS {
-            let i = CLASSES.iter().position(|&c| c >= need)?;
-            let class = CLASSES[i];
-            if self.free[i] != 0 {
-                let base = self.free[i];
-                self.free[i] = *(base as *const usize);
-                return Some((base, class));
-            }
-            if let Some(base) = self.carve(class) {
-                return Some((base, class));
-            }
-            // Wilderness exhausted: split a large free block.
-            return self.take_large(class);
-        }
-        let need = (need + 15) & !15;
-        if let Some(b) = self.take_large(need) {
-            return Some(b);
-        }
-        self.carve(need).map(|base| (base, need))
-    }
-}
-
-/// Global heap allocator (segregated fit, spin-locked; the kernel
-/// is single-core and interrupt handlers do not allocate).
-pub struct SegregatedHeap(Mutex<Heap>);
-
-unsafe impl GlobalAlloc for SegregatedHeap {
+unsafe impl GlobalAlloc for TlsfHeap {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let align = layout.align().max(16);
-        let mut need = layout.size() + HEADER;
-        if align > 16 {
-            need += align;
-        }
-        let mut heap = self.0.lock();
-        let Some((base, block_size)) = heap.alloc_block(need) else {
-            return core::ptr::null_mut();
-        };
-        heap.used += block_size;
-        let user = (base + HEADER + align - 1) & !(align - 1);
-        *((user - 16) as *mut usize) = base;
-        *((user - 8) as *mut usize) = block_size;
-        user as *mut u8
+        self.0.lock().alloc(layout.size(), layout.align())
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, _layout: Layout) {
-        if ptr.is_null() {
-            return;
-        }
-        let user = ptr as usize;
-        let base = *((user - 16) as *const usize);
-        let block_size = *((user - 8) as *const usize);
-        let mut heap = self.0.lock();
-        heap.used -= block_size;
-        heap.push_free(base, block_size);
+        self.0.lock().dealloc(ptr);
     }
 }
 
 #[global_allocator]
-static ALLOCATOR: SegregatedHeap = SegregatedHeap(Mutex::new(Heap::empty()));
+static ALLOCATOR: TlsfHeap = TlsfHeap(Mutex::new(Heap::empty()));
 
 /// Initialize the kernel heap, mapping `heap_size` bytes at HEAP_START
 /// with 4KB pages (issue #83: sized from installed RAM, not fixed).
@@ -255,14 +104,21 @@ pub fn init_heap(heap_start: u64, heap_size: u64) {
 
 /// Get used heap bytes (sum of live block sizes, headers included)
 pub fn used_heap() -> u64 {
-    ALLOCATOR.0.lock().used as u64
+    ALLOCATOR.0.lock().used() as u64
 }
 
 /// Get free heap bytes (total heap minus live blocks; includes
 /// fragmented free blocks, as the old first-fit heap reported)
 pub fn free_heap() -> u64 {
     let heap = ALLOCATOR.0.lock();
-    (heap.total - heap.used) as u64
+    (heap.total() - heap.used()) as u64
+}
+
+/// Largest contiguous free block, in bytes. Unlike `free_heap`
+/// this is the number that decides whether a large allocation
+/// can succeed; the gap between the two is fragmentation.
+pub fn largest_free_block() -> u64 {
+    ALLOCATOR.0.lock().largest_free() as u64
 }
 
 /// Allocation error handler
