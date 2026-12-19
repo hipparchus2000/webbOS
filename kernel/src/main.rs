@@ -367,6 +367,11 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
         // and arm the panic sector for this boot.
         crate::panic::init_panic_log();
         platform::load_settings();
+        // Beta 1.01 GGUF autoload (default off): resident agent
+        // framework at startup only when the user opted in.
+        if platform::accessibility::gguf_autoload() {
+            platform::accessibility::autoload_gguf();
+        }
         // Full-coverage font pack (e.g. CJK) from /fonts/*.
         if let Some((path, glyphs, cff)) =
             crate::drivers::vesa::ttf::load_font_pack_from_disk()
@@ -985,6 +990,12 @@ fn desktop_event_loop() {
             // Scheduled inference jobs (Settings): throttled
             // internally to one due-check per second.
             scheduler::tick();
+            // Accessibility: wake-word windows (opt-in mode only)
+            // and idle model unload. Capture blocks, by design
+            // and with the taskbar indicator showing it.
+            crate::ai::wake::poll_desktop();
+            platform::accessibility::idle_unload_poll();
+            desktop::ui::poll_accessibility();
             platform::backup::tick();
             bundle2::poll();
             for (wx, wy, dy) in bundle2::touch::take_wheel() {
@@ -1786,13 +1797,14 @@ fn process_platform_command(cmd_str: &str) -> bool {
                     }
                 }
                 "" => {}
+                _ if platform::accessibility::handle_command(rest) => {}
                 _ => {
                     if let Some(text) = rest.strip_prefix("speak ") {
                         // Direct speech test, independent of reader
                         // state: synthesise + play, report status.
                         println!("[reader] {}", crate::drivers::audio::say_text(text));
                     } else {
-                        println!("Usage: a11y contrast on|off | a11y text 1|2 | a11y reader on|off | a11y voice piper|formant | a11y next|activate|read | a11y speak <text>");
+                        println!("Usage: a11y contrast on|off | text 1|2 | reader on|off | voice piper|formant | next|activate|read|speak <text> | listen off|ptt|wake|now | wake phrase <words>|enrol | gguf on|off|load|unload | models | sticky|switch|visual|braille on|off | slow|dwell <ms> | magnifier 1-4 | cursor 1-3 | motion reduced|full | status|test");
                     }
                 }
             }

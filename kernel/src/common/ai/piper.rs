@@ -1130,6 +1130,25 @@ pub fn evict_cache() {
     }
 }
 
+/// GGUF autoload: open + RAM-cache the voice model now.
+pub fn preload(model_path: &str) -> Result<(), String> {
+    let mut guard = MODEL_CACHE.lock();
+    let hit = matches!(guard.as_ref(), Some((path, _)) if path == model_path);
+    if !hit {
+        *guard = Some((model_path.to_string(), Piper::open(model_path)?));
+        crate::println!("[piper] preload {}: resident", model_path);
+    }
+    Ok(())
+}
+
+pub fn resident_bytes() -> u64 {
+    MODEL_CACHE
+        .lock()
+        .as_ref()
+        .map(|(_, p)| p.stream.cache_bytes())
+        .unwrap_or(0)
+}
+
 pub fn synthesise(model_path: &str, text: &str) -> Result<SynthOut, String> {
     let mut guard = MODEL_CACHE.lock();
     let hit = matches!(guard.as_ref(), Some((path, _)) if path == model_path);

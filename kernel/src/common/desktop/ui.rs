@@ -120,7 +120,7 @@ pub enum IconAction {
 }
 
 /// Cursor save-under buffer size (must be larger than cursor)
-const CURSOR_SIZE: usize = 16;
+const CURSOR_SIZE: usize = 48;
 const SAVE_BUFFER_SIZE: usize = CURSOR_SIZE * CURSOR_SIZE;
 
 /// Which desktop window a point belongs to, for stacking order.
@@ -225,6 +225,12 @@ pub struct DesktopUI {
     /// re-locking the driver inside the click handler.
     screen_w: i32,
     screen_h: i32,
+    /// Beta 1.01 motor access state.
+    dwell: crate::platform::accessibility::Dwell,
+    scanner: crate::platform::accessibility::Scanner,
+    slow_pending: Option<(KeyEvent, u64)>,
+    slow_bypass: bool,
+    prompt_announced_id: Option<u64>,
 }
 
 /// Browser window dimensions
@@ -487,6 +493,11 @@ impl DesktopUI {
             prompt_drawn_id: None,
             screen_w: 1280,
             screen_h: 800,
+            dwell: crate::platform::accessibility::Dwell::default(),
+            scanner: crate::platform::accessibility::Scanner::default(),
+            slow_pending: None,
+            slow_bypass: false,
+            prompt_announced_id: None,
         };
 
         // Create dock icons (centered at bottom)
@@ -502,6 +513,7 @@ impl DesktopUI {
         match crate::desktop::apps::AppKind::from_name(name) {
             Some(kind) => {
                 println!("[desktop] Opening app window: {}", name);
+                crate::platform::accessibility::announce("Window", kind.title());
                 self.app_window = Some(crate::desktop::apps::AppWindow::new(kind));
                 self.raise(WinId::App);
                 true
@@ -516,6 +528,7 @@ impl DesktopUI {
     /// `fm_navigate`, exactly like opening it from the dock.
     fn open_file_manager_at(&mut self, path: &str) {
         println!("[desktop] Opening file manager window at {}", path);
+        crate::platform::accessibility::announce("Window", &format!("Files, {}", path));
         self.filemanager_open = true;
         // TK-10: a newly opened window comes to the front.
         self.raise(WinId::FileManager);
@@ -722,6 +735,22 @@ impl DesktopUI {
 
         // Draw dock
         self.draw_dock(driver, screen_w, screen_h);
+        self.draw_magnifier(driver, screen_w, screen_h);
+        if crate::platform::accessibility::alert_flash_active() {
+            // Visual alert: thick border flash (sound alternative).
+            for i in 0..6 {
+                driver.draw_rect(i, i, screen_w - 2 * i as u32, screen_h - 2 * i as u32, 0xFFFFFF00);
+            }
+        }
+        if let Some(q) = crate::platform::permissions::pending_prompts().first() {
+            if self.prompt_announced_id != Some(q.id) {
+                self.prompt_announced_id = Some(q.id);
+                crate::platform::accessibility::announce(
+                    "Dialog",
+                    &format!("Permission request: {} wants to {}", q.principal.name, crate::platform::permissions::describe_capability(&q.capability)),
+                );
+            }
+        }
         crate::bundle2::notify::draw_toasts(driver, screen_w as i32);
         crate::bundle2::touch::draw_osk(driver, screen_w as i32, screen_h as i32);
         self.draw_permission_prompt(driver, screen_w as i32, screen_h as i32);
@@ -836,10 +865,14 @@ impl DesktopUI {
             (info.width, info.height)
         };
 
-        // Draw white cursor with black border
+        // Draw white cursor with black border (scaled by the
+        // cursor-size accessibility setting, 1..3).
+        let scale = crate::platform::accessibility::cursor_size() as i32;
         for &(ox, oy) in cursor_data {
-            let px = self.mouse_x + ox;
-            let py = self.mouse_y + oy;
+            for sy in 0..scale {
+                for sx in 0..scale {
+            let px = self.mouse_x + ox * scale + sx;
+            let py = self.mouse_y + oy * scale + sy;
 
             // Bounds check
             if px >= 0 && px < screen_w as i32 && py >= 0 && py < screen_h as i32 {
@@ -848,6 +881,8 @@ impl DesktopUI {
                 // White fill (slightly inside)
                 if ox > 0 && oy > 0 && ox < 8 && oy < 9 {
                     driver.set_pixel(px as u32, py as u32, 0xFFFFFFFF);
+                }
+            }
                 }
             }
         }
@@ -1465,6 +1500,7 @@ impl DesktopUI {
                 self.app_toolbar_button(driver, x, y, 2, "Bluetooth");
                 self.app_toolbar_button(driver, x, y, 3, "Apps");
                 self.app_toolbar_button(driver, x, y, 4, "Backup");
+                self.app_toolbar_button(driver, x, y, 5, "Access");
                 driver.draw_text_prop(&crate::scheduler::clock_status(), x + 290, y + 44, 0xFF666666, 1);
                 let btn = |driver: &mut VesaDriver, bx: i32, by: i32, bw: i32, label: &str, active: bool| {
                     let bg = if active { 0xFFCCE5FF } else { 0xFFE0E0E0 };
@@ -1555,7 +1591,7 @@ impl DesktopUI {
                         ("Drive mirror", crate::bundle2::drive::settings_value().into()),
                         ("On-screen keyboard", if crate::bundle2::touch::osk_on() { "on".into() } else { "off".into() }),
                         ("Microphone", if crate::platform::bundle1::mic_muted() { "MUTED".into() } else { "explicit only".into() }),
-                        ("Wake word", if crate::platform::bundle1::wake_armed() { "armed (not listening)".into() } else { "off".into() }),
+                        ("Wake word", if crate::platform::bundle1::wake_armed() { format!("armed: say {:?}", crate::platform::accessibility::wake_phrase()) } else { "off".into() }),
                     ];
                     let mut ry = y + 74;
                     for (i, (label, value)) in rows.iter().enumerate() {
@@ -1671,6 +1707,39 @@ impl DesktopUI {
                         driver.draw_text_prop(line, x + 12, iy, 0xFF666666, 1);
                         iy += 20;
                     }
+                } else if app.set_tab == 5 {
+                    // Accessibility tab (Beta 1.01): listen switch,
+                    // GGUF autoload, motor access, magnifier,
+                    // braille. Every row is a real persisted
+                    // setting; serial `a11y` mirrors all of it.
+                    use crate::platform::accessibility as a11y;
+                    let onoff = |b: bool| if b { "on".to_string() } else { "off".to_string() };
+                    let rows: [(&str, String); 14] = [
+                        ("Listen mode", format!("{} ({})", a11y::listen_mode().name(), a11y::listen_indicator())),
+                        ("Wake phrase", format!("{:?} (serial: a11y wake phrase <words>)", a11y::wake_phrase())),
+                        ("GGUF autoload", onoff(a11y::gguf_autoload())),
+                        ("Resident models", a11y::resident_report()),
+                        ("Sticky keys", onoff(a11y::sticky_keys())),
+                        ("Slow keys", format!("{} ms", a11y::slow_keys_ms())),
+                        ("Dwell click", format!("{} ms", a11y::dwell_ms())),
+                        ("Switch access", onoff(a11y::switch_access())),
+                        ("Magnifier", format!("{}x", a11y::magnifier())),
+                        ("Cursor size", format!("{}", a11y::cursor_size())),
+                        ("Visual alerts", onoff(a11y::visual_alerts())),
+                        ("Reduced motion", onoff(a11y::reduced_motion())),
+                        ("Braille", a11y::braille_status()),
+                        ("Idle unload", format!("{} min", a11y::idle_unload_min())),
+                    ];
+                    let mut ry = y + 74;
+                    for (label, value) in rows.iter() {
+                        driver.draw_text_prop(label, x + 12, ry + 4, palette::text_black(), 1);
+                        let shown: String = value.chars().take(52).collect();
+                        driver.draw_text_prop(&shown, x + 170, ry + 4, palette::text_black(), 1);
+                        btn(driver, x + 620, ry, 90, "Change", false);
+                        ry += 28;
+                    }
+                    driver.draw_text_prop("F9 push-to-talk, F10 listen mode, F8 switch select, F7 magnifier, F6 read window. Wake spotter is a template matcher; a11y waketest prints measured false accepts.",
+                        x + 12, ry + 8, 0xFF666666, 1);
                 } else {
                     // Backup tab: status + schedule (create/restore
                     // need a passphrase, so they live on serial).
@@ -1805,6 +1874,82 @@ impl DesktopUI {
         }
     }
 
+    /// Magnifier lens (Beta 1.01): nearest-neighbour zoom of
+    /// the area around the pointer, parked in the corner away
+    /// from the pointer so it never covers what it magnifies.
+    fn draw_magnifier(&self, driver: &mut VesaDriver, screen_w: u32, screen_h: u32) {
+        let factor = crate::platform::accessibility::magnifier();
+        if factor < 2 {
+            return;
+        }
+        let (lw, lh) = (260i32, 180i32);
+        let lx = if self.mouse_x < screen_w as i32 / 2 { screen_w as i32 - lw - 10 } else { 10 };
+        let ly = 34;
+        let (sw, sh) = (lw / factor as i32, lh / factor as i32);
+        // Snapshot the source first (the lens may overlap it).
+        let mut src = alloc::vec![0u32; (sw * sh) as usize];
+        for dy in 0..sh {
+            for dx in 0..sw {
+                let px = self.mouse_x - sw / 2 + dx;
+                let py = self.mouse_y - sh / 2 + dy;
+                if px >= 0 && py >= 0 && px < screen_w as i32 && py < screen_h as i32 {
+                    src[(dy * sw + dx) as usize] = driver.get_pixel(px as u32, py as u32);
+                }
+            }
+        }
+        driver.fill_rounded_rect_border(lx - 2, ly - 2, (lw + 4) as u32, (lh + 4) as u32, 8, 0xFFFFFF00, 0xFF000000);
+        for dy in 0..lh {
+            for dx in 0..lw {
+                let c = src[((dy / factor as i32) * sw + dx / factor as i32) as usize];
+                driver.set_pixel((lx + dx) as u32, (ly + dy) as u32, c);
+            }
+        }
+        driver.draw_text_prop(&format!("{}x", factor), lx + 6, ly + lh - 16, 0xFFFFFF00, 1);
+    }
+
+    /// "Read this window" (voice command / F6 / a11y read-window):
+    /// announce the top window and a content summary.
+    fn read_current_window(&self) {
+        use crate::platform::accessibility::announce;
+        match self.z_order.last() {
+            Some(WinId::App) if self.app_window.is_some() => {
+                let app = self.app_window.as_ref().unwrap();
+                let detail = match app.kind {
+                    crate::desktop::apps::AppKind::Notepad => {
+                        let first: String = app.note_text.chars().take(120).collect();
+                        format!("{}. {}", app.note_status, first)
+                    }
+                    crate::desktop::apps::AppKind::Terminal => {
+                        app.term_lines.last().cloned().unwrap_or_default()
+                    }
+                    crate::desktop::apps::AppKind::Settings => {
+                        format!("tab {}. {}", app.set_tab, app.set_status)
+                    }
+                    _ => String::new(),
+                };
+                announce("Window", &format!("{}. {}", app.title(), detail));
+            }
+            Some(WinId::Browser) if self.browser_open => {
+                let items = crate::browser::a11y_items();
+                let first = items
+                    .first()
+                    .map(|i| format!("{}: {}", i.role, i.text))
+                    .unwrap_or_else(|| String::from("no readable content"));
+                announce("Window", &format!("Browser, {}. {}", self.browser_url, first));
+            }
+            Some(WinId::FileManager) if self.filemanager_open => {
+                announce(
+                    "Window",
+                    &format!("Files, {}, {} entries", self.fm_path, self.fm_display_count()),
+                );
+            }
+            _ => {
+                let names: Vec<String> = self.dock_icons.iter().map(|i| i.label.clone()).collect();
+                announce("Desktop", &format!("Dock: {}. {}", names.join(", "), crate::platform::accessibility::listen_indicator()));
+            }
+        }
+    }
+
     fn draw_menu_bar(&self, driver: &mut VesaDriver, screen_w: u32) {
         // Menu bar background
         driver.fill_rect(0, 0, screen_w, self.menu_bar_height, palette::menu_bar_bg());
@@ -1830,6 +1975,70 @@ impl DesktopUI {
         time_buf[4] = b'0' + rtc.minute % 10;
         let time_str = core::str::from_utf8(&time_buf).unwrap_or("12:00");
         driver.draw_text_prop(time_str, (screen_w - 60) as i32, 6, palette::menu_bar_text(), 1);
+        self.draw_listen_switch(driver, screen_w);
+    }
+
+    /// Taskbar listen switch (Beta 1.01): always visible in the
+    /// menu bar, text + shape + colour (never colour alone),
+    /// wired to the capture gate via `listen_indicator`.
+    /// Geometry shared with the click handler.
+    fn listen_switch_rect(screen_w: u32) -> (i32, i32, i32, i32) {
+        (screen_w as i32 - 280, 2, 210, 20)
+    }
+
+    fn draw_listen_switch(&self, driver: &mut VesaDriver, screen_w: u32) {
+        use crate::platform::accessibility::{self, ListenMode};
+        let (x, y, w, h) = Self::listen_switch_rect(screen_w);
+        let muted = crate::platform::bundle1::mic_muted();
+        let capturing = crate::platform::bundle1::capture_active();
+        let bg = if capturing {
+            0xFFB00020
+        } else if muted {
+            0xFF555555
+        } else {
+            match accessibility::listen_mode() {
+                ListenMode::Off => 0xFF2A3B4D,
+                ListenMode::PushToTalk => 0xFF0E6B5C,
+                ListenMode::WakeWord => 0xFF7A4D00,
+            }
+        };
+        driver.fill_rounded_rect_border(x, y, w as u32, h as u32, 6, 0xFFFFFFFF, bg);
+        // Shape: filled dot = may capture, ring = off, slash = muted.
+        if muted {
+            driver.draw_line(x + 6, y + 16, x + 18, y + 4, 0xFFFFFFFF);
+        } else if accessibility::listen_mode() == ListenMode::Off && !capturing {
+            driver.draw_rect(x + 8, y + 6, 8, 8, 0xFFFFFFFF);
+        } else {
+            driver.fill_circle(x + 12, y + 10, 5, 0xFFFFFFFF);
+        }
+        let label = accessibility::listen_indicator();
+        let shown: String = label.chars().take(24).collect();
+        driver.draw_text_prop(&shown, x + 24, y + 5, 0xFFFFFFFF, 1);
+        // Switch-access scan highlight lands here after the dock.
+        if accessibility::switch_access()
+            && self.scanner.index == self.dock_icons.len()
+        {
+            driver.draw_rect(x - 2, y - 1, (w + 4) as u32, (h + 2) as u32, 0xFFFFFF00);
+        }
+    }
+
+    /// Click on the listen switch: Off -> push-to-talk,
+    /// push-to-talk -> talk now, wake -> off. F10 cycles all
+    /// three; F9 talks. Announced every change.
+    fn listen_switch_click(&mut self) -> bool {
+        use crate::platform::accessibility::{self, ListenMode};
+        match accessibility::listen_mode() {
+            ListenMode::Off => {
+                let _ = accessibility::set_listen_mode(ListenMode::PushToTalk);
+            }
+            ListenMode::PushToTalk => {
+                crate::ai::wake::capture_and_act("taskbar push-to-talk");
+            }
+            ListenMode::WakeWord => {
+                let _ = accessibility::set_listen_mode(ListenMode::Off);
+            }
+        }
+        true
     }
 
     fn draw_dock(&mut self, driver: &mut VesaDriver, screen_w: u32, screen_h: u32) {
@@ -1853,6 +2062,12 @@ impl DesktopUI {
         // Draw dock icons
         for (idx, icon) in self.dock_icons.iter().enumerate() {
             self.draw_dock_icon(driver, icon);
+            // Switch-access scan highlight.
+            if crate::platform::accessibility::switch_access()
+                && self.scanner.index == idx
+            {
+                driver.draw_rect(icon.x - 6, icon.y - 6, icon.width + 12, icon.height + 12, 0xFF00FF88);
+            }
             // Stage 75: keyboard focus ring (Tab navigation).
             if self.dock_focus == Some(idx) {
                 driver.draw_rect(icon.x - 3, icon.y - 3, icon.width + 6, icon.height + 6, 0xFFFFFF00);
@@ -2309,6 +2524,11 @@ impl DesktopUI {
                 } else if Self::app_button_hit(x, y, 4, ox, oy) {
                     app.set_tab = 4;
                     app.set_status = String::from("Backup status (create/restore on serial)");
+                    crate::platform::accessibility::announce("Menu", "Settings, Backup");
+                } else if Self::app_button_hit(x, y, 5, ox, oy) {
+                    app.set_tab = 5;
+                    app.set_status = String::from("Accessibility (saved immediately)");
+                    crate::platform::accessibility::announce("Menu", "Settings, Accessibility");
                 } else if app.set_tab == 0 {
                     // Job rows: y+98, 20px each, up to 8.
                     let row = (y - (oy + 98)) / 20;
@@ -2400,6 +2620,34 @@ impl DesktopUI {
                                 app.set_bt_addr = String::from(a);
                                 app.set_status = format!("Selected {}", d);
                             }
+                        }
+                    }
+                } else if app.set_tab == 5 {
+                    // Accessibility rows: y+74, 28px each, Change at x+620.
+                    if x >= ox + 620 && x < ox + 710 {
+                        let row = (y - (oy + 74)) / 28;
+                        if y >= oy + 74 && (0..14).contains(&row) {
+                            use crate::platform::accessibility as a11y;
+                            match row {
+                                0 => { a11y::cycle_listen_mode(); }
+                                1 => app.set_status = format!("Wake phrase {:?}: set via serial a11y wake phrase <words>, enrol via a11y wake enrol", a11y::wake_phrase()),
+                                2 => a11y::set_gguf_autoload(!a11y::gguf_autoload()),
+                                3 => app.set_status = a11y::resident_report(),
+                                4 => a11y::set_sticky_keys(!a11y::sticky_keys()),
+                                5 => a11y::set_slow_keys_ms(match a11y::slow_keys_ms() { 0 => 300, 300 => 600, _ => 0 }),
+                                6 => a11y::set_dwell_ms(match a11y::dwell_ms() { 0 => 900, 900 => 1500, _ => 0 }),
+                                7 => a11y::set_switch_access(!a11y::switch_access()),
+                                8 => a11y::set_magnifier(if a11y::magnifier() >= 4 { 1 } else { a11y::magnifier() + 1 }),
+                                9 => a11y::set_cursor_size(if a11y::cursor_size() >= 3 { 1 } else { a11y::cursor_size() + 1 }),
+                                10 => a11y::set_visual_alerts(!a11y::visual_alerts()),
+                                11 => a11y::set_reduced_motion(!a11y::reduced_motion()),
+                                12 => a11y::set_braille(!a11y::braille_on()),
+                                _ => a11y::set_idle_unload_min(match a11y::idle_unload_min() { 5 => 15, 15 => 30, _ => 5 }),
+                            }
+                            if row != 1 && row != 3 {
+                                app.set_status = String::from("Accessibility setting changed and saved");
+                            }
+                            println!("[desktop] Settings accessibility row {} changed", row);
                         }
                     }
                 } else if app.set_tab == 3 {
@@ -2561,6 +2809,7 @@ impl DesktopUI {
         if dist_sq < 36 {
             // Within 6px radius
             println!("[desktop] Closing file manager window");
+            crate::platform::accessibility::announce("Window", "Files closed");
             self.filemanager_open = false;
             return true; // Redraw needed
         }
@@ -2635,6 +2884,7 @@ impl DesktopUI {
         if dist_sq < 36 {
             // Within 6px radius
             println!("[desktop] Closing browser window");
+            crate::platform::accessibility::announce("Window", "Browser closed");
             self.browser_open = false;
             self.browser_url_focused = false;
             self.page_pressed = false;
@@ -2735,6 +2985,13 @@ impl DesktopUI {
             }
             return true; // modal: swallow the click, redraw
         }
+        // Taskbar listen switch (menu bar, above windows).
+        {
+            let (lx, ly, lw, lh) = Self::listen_switch_rect(self.screen_w.max(0) as u32);
+            if x >= lx && x < lx + lw && y >= ly && y < ly + lh {
+                return self.listen_switch_click();
+            }
+        }
         // Clicking a visible part of a window raises it (TK-10),
         // then the click goes to that window alone: a covered
         // window never receives a click meant for the one on top.
@@ -2774,6 +3031,7 @@ impl DesktopUI {
                     IconAction::LaunchApp(app_name) => {
                         if app_name == "browser" {
                             println!("[desktop] Opening browser window");
+                            crate::platform::accessibility::announce("Window", "Browser");
                             self.browser_open = true;  // Use UI's own browser flag
                             self.sync_browser_viewport();
                             // TK-10: a newly opened window comes to the front.
@@ -2789,6 +3047,7 @@ impl DesktopUI {
                             return true; // Redraw needed
                         } else if app_name == "appstore" {
                             println!("[desktop] Opening app store");
+                            crate::platform::accessibility::announce("Window", "App Store");
                             self.browser_open = true;
                             self.sync_browser_viewport();
                             self.raise(WinId::Browser);
@@ -3073,7 +3332,83 @@ impl DesktopUI {
     /// the browser engine (keydown/keypress/keyup, editing, Tab
     /// traversal, scrolling); everything else takes the existing
     /// chrome/app/URL-bar/dock path on press.
-    pub fn handle_key_event(&mut self, ev: &KeyEvent) -> bool {
+    pub fn handle_key_event(&mut self, ev_in: &KeyEvent) -> bool {
+        // Beta 1.01 accessibility keys + motor access, before
+        // everything else (but after nothing: a modal prompt
+        // still wins below for ordinary keys; F-keys are the
+        // user's own controls and stay live).
+        use crate::platform::accessibility as a11y;
+        let mut owned = *ev_in;
+        let ev = &mut owned;
+        if ev.down {
+            match ev.keycode {
+                0x40 => { // F6 read window
+                    self.read_current_window();
+                    return true;
+                }
+                0x41 => { // F7 magnifier cycle
+                    a11y::set_magnifier(if a11y::magnifier() >= 4 { 1 } else { a11y::magnifier() + 1 });
+                    a11y::announce("Magnifier", &format!("{}x", a11y::magnifier()));
+                    return true;
+                }
+                0x42 if a11y::switch_access() => { // F8 switch select
+                    return self.switch_select();
+                }
+                0x43 => { // F9 push-to-talk (explicit capture)
+                    crate::ai::wake::capture_and_act("F9 push-to-talk");
+                    return true;
+                }
+                0x44 => { // F10 cycle listen mode
+                    a11y::cycle_listen_mode();
+                    return true;
+                }
+                _ => {}
+            }
+            if a11y::switch_access() && ev.ascii == b' '
+                && self.app_window.is_none() && !self.browser_url_focused
+            {
+                return self.switch_select();
+            }
+            if a11y::sticky_keys() {
+                if let Some(bit) = a11y::modifier_bit(ev.keycode) {
+                    a11y::sticky_modifier_tap(bit);
+                    return true;
+                }
+                let eff = a11y::sticky_apply(ev.modifiers);
+                if eff != ev.modifiers {
+                    ev.modifiers = eff;
+                    // The driver encodes Ctrl+letter as a control
+                    // code and Shift in the ascii; a latched
+                    // modifier must produce the same encoding.
+                    if eff & crate::drivers::input::MOD_CTRL != 0
+                        && ev.ascii.is_ascii_alphabetic()
+                    {
+                        ev.ascii = ev.ascii.to_ascii_lowercase() - b'a' + 1;
+                        ev.ch = ev.ascii as char;
+                    } else if eff & crate::drivers::input::MOD_SHIFT != 0
+                        && ev.ascii.is_ascii_lowercase()
+                    {
+                        ev.ascii = ev.ascii.to_ascii_uppercase();
+                        ev.ch = ev.ascii as char;
+                    }
+                }
+            }
+            if a11y::slow_keys_ms() > 0 && !self.slow_bypass
+                && a11y::modifier_bit(ev.keycode).is_none()
+            {
+                self.slow_pending = Some((*ev, crate::drivers::timer::elapsed_ms()));
+                return true; // released early = dropped; held = poll dispatches
+            }
+        } else if a11y::slow_keys_ms() > 0 {
+            if let Some((pending, _)) = self.slow_pending {
+                if pending.keycode == ev.keycode {
+                    self.slow_pending = None;
+                    println!("[a11y] slow keys: key released before {} ms, dropped", a11y::slow_keys_ms());
+                    return true;
+                }
+            }
+        }
+        let ev = &owned;
         // Modal permission prompt swallows rich key events too
         // (Escape denies, via handle_key).
         if !crate::platform::permissions::pending_prompts().is_empty() {
@@ -3511,6 +3846,56 @@ impl DesktopUI {
             }
             _ => false,
         }
+    }
+
+    /// Switch access: activate the scanned item (dock icon or
+    /// the listen switch, which scans last).
+    fn switch_select(&mut self) -> bool {
+        if self.scanner.index >= self.dock_icons.len() {
+            return self.listen_switch_click();
+        }
+        let idx = self.scanner.index;
+        let (cx, cy, label) = {
+            let icon = &self.dock_icons[idx];
+            (icon.x + icon.width as i32 / 2, icon.y + icon.height as i32 / 2, icon.label.clone())
+        };
+        crate::platform::accessibility::announce("Switch", &label);
+        self.handle_click(cx, cy)
+    }
+
+    /// Per-tick accessibility poll: dwell click, switch scan
+    /// advance, slow-keys dispatch. Returns redraw-needed.
+    fn poll_accessibility(&mut self) -> bool {
+        use crate::platform::accessibility as a11y;
+        let now = crate::drivers::timer::elapsed_ms();
+        let mut redraw = false;
+        if let Some((x, y)) = self.dwell.poll(self.mouse_x, self.mouse_y, now, a11y::dwell_ms()) {
+            println!("[a11y] dwell click at ({}, {})", x, y);
+            a11y::announce("Dwell", "Click");
+            self.handle_click(x, y);
+            redraw = true;
+        }
+        if a11y::switch_access()
+            && self.scanner.poll(now, a11y::switch_scan_ms(), self.dock_icons.len() + 1)
+        {
+            let label = if self.scanner.index >= self.dock_icons.len() {
+                a11y::listen_indicator()
+            } else {
+                self.dock_icons[self.scanner.index].label.clone()
+            };
+            println!("[a11y] switch scan {} ({})", self.scanner.index, label);
+            crate::platform::speak(&label);
+            redraw = true;
+        }
+        if let Some((pending, since)) = self.slow_pending {
+            if now.saturating_sub(since) >= a11y::slow_keys_ms() as u64 {
+                self.slow_pending = None;
+                self.slow_bypass = true;
+                redraw = self.handle_key_event(&pending) || redraw;
+                self.slow_bypass = false;
+            }
+        }
+        redraw
     }
 
     /// Slice C: pointer move. Dispatches hover/mousemove to the
@@ -4110,5 +4495,46 @@ pub fn sync_browser_geometry() {
     let mut desktop = DESKTOP_UI.lock();
     if desktop.browser_open && desktop.sync_browser_viewport() {
         desktop.draw(&mut driver);
+    }
+}
+
+/// Per-tick accessibility poll from the desktop event loop.
+/// Cheap no-op unless dwell/switch/slow-keys/listen is active.
+pub fn poll_accessibility() {
+    use crate::platform::accessibility as a11y;
+    if a11y::dwell_ms() == 0 && !a11y::switch_access() && a11y::slow_keys_ms() == 0 {
+        return;
+    }
+    let mut driver = vesa::driver().lock();
+    if !driver.is_initialized() {
+        return;
+    }
+    let mut desktop = DESKTOP_UI.lock();
+    if desktop.poll_accessibility() {
+        desktop.draw(&mut driver);
+    }
+}
+
+/// "Read this window" for voice commands / serial.
+pub fn read_current_window() {
+    let desktop = DESKTOP_UI.lock();
+    desktop.read_current_window();
+}
+
+/// Open a named window for voice commands (browser/files/apps).
+pub fn open_named(name: &str) -> bool {
+    let mut desktop = DESKTOP_UI.lock();
+    match name {
+        "browser" => {
+            desktop.browser_open = true;
+            desktop.raise(WinId::Browser);
+            crate::platform::accessibility::announce("Window", "Browser");
+            true
+        }
+        "files" | "filemanager" | "file manager" => {
+            desktop.open_file_manager_at("/");
+            true
+        }
+        other => desktop.open_app_window(other),
     }
 }

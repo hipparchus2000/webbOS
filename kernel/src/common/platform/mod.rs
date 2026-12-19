@@ -8,6 +8,7 @@
 //! third-party apps, single address space. Everything here is
 //! bounded (clipboard cap, spool cap, parse caps) and fails closed.
 
+pub mod accessibility;
 pub mod appstore;
 pub mod backup;
 pub mod bluetooth;
@@ -233,6 +234,7 @@ pub fn speak(text: &str) {
     }
     let capped: String = text.chars().take(200).collect();
     println!("[reader] {}", capped);
+    accessibility::braille_send(&capped);
     if reader_voice_piper() {
         let which = crate::ai::piper::speak(crate::ai::piper::DEFAULT_MODEL, &capped);
         println!("[reader] spoke (piper:{})", which);
@@ -274,7 +276,7 @@ pub(crate) fn save_settings() {
         return;
     }
     let text = format!(
-        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\nstore_url={}\nmic_muted={}\nwake_armed={}\n",
+        "contrast={}\ntext_scale={}\nlocale={}\nlayout={}\nreader={}\nreader_voice={}\nstore_url={}\nmic_muted={}\nwake_armed={}\n{}",
         if high_contrast() { "on" } else { "off" },
         text_scale(),
         locale().name(),
@@ -283,7 +285,8 @@ pub(crate) fn save_settings() {
         if reader_voice_piper() { "piper" } else { "formant" },
         appstore::store_url(),
         if bundle1::mic_muted() { "on" } else { "off" },
-        if bundle1::wake_armed() { "on" } else { "off" }
+        if bundle1::wake_armed() { "on" } else { "off" },
+        accessibility::settings_lines()
     );
     let _sys = crate::fs::boot_disk::as_caller(
         crate::fs::boot_disk::WriteCaller::System,
@@ -318,6 +321,9 @@ pub fn load_settings() {
                 }
                 Some(("mic_muted", "on")) => bundle1::load_privacy(true, bundle1::wake_armed()),
                 Some(("wake_armed", "on")) => bundle1::load_privacy(bundle1::mic_muted(), true),
+                Some((k, v)) => {
+                    accessibility::load_setting(k, v);
+                }
                 _ => {}
             }
         }

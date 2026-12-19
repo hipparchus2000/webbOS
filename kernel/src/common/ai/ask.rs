@@ -619,6 +619,38 @@ pub fn cmd_askreset() {
     crate::println!("[ai] ask session dropped: {}", had);
 }
 
+/// GGUF autoload (Beta 1.01): build the resident session now
+/// so the first ask/listen is instant. Same build path as a
+/// first `ai ask`; errors are plain, never a panic.
+pub fn preload(model_path: &str, table_path: &str) -> Result<(), String> {
+    let mut guard = SESSION.lock();
+    let need_build = match guard.as_ref() {
+        Some(s) => s.model_path != model_path || s.table_path != table_path,
+        None => true,
+    };
+    if need_build {
+        *guard = None;
+        *guard = Some(Session::build(model_path, table_path)?);
+    }
+    Ok(())
+}
+
+/// Drop the resident session (idle unload).
+pub fn evict_session() {
+    if SESSION.lock().take().is_some() {
+        crate::println!("[ai] ask session evicted (idle unload)");
+    }
+}
+
+/// RAM-cache bytes resident in the ask session (0 = unloaded).
+pub fn resident_bytes() -> u64 {
+    SESSION
+        .lock()
+        .as_ref()
+        .map(|s| s.stream.cache_bytes())
+        .unwrap_or(0)
+}
+
 /// `ai asktoy`: scripted-generator legs for the tool loop. The
 /// dispatch + todo file are real; only the model's text is
 /// canned, so parser/dispatch/templating/recovery/cap are proven

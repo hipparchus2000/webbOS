@@ -45,6 +45,7 @@ pub mod stream;
 pub mod tokenizer;
 pub mod tools;
 pub mod transformer;
+pub mod wake;
 pub mod whisper;
 
 pub use cmd::handle_command;

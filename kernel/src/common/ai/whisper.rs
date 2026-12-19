@@ -1182,6 +1182,55 @@ pub fn evict_cache() {
     }
 }
 
+/// GGUF autoload: open + RAM-cache the model now.
+pub fn preload(model_path: &str) -> Result<(), String> {
+    let mut guard = MODEL_CACHE.lock();
+    let hit = matches!(guard.as_ref(), Some((path, _)) if path == model_path);
+    if hit {
+        return Ok(());
+    }
+    let mut stream = GgufStream::open_with_arrays(model_path)
+        .map_err(|e| format!("open {} failed: {}", model_path, e))?;
+    let budget = super::stream::heap_free().saturating_sub(16 * 1024 * 1024);
+    let cached = stream.load_cache(budget);
+    crate::println!("[whisper] preload {}: ram_cache={}", model_path, cached);
+    *guard = Some((model_path.into(), stream));
+    Ok(())
+}
+
+pub fn resident_bytes() -> u64 {
+    MODEL_CACHE
+        .lock()
+        .as_ref()
+        .map(|(_, s)| s.cache_bytes())
+        .unwrap_or(0)
+}
+
+/// Transcribe already-captured 16 kHz samples (wake/push-to-talk
+/// path; silence gate included, same as run_transcribe).
+pub fn transcribe_samples(model_path: &str, samples: &[i16]) -> Option<String> {
+    let level = crate::drivers::audio::pcm::rms(samples);
+    if level < crate::drivers::audio::pcm::VAD_THRESHOLD {
+        crate::println!("[whisper] silence (rms {}), not transcribing", level as u32);
+        return Some(String::new());
+    }
+    if preload(model_path).is_err() {
+        return None;
+    }
+    let mut guard = MODEL_CACHE.lock();
+    let stream = &mut guard.as_mut()?.1;
+    match transcribe_pcm(stream, samples) {
+        Ok(tr) => {
+            crate::println!("[whisper] transcript: {}", tr.text.trim());
+            Some(tr.text.trim().into())
+        }
+        Err(e) => {
+            crate::println!("[whisper] transcribe failed: {}", e);
+            None
+        }
+    }
+}
+
 /// Transcribe with the cached model, print, return the text.
 fn run_transcribe(model_path: &str, source: &str) -> Option<String> {
     let samples = match load_source(source) {

@@ -27,10 +27,11 @@
 //!    Attribution is carried in the pack and printed on use.
 //! 5. Wake-word privacy switch — microphone mute + wake-word
 //!    arming state, persisted in `/settings.cfg`, enforced in
-//!    the one capture entry point. There is no always-on
-//!    listener and no wake-word detector model in tree:
-//!    arming records intent and is reported as such, it does
-//!    not start capturing. Default is explicit-capture-only.
+//!    the one capture entry point. Beta 1.01: arming runs the
+//!    template spotter in `ai::wake` over capture windows
+//!    (default phrase "Computer"); background capture is
+//!    refused unless wake mode is on, and mute beats all.
+//!    Default is explicit-capture-only.
 //! 6. Encrypted backup/restore — `LENABAK1` archive:
 //!    PBKDF2-HMAC-SHA256 + XChaCha20-Poly1305 in 64 KiB
 //!    AEAD chunks (vault primitives), per-file SHA-256 in
@@ -68,10 +69,8 @@ use crate::println;
 
 /// Microphone muted: every capture path refuses. Persisted.
 static MIC_MUTED: AtomicBool = AtomicBool::new(false);
-/// Wake word armed by the user. Persisted. NOTE: no detector
-/// runs today (no model, no always-on capture loop), so this
-/// is recorded intent + UI state only; `privacy_report`
-/// says so in plain words.
+/// Wake word armed by the user. Persisted. Kept in step with
+/// the accessibility listen mode; the spotter is `ai::wake`.
 static WAKE_ARMED: AtomicBool = AtomicBool::new(false);
 /// Capture accounting for the privacy indicator / audit.
 static CAPTURES_STARTED: AtomicU64 = AtomicU64::new(0);
@@ -94,10 +93,22 @@ pub fn set_mic_muted(on: bool) {
     super::save_settings();
 }
 pub fn set_wake_armed(on: bool) {
-    WAKE_ARMED.store(on, Ordering::Relaxed);
+    // Keep the accessibility listen mode in step: arming here
+    // (Settings General / `privacy wake on`) is the same act
+    // as choosing wake-word on the taskbar switch, and mute
+    // refuses both.
+    use super::accessibility::ListenMode;
     if on {
-        println!("[privacy] wake word ARMED as a setting; no detector is running and the microphone is NOT listening (no wake-word model in tree yet)");
+        if super::accessibility::set_listen_mode(ListenMode::WakeWord).is_err() {
+            WAKE_ARMED.store(false, Ordering::Relaxed);
+            return;
+        }
+        println!("[privacy] wake word ARMED: template spotter watches capture windows for the wake phrase (mute wins)");
     } else {
+        WAKE_ARMED.store(false, Ordering::Relaxed);
+        if super::accessibility::listen_mode() == ListenMode::WakeWord {
+            let _ = super::accessibility::set_listen_mode(ListenMode::Off);
+        }
         println!("[privacy] wake word off; microphone captures only on an explicit command");
     }
     super::save_settings();
@@ -110,20 +121,22 @@ pub(crate) fn load_privacy(muted: bool, wake: bool) {
 }
 
 /// The gate every capture must pass. `explicit` is true for a
-/// user command (`audio record`, `ai listen`); a future
-/// wake-word loop would pass false and is refused unless the
-/// user armed it AND a detector exists — today the detector
-/// does not, so non-explicit capture always refuses. That is
-/// the privacy property: nothing listens by default, and
-/// mute beats everything, including an armed wake word.
+/// user command (`audio record`, `ai listen`, F9); the
+/// wake-word loop passes false and is refused unless the user
+/// armed wake mode. Nothing listens by default, and mute
+/// beats everything, including an armed wake word.
 pub fn capture_allowed(explicit: bool) -> Result<(), &'static str> {
     if mic_muted() {
         CAPTURES_REFUSED.fetch_add(1, Ordering::Relaxed);
         return Err("microphone muted by privacy switch (privacy mic on to unmute)");
     }
-    if !explicit {
+    if !explicit
+        && !(wake_armed()
+            && super::accessibility::listen_mode()
+                == super::accessibility::ListenMode::WakeWord)
+    {
         CAPTURES_REFUSED.fetch_add(1, Ordering::Relaxed);
-        return Err("background capture refused: no wake-word detector is running");
+        return Err("background capture refused: wake-word listening is off");
     }
     Ok(())
 }
@@ -140,12 +153,17 @@ pub fn note_capture_stop() {
 
 pub fn privacy_report() -> String {
     format!(
-        "microphone {}, wake word {}, capturing now {}, captures started {}, refused {}; background listening: none (no detector model in tree)",
+        "microphone {}, wake word {}, capturing now {}, captures started {}, refused {}; background listening: {}",
         if mic_muted() { "MUTED" } else { "explicit-only" },
-        if wake_armed() { "armed (setting only, not listening)" } else { "off" },
+        if wake_armed() { "armed (template spotter watching capture windows)" } else { "off" },
         capture_active(),
         CAPTURES_STARTED.load(Ordering::Relaxed),
         CAPTURES_REFUSED.load(Ordering::Relaxed),
+        if wake_armed() {
+            "wake-word windows only (template spotter, mute wins)"
+        } else {
+            "none"
+        },
     )
 }
 

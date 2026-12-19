@@ -268,6 +268,11 @@ impl GgufStream {
         self.cache.is_some()
     }
 
+    /// RAM-cache bytes resident (0 when streaming from disk).
+    pub fn cache_bytes(&self) -> u64 {
+        self.cache.as_ref().map(|c| c.len() as u64).unwrap_or(0)
+    }
+
     /// Zero-copy view of `len` bytes of tensor `index` at `offset`
     /// when the whole file is RAM-cached (Stage 74). The GEMV row
     /// loop used to `read_tensor` every row into a scratch buffer

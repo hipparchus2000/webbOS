@@ -9,7 +9,7 @@ use spin::Mutex;
 
 #[cfg(target_arch = "x86_64")]
 mod vga;
-mod serial;
+pub mod serial; // braille transport (COM2) uses SerialPort directly
 
 /// Global writer for console output
 static WRITER: Mutex<ConsoleWriter> = Mutex::new(ConsoleWriter::new());

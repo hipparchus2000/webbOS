@@ -217,6 +217,7 @@ fn accept_inbound(counter: u64, hmac: &str, app: &str, title: &str, body: &str) 
     drop(st);
     persist();
     println!("[notify] {}: {} — {}", app, title, body);
+    crate::platform::accessibility::announce("Notification", &format!("{}: {}. {}", app, title, body));
     Ok(id)
 }
 
@@ -248,6 +249,8 @@ pub fn post(app: &str, title: &str, body: &str) {
         st.toasts.remove(0);
     }
     println!("[notify] posted {}: {}", app, title);
+    drop(st);
+    crate::platform::accessibility::announce("Notification", &format!("{}: {}. {}", app, title, body));
 }
 
 fn json_escape(s: &str) -> String {

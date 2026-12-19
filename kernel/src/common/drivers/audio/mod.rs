@@ -803,6 +803,17 @@ pub fn capture_utterance_backend(
     result
 }
 
+/// Background capture window for the wake-word spotter. Goes
+/// through the same gate with `explicit=false`: refused
+/// unless wake-word listening is on and unmuted.
+pub fn capture_background_ms(ms: u32) -> Result<alloc::vec::Vec<i16>, &'static str> {
+    crate::platform::bundle1::capture_allowed(false)?;
+    crate::platform::bundle1::note_capture_start();
+    let result = capture_utterance_inner(ms, "auto");
+    crate::platform::bundle1::note_capture_stop();
+    result
+}
+
 fn capture_utterance_inner(
     ms: u32,
     backend: &str,
