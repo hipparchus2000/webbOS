@@ -3,7 +3,7 @@
 #![feature(allocator_api)]
 #![feature(maybe_uninit_slice)]
 
-//! WebbOS UEFI Bootloader
+//! LenaOS UEFI Bootloader 
 //!
 //! This bootloader initializes the system from UEFI firmware,
 //! loads the kernel, sets up page tables, and transitions to long mode.
@@ -132,8 +132,8 @@ fn main() -> Status {
     // and a transient console failure no longer kills the boot.
     // Keep every bootloader message ASCII-only regardless.
     boot_println!("+=======================================+");
-    boot_println!("|      WebbOS UEFI Bootloader           |");
-    boot_println!("|      Version 0.1.0                    |");
+    boot_println!("|      LenaOS UEFI Bootloader            |");
+    boot_println!("|      Version 1.0-beta                    |");
     boot_println!("+=======================================+");
     boot_println!();
 

@@ -101,8 +101,8 @@ pub extern "C" fn bootloader_main(dtb_addr: usize) -> ! {
     uart_init(dtb_addr);
     
     uart_puts("\n╔═══════════════════════════════════════╗\n");
-    uart_puts("║      WebbOS Pi Bootloader             ║\n");
-    uart_puts("║      Version 0.1.0                    ║\n");
+    uart_puts("║      LenaOS Pi Bootloader             ║\n");
+    uart_puts("║      Version 1.0-beta                    ║\n");
     uart_puts("╚═══════════════════════════════════════╝\n\n");
     
     uart_puts("DTB address: ");

@@ -3,10 +3,10 @@ members = ["bootloader", "kernel", "shared", "kernel-pi", "arch/aarch64/common/b
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0-beta"
 edition = "2021"
-authors = ["WebbOS Team"]
-license = "MIT OR Apache-2.0"
+authors = ["Jeff Davies"]
+license = "MIT"
 
 # Lint policy (14 Dec 2026, docs/QUALITY.md): gate on correctness,
 # not style. Clippy style/complexity/perf suggestions are allowed

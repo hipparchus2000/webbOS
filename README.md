@@ -309,6 +309,18 @@ inference engines that run them are in-tree; the weights are not ours.
 BuildingManager (house thermal modelling) is a separate
 project: https://github.com/hipparchus2000/BuildingManager
 
+## Code signing policy
+
+Windows installer binaries in the 1.0 beta are **unsigned**:
+Windows SmartScreen will warn. Verify downloads against
+`SHA256SUMS` in the release. A SignPath Foundation free
+OSS signing application is in preparation
+([docs/SIGNPATH-APPLICATION.md](docs/SIGNPATH-APPLICATION.md));
+only installer artifacts built by the GitHub Actions
+workflow on GitHub-hosted runners would ever be submitted
+for signing, never locally built binaries. Roles: author,
+reviewer and approver — Jeff Davies.
+
 ## License
 
 LenaOS is licensed under the MIT License — see the

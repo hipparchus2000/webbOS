@@ -62,7 +62,7 @@ time.
 
 ## Open
 
-- [ ] **OOM panic programme** (18 Dec 2026 investigation:
+- [x] **OOM panic programme** (18 Dec 2026 investigation:
   typing ~50 chars into the empty writer panicked the kernel
   at 1 GiB with ~37 MiB of a 496 MiB heap used; writer
   navigations retained 10,990 KB/load). Slice 1 done
@@ -129,12 +129,8 @@ time.
 - [ ] **Drive mirror live leg** — encrypted mirror is built
   and off by default; live OAuth client exists, device-code
   approval still needs Jeff before the live leg is proven.
-- [ ] **VNC client check** — encrypted-only server is in;
-  a real TigerVNC connection from Jeff's machine is still
-  to be eyeballed.
-- [ ] **Math ODF check** — Math export still awaits a check
-  in real LibreOffice Math. (Base has no ODB; CSV is the
-  door. Microsoft formats are not wanted.)
+
+
 - [ ] **Browser compliance, continuing** — Jeff set the
   target on 17 Dec 2026: Chrome performance / conformance,
   keep going until LenaOS matches Chrome. CSS2 goal
@@ -618,9 +614,7 @@ time.
   decision.
 - [ ] **Translations** — machine-drafted, native review
   welcome; Welsh excluded, Indic shaping is later work.
-- [ ] **Visual eyeball** — mahjongg and the newer office
-  apps still need Jeff's visual check before being called
-  right.
+
 - [ ] **Approaching a big partner** — hardware plan drafted
   (ARM board at least Pi 5 8GB class, premium tier above);
   Jeff said talk about it later.
@@ -651,6 +645,77 @@ time.
   opt-in per internet-facing service, capability permissions
   per service. Idea only — no build authorised yet; after
   1.0 beta sequencing unless Jeff reorders.
+
+## Post-beta (Jeff, 19 Dec 2026)
+
+Sequence: 1.0 beta release first, then the items below.
+Soak tests run on the beta release artefacts themselves;
+architecture is not important for them. Task Manager
+improvement and dock text are next-release items.
+
+- [ ] **Jeff manual-test gate** — Jeff daily-drives the
+  beta on his Pi instead of Linux; that is the real test.
+  LinkedIn announcement, Raspberry Pi people/boards and
+  YouTube makers only after Jeff's explicit go-ahead
+  following manual testing. Drive live OAuth leg during
+  that test, on Jeff's real network.
+- [ ] **Soak / leak tests on the beta release** — repeat
+  operations that return to the same state and require
+  heap to return to baseline each cycle, not ratchet:
+  open/close writer x1000; type and delete the same text;
+  navigate back and forth between the same pages. Pass/fail
+  number attached. Current retained growth after the OOM
+  programme is still linear at ~35 KB/navigation and
+  ~4.5 KB/typed character, so leaks are reduced, not
+  proven zero.
+  Plus seeded randomised exploratory testing across all
+  apps (Jeff, 19 Dec 2026): launch every app, random
+  valid/invalid inputs, navigation, file operations in a
+  scratch area only, long sessions; screenshot/state
+  capture; panic-log check after each run; heap slope/leak
+  measurement; reproducible seed + action log for every
+  finding; bug reports separated from improvement
+  suggestions; no destructive actions on real data. Runs
+  only on the beta release artefacts, after publish.
+  Long-running campaign over weeks (Jeff, 19 Dec 2026):
+  scheduled sessions with rotating seeds/apps;
+  nightly/weekly trend report (heap slope, largest free
+  block, panic count, findings deduplicated by
+  signature); reboot and OTA-update cycles included;
+  stop/escalate on panic or heap ratchet; later move the
+  same campaign to real Pi hardware during/after Jeff's
+  manual test. Instrument token usage per soak
+  session/hour/day and report alongside findings (tokens
+  per hour, per app, per unique bug); calibrate the
+  campaign budget from the first measured period rather
+  than guessing upfront.
+- [ ] **Task Manager -> resource monitor (next release)**
+  — current Task Manager is process list + total heap
+  used/free + End Task. Upgrade: heap used/free/largest
+  free block (fragmentation) as a live graph, watermark
+  distance, per-subsystem/app allocation accounting
+  (tagged allocations; single address space, so no
+  per-process memory the Windows way), DOM node and JS
+  object counts, cache sizes, disk/network activity, CPU
+  time per app, heap delta since boot and since last
+  navigation (leak slope visible at a glance).
+- [ ] **Dock icon text (next release)** — optional text
+  labels under dock icons, toggleable in Settings, or at
+  least tooltips on hover.
+- [ ] **Incremental layout** — full relayout/re-render per
+  key press remains (OOM slice 2 limit); typing slows as
+  documents grow.
+- [ ] **Real-hardware verification** — see Open above;
+  Pi WiFi/Bluetooth/webcam/touch/mic/speaker, RP1 reset,
+  GEM Ethernet on a real Pi 5.
+- [ ] **Server LenaOS** — future roadmap, see Open above;
+  after beta, no build authorised yet.
+- [ ] **Approaching a big hardware partner** — plan
+  drafted (ARM board at least Pi 5 8GB class, premium
+  tier above); Jeff said talk about it later.
+- [ ] **Screen snipping** — future, not now.
+- [ ] **Photos metadata** — EXIF/tags/albums/places search
+  and face grouping not yet present.
 
 ## Decided / out of scope (do not re-offer)
 

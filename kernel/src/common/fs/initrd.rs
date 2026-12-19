@@ -316,7 +316,7 @@ pub fn create_basic_initrd() -> Arc<InitRamFs> {
     let _ = initrd.create_dir("/home");
 
     // Create a welcome file
-    let welcome = b"Welcome to WebbOS v0.1.0\n";
+    let welcome = b"Welcome to LenaOS 1.0-beta\n";
     let _ = initrd.create_file("/etc/welcome", welcome.to_vec());
 
     initrd

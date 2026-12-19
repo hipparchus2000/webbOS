@@ -416,7 +416,7 @@ impl AppWindow {
                 }
             }
             "info" => {
-                self.term_lines.push(String::from("WebbOS v0.1.0  x86_64"));
+                self.term_lines.push(String::from("LenaOS 1.0-beta  x86_64"));
                 self.term_lines.push(format!(
                     "Heap: {} used / {} free",
                     crate::mm::allocator::used_heap(),
