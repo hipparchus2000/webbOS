@@ -176,7 +176,7 @@ fn panic(info: &PanicInfo) -> ! {
     // shared cpu helper — `cli`/`hlt` are not AArch64 mnemonics).
     #[cfg(target_arch = "x86_64")]
     unsafe { core::arch::asm!("cli") };
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     crate::arch::cpu::disable_interrupts();
 
     println!("\n╔══════════════════════════════════════════════════╗");
@@ -206,7 +206,7 @@ fn panic(info: &PanicInfo) -> ! {
     loop {
         unsafe { core::arch::asm!("hlt") };
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     loop {
         crate::arch::cpu::halt();
     }

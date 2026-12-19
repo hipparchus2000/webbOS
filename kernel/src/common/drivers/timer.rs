@@ -59,7 +59,7 @@ pub fn init() {
 
         println!("[timer] PIT timer initialized and IRQ0 unmasked");
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         println!("[timer] aarch64: no PIT — ticks from the ARM generic timer (see arch/aarch64/interrupts.rs)");
     }
@@ -107,7 +107,7 @@ pub unsafe fn timer_interrupt() {
 /// Read current time from CMOS RTC (Stage 71: UIP wait,
 /// status-B BCD/12-24h handling, read-twice-until-equal).
 pub fn read_rtc() -> RtcTime {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         // No CMOS RTC on Pi. Derive from the wall clock when it
         // has been set (NTP); otherwise show uptime since
@@ -174,7 +174,7 @@ unsafe fn read_cmos(reg: u8) -> u8 {
     // aarch64: no CMOS RTC — reads return 0, so read_rtc reports
     // 2000-01-01 00:00:00 (TLS expiry checks fail closed on that
     // date; a real Pi RTC read is future work).
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         let _ = reg;
         return 0;

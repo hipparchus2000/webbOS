@@ -21,6 +21,14 @@ lazy_static = { version = "1.4", features = ["spin_no_std"] }
 # Remove x86_64 dependency - we'll use inline assembly instead
 # x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 
+# f64 interim (riscv64-shaped target): BSP drivers/trap/boot shim
+# contract from the f64 repo. Path is workspace-relative for now;
+# vendoring/publishing decision is part of the port (PORT-F64.md).
+[target.'cfg(target_arch = "riscv64")'.dependencies]
+# Vendored copy of hipparchus2000/f64 bsp/ (DECISIONS #22);
+# re-sync from the f64 repo, do not fork-edit here.
+f64-bsp = { path = "vendor/f64-bsp" }
+
 [dev-dependencies]
 
 [profile.dev]

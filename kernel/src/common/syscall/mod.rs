@@ -153,7 +153,7 @@ pub fn init() {
 
         println!("[syscall] System call interface initialized");
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         // No SYSCALL/SYSRET on aarch64 (that is x86's fast-syscall
         // mechanism); the SVC-based interface is future work, and

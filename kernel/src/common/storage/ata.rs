@@ -612,7 +612,7 @@ pub fn init() {
 /// the ATA probe fails cleanly with `NotFound` and no drive is
 /// ever registered. Writes are no-ops.
 unsafe fn read_port(port: u16) -> u8 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         let _ = port;
         return 0xFF;
@@ -632,7 +632,7 @@ unsafe fn read_port(port: u16) -> u8 {
 
 /// Read word from I/O port
 unsafe fn read_port_word(port: u16) -> u16 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         let _ = port;
         return 0xFFFF;
@@ -652,7 +652,7 @@ unsafe fn read_port_word(port: u16) -> u16 {
 
 /// Write byte to I/O port
 unsafe fn write_port(port: u16, val: u8) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     let _ = (port, val);
     #[cfg(target_arch = "x86_64")]
     asm!(
@@ -665,7 +665,7 @@ unsafe fn write_port(port: u16, val: u8) {
 
 /// Write word to I/O port
 unsafe fn write_port_word(port: u16, val: u16) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     let _ = (port, val);
     #[cfg(target_arch = "x86_64")]
     asm!(
@@ -692,7 +692,7 @@ unsafe fn write_port_word(port: u16, val: u16) {
 /// in practice — same convention as `read_port`).
 unsafe fn read_sector_pio(port: u16, buf: &mut [u8]) {
     debug_assert!(buf.len() >= 512);
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         let _ = port;
         for b in &mut buf[..512] {
@@ -718,7 +718,7 @@ unsafe fn read_sector_pio(port: u16, buf: &mut [u8]) {
 /// state for this sector. aarch64: no-op (see `read_sector_pio`).
 unsafe fn write_sector_pio(port: u16, buf: &[u8]) {
     debug_assert!(buf.len() >= 512);
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     let _ = (port, buf);
     #[cfg(target_arch = "x86_64")]
     asm!(

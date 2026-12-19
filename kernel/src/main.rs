@@ -181,6 +181,8 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
     println!("║           Version 1.0-beta - x86_64                 ║");
     #[cfg(target_arch = "aarch64")]
     println!("║           Version 1.0-beta - aarch64           ║");
+    #[cfg(target_arch = "riscv64")]
+    println!("║           Version 1.0-beta - f64               ║");
     println!("╚══════════════════════════════════════════════════╝");
     println!();
 
@@ -304,6 +306,12 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
         println!("\n[interrupts] Initializing IDT...");
         interrupts::init();
         println!("[interrupts] IDT initialized");
+    }
+    #[cfg(target_arch = "riscv64")]
+    {
+        println!("\n[interrupts] Initializing f64 PLIC + timer...");
+        interrupts::init();
+        println!("[interrupts] PLIC + timer initialized");
     }
 
     // Print memory statistics
@@ -465,13 +473,15 @@ pub extern "C" fn kernel_entry(boot_info: &'static BootInfo) -> ! {
         }
         }
     };
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
     let fb_info = &boot_info.framebuffer;
     if fb_info.is_valid() {
         // Use the pre-mapped virtual address from bootloader if available.
         // aarch64 is identity-mapped: virt == phys (the x86 higher-half
         // fallback address data-aborts on Pi — found in Stage 66 boot 1).
         #[cfg(target_arch = "aarch64")]
+        let fb_virt_addr = fb_info.addr.as_u64();
+        #[cfg(target_arch = "riscv64")]
         let fb_virt_addr = fb_info.addr.as_u64();
         #[cfg(target_arch = "x86_64")]
         let fb_virt_addr = if let Some(vaddr) = fb_info.virt_addr {
@@ -1121,7 +1131,7 @@ fn desktop_event_loop() {
             } else {
                 drivers::input::mouse_buttons()
             };
-            #[cfg(target_arch = "x86_64")]
+            #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
             let current_buttons = drivers::input::mouse_buttons();
             let button_just_pressed = (current_buttons & 0x01) != 0 && (last_button_state & 0x01) == 0;
             let click_pos: Option<(i32, i32)> = drivers::input::take_button_press().or_else(|| {

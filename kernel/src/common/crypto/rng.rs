@@ -80,6 +80,8 @@ fn tsc() -> u64 {
     ((hi as u64) << 32) | lo as u64
 }
 
+#[cfg(target_arch = "riscv64")]
+fn cntvct() -> u64 { f64_bsp::timer::mtime() }
 #[cfg(target_arch = "aarch64")]
 fn cntvct() -> u64 {
     let v: u64;

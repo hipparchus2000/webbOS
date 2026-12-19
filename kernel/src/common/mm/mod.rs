@@ -22,7 +22,7 @@ pub mod heap;
 /// so the offset is 0 — physical == virtual.
 #[cfg(target_arch = "x86_64")]
 pub const PHYSICAL_MEMORY_OFFSET: u64 = KERNEL_BASE;
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub const PHYSICAL_MEMORY_OFFSET: u64 = 0;
 
 /// Kernel heap start address. Stage 74: the x86 heap window moved
@@ -47,6 +47,11 @@ pub const HEAP_START: u64 = KERNEL_BASE + 0x1_0000_0000; // 4GB after kernel bas
 /// same design as `arch/aarch64/common/kernel-mm/mod.rs`.
 #[cfg(target_arch = "aarch64")]
 pub const HEAP_START: u64 = 0x1000000; // 16 MiB
+/// f64 (riscv64-shaped interim target): identity map, 256 MiB RAM;
+/// heap window 96..208 MiB, above kernel image/stack (stack top
+/// 0x5F00000), framebuffer carved at 208 MiB by arch entry.
+#[cfg(target_arch = "riscv64")]
+pub const HEAP_START: u64 = 0x6000000; // 96 MiB
 /// Maximum kernel heap size (issue #83). The heap is a page-mapped
 /// region, so this is not structural: the kernel maps as much of
 /// the window above the offset map as the RAM allows with 4KB
@@ -70,6 +75,8 @@ pub const HEAP_START: u64 = 0x1000000; // 16 MiB
 pub const HEAP_MAX_SIZE: u64 = 1280 * 1024 * 1024;
 #[cfg(target_arch = "aarch64")]
 pub const HEAP_MAX_SIZE: u64 = 768 * 1024 * 1024;
+#[cfg(target_arch = "riscv64")]
+pub const HEAP_MAX_SIZE: u64 = 112 * 1024 * 1024;
 /// Minimum kernel heap size (the old fixed size)
 pub const HEAP_MIN_SIZE: u64 = 8 * 1024 * 1024; // 8MB heap minimum
 /// Heap size chosen at boot (set by `init`, read by `print_stats`)
@@ -160,7 +167,7 @@ pub unsafe fn init(boot_info: &'static BootInfo) {
         // Map framebuffer region if present
         map_framebuffer(&mut mapper, &mut frame_allocator, &boot_info.framebuffer);
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         // No paging / frame allocator on aarch64: the Pi MMU runs
         // an identity map (Stage 55), so the heap is a fixed
@@ -287,7 +294,7 @@ pub fn virt_to_phys(addr: VirtAddr) -> Option<PhysAddr> {
         return crate::arch::paging::translate_addr(addr.as_u64(), 0)
             .map(|p| PhysAddr::new(p.as_u64()));
     }
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         // Identity map: virtual == physical.
         return Some(PhysAddr::new(addr.as_u64()));
@@ -310,7 +317,7 @@ pub fn virt_to_phys(addr: VirtAddr) -> Option<PhysAddr> {
 ///
 /// aarch64: identity map; device windows are already mapped.
 pub fn map_mmio(phys: u64, size: u64) -> Option<u64> {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         let _ = size;
         return Some(phys);

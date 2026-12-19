@@ -591,7 +591,7 @@ unsafe fn phys_read(addr: u64, len: usize) -> Option<Vec<u8>> {
     }
     #[cfg(target_arch = "x86_64")]
     let virt = addr.wrapping_add(0xFFFF_8000_0000_0000);
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     let virt = addr;
     let mut out = alloc::vec![0u8; len];
     core::ptr::copy_nonoverlapping(virt as *const u8, out.as_mut_ptr(), len);
@@ -850,7 +850,11 @@ pub fn thermal_report() -> String {
         let tjmax = if tjmax == 0 { 100 } else { tjmax };
         return format!("{}C (TjMax {}C, {}C below)", tjmax - below, tjmax, below);
     }
-    #[cfg(not(target_arch = "x86_64"))]
+    #[cfg(target_arch = "riscv64")]
+    {
+        return String::from("unavailable (f64: no thermal sensor in SoC map)");
+    }
+    #[cfg(target_arch = "aarch64")]
     {
         // Bundle 1: Pi VideoCore mailbox property tags
         // GET_TEMPERATURE (0x00030006, id 0 = SoC, milli-C),

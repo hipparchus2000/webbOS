@@ -1,0 +1,8 @@
+[package]
+name = "f64-bsp"
+version = "0.1.0"
+edition = "2021"
+description = "Board support package for the f64 SoC (simulation map, DECISIONS #17/#19/#20)"
+license = "MIT"
+
+[dependencies]

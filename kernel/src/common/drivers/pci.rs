@@ -47,7 +47,7 @@ impl PciDevice {
     /// Read configuration space
     pub fn read_config(&self, offset: u8) -> u32 {
         // aarch64: no PCI bus — reads return "no device".
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         {
             let _ = (self, offset);
             return 0xFFFF_FFFF;
@@ -80,7 +80,7 @@ impl PciDevice {
     /// Write configuration space
     pub fn write_config(&self, offset: u8, value: u32) {
         // aarch64: no PCI bus — writes are no-ops.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         let _ = (self, offset, value);
         #[cfg(target_arch = "x86_64")]
         let address = pci_address(self.bus, self.device, self.function, offset);
@@ -246,7 +246,7 @@ pub fn write_config16(bus: u8, device: u8, function: u8, offset: u8, value: u16)
 /// Write 32-bit value to PCI config space.
 pub fn write_config32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
     // aarch64: no PCI bus — writes are no-ops.
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     let _ = (bus, device, function, offset, value);
     #[cfg(target_arch = "x86_64")]
     let address = pci_address(bus, device, function, offset);
@@ -270,7 +270,7 @@ pub fn write_config32(bus: u8, device: u8, function: u8, offset: u8, value: u32)
 /// Read 32-bit value from PCI config space
 pub fn read_config32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     // aarch64: no PCI bus — reads return "no device".
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         let _ = (bus, device, function, offset);
         return 0xFFFF_FFFF;

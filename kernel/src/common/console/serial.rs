@@ -33,6 +33,12 @@ impl SerialPort {
 
     /// Create and initialize a serial port
     pub fn new(port: u16) -> Self {
+        #[cfg(target_arch = "riscv64")]
+        {
+            // f64 UART (DECISIONS #17): no bring-up needed in sim.
+            let _ = port;
+            return Self { port };
+        }
         #[cfg(target_arch = "aarch64")]
         {
             let _ = port;
@@ -74,6 +80,8 @@ impl SerialPort {
 
     /// Output byte to port
     unsafe fn outb(port: u16, val: u8) {
+        #[cfg(target_arch = "riscv64")]
+        let _ = (port, val);
         #[cfg(target_arch = "aarch64")]
         let _ = (port, val);
         #[cfg(target_arch = "x86_64")]
@@ -87,6 +95,11 @@ impl SerialPort {
 
     /// Input byte from port
     unsafe fn inb(port: u16) -> u8 {
+        #[cfg(target_arch = "riscv64")]
+        {
+            let _ = port;
+            return 0xFF;
+        }
         #[cfg(target_arch = "aarch64")]
         {
             let _ = port;
@@ -110,6 +123,11 @@ impl SerialPort {
 
     /// Check if transmit buffer is empty
     fn is_transmit_empty(&self) -> bool {
+        #[cfg(target_arch = "riscv64")]
+        {
+            // TX-ready always 1 in simulation (BSP uart::putc).
+            return true;
+        }
         #[cfg(target_arch = "aarch64")]
         {
             // PL011 FR.TXFF clear = FIFO has room.
@@ -124,6 +142,10 @@ impl SerialPort {
 
     /// Check if data is available to read
     fn data_available(&self) -> bool {
+        #[cfg(target_arch = "riscv64")]
+        {
+            return f64_bsp::uart::rx_ready();
+        }
         #[cfg(target_arch = "aarch64")]
         {
             // PL011 FR.RXFE clear = receive FIFO non-empty.
@@ -161,6 +183,8 @@ impl SerialPort {
                     return;
                 }
             }
+            #[cfg(target_arch = "riscv64")]
+            f64_bsp::uart::putc(byte);
             #[cfg(target_arch = "aarch64")]
             {
                 use crate::hal::Board as _;
@@ -177,6 +201,10 @@ impl SerialPort {
     pub fn read_byte(&mut self) -> Option<u8> {
         if !self.data_available() {
             return None;
+        }
+        #[cfg(target_arch = "riscv64")]
+        {
+            f64_bsp::uart::read_byte()
         }
         #[cfg(target_arch = "aarch64")]
         {
@@ -208,6 +236,10 @@ impl fmt::Write for SerialPort {
 
 /// Try to receive a byte from COM1
 pub fn try_receive() -> Option<u8> {
+    #[cfg(target_arch = "riscv64")]
+    {
+        return f64_bsp::uart::read_byte();
+    }
     // aarch64: poll the board PL011 receive FIFO.
     #[cfg(target_arch = "aarch64")]
     {

@@ -22,6 +22,8 @@ pub mod context;
 #[cfg(target_arch = "aarch64")]
 #[path = "../../../../arch/aarch64/common/kernel-arch-aarch64/context.rs"]
 pub mod context;
+#[cfg(target_arch = "riscv64")]
+pub use crate::arch::context;
 pub mod scheduler;
 
 use context::Context;

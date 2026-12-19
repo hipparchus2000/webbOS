@@ -30,7 +30,7 @@ impl ConsoleWriter {
             // println! works before console::init() (early boot and
             // panics before init). The bootloader already brought
             // the UART up; SerialPort::new re-inits it in init().
-            #[cfg(target_arch = "aarch64")]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             serial: Some(serial::SerialPort::handle(serial::COM1)),
             #[cfg(target_arch = "x86_64")]
             serial: None,

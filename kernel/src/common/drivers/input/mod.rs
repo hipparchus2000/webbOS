@@ -26,7 +26,7 @@ use crate::println;
 // Port I/O functions
 #[inline]
 pub unsafe fn inb(port: u16) -> u8 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         let _ = port;
         return 0;
@@ -46,7 +46,7 @@ pub unsafe fn inb(port: u16) -> u8 {
 
 #[inline]
 pub unsafe fn outb(port: u16, value: u8) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     let _ = (port, value);
     #[cfg(target_arch = "x86_64")]
     core::arch::asm!(
@@ -59,7 +59,7 @@ pub unsafe fn outb(port: u16, value: u8) {
 
 #[inline]
 pub unsafe fn inw(port: u16) -> u16 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         let _ = port;
         return 0;
@@ -79,7 +79,7 @@ pub unsafe fn inw(port: u16) -> u16 {
 
 #[inline]
 pub unsafe fn outw(port: u16, value: u16) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     let _ = (port, value);
     #[cfg(target_arch = "x86_64")]
     core::arch::asm!(
@@ -97,7 +97,7 @@ pub unsafe fn outw(port: u16, value: u16) {
 /// never worked at all (zero packets on the wire).
 #[inline]
 pub unsafe fn inl(port: u16) -> u32 {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     {
         let _ = port;
         return 0;
@@ -117,7 +117,7 @@ pub unsafe fn inl(port: u16) -> u32 {
 
 #[inline]
 pub unsafe fn outl(port: u16, value: u32) {
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     let _ = (port, value);
     #[cfg(target_arch = "x86_64")]
     core::arch::asm!(
@@ -266,7 +266,7 @@ impl KeyboardDriver {
         // be harmless here (the drain loop exits on a 0 status), but
         // there is no keyboard to initialise and the "IRQ1 unmasked"
         // log would be a lie — return before touching anything.
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         {
             println!("[input] aarch64: no PS/2 keyboard — skipping");
             return;
@@ -570,7 +570,7 @@ impl MouseDriver {
         // ports. `wait_read()` below spins until status bit 0 sets,
         // and with stubbed port reads (always 0) it would spin
         // forever. USB HID is the Pi input path (kernel-pi).
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         {
             println!("[input] aarch64: no PS/2 mouse — skipping");
             return;
@@ -863,7 +863,7 @@ pub fn init() {
 
     #[cfg(target_arch = "x86_64")]
     println!("[input] Input subsystem ready (timer-based mouse polling)");
-    #[cfg(target_arch = "aarch64")]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
     println!("[input] Input subsystem ready (no PS/2 on aarch64 — no keyboard/mouse)");
 }
 

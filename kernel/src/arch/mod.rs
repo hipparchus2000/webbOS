@@ -21,3 +21,12 @@ pub mod aarch64;
 
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::*;
+
+// f64 interim: rustc target_arch is riscv64-shaped (cg_clif
+// CG_CLIF_F64=1); see arch/f64.rs header.
+#[cfg(target_arch = "riscv64")]
+#[path = "f64.rs"]
+pub mod f64;
+
+#[cfg(target_arch = "riscv64")]
+pub use f64::*;

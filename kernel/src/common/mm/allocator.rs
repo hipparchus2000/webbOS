@@ -93,7 +93,7 @@ pub fn init_heap(
 /// # Safety
 /// Must be called exactly once, after the MMU is on, with a window
 /// that is mapped writable and does not overlap live data.
-#[cfg(target_arch = "aarch64")]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 pub fn init_heap(heap_start: u64, heap_size: u64) {
     unsafe {
         ALLOCATOR.0.lock().init(heap_start as *mut u8, heap_size as usize);

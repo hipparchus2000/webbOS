@@ -221,7 +221,7 @@ pub struct PortIo;
 impl PortIo {
     #[inline]
     pub fn inb(port: u16) -> u8 {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         {
             let _ = port;
             return 0xFF;
@@ -242,7 +242,7 @@ impl PortIo {
     }
     #[inline]
     pub fn outb(port: u16, value: u8) {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         let _ = (port, value);
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -256,7 +256,7 @@ impl PortIo {
     }
     #[inline]
     pub fn inw(port: u16) -> u16 {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         {
             let _ = port;
             return 0xFFFF;
@@ -277,7 +277,7 @@ impl PortIo {
     }
     #[inline]
     pub fn outw(port: u16, value: u16) {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         let _ = (port, value);
         #[cfg(target_arch = "x86_64")]
         unsafe {
@@ -291,7 +291,7 @@ impl PortIo {
     }
     #[inline]
     pub fn outl(port: u16, value: u32) {
-        #[cfg(target_arch = "aarch64")]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         let _ = (port, value);
         #[cfg(target_arch = "x86_64")]
         unsafe {
