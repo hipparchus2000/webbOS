@@ -1250,8 +1250,14 @@ fn kernel_main() -> ! {
         if first_boot {
             first_boot = false;
             println!("[boot] Starting...");
-            // Use simple delay loop instead of timer sleep (timer not working yet)
             println!("[boot] Waiting...");
+            // f64 (riscv64-shaped): the mtime timer works, and a
+            // 10M spin_loop delay costs ~600M+ instructions under
+            // cg_clif expansion (19 Dec 2026) -- sleep on the timer.
+            // Other arches keep the historical spin delay.
+            #[cfg(target_arch = "riscv64")]
+            drivers::timer::sleep_ms(500);
+            #[cfg(not(target_arch = "riscv64"))]
             for _ in 0..10000000 {
                 core::hint::spin_loop();
             }

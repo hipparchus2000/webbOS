@@ -74,6 +74,21 @@ pub mod interrupts {
     /// loop into SPSC rings, timer rearm, no alloc in handlers.
     pub fn init() {
         f64_bsp::init();
+        // f64_bsp::init() quiesces every device, display included
+        // (disable), so the _start enable is undone here -- that
+        // was the black framebuffer (CTRL=0, frame count 0 at the
+        // login prompt, 19 Dec 2026). Re-program scanout now that
+        // BSP init is done; vsync IRQ stays off (polled present).
+        let mode = f64_bsp::display::Mode {
+            fb_base: super::FB_BASE as usize,
+            width: super::FB_WIDTH,
+            height: super::FB_HEIGHT,
+            stride: super::FB_WIDTH * 4,
+            format: f64_bsp::display::Format::Xrgb8888,
+            period: 0,
+        };
+        let _ = f64_bsp::display::configure(&mode);
+        f64_bsp::display::enable(&mode, false);
         // 1 ms tick period in mtime ticks (freq 10 MHz in sim;
         // read the real freq rather than assuming).
         let freq = f64_bsp::timer::freq_hz();

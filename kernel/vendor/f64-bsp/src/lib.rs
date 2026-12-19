@@ -1079,7 +1079,12 @@ pub mod trap {
             if cause == 8 || cause == 9 {
                 epc + 4 // ECALL_U / ECALL_S: skip
             } else {
-                loop { core::hint::spin_loop(); }
+                // Fatal: park in WFI, never spin_loop -- a faulting
+                // hint (or any exception here) would nest traps,
+                // descending both stacks until they overwrite the
+                // shim (19 Dec 2026 LenaOS storm). WFI with SIE
+                // cleared simply waits; LAST_EXCEPTION holds why.
+                loop { super::wfi(); }
             }
         }
     }

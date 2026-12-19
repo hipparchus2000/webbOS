@@ -119,6 +119,15 @@ impl LoginScreen {
         driver.begin_frame();
 
         // Wallpaper behind the login card; flat colour if off.
+        // f64 (riscv64-shaped): procedural wallpaper is f32
+        // per-sample maths and costs >1B instructions under
+        // cg_clif expansion before the login card even appears
+        // (19 Dec 2026 emulator run) -- flat background until
+        // aligned codegen / the blitter makes it cheap. Flagged
+        // for Jeff: visual difference on the f64 variant only.
+        #[cfg(target_arch = "riscv64")]
+        driver.clear(palette::BG_TOP);
+        #[cfg(not(target_arch = "riscv64"))]
         if !crate::bundle2::wallpaper::draw(&mut driver) {
             driver.clear(palette::BG_TOP);
         }
