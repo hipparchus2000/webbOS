@@ -62,7 +62,13 @@ time.
 
 ## Open
 
-- [x] **OOM panic programme** (18 Dec 2026 investigation:
+- [x] **OOM panic programme — complete 19 Dec 2026.**
+  All six slices pushed (master `5d18823`); 9,700 chars
+  typed at QEMU 1 GiB with no panic; leaks reduced
+  (~35 KB/navigation, ~4.5 KB/char retained) but not
+  proven zero — seeded soak campaign on the published
+  v1.0-beta artefacts is running. Original investigation
+  (18 Dec 2026:
   typing ~50 chars into the empty writer panicked the kernel
   at 1 GiB with ~37 MiB of a 496 MiB heap used; writer
   navigations retained 10,990 KB/load). Slice 1 done

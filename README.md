@@ -19,20 +19,29 @@ thing running in QEMU.
 
 Code: https://github.com/hipparchus2000/LenaOS (renamed from webbOS 14 Dec 2026; the old URL redirects)
 
-> **Status (16 Dec 2026, dated measurements — CSS sprints
-> 1–15 merged):** browser CSS2 394/416 (94.7%),
-> flexbox 972/1013 (96.0%), dom/nodes 5163/5638 (91.6%),
-> dom/collections 58/60 (96.7%), dom/lists 187/187 (100%).
-> WebM/VP8 key + inter frame decode (30/30 frames vs
-> ffmpeg; no H.264), Bluetooth A2DP/SBC fixture-verified,
-> ext4 second drive at `/linux`, VNC remote desktop
-> (VeNCrypt/TLS 1.3 only, plain RFB refused, off by
-> default, TigerVNC client), encrypted Drive mirror off by
-> default (live OAuth client created, device-code approval
-> still needs Jeff), face+PIN unlock (both required).
-> Booting, desktop, browser and local LLM working in QEMU
-> (x86_64; Pi 3/4/5 in emulation). Real hardware testing is
-> next.
+> **Status (19 Dec 2026):** **LenaOS 1.0 beta published**
+> as a GitHub pre-release
+> (https://github.com/hipparchus2000/LenaOS/releases/tag/v1.0-beta)
+> with x86_64 and separate Pi 3/4/5 images, QEMU bundles and
+> SHA256SUMS. The OOM panic programme found on 18 Dec
+> (typing ~50 chars panicked the kernel at 1 GiB) is
+> **complete**: all six slices pushed (master `5d18823`),
+> and 9,700 chars were typed into the writer at QEMU 1 GiB
+> with no panic. Leaks are greatly reduced (~35 KB per
+> writer navigation, ~4.5 KB per typed char retained) but
+> **not proven zero**; a seeded soak campaign on the beta
+> artefacts is running to measure heap behaviour over long
+> sessions. Browser compliance (18 Dec): CSS grid
+> 1681/1837 (91.5%), CSS2 401/416, flexbox 993/1013,
+> dom/nodes 5158/5626. WebM/VP8 + Opus/Vorbis decode,
+> Bluetooth A2DP/SBC fixture-verified, ext4 second drive at
+> `/linux`, VNC remote desktop (VeNCrypt/TLS 1.3 only,
+> plain RFB refused, off by default), encrypted Drive
+> mirror off by default (live OAuth leg still to prove on a
+> real network), face+PIN unlock (both required). Booting,
+> desktop, browser and local LLM working in QEMU (x86_64;
+> Pi 3/4/5 in emulation, Pi 4/5 images not boot-verified).
+> Real-hardware testing is next.
 
 **Features, standards and test evidence live in one place:
 [The LenaOS Book](docs/book/THE-LENAOS-BOOK.md).** This
@@ -62,8 +71,8 @@ book wins.
 - **Browser** — own HTML/CSS/JS engine, in-tree TLS 1.3
   with the full Mozilla root store, localStorage, cookies
   with SameSite, WebM/VP8 video, CFF+glyf vector fonts,
-  14 locales with RTL (Welsh excluded). WebAssembly
-  execution deferred (parser exists).
+  14 locales with RTL (Welsh excluded). WebAssembly execution with
+  type validation.
 - **Local AI** — Qwen2.5 0.5B/1.5B GGUF on the bare metal,
   Whisper speech-in, Piper speech-out, allowlisted tools,
   entropy-triggered knowledge lookup with citations and an
@@ -106,9 +115,11 @@ from LenaOS's own browser (all 29 navigate with no uncaught
 JS; retaken 15 Dec 2026 — they don't show the dock). Filenames
 keep their original dates so links don't break; captions give
 the retake date.
-Note: snapshot pushes are text-only, so PNG/JPG files are committed
-locally in `screenshots/` and uploaded via the GitHub web UI;
-image links resolve once uploaded.
+Note: the shots below are the 14–16 Dec 2026 set. A newer
+set of 21 shots at 1920x1080 was captured and approved on
+18 Dec 2026 but is **not in this repository yet** — snapshot
+pushes are text-only, so PNG files need uploading via the
+GitHub web UI; until then the older shots below remain.
 
 ### The device (concept)
 
