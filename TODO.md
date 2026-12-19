@@ -107,8 +107,17 @@ time.
   boot prints it, toasts it, clears it. No timed reboot
   (early-boot panic would loop). Serial `panic-test` +
   `--panic-log` three-boot QEMU test. OOM programme
-  slices 1-6 complete; remaining acceptance is the
-  10,000-char typing run.
+  slices 1-6 complete. Acceptance typing run 18-19 Dec:
+  9,700 chars typed into the writer at QEMU 1 GiB (heap
+  507,904 KB, below the 768 MiB cap, so the stricter
+  case) with no panic, heap used 88,303 KB, largest free
+  block 386,577 KB, retained growth linear at ~4.6
+  KB/char; the run was killed at 9,700/10,000 by a host
+  restart (twice: an earlier run reached 7,000), not by
+  the guest. Extrapolated 10,000 chars is ~90 MB used of
+  508 MB. Typing slows as the document grows (~1.5 s/char
+  at 9,700 chars under TCG; full relayout per key press
+  is the remaining cost, slice 2 limit).
   Allocation failure still panics and halts; slices 1+4
   remove the fragmentation amplifier and the silent autosave
   loss, not the leak or the halt.
