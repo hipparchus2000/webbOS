@@ -2,6 +2,18 @@
 
 **⬇ [Download LenaOS](https://github.com/hipparchus2000/LenaOS/releases)** — latest: [v1.0-beta](https://github.com/hipparchus2000/LenaOS/releases/tag/v1.0-beta) (x86_64 and Pi 3/4/5 images, QEMU bundles, SHA256SUMS)
 
+## How to run the beta
+
+Verify your download against `SHA256SUMS` first. Easiest: download `lenaos-qemu-x86_64.zip` from the [v1.0-beta release](https://github.com/hipparchus2000/LenaOS/releases/tag/v1.0-beta), unzip, run the bundled script — boots in QEMU, no build.
+
+Or the raw x86_64 image: decompress `lenaos-x86_64.img.xz` (7-Zip on Windows, `xz -d` on Linux/macOS), then:
+
+```
+qemu-system-x86_64 -m 1024 -drive file=lenaos-x86_64.img,format=raw,if=ide -serial stdio
+```
+
+Raspberry Pi: decompress the `lenaos-pi3/pi4/pi5.img.xz` for your board and write the `.img` to an SD card as a raw image with Raspberry Pi Imager or balenaEtcher ("use custom image"). Broadcom firmware is not redistributed — copy it from a Pi OS boot partition, or replace `kernel8.img` on one.
+
 Complete operating system (x86_64 and ARM64) with its own browser, desktop and local inference engine to facilitate airgapped local intelligence, written in Rust by LLMs — originally Kimi and Claude, more recently Muse.
 
 A lean OS and desktop written in Rust with built-in inference
