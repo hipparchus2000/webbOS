@@ -1,5 +1,7 @@
 # LenaOS
 
+**⬇ [Download LenaOS](https://github.com/hipparchus2000/LenaOS/releases)** — latest: [v1.0-beta](https://github.com/hipparchus2000/LenaOS/releases/tag/v1.0-beta) (x86_64 and Pi 3/4/5 images, QEMU bundles, SHA256SUMS)
+
 Complete operating system (x86_64 and ARM64) with its own browser, desktop and local inference engine to facilitate airgapped local intelligence, written in Rust by LLMs — originally Kimi and Claude, more recently Muse.
 
 A lean OS and desktop written in Rust with built-in inference
